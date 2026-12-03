@@ -1823,6 +1823,10 @@ main(int argc, char **argv, char **envp)
 			flash_root(dev);
 		} else if ((dev = boot_arg("system_apfs")) != NULL) {
 			system_root(dev);
+			if (boot_arg("init_pause") != NULL) {
+				printf("\ninit_pause: system_apfs=%s base=%s; sleeping 20 s\n", dev, base);
+				usleep(20 * 1000 * 1000);
+			}
 		}
 	}
 

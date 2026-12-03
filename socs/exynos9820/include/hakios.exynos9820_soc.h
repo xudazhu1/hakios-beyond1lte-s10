@@ -35,6 +35,7 @@
 #define EXYNOS_UFS_VS_PA                      0x13D61100UL   /* B */
 #define EXYNOS_UFS_UNIPRO_PA                  0x13D50000UL   /* B */
 #define EXYNOS_UFS_PMA_PA                     0x13D64000UL   /* B */
+#define EXYNOS_UFS_PMU_PHY_PA                 0x15860724UL   /* B: PMU UFS_PHY_CONTROL (PMU + 0x724) */
 #define EXYNOS_UFS_SYSREG_COH_PA              0x13C10700UL   /* B */
 #define EXYNOS_UFS_EXY_SYSREG_COH_BITS        0xC00000u      /* B */
 

@@ -305,6 +305,7 @@ clean_dcache(uint64_t start, uint64_t end)
 #include "platforms/qemu_virt.c"
 #include "platforms/redwood.c"
 #include "platforms/starlte.c"
+#include "platforms/beyond1lte.c"
 #include "platforms/star2lte.c"
 #include "platforms/crownlte.c"
 #include "platforms/frankel.c"
@@ -318,6 +319,7 @@ clean_dcache(uint64_t start, uint64_t end)
 static const struct platform *const platforms[] = {
 	&platform_redwood,
 	&platform_starlte,
+	&platform_beyond1lte,
 	&platform_frankel,
 	&platform_qemu_lga,
 };
@@ -1421,8 +1423,23 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("ufs: ufs=3: the block service as ufs=2, for the kernel's own driver to check itself against and to fall "
 		    "back to; nothing asked of UEFI's driver while the kernel's list is in\n");
 	}
+	if (ufs_requested == 1 && block_probe_requested) {
+		/* HAKI_UFS_PROBE_SAVE_BEFORE */
+		compose_logs(NULL, 0);
+		write_ram_log();
+		write_ram_dump(log_buf, log_len);
+	}
 	if (ufs_requested >= 1) {
 		ufs_survey();
+	}
+	if (ufs_requested == 1 && block_probe_requested) {
+		/* HAKI_UFS_PROBE_SAVE_AFTER */
+		compose_logs(NULL, 0);
+		write_ram_log();
+		write_ram_dump(log_buf, log_len);
+		print("\nufs probe: log saved to pstore, halting\n");
+		for (;;)
+			__asm__ volatile("wfe");
 	}
 	if (ufs_requested >= 2) {
 		block_start();
@@ -1996,7 +2013,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
-	print("jumping to %x\n", entry_va + slide);
+/* HAKI_DIRECT_JUMP */
+	{
+		volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)0xCA800000;
+		for (int i = 0; i < 512; i++) {
+			p[i] = 0x00ffffff;
+		}
+		clean_dcache(0xCA800000, 0xCA800000 + 2048);
+		flush_dcache(phys_base, top);
+		jump_to_kernel(entry_va + slide, ba_pa);
+	}
 	flush_log();
 	splash_step(250);
 	screen_quiet_before_run = screen_quiet;

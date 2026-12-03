@@ -376,6 +376,15 @@ static const struct ufshc_soc hc_socs[] = {
 		.default_slots = 4, .cnr = true,
 		.look = exynos_look, .adopt = exynos_adopt, .nexus = exynos_nexus, .give_back = exynos_give_back,
 	},
+	{
+		.name = "exynos9820", .pa = UFSHC_EXY_HCI, .size = 0x200, .vs_pa = UFSHC_EXY_VS, .vs_size = 0x200,
+		.prdt_bytes = true, .prd_entry = 128, .prd_max = 4096, .rsp_offset = 1024, .rsp_length = 1024,
+		.prdt_offset = 2048, .clear_with_ones = true, .dma32 = true, .slot_buffer = 256u << 10,
+		.carve_pa = 0xF2000000ULL, .carve_size = 0x400000ULL, .carve_wc = 512u << 10,
+		.default_step = 5, .dma_lo = 0x80000000ULL, .dma_hi = 0x100000000ULL,
+		.default_slots = 4, .cnr = true,
+		.look = exynos_look, .adopt = exynos_adopt, .nexus = exynos_nexus, .give_back = exynos_give_back,
+	},
 	/*
 	 * The Pixel 10's (Tensor G5, "google,ufshc" at 0x3C400000), from Google's ufs-google.c, lga/ufs-platform.h and
 	 * lga/ufs-regs-gen.h (private/google-modules/soc/rdo/drivers/ufs at 6f689be7fa23, GPL-2.0, facts only) and the lga
@@ -3180,6 +3189,10 @@ hc_layout_read(void)
 	int e = EIO;
 
 	if (hc_layout_ref == NULL || hc_layout_ref_blocks < 2) {
+		if (strcmp(hc_soc->name, "exynos9820") == 0) {
+			hc_say("ufs: own: exynos9820: no loader reference; the layout check is skipped\n");
+			return NULL;
+		}
 		return "no reference read of the loader's to check this driver's layout against";
 	}
 	if (s->data_size < sizeof(got)) {

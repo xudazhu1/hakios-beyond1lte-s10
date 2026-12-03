@@ -258,6 +258,14 @@ ufs_dump_super(efi_block_io *bio)
 static void
 ufs_survey(void)
 {
+	/* HAKI_UFS_TRACE_PRINT: UfsDxe writes a status trail here (reserved payload RAM). */
+	{
+		const char *trace = (const char *)(uintptr_t)0xF3F00000;
+		print("ufs: uefi trace:\n");
+		for (unsigned i = 0; i < 4096 && trace[i]; i++)
+			put_char(trace[i]);
+		print("\n");
+	}
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
 	efi_handle *handles;
