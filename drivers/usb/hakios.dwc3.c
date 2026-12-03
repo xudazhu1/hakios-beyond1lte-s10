@@ -2283,6 +2283,8 @@ usb_gadget_init(void)
 	}
 	if (strcmp(soc, "exynos9810") == 0) {
 		glue = hakios_usb_glue_exynos9810();
+	} else if (strcmp(soc, "exynos9820") == 0) {
+		glue = hakios_usb_glue_exynos9820();
 	}
 	if (glue == NULL) {
 		say("usb: usb_gadget=%u, but no glue for \"%s\" in this kernel; off\n", steps, soc);

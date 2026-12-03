@@ -41,6 +41,22 @@
 
 /* USB */
 #define EXYNOS_USB_DWC3_PA                    0x10C00000UL   /* B */
+#define EXYNOS_USB_CON_PA                     0x10B00000UL   /* B: USB 3.1/2.0 PHY (USBCON) */
+#define EXYNOS_USB_PMU_USB_PHY                0x072Cu        /* B: PMU + 0x72C, bit 0 out of isolation */
+#define EXYNOS_USB_PMU_USB_DP_PHY             0x0704u        /* B: DP/SuperSpeed PHY, left alone */
+#define EXYNOS_CMU_TOP_PA                     0x1A240000UL   /* B */
+#define EXYNOS_CMU_FSYS0_PA                   0x10A00000UL   /* B: CMU_FSYS0A */
+#define EXYNOS_USB_TOP_MUX_USB30DRD           0x1054u        /* B: CLKCMU_FSYS0A_USB31DRD */
+#define EXYNOS_USB_TOP_DIV_USB30DRD           0x1848u
+#define EXYNOS_USB_TOP_GATE_USB30DRD          0x2064u
+#define EXYNOS_USB_FSYS0_USER_MUX             0x0120u        /* B: FSYS0A PLL_CON0 user mux */
+#define EXYNOS_USB_FSYS0_REFCLK_GATE          0x2028u        /* B: USBDPPHY REF_SOC_PLL gate */
+#define EXYNOS_USB_FSYS0_QCH_CTRL             0x302Cu        /* B: USB31DRD QCH SLV_CTRL */
+#define EXYNOS_USB_FSYS0_QCH_LINK             0x3030u        /* B: USB31DRD QCH SLV_LINK */
+#define EXYNOS_USB_FSYS0_QCH_DPPHY            0x3020u        /* B: USB31DRD QCH APB (DP/SS unused) */
+#define EXYNOS_USB_FSYS0_QCH_PCS              0x3028u        /* B: USB31DRD QCH PCS */
+#define EXYNOS_USB_ANDROID_TOP_MUX            1u              /* B: PLL_SHARED0_DIV4 */
+#define EXYNOS_USB_ANDROID_TOP_DIV            7u              /* B: as Android leaves USB31DRD */
 
 /* Display */
 #define EXYNOS_DECON_PA                       0x19030000UL   /* B */

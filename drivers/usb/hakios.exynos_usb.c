@@ -228,6 +228,31 @@ say_clocks(usb_glue_say_t say)
 	return !(from_top && top_shut);
 }
 
+/*
+ * The 9820's look: the same registers as the 9810, but no S2MPS18 LDO read. The S10's PMIC
+ * and its USB supplies are not the S9's set, and ACPM is not needed for the gadget itself.
+ */
+static bool
+exynos9820_look(usb_glue_say_t say, __unused uint32_t flags)
+{
+	if (!map_all(say)) {
+		return false;
+	}
+	uint32_t iso = rd(pmu, PMU_USB_PHY), iso_dp = rd(pmu, PMU_USB_DP_PHY);
+
+	say("usb: exynos9820: PMU USB PHY %08x (%s), DP/SS PHY %08x (%s)\n", iso,
+	    (iso & PMU_ISOL_BIT) ? "out of isolation" : "isolated", iso_dp,
+	    (iso_dp & PMU_ISOL_BIT) ? "out of isolation" : "isolated");
+	bool readable = say_clocks(say);
+	if (!readable) {
+		say("usb: exynos9820: the controller's clock is shut at CMU_TOP: USBCON and the DWC3 are not read "
+		    "(usb_gadget_clk=1 opens it)\n");
+		return false;
+	}
+	say_usbcon(say, "as the boot left it");
+	return true;
+}
+
 static bool
 exynos_look(usb_glue_say_t say, __unused uint32_t flags)
 {
@@ -388,4 +413,21 @@ const struct hakios_usb_glue *
 hakios_usb_glue_exynos9810(void)
 {
 	return &exynos9810_glue;
+}
+
+/* the 9820: same UFSHCI-style DWC3 gadget, its own PHY/clock addresses, no S9 LDOs */
+static const struct hakios_usb_glue exynos9820_glue = {
+	.name = "exynos9820",
+	.dwc3_pa = DWC3_PA,
+	.dwc3_size = DWC3_SIZE,
+	.look = exynos9820_look,
+	.phy_on = exynos_phy_on,
+	.phy_state = exynos_phy_state,
+	.phy_off = exynos_phy_off,
+};
+
+const struct hakios_usb_glue *
+hakios_usb_glue_exynos9820(void)
+{
+	return &exynos9820_glue;
 }
