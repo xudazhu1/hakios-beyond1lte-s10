@@ -26,9 +26,12 @@
 
 #include <stdarg.h>
 #include <stddef.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "air_metal.h"
 
@@ -81,14 +84,206 @@
  */
 #define RWA_MAX_TEXTURES 16
 
+/*
+ * (hakios, metal 135) RWA_TRACE: a numbered line at every step of a pipeline's creation and of
+ * a draw, kept in a ring in this process and written out when the process takes a SIGSEGV.
+ * It exists because backboardd's crash is a crash loop that leaves no report on this port
+ * (there is no crash reporter writing anywhere the console can reach), and the console's own
+ * ring drops NEW bytes when the host falls behind -- so printing every step to a 115200-baud
+ * console would lose exactly the lines before the crash. The ring here holds the last 256
+ * steps, and the handler writes them with write(2) (the only async-signal-safe way out) and
+ * then re-raises, so the process still dies as it did and launchd still sees a SIGSEGV.
+ *
+ * Off unless the boot line says mtl_trace: the plug-in sets RWA_TRACE from that argument.
+ * RWA_TRACE_CONSOLE also prints each line as it happens, for a crash that is not a signal.
+ */
+#define RWA_TRACE_RING 1024
+#define RWA_TRACE_LINE 192
+
+static int rwa_trace_on = -1;
+static int rwa_trace_console;
+static unsigned long rwa_trace_n;
+static char rwa_trace_ring[RWA_TRACE_RING][RWA_TRACE_LINE];
+static unsigned rwa_trace_head;
+static struct sigaction rwa_trace_old_segv;
+static bool rwa_trace_handler_installed;
+
+/* (hakios, metal 138) panfrost's submit path reports into the ring through this pointer (pan_job.c,
+ * pan_fence.c). Defined HERE and not in panfrost, so this file has no undefined reference when the
+ * driver is linked into libOSMesa (which has no air library) or when the panfrost tree is re-extracted. */
+void (*pan_trace_fn)(const char *fmt, ...);
+
+static void
+rwa_trace_signal(int sig, siginfo_t *info, void *context)
+{
+   unsigned count = rwa_trace_head < RWA_TRACE_RING ? rwa_trace_head : RWA_TRACE_RING;
+   unsigned first = rwa_trace_head - count;
+
+   (void) info;
+   (void) context;
+   for (unsigned i = first; i < rwa_trace_head; i++) {
+      const char *line = rwa_trace_ring[i % RWA_TRACE_RING];
+      size_t len = strnlen(line, RWA_TRACE_LINE);
+
+      if (len > 0)
+         (void) write(2, line, len);
+   }
+   (void) write(2, "TRACE: segv, re-raising\n", 24);
+   /* the process still dies of the fault it took: put the old disposition back and take it again */
+   sigaction(sig, &rwa_trace_old_segv, NULL);
+   raise(sig);
+}
+
+static void
+rwa_trace_install(void)
+{   static char altstack[64 * 1024];
+   struct sigaction sa = { 0 };
+   stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
+
+   if (rwa_trace_handler_installed)
+      return;
+   rwa_trace_handler_installed = true;
+   (void) sigaltstack(&ss, NULL);
+   sa.sa_sigaction = rwa_trace_signal;
+   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+   sigemptyset(&sa.sa_mask);
+   sigaction(SIGSEGV, &sa, &rwa_trace_old_segv);
+}
+
+/*
+ * (hakios, metal 137) RWA_PROBE: the bring-up readbacks (a whole display surface, once or twice a
+ * second) are off unless the boot line asks for them. They cost 10-20 MB of GPU-to-CPU copy and a
+ * pass over every pixel of it, and they run inside a draw's own call -- so they are both the
+ * stutter and, on an imported IOSurface, a crash candidate.
+ */
+static bool
+rwa_probe_on(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("RWA_PROBE") != NULL;
+   return on;
+}
+
+/*
+ * (hakios, metal 136) Unconditional for the capture. The plug-in's mtl_trace never reached this
+ * library: no log of this session has an RWA_TIME line either, so the userland boot line was not
+ * being read in these processes and every mtl_* switch was falling back to its default. That is a
+ * separate bug; this build does not wait for it. The constructor installs the handler when the
+ * library is loaded, before any Metal object exists.
+ */
+/* (hakios, metal 138) panfrost's submit path reports into this ring through a pointer it declares
+ * (pan_job.c's pan_trace_fn); set here because the air library is the one that owns the ring. */
+extern void (*pan_trace_fn)(const char *fmt, ...);
+void rwa_trace_mark(const char *fmt, ...);
+
+__attribute__((constructor))
+static void
+rwa_trace_init(void)
+{
+   rwa_trace_on = 1;
+   rwa_trace_console = getenv("RWA_TRACE_CONSOLE") != NULL;
+   pan_trace_fn = rwa_trace_mark;
+   rwa_trace_install();
+}
+
+static void
+rwa_trace(const char *fmt, ...)
+{
+   va_list ap;
+   char buf[RWA_TRACE_LINE];
+   int n;
+
+   if (!rwa_trace_on)
+      return;
+   n = snprintf(buf, sizeof(buf), "TRACE %lu: ", rwa_trace_n++);
+   va_start(ap, fmt);
+   vsnprintf(buf + (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1),
+             sizeof(buf) - (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1), fmt, ap);
+   va_end(ap);
+   if (rwa_trace_console)
+      fprintf(stderr, "%s\n", buf);
+   {
+      unsigned slot = rwa_trace_head % RWA_TRACE_RING;
+
+      snprintf(rwa_trace_ring[slot], sizeof(rwa_trace_ring[slot]), "%s\n", buf);
+      rwa_trace_head++;
+   }
+}
+
+/*
+ * (hakios, metal 137) The plug-in's steps into the same ring: the crash that followed a draw's return
+ * with no library step after it is either in the plug-in's own code or in CoreAnimation, and one
+ * counter for both sides is what tells those apart.
+ */
+void
+rwa_trace_mark(const char *fmt, ...)
+{
+   va_list ap;
+   char buf[RWA_TRACE_LINE];
+   int n;
+
+   if (!rwa_trace_on)
+      return;
+   n = snprintf(buf, sizeof(buf), "PLUGIN %lu: ", rwa_trace_n++);
+   va_start(ap, fmt);
+   vsnprintf(buf + (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1),
+             sizeof(buf) - (n < (int) sizeof(buf) ? n : sizeof(buf) - 1), fmt, ap);
+   va_end(ap);
+   {
+      unsigned slot = rwa_trace_head % RWA_TRACE_RING;
+
+      snprintf(rwa_trace_ring[slot], sizeof(rwa_trace_ring[slot]), "%s\n", buf);
+      rwa_trace_head++;
+   }
+}
+
+/*
+ * (hakios, metal 139) ONE LOCK FOR THE CONTEXT. CoreAnimation commits one command buffer on its
+ * render thread while another thread encodes the next: the trace of backboardd's crash showed a
+ * draw's draw_vbo running between another command buffer's "finish begin" and its "finish done",
+ * and the fault moved between the submit and the draw. A pipe_context is not thread-safe -- its
+ * batches, its framebuffer key and its state are single-threaded by contract -- so every entry
+ * point of this library takes one recursive mutex. Recursive because the entry points call one
+ * another (rwa_render_draw maps a buffer through rwa_buffer_map).
+ */
+static void
+rwa_lock_cleanup(pthread_mutex_t **lock)
+{
+   pthread_mutex_unlock(*lock);
+}
+
+#define RWA_LOCK(dev)                                                       \
+   pthread_mutex_t *rwa_lock_ __attribute__((cleanup(rwa_lock_cleanup))) =  \
+      &(dev)->lock;                                                         \
+   pthread_mutex_lock(rwa_lock_)
+
 struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
+   pthread_mutex_t lock;
 
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
     */
    const struct nir_shader_compiler_options *nir_options;
+
+   /* (hakios) what this context has bound, so a draw that changes nothing binds nothing. panfrost's bind_*
+    * mark their state dirty unconditionally, and panfrost_get_batch_for_fbo calls dirty_state_all whenever
+    * ctx->batch is NULL -- which set_framebuffer_state makes it. Without this record every draw re-emitted
+    * the whole state, fused fragment descriptor included.
+    */
+   struct {
+      const void *dsa, *rast, *vs, *fs, *velem;
+      unsigned stencil[2];
+      bool stencil_valid;
+      struct pipe_surface *colour[PIPE_MAX_COLOR_BUFS];
+      unsigned colour_count;
+      struct pipe_surface *depth;
+      unsigned width, height;
+      bool fb_valid;
+   } bound;
 
    /* what the screen says about dispatching, read once (see rwa_device_open) */
    unsigned max_threads_per_group;
@@ -198,6 +393,10 @@ struct rwa_texture {
    struct rwa_device *device;
    struct pipe_resource *res;
    struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
+   /* (hakios) this texture's render surface, made the first time it is drawn into and kept. It was a
+    * draw-time cost (create_surface + surface_destroy on every draw), and a new surface per draw also made
+    * panfrost treat every draw as a new framebuffer and flush its batch. */
+   struct pipe_surface *surface;
    struct rwa_texture_shape shape;
    const char *format_name;         /* the MTLPixelFormat, spelled out */
    unsigned layers;                 /* array slices, or the six faces of a cube */
@@ -470,6 +669,14 @@ rwa_device_open(char *why, size_t why_size)
       say(why, why_size, "out of memory making a device");
       return NULL;
    }
+   {
+      pthread_mutexattr_t attr;
+
+      pthread_mutexattr_init(&attr);
+      pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+      pthread_mutex_init(&device->lock, &attr);
+      pthread_mutexattr_destroy(&attr);
+   }
 
    /* NIR's type system is a process-wide singleton with a reference count; the
     * translator builds types, so it has to be up before air_to_nir and may go down
@@ -661,6 +868,17 @@ rwa_device_close(struct rwa_device *device)
    glsl_type_singleton_decref();
 }
 
+void
+rwa_device_flush(struct rwa_device *device)
+{
+   if (device == NULL || device->pipe == NULL)
+      return;
+   RWA_LOCK(device);
+   /* no fence asked for: this submits what the driver has batched and returns, which is all a caller that
+    * is about to hand the surface to the display needs. */
+   device->pipe->flush(device->pipe, NULL, 0);
+}
+
 const char *
 rwa_device_name(struct rwa_device *device)
 {
@@ -674,6 +892,7 @@ rwa_device_name(struct rwa_device *device)
 struct rwa_buffer *
 rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    if (size == 0 || size > UINT32_MAX) {
       say(why, why_size, "a buffer of %zu bytes: Gallium sizes a buffer in 32 bits and "
                          "zero is not a buffer", size);
@@ -742,12 +961,18 @@ rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_
 void *
 rwa_buffer_map(struct rwa_buffer *buffer)
 {
+   if (!buffer)
+      return NULL;
+   RWA_LOCK(buffer->device);
    return buffer->map;
 }
 
 size_t
 rwa_buffer_size(struct rwa_buffer *buffer)
 {
+   if (!buffer)
+      return 0;
+   RWA_LOCK(buffer->device);
    return buffer->size;
 }
 
@@ -756,6 +981,7 @@ rwa_buffer_destroy(struct rwa_buffer *buffer)
 {
    if (!buffer)
       return;
+   RWA_LOCK(buffer->device);
    /* Out of every argument-buffer record that named it, and then its own records go:
     * see argbuf_scrub -- a pointer left in a record is memory this library would
     * dereference at the next draw, where Metal's own stale handle would at worst be
@@ -1113,6 +1339,8 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       say(why, why_size, "a texture with no descriptor");
       return NULL;
    }
+   rwa_trace("texture: shape fmt %u %ux%u type %u usage %#x import %d", shape->pixel_format,
+             shape->width, shape->height, shape->type, shape->usage, import ? import->id : 0);
 
    const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
    if (!fmt) {
@@ -1482,11 +1710,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
-      if (import->row_bytes % 64 != 0) {
+      /* (hakios) 16 and not 64: panfrost's own requirement is per format (16 for the YUV formats, 64 for
+       * BGRA), and refusing a 1136-byte YUV row because it is not a multiple of 64 refused a surface the GPU
+       * would have taken -- and a refusal here is a nil the window server does not test. The formats that
+       * need 64 are refused by panfrost itself, by name, further down. */
+      if (import->row_bytes % 16 != 0) {
          say(why, why_size, "IOSurface %d has %u bytes a row, which is not a multiple of "
-                            "64: this GPU lays out a row aligned to that and its import "
-                            "refuses a pitch it would have to change (the kernel's own "
-                            "surfaces are aligned to 64 already)", import->id,
+                            "16: no GPU here fetches a row from an address that is not", import->id,
              import->row_bytes);
          free(texture);
          return NULL;
@@ -1551,6 +1781,7 @@ struct rwa_texture *
 rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                    char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    return texture_of_shape(device, shape, NULL, why, why_size);
 }
 
@@ -1559,6 +1790,7 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
                          size_t why_size)
 {
+   RWA_LOCK(device);
    /*
     * A surface ID of zero is not a surface. IOSurfaceGetID answers 0 for one that was
     * never made shareable, and the kernel's table has nothing at 0 either, so this would
@@ -1582,6 +1814,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
 {
    if (!texture)
       return;
+   RWA_LOCK(texture->device);
    argbuf_scrub(texture->device, NULL, texture, NULL);
    /* The view first: it holds a reference of its own on the resource. Nothing has to
     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
@@ -1591,6 +1824,23 @@ rwa_texture_destroy(struct rwa_texture *texture)
     */
    if (texture->view)
       texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
+   if (texture->surface) {
+      struct rwa_device *device = texture->device;
+      bool bound = device->bound.fb_valid && device->bound.depth == texture->surface;
+
+      for (unsigned i = 0; i < device->bound.colour_count && !bound; i++)
+         if (device->bound.colour[i] == texture->surface)
+            bound = true;
+      if (bound) {
+         /* the framebuffer is given back before its surface is freed: a context left holding a surface
+          * whose texture is gone is the use-after-free this comment exists to prevent. */
+         device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+         device->bound.fb_valid = false;
+         device->bound.colour_count = 0;
+         device->bound.depth = NULL;
+      }
+      device->pipe->surface_destroy(device->pipe, texture->surface);
+   }
    pipe_resource_reference(&texture->res, NULL);
    free(texture);
 }
@@ -1687,6 +1937,7 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                   const unsigned origin[3], const unsigned size[3], const void *bytes,
                   size_t stride, char *why, size_t why_size)
 {
+   RWA_LOCK(texture->device);
    struct pipe_box box;
    size_t row;
 
@@ -1753,11 +2004,16 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
    return 0;
 }
 
+/* Defined with the draw path below; a readback finishes what was drawn before it reads (rwa_texture_read). */
+static int finish_or_say_why(struct rwa_device *device, bool required, const char *what,
+                             char *why, size_t why_size);
+
 int
 rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                  const unsigned origin[3], const unsigned size[3], void *bytes,
                  size_t stride, char *why, size_t why_size)
 {
+   RWA_LOCK(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    struct pipe_box box;
    size_t row;
@@ -1798,6 +2054,11 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
    if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
        !caller_stride(texture, &box, stride, &row, why, why_size))
       return -1;
+
+   /* (hakios) everything recorded so far is finished before a texel is read: a readback is a result, and a
+    * result taken from a batch the GPU has not run is not one. This is the per-draw wait moved to where it
+    * is actually needed -- here, and once per frame in the plug-in. */
+   finish_or_say_why(texture->device, false, "readback", why, why_size);
 
    struct pipe_transfer *xfer = NULL;
    const uint8_t *map = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box,
@@ -1841,6 +2102,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                const unsigned origin[3], const unsigned size[3], float *depth,
                uint8_t *stencil, char *why, size_t why_size)
 {
+   RWA_LOCK(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    enum pipe_format format = texture->res->format;
    struct pipe_box box;
@@ -2226,6 +2488,7 @@ struct rwa_sampler *
 rwa_sampler_create(struct rwa_device *device, const struct rwa_sampler_state *state,
                    char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    if (!state) {
       say(why, why_size, "a sampler with no state");
       return NULL;
@@ -2267,6 +2530,7 @@ rwa_sampler_destroy(struct rwa_sampler *sampler)
 {
    if (!sampler)
       return;
+   RWA_LOCK(sampler->device);
    /* Nothing is unbound here: rwa_dispatch binds the samplers it needs and unbinds
     * them once its fence has come back, so nothing of this is in the context now. It
     * matters that it is not -- softpipe's delete_sampler_state is a plain FREE
@@ -2389,6 +2653,7 @@ rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned i
                          struct rwa_buffer *buffer, size_t offset, char *why,
                          size_t why_size)
 {
+   RWA_LOCK(dest->device);
    struct rwa_argbuf_encoding *e =
       argbuf_begin_member(dest, dest_offset, id, "a buffer", why, why_size);
 
@@ -2420,6 +2685,7 @@ int
 rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                           struct rwa_texture *texture, char *why, size_t why_size)
 {
+   RWA_LOCK(dest->device);
    struct rwa_argbuf_encoding *e =
       argbuf_begin_member(dest, dest_offset, id, "a texture", why, why_size);
 
@@ -2445,6 +2711,7 @@ int
 rwa_argbuf_encode_sampler(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                           struct rwa_sampler *sampler, char *why, size_t why_size)
 {
+   RWA_LOCK(dest->device);
    struct rwa_argbuf_encoding *e =
       argbuf_begin_member(dest, dest_offset, id, "a sampler", why, why_size);
 
@@ -2882,6 +3149,7 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                    const char *entry, struct rwa_compute_info *info,
                    char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    if (!bitcode || size < 4) {
       say(why, why_size, "%zu bytes is not a shader module", size);
       return NULL;
@@ -3059,6 +3327,7 @@ rwa_compute_destroy(struct rwa_compute *compute)
 {
    if (!compute)
       return;
+   RWA_LOCK(compute->device);
    if (compute->cso)
       delete_compute_state(compute->device, compute->cso);
    /* and the states built for the samplers the shader declared itself. Nothing is
@@ -3177,7 +3446,9 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   rwa_trace("finish: flush (%s)", what);
    device->pipe->flush(device->pipe, &fence, 0);
+   rwa_trace("finish: flushed, fence %p", (void *) fence);
    if (!fence) {
       if (!required)
          return 0;
@@ -3189,6 +3460,7 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
 
    bool done = device->screen->fence_finish(device->screen, NULL, fence,
                                             RWA_FENCE_TIMEOUT_NS);
+   rwa_trace("finish: fence_finish done %d", (int) done);
    device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
       say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
@@ -3760,7 +4032,75 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          if (boffset % device->ubo_offset_align == 0) {
             cb.buffer = b->res;
          } else {
-            size_t want = r->size && r->size <= left ? r->size : left;
+            /* (hakios) RWA_UBO_UPLOAD_LOG: this path is a memcpy per draw, and its size is what made the
+             * window server slow (2 ms a draw). Capped at 64 KiB, which is panfrost's own descriptor clamp
+             * (entries = MIN2(size / 16, 1 << 12)), and reported once a second so the capture that shows the
+             * speed also shows what was asked for. */
+            /* (hakios) 4 KiB when the module declares nothing: the blocks measured here declare 36 to 56
+             * bytes, panfrost's own descriptor clamps at 64 KiB, and every byte of this is a memcpy per
+             * draw. A block that needs more must declare air.buffer_size. */
+            /* (hakios) the size to copy: what the module declares, or the largest uniform load the shader
+             * makes (nir_air.h, ubo_max_bytes), rounded to 16 and clamped by what is left and by panfrost's
+             * own 64 KiB descriptor limit. A guess was wrong in both directions before: 4 KiB truncated a
+             * block and a layer vanished for a frame, and 64 KiB copied a megabyte's worth per draw. */
+            size_t need = r->size;
+            size_t want;
+            unsigned the_window = 0, the_shader_max = 0, the_index = 0;
+
+            {
+               unsigned window = 0, shader_max = 0, looked = r->index;
+
+               if (info != NULL) {
+                  unsigned idx = r->index < ARRAY_SIZE(info->ubo_max) ? r->index : 0;
+
+                  window = info->ubo_max[idx];
+                  for (unsigned k = 0; k < ARRAY_SIZE(info->ubo_max); k++)
+                     shader_max = MAX2(shader_max, info->ubo_max[k]);
+                  /* (hakios) a binding with no window recorded is not a binding the shader never reads: the
+                   * index this looks up and the one the translator recorded can disagree (one is Metal's
+                   * buffer index, the other the AIR resource index). The shader's largest window is always
+                   * enough, so it is the fallback; the log says which path a binding took. */
+                  if (window == 0)
+                     window = shader_max;
+               }
+               if (need == 0 && window != 0)
+                  need = ((size_t) window + 15) & ~(size_t) 15;
+
+               the_window = window;
+               the_shader_max = shader_max;
+               the_index = looked;
+            }
+            /* (hakios) 64 KiB -- panfrost's own descriptor clamp -- whatever the window says, because the
+             * shader's uniform offsets are computed at runtime and a static window cannot bound them
+             * (metal 128 measured 4 bytes and flashed). The copy is cheap now that the batch pool's slab is
+             * 512 KiB: before, a slab of exactly this size was a kernel allocation per draw. */
+            (void) need;
+            want = MIN2(left, (size_t) 65536);
+
+            if (getenv("RWA_TIME") != NULL) {
+               static size_t biggest;
+               static unsigned long uploads;
+               static time_t last;
+
+               if (want > biggest)
+                  biggest = want;
+               uploads++;
+               {
+                  time_t now = time(NULL);
+
+                  if (now != last) {
+                     if (last != 0)
+                        fprintf(stderr, "air ubo upload: %lu uploads, largest %zu bytes, align %u, "
+                                "offset %zu, left %zu, declared %zu, index %u window %u max %u\n",
+                                uploads, biggest, (unsigned) device->ubo_offset_align,
+                                (size_t) boffset, left, (size_t) r->size, the_index, the_window,
+                                the_shader_max);
+                     last = now;
+                     uploads = 0;
+                     biggest = 0;
+                  }
+               }
+            }
 
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
@@ -3936,6 +4276,7 @@ rwa_dispatch(struct rwa_compute *compute, const struct rwa_bindings *bindings,
              const unsigned groups[3], const unsigned group_size[3],
              char *why, size_t why_size)
 {
+   RWA_LOCK(compute->device);
    /* No argument buffers, which is what every caller written before they existed means.
     * A kernel that declares one is refused by argbuf_member, naming the Metal buffer
     * index it wanted a set at and that nothing was given.
@@ -3950,6 +4291,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
                      const unsigned groups[3], const unsigned group_size[3],
                      char *why, size_t why_size)
 {
+   RWA_LOCK(compute->device);
    struct rwa_device *device = compute->device;
    struct pipe_context *pipe = device->pipe;
    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
@@ -4036,6 +4378,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    return finish_or_say_why(device, false, "work", why, why_size);
 }
 
@@ -4445,6 +4788,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
       say(why, why_size, "no device to read a module with");
       return -1;
    }
+   RWA_LOCK(device);
    if (!bitcode || size < 4) {
       say(why, why_size, "%zu bytes is not a shader module", size);
       return -1;
@@ -4995,6 +5339,56 @@ struct rwa_vertex_state {
    unsigned bytes[RWA_MAX_VERTEX_BUFFERS];   /* the largest element end in each */
 };
 
+/* (hakios) The uniform windows of a finished shader: for every load_ubo, its binding and how far into the
+ * buffer it reads. CoreAnimation's uniform buffers are bound at offsets this GPU cannot fetch from, so the
+ * driver copies them into an aligned staging area, and this is the size it has to copy. Measured here, after
+ * folding, because the AIR pointer offset is an add of constants -- constant in value, not an immediate, until
+ * the optimiser has run.
+ */
+struct ubo_window_scan {
+   unsigned window[32];
+   unsigned largest;
+};
+
+static bool
+ubo_window_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct ubo_window_scan *scan = data;
+   nir_intrinsic_instr *intr;
+   unsigned bytes, base, binding;
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.num_components == 0)
+      return false;
+
+   bytes = (unsigned) (intr->def.bit_size / 8) * intr->def.num_components;
+   base = nir_src_is_const(intr->src[1]) ? nir_src_as_uint(intr->src[1]) : 0;
+   binding = nir_src_is_const(intr->src[0]) ? nir_src_as_uint(intr->src[0]) : 0;
+
+   if (base + bytes > scan->window[binding < ARRAY_SIZE(scan->window) ? binding : 0])
+      scan->window[binding < ARRAY_SIZE(scan->window) ? binding : 0] = base + bytes;
+   if (base + bytes > scan->largest)
+      scan->largest = base + bytes;
+   return false;
+}
+
+static void
+ubo_window_scan(nir_shader *nir, unsigned window[32])
+{
+   struct ubo_window_scan scan = { { 0 }, 0 };
+
+   NIR_PASS_V(nir, nir_opt_constant_folding);
+   nir_shader_instructions_pass(nir, ubo_window_instr, nir_metadata_all, &scan);
+   for (unsigned i = 0; i < ARRAY_SIZE(scan.window); i++)
+      window[i] = scan.window[i];
+   if (scan.largest > window[0] + 0)
+      ;  /* the largest is only a fallback, kept in window[0] when nothing named a binding */
+   if (window[0] == 0)
+      window[0] = scan.largest;
+}
+
 static bool
 build_vertex_state(const struct air_shader_info *vinfo,
                    const struct rwa_render_shape *shape, const char *vname,
@@ -5269,6 +5663,9 @@ static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
+   const char *stage_name = nir->info.name ? nir->info.name : "(unnamed)";
+
+   rwa_trace("stage %s: clone %p", stage_name, (void *) clone);
    if (!clone) {
       say(why, why_size, "out of memory compiling a shader stage");
       return NULL;
@@ -5290,13 +5687,16 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
       fprintf(stderr, "air viewport: lowered %d for %s\n", (int) lowered,
               clone->info.name ? clone->info.name : "(unnamed)");
    }
+   rwa_trace("stage %s: finalize", stage_name);
    finalize_for_gallium(clone, device->screen, device->ubo_base);
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
+   rwa_trace("stage %s: driver create", stage_name);
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
                   ? pipe->create_vs_state(pipe, &templ)
                   : pipe->create_fs_state(pipe, &templ);
+   rwa_trace("stage %s: driver create done %p", stage_name, cso);
    if (!cso)
       say(why, why_size, "%s would not compile the %s stage",
           device->screen->get_name(device->screen),
@@ -6006,6 +6406,7 @@ rwa_render_create(struct rwa_device *device,
                   const struct rwa_render_shape *shape,
                   struct rwa_render_info *info, char *why, size_t why_size)
 {
+   RWA_LOCK(device);
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
       return NULL;
@@ -6294,6 +6695,11 @@ rwa_render_create(struct rwa_device *device,
          fprintf(stderr, "air nir: vertex %s:\n", vn);
          nir_print_shader(vs, stderr);
       }
+      /* (hakios) the uniform windows of both stages, after folding. */
+      ubo_window_scan(fs, render->finfo.ubo_max);
+      if (vs != NULL)
+         ubo_window_scan(vs, render->vinfo.ubo_max);
+
       if (vertex_reads_attributes(vs) != (fetched != 0)) {
          say(why, why_size, "%s: the translated shader %s vertex attribute inputs and its "
                             "interface lists %u fetched attribute%s, and the elements are "
@@ -6350,9 +6756,12 @@ rwa_render_create(struct rwa_device *device,
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
     */
+   rwa_trace("render create: fragment stage %s", render->finfo.entry_point ?
+             render->finfo.entry_point : "(generated)");
    render->fs_cso = make_stage_cso(device, fs, why, why_size);
    if (!render->fs_cso)
       goto fail;
+   rwa_trace("render create: vertex stage %s", vs ? (vs->info.name ? vs->info.name : "?") : "(none)");
    render->vs_cso = make_stage_cso(device, vs, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
@@ -6387,6 +6796,7 @@ rwa_render_create(struct rwa_device *device,
                                &out.color_write_masks, why, why_size))
       goto fail;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
+   rwa_trace("render create: blend %p", render->blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
     * state before an application has set one. depth_enabled 0 is "no test", not
@@ -6397,6 +6807,7 @@ rwa_render_create(struct rwa_device *device,
     */
    render->dsa = device->pipe->create_depth_stencil_alpha_state(device->pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 });
+   rwa_trace("render create: depth/stencil %p", render->dsa);
    /*
     * clip_halfz, because Metal's NDC z runs from 0 at the near plane to 1 at the far
     * one where Gallium's default is OpenGL's [-1, 1]. It is what decides what a window
@@ -6436,6 +6847,7 @@ rwa_render_create(struct rwa_device *device,
           * sets one: enabling the stage with the full rectangle is the same rule, and it
           * replaces whatever a zeroed pipe_scissor_state would clamp the draws to. */
          .scissor = 1 });
+   rwa_trace("render create: fixed state %p %p %p", render->blend, render->dsa, render->rast);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
       goto fail;
@@ -6479,6 +6891,7 @@ rwa_render_create(struct rwa_device *device,
            &(struct pipe_vertex_element){
               .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
               .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
+   rwa_trace("render create: vertex elements %p (%u)", render->velem, render->vstate.count);
    render->vbuf = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
                                      PIPE_USAGE_DEFAULT, sizeof(rwa_quad_verts));
    if (!render->velem || !render->vbuf) {
@@ -6527,9 +6940,11 @@ rwa_render_create(struct rwa_device *device,
 
    if (info)
       *info = out;
+   rwa_trace("render create: done %s/%s", fn, vn);
    return render;
 
 fail:
+   rwa_trace("render create: failed: %s", why ? why : "(no reason)");
    rwa_render_destroy(render);
    return NULL;
 }
@@ -6539,6 +6954,7 @@ rwa_render_destroy(struct rwa_render *render)
 {
    if (!render)
       return;
+   RWA_LOCK(render->device);
    struct pipe_context *pipe = render->device->pipe;
 
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
@@ -6626,8 +7042,12 @@ int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
+   RWA_LOCK(render->device);
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
+   struct timespec t_begin, t_pre, t_vbo, t_end;
+
+   clock_gettime(CLOCK_MONOTONIC, &t_begin);
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
 
@@ -6635,6 +7055,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   rwa_trace("draw begin: %s colours %u depth %d prim %u verts %u", fname, draw->color_count,
+             draw->depth ? 1 : 0, draw->primitive, draw->vertex_count);
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
     * state's, and a fragment shader writing a colour a different format would read back
@@ -6930,8 +7352,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
    for (unsigned i = 0; i < draw->color_count; i++) {
-      surf[i] = pipe->create_surface(pipe, draw->color[i]->res,
-         &(struct pipe_surface){ .format = draw->color[i]->res->format });
+      struct rwa_texture *target = draw->color[i];
+
+      if (target->surface == NULL)
+         target->surface = pipe->create_surface(pipe, target->res,
+            &(struct pipe_surface){ .format = target->res->format });
+      surf[i] = target->surface;
       if (!surf[i]) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
@@ -6942,8 +7368,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.cbufs[i] = surf[i];
    }
    if (draw->depth) {
-      zsurf = pipe->create_surface(pipe, draw->depth->res,
-         &(struct pipe_surface){ .format = draw->depth->res->format });
+      if (draw->depth->surface == NULL)
+         draw->depth->surface = pipe->create_surface(pipe, draw->depth->res,
+            &(struct pipe_surface){ .format = draw->depth->res->format });
+      zsurf = draw->depth->surface;
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
@@ -7017,7 +7445,24 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          }
       }
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   {
+      bool same = device->bound.fb_valid && device->bound.width == w && device->bound.height == h &&
+                  device->bound.colour_count == draw->color_count &&
+                  device->bound.depth == zsurf &&
+                  memcmp(device->bound.colour, surf, sizeof(surf[0]) * draw->color_count) == 0;
+
+      if (!same) {
+         rwa_trace("draw: set framebuffer %ux%u colours %u", w, h, draw->color_count);
+         pipe->set_framebuffer_state(pipe, &fb);
+         rwa_trace("draw: framebuffer set");
+         memcpy(device->bound.colour, surf, sizeof(surf[0]) * draw->color_count);
+         device->bound.colour_count = draw->color_count;
+         device->bound.depth = zsurf;
+         device->bound.width = w;
+         device->bound.height = h;
+         device->bound.fb_valid = true;
+      }
+   }
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
@@ -7289,14 +7734,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    pipe->bind_vertex_elements_state(pipe, render->velem);
    pipe->set_vertex_buffers(pipe, nvb, vbs);
+   rwa_trace("draw: vertex buffers bound (%u)", nvb);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
+   rwa_trace("draw: fragment stage bind %s", fname);
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                   render->frag_compare_sampler,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, why, why_size) != 0)
       goto unbind;
+   rwa_trace("draw: fragment stage bound");
    /* (hakios, air drill) the quads of display-sized draws: the bounding box of their first position vertices */
    if (!render->generated_vertex && vst->count > 0 && w >= 1000 && draw->vertex_streams != NULL) {
       static unsigned told_q;
@@ -7429,12 +7877,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
 
-   if (!render->generated_vertex &&
-       bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
-                  render->vert_compare_sampler,
-                  &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
-                  &vbound, why, why_size) != 0)
-      goto unbind;
+   if (!render->generated_vertex) {
+      rwa_trace("draw: vertex stage bind %s", vname);
+      if (bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
+                     render->vert_compare_sampler,
+                     &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
+                     &vbound, why, why_size) != 0)
+         goto unbind;
+      rwa_trace("draw: vertex stage bound");
+   }
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
@@ -7541,6 +7992,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (hakios, air drill) RWA_HIDE_ALL: no draw at all, to see what the screen keeps when nothing draws. */
       if (getenv("RWA_HIDE_ALL") != NULL)
          hide_big = true;
+      /* (hakios, metal drill) RWA_NO_BOOST: CoreAnimation's EDR luma-boost pass rewrites the whole attachment
+       * through a framebuffer fetch and is the last draw of the frame. Skipped, the panel shows what the UI's
+       * own draws produced. A measurement, not a behaviour. */
+      if (!hide_big && getenv("RWA_NO_BOOST") != NULL && render->finfo.entry_point != NULL &&
+          strstr(render->finfo.entry_point, "luma_boost") != NULL)
+         hide_big = true;
       if (!hide_big && getenv("RWA_HIDE_BIG") != NULL && draw->fragment.textures != NULL) {
          for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
             const struct rwa_texture *tx = draw->fragment.textures[t];
@@ -7565,6 +8022,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          if (!keep)
             hide_big = true;
       }
+      clock_gettime(CLOCK_MONOTONIC, &t_pre);
+      rwa_trace("draw: draw_vbo %s %ux%u prim %u verts %u %s", fname, w, h, (unsigned) prim,
+                draw->vertex_count, hide_big ? "HIDDEN" : "run");
       if (!hide_big)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
       else {
@@ -7576,18 +8036,32 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                     hidden);
       }
    }
+   clock_gettime(CLOCK_MONOTONIC, &t_vbo);
+   rwa_trace("draw: draw_vbo returned");
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
     * must not read as a result, and this is the call that can say which draw did not
     * come back (docs/air.md section 5). A link error between the stages, which ir3 only
     * finds now, surfaces as this not finishing.
     */
-   rc = finish_or_say_why(device, true, "draw", why, why_size);
+   /* (hakios) the flush and fence wait that used to be here was a bring-up aid: it made every draw's
+    * outcome observable and every draw cost a round trip to the GPU. A frame is hundreds of draws, so the
+    * panel ran slower than the CPU renderer did. RWA_SYNC_DRAW puts it back for a shader whose completion
+    * is in doubt; a readback finishes for itself (rwa_texture_read) and the plug-in submits once per frame.
+    */
+   if (getenv("RWA_SYNC_DRAW") != NULL) {
+      rc = finish_or_say_why(device, true, "draw", why, why_size);
+   } else {
+      /* Nothing here: the framebuffer reset at the end of this draw ends panfrost's batch, and the wait
+       * is once per frame in the plug-in's -commit. Submitting per draw was what metal 108 did to step
+       * around a crash that was really the surfaces being destroyed under a pending batch. */
+      rc = 0;
+   }
 
    /* (hakios, air drill) THE ICON'S OWN BOX. For a draw that samples a ~168 pixel texture, read the region
     * the quad covers out of the target and print its mean and its centre texel: the answer is either "the
     * icon is there" or "this draw writes nothing here", and nothing in between. */
-   if (rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
+   if (rwa_probe_on() && rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
        draw->color[0]->shape.pixel_format == 80 && w >= 1000 && draw->fragment.textures != NULL &&
        vst->count > 0 && draw->vertex_streams != NULL) {
       static time_t last_box;
@@ -7665,10 +8139,167 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
 
+   /* (hakios, metal drill) RWA_DUMP: every display draw, in order, with the rectangle it covered, the
+    * pipeline that covered it, the textures it sampled, its scissor and the target's colour there right
+    * after it. The frame as a list of effects: which draw painted the area that ended up wrong, and what
+    * that area looked like the moment the draw was done. */
+   if (rc == 0 && getenv("RWA_DUMP") != NULL && draw->color_count > 0 && draw->color[0] != NULL &&
+       draw->color[0]->shape.pixel_format == 80 && w >= 1000 && vst->count > 0 &&
+       draw->vertex_streams != NULL) {
+      static time_t last_dump;
+      static unsigned told_dump;
+      time_t now_dump = time(NULL);
+      const struct pipe_vertex_element *de0 = &vst->element[0];
+      unsigned dbi = de0->vertex_buffer_index;
+
+      if (now_dump != last_dump) {
+         last_dump = now_dump;
+         told_dump = 0;
+      }
+      if (told_dump < 80 && dbi < RWA_MAX_VERTEX_BUFFERS && (vst->stream_mask & (1u << dbi)) &&
+          draw->vertex_streams[dbi].buffer != NULL && de0->src_stride != 0) {
+         const uint8_t *dbase = rwa_buffer_map(draw->vertex_streams[dbi].buffer) +
+                                draw->vertex_streams[dbi].offset + de0->src_offset;
+         float dmnx = 1e9f, dmny = 1e9f, dmxx = -1e9f, dmxy = -1e9f;
+
+         told_dump++;
+         if (draw->index_buffer != NULL) {
+            const uint8_t *dib = rwa_buffer_map(draw->index_buffer);
+            unsigned disz = draw->index_type == 1 ? 4 : 2;
+
+            if (dib != NULL) {
+               for (unsigned v = 0; v < MIN2(draw->vertex_count, 64); v++) {
+                  unsigned didx = disz == 4
+                     ? ((const uint32_t *) (dib + draw->index_buffer_offset))[v]
+                     : ((const uint16_t *) (dib + draw->index_buffer_offset))[v];
+                  const float *dpv = (const float *) (dbase + (size_t) didx * de0->src_stride);
+
+                  dmnx = MIN2(dmnx, dpv[0]);
+                  dmxx = MAX2(dmxx, dpv[0]);
+                  dmny = MIN2(dmny, dpv[1]);
+                  dmxy = MAX2(dmxy, dpv[1]);
+               }
+            }
+         } else {
+            for (unsigned v = 0; v < MIN2(draw->vertex_count, 64); v++) {
+               const float *dpv = (const float *) (dbase + (size_t) v * de0->src_stride);
+
+               dmnx = MIN2(dmnx, dpv[0]);
+               dmxx = MAX2(dmxx, dpv[0]);
+               dmny = MIN2(dmny, dpv[1]);
+               dmxy = MAX2(dmxy, dpv[1]);
+            }
+         }
+         {
+            unsigned x0 = (unsigned) MAX2(0.0f, floorf(dmnx));
+            unsigned y0 = (unsigned) MAX2(0.0f, floorf(dmny));
+            unsigned x1 = (unsigned) MIN2((float) w, ceilf(dmxx));
+            unsigned y1 = (unsigned) MIN2((float) h, ceilf(dmxy));
+            const struct rwa_color_blend *dcb = render->shape.color_blend_count > 0
+                                                   ? &render->shape.color_blend[0] : NULL;
+            char dtex[200] = "";
+            unsigned dat = 0;
+
+            for (unsigned t = 0; t < draw->fragment.texture_count && t < 6; t++) {
+               const struct rwa_texture *tx = draw->fragment.textures[t];
+
+               if (tx == NULL)
+                  continue;
+               dat += snprintf(dtex + dat, sizeof(dtex) - dat, "%s%u:%ux%u/%u", dat ? " " : "",
+                              t, tx->shape.width, tx->shape.height,
+                              (unsigned) tx->shape.pixel_format);
+               if (dat >= sizeof(dtex))
+                  dat = sizeof(dtex) - 1;
+            }
+            for (unsigned de = 0; de < vst->count && de < 4; de++) {
+               const struct pipe_vertex_element *el = &vst->element[de];
+               unsigned dei = el->vertex_buffer_index;
+
+               if (dei >= RWA_MAX_VERTEX_BUFFERS || !(vst->stream_mask & (1u << dei)) ||
+                   draw->vertex_streams[dei].buffer == NULL)
+                  continue;
+               {
+                  const uint8_t *eb = rwa_buffer_map(draw->vertex_streams[dei].buffer) +
+                                      draw->vertex_streams[dei].offset + el->src_offset;
+
+                  fprintf(stderr, "air dump:   elem %u %s off %u stride %u: %02x %02x %02x %02x "
+                          "%02x %02x %02x %02x\n", de, util_format_name(el->src_format),
+                          el->src_offset, el->src_stride, eb[0], eb[1], eb[2], eb[3], eb[4], eb[5],
+                          eb[6], eb[7]);
+               }
+            }
+            fprintf(stderr, "air dump: %s %ux%u at %u,%u..%u,%u, %u verts%s, blend %u %u %u op %u%s%s\n",
+                    render->finfo.entry_point ? render->finfo.entry_point : "-", w, h, x0, y0, x1, y1,
+                    draw->vertex_count, draw->index_buffer != NULL ? " indexed" : "",
+                    dcb ? dcb->blending_enabled : 0, dcb ? dcb->source_rgb_blend_factor : 0,
+                    dcb ? dcb->destination_rgb_blend_factor : 0, dcb ? dcb->rgb_blend_operation : 0,
+                    dtex[0] ? ", tex " : "", dtex);
+            if (draw->scissor != NULL)
+               fprintf(stderr, "air dump:   scissor %d,%d %dx%d\n", draw->scissor[0],
+                       draw->scissor[1], draw->scissor[2], draw->scissor[3]);
+            if (x1 > x0 && y1 > y0) {
+               /* a 240x240 window in the middle of the rectangle: a full-screen draw would otherwise
+                * copy 10 MB back per draw, and the colour is what is being asked for, not the area. */
+               unsigned rw2 = MIN2(240, x1 - x0), rh2 = MIN2(240, y1 - y0);
+               unsigned rx = (x0 + x1) / 2 - rw2 / 2, ry = (y0 + y1) / 2 - rh2 / 2;
+               unsigned char *dpx = malloc((size_t) rw2 * rh2 * 4);
+               char dwhy[128] = { 0 };
+
+               if (dpx != NULL) {
+                  if (rwa_texture_read(draw->color[0], 0, 0, (unsigned[3]){ rx, ry, 0 },
+                                       (unsigned[3]){ rw2, rh2, 1 }, dpx, 0, dwhy,
+                                       sizeof(dwhy)) == 0) {
+                     unsigned long long dr = 0, dg = 0, db = 0;
+                     unsigned long dn = (unsigned long) rw2 * rh2;
+                     const unsigned char *dc = dpx + ((size_t) (rh2 / 2) * rw2 + rw2 / 2) * 4;
+
+                     for (unsigned long k = 0; k + 4 <= dn * 4; k += 4) {
+                        db += dpx[k];
+                        dg += dpx[k + 1];
+                        dr += dpx[k + 2];
+                     }
+                     fprintf(stderr, "air dump:   after %ux%u at %u,%u: mean rgb %llu %llu %llu, centre %u %u %u %u\n",
+                             rw2, rh2, rx, ry, dr / dn, dg / dn, db / dn, dc[2], dc[1], dc[0], dc[3]);
+                     {
+                        /* (hakios) the four corners of this draw's own rectangle, six pixels in: a rounded
+                         * rectangle whose corners are written black shows up here, in the draw that did it. */
+                        static const signed char corner_xy[4][2] = { { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } };
+                        char what[160] = "";
+
+                        for (unsigned ci = 0; ci < 4; ci++) {
+                           unsigned cx = (unsigned) CLAMP((int) (corner_xy[ci][0] > 0 ? x1 - 7 : x0 + 6),
+                                                          0, (int) w - 1);
+                           unsigned cy = (unsigned) CLAMP((int) (corner_xy[ci][1] > 0 ? y1 - 7 : y0 + 6),
+                                                          0, (int) h - 1);
+                           unsigned char cp[4] = { 0, 0, 0, 0 };
+                           char cwhy[64] = { 0 };
+
+                           if (rwa_texture_read(draw->color[0], 0, 0, (unsigned[3]){ cx, cy, 0 },
+                                                (unsigned[3]){ 1, 1, 1 }, cp, 0, cwhy,
+                                                sizeof(cwhy)) == 0) {
+                              size_t at = strlen(what);
+
+                              snprintf(what + at, sizeof(what) - at, "%s%u,%u %u %u %u %u", ci ? " | " : "",
+                                       cx, cy, cp[2], cp[1], cp[0], cp[3]);
+                           }
+                        }
+                        if (what[0] != 0)
+                           fprintf(stderr, "air dump:   corners %s\n", what);
+                     }
+                  } else {
+                     fprintf(stderr, "air dump:   after: readback refused: %s\n", dwhy);
+                  }
+                  free(dpx);
+               }
+            }
+         }
+      }
+   }
+
    /* (hakios, air drill) did the icon land? Read the target immediately after a draw that samples a
     * 160..200 pixel icon texture, once a second, and count near-white pixels: the wallpaper is mid-bright,
     * a white icon is tens of thousands of them. */
-   if (rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
+   if (rwa_probe_on() && rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
        draw->color[0]->shape.pixel_format == 80 && draw->fragment.textures != NULL) {
       static time_t last_after;
       time_t now_after = time(NULL);
@@ -7705,6 +8336,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
 unbind:
+   rwa_trace("draw: unbind (rc %d)", rc);
    unbind_stage(device, PIPE_SHADER_FRAGMENT, &fbound);
    if (!render->generated_vertex)
       unbind_stage(device, PIPE_SHADER_VERTEX, &vbound);
@@ -7713,11 +8345,39 @@ unbind:
     * a context still holding a surface of a freed resource is the same trap as a bound
     * sampler state (rwa_sampler_destroy).
     */
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
-   for (unsigned i = 0; i < draw->color_count; i++)
-      if (surf[i])
-         pipe->surface_destroy(pipe, surf[i]);
-   if (zsurf)
-      pipe->surface_destroy(pipe, zsurf);
+   /* (hakios) the surfaces are the textures' own now and are destroyed with them, and the framebuffer
+    * stays bound: giving it back here is what made every draw re-mark the whole context dirty (see
+    * rwa_device's `bound` record). rwa_texture_destroy unbinds it when a bound surface goes away.
+    */
+
+   clock_gettime(CLOCK_MONOTONIC, &t_end);
+   rwa_trace("draw end");
+   {
+      /* (hakios, air drill) the draw's four milliseconds, split. */
+      static unsigned long long setup_ns, vbo_ns, tail_ns;
+      static unsigned long timed;
+      static time_t last_time;
+
+      setup_ns += (unsigned long long) (t_pre.tv_sec - t_begin.tv_sec) * 1000000000ull +
+                  (unsigned long long) (t_pre.tv_nsec - t_begin.tv_nsec);
+      vbo_ns += (unsigned long long) (t_vbo.tv_sec - t_pre.tv_sec) * 1000000000ull +
+                (unsigned long long) (t_vbo.tv_nsec - t_pre.tv_nsec);
+      tail_ns += (unsigned long long) (t_end.tv_sec - t_vbo.tv_sec) * 1000000000ull +
+                 (unsigned long long) (t_end.tv_nsec - t_vbo.tv_nsec);
+      timed++;
+      if (getenv("RWA_TIME") != NULL) {
+         time_t now = time(NULL);
+
+         if (now != last_time) {
+            if (last_time != 0 && timed != 0)
+               fprintf(stderr, "air time: %lu draws, %llu us setup, %llu us draw_vbo, %llu us tail "
+                       "(%llu us each)\n", timed, setup_ns / 1000, vbo_ns / 1000, tail_ns / 1000,
+                       (setup_ns + vbo_ns + tail_ns) / 1000 / timed);
+            last_time = now;
+            setup_ns = vbo_ns = tail_ns = 0;
+            timed = 0;
+         }
+      }
+   }
    return rc;
 }

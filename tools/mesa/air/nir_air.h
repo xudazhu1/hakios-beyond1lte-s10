@@ -359,6 +359,15 @@ struct air_shader_info {
     */
    unsigned vertex_attributes_read;
 
+   /* (hakios) the largest byte each uniform buffer is read at, `offset + size` over the load_ubo
+    * instructions that name it: a Metal constant buffer bound at an offset this GPU cannot fetch from is
+    * uploaded to an aligned staging area by the driver, and this is how much of it has to be copied. Per
+    * binding and not one maximum for the shader, because one buffer here addresses a large array far into
+    * its block and copying every binding to that size is what made the panel slow. Zero means that binding
+    * carries no loads this translator saw.
+    */
+   unsigned ubo_max[32];
+
    unsigned num_render_targets;
    /* The render targets a fragment shader READS -- Metal's `[[color(n)]]` argument,
     * framebuffer fetch -- one bit per target. It is separate from num_render_targets,

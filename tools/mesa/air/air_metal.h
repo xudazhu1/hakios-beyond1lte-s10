@@ -65,6 +65,16 @@ void rwa_device_close(struct rwa_device *device);
 /* What the driver should call the GPU, as Mesa knows it ("Adreno 7c+ Gen 3"). Never NULL. */
 const char *rwa_device_name(struct rwa_device *device);
 
+/* (hakios, metal 137) A numbered line for the library's trace ring, for a caller that wants its own steps in
+ * the same dump the SIGSEGV handler writes. A no-op when tracing is off. */
+void rwa_trace_mark(const char *fmt, ...);
+
+/* Submits whatever this device has recorded, and does not wait for it. One of these at the end of a frame's
+ * work is what a caller needs before the display reads the surface; a submit and a wait after every draw is
+ * what this library did during the bring-up and is not (see rwa_render_draw).
+ */
+void rwa_device_flush(struct rwa_device *device);
+
 /* Memory a shader can read and write, and the processor can too. The mapping is write
  * combined, as the kernel makes it, so a driver has nothing to flush.
  *

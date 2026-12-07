@@ -475,6 +475,39 @@ rw_print(const char *fmt, ...)
 	fflush(stdout);
 }
 
+/* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
+ * crash loop with no backtrace is located by the last numbered line, so both sides count in one
+ * sequence and every step around the calls into the library says so. The line goes into the
+ * library's ring (rwa_trace_mark), which its SIGSEGV handler writes out; nothing is printed as it
+ * happens, because the console's own ring drops new bytes when the host falls behind. */
+static void (*rw_trace_mark_fn)(const char *, ...);
+
+static void
+rw_trace(const char *fmt, ...)
+{
+	va_list ap;
+	char buf[512];
+
+	if (rw_trace_mark_fn == NULL)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	rw_trace_mark_fn("%s", buf);
+}
+
+/* (hakios, metal 137) the bring-up readbacks: off unless the boot line says probe=1. They copy a whole
+ * display surface back once or twice a second, inside a draw's own call. */
+static int
+rw_probe_on(void)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = getenv("RWA_PROBE") != NULL;
+	return on;
+}
+
 static struct {
 	void *handle;
 	struct rwa_device *(*device_open)(char *, size_t);
@@ -501,6 +534,7 @@ static struct {
 			    const unsigned[3], void *, size_t, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			  const unsigned[3], float *, uint8_t *, char *, size_t);
+	void (*trace_mark)(const char *, ...);
 	void (*texture_destroy)(struct rwa_texture *);
 	struct rwa_sampler *(*sampler_create)(struct rwa_device *,
 					      const struct rwa_sampler_state *, char *, size_t);
@@ -526,6 +560,7 @@ static struct {
 					    struct rwa_render_info *, char *, size_t);
 	void (*render_destroy)(struct rwa_render *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+	void (*device_flush)(struct rwa_device *);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
 							  char *, size_t);
@@ -565,6 +600,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
+	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
 	*(void **)&mesa.sampler_create = dlsym(mesa.handle, "rwa_sampler_create");
 	*(void **)&mesa.sampler_destroy = dlsym(mesa.handle, "rwa_sampler_destroy");
@@ -587,6 +623,7 @@ mesa_available(void)
 	*(void **)&mesa.render_create = dlsym(mesa.handle, "rwa_render_create");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
+	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
 	 * rather than the driver refusing to load. */
@@ -1179,6 +1216,23 @@ struct gem_close { uint32_t handle, pad; };
 	/* (hakios, metal drill) and the one that draws the icons alone, on green */
 	if (scion_boot_arg_set("mtl_icon"))
 		setenv("RWA_ICON_ONLY", "1", 1);
+	/* (hakios, metal drill) every display draw, in order, with the rectangle it covered and the
+	 * target's colour there right after it */
+	if (scion_boot_arg_set("mtl_dump"))
+		setenv("RWA_DUMP", "1", 1);
+	/* (hakios, metal drill) without CoreAnimation's EDR luma-boost pass, to see what the UI itself drew */
+	if (scion_boot_arg_set("mtl_noboost"))
+		setenv("RWA_NO_BOOST", "1", 1);
+	/* (hakios, metal drill) premultiplied source-over where the descriptor says no blending */
+	if (scion_boot_arg_set("mtl_blend"))
+		setenv("RWA_FORCE_BLEND", "1", 1);
+	/* (hakios, air drill) a draw's cost, split into setup, draw_vbo and tail, once a second */
+	if (scion_boot_arg_set("mtl_time"))
+		setenv("RWA_TIME", "1", 1);
+	/* (hakios, metal 135) a numbered line at every step of a pipeline and a draw, on stderr, so
+	 * the last line a crash leaves names the call that did not come back */
+	if (scion_boot_arg_set("mtl_trace"))
+		setenv("RWA_TRACE", "1", 1);
 
 	self = [super init];
 	if (self == nil) {
@@ -1438,6 +1492,22 @@ struct gem_close { uint32_t handle, pad; };
 		shape.color_blend[i].write_mask = (unsigned)[attachment writeMask];
 	}
 	shape.color_blend_count = 8;
+	/* (hakios, metal drill) RWA_FORCE_BLEND: attachment 0 premultiplied source-over even where the
+	 * descriptor says no blending. The row caps in Settings are drawn with a rounded 9-slice whose corners
+	 * are transparent black, and the draw's own corners come back (0,0,0,0): with blending off that is the
+	 * black corner the panel shows. Opaque draws are unchanged by it (alpha 1 makes source-over a copy).
+	 */
+	if (getenv("RWA_FORCE_BLEND") != NULL && shape.color_blend_count > 0) {
+		if (!shape.color_blend[0].blending_enabled) {
+			shape.color_blend[0].blending_enabled = 1;
+			shape.color_blend[0].source_rgb_blend_factor = 1;   /* One */
+			shape.color_blend[0].destination_rgb_blend_factor = 5;   /* OneMinusSourceAlpha */
+			shape.color_blend[0].source_alpha_blend_factor = 1;
+			shape.color_blend[0].destination_alpha_blend_factor = 5;
+			shape.color_blend[0].rgb_blend_operation = 0;
+			shape.color_blend[0].alpha_blend_operation = 0;
+		}
+	}
 	/*
 	 * And the measurement this was built to make: what the window server actually asks
 	 * for, one line per attachment it has, printed BEFORE the library can refuse any of
@@ -1569,12 +1639,16 @@ struct gem_close { uint32_t handle, pad; };
 
 	char why[512] = { 0 };
 	struct rwa_render_info info = { 0 };
+	rw_trace("pipeline: render_create begin (%s / %s)",
+		 vertex != nil ? [[vertex name] UTF8String] : "(generated)",
+		 fragment != nil ? [[fragment name] UTF8String] : "(none)");
 	struct rwa_render *render = mesa.render_create(_mesa,
 	    vertex_air != nil ? [vertex_air bytes] : NULL,
 	    vertex_air != nil ? [vertex_air length] : 0,
 	    vertex != nil ? [[vertex name] UTF8String] : NULL,
 	    [fragment_air bytes], [fragment_air length], [[fragment name] UTF8String],
 	    &shape, &info, why, sizeof(why));
+	rw_trace("pipeline: render_create returned %p", (void *) render);
 
 	if (render == NULL) {
 		/* PRINTED as well as returned, and RW_AGAIN because the same specification
@@ -2518,6 +2592,14 @@ struct gem_close { uint32_t handle, pad; };
 						  &took, why, sizeof(why));
 	}
 	if (texture == NULL) {
+		/* (hakios, metal 140) A surface whose pitch this GPU cannot fetch from is REFUSED again.
+		 * metal 132 answered it with a private copy of the surface's pixels, and that copy is
+		 * wrong for a surface CoreAnimation draws into or presents: the draws land in the copy,
+		 * the surface keeps its old picture, and the panel shows a frame of something else --
+		 * the coloured flash when an application opens. A refusal is a nil CoreAnimation logs
+		 * ("Failed to allocate MTLTexture from IOSurface") and draws around; a copy is a picture
+		 * that is not the frame. The real answer is to make the surface's pitch one this GPU can
+		 * fetch (the kernel's IOSurface row alignment), not to shadow it. */
 		RW_AGAIN("no drawable: %s\n", why);
 		return nil;
 	}
@@ -3475,6 +3557,67 @@ struct gem_close { uint32_t handle, pad; };
 @end
 
 @implementation HakiosMetalWork
+
+/* (hakios) the objects this draw names, held until the command buffer runs it: a pipeline or a texture that
+ * CoreAnimation releases between encoding and -commit is otherwise freed under this record. */
+- (void)keepObjects
+{
+	if (pipeline != nil)
+		[pipeline retain];
+	if (render != nil)
+		[render retain];
+	for (unsigned i = 0; i < colorCount && i < 8; i++)
+		if (color[i] != nil)
+			[color[i] retain];
+	if (depth != nil)
+		[depth retain];
+	if (depthStencilState != nil)
+		[depthStencilState retain];
+	if (indexBuffer != nil)
+		[indexBuffer retain];
+	for (unsigned i = 0; i < vertexBufferCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexBuffers[i] != nil)
+			[vertexBuffers[i] retain];
+	for (unsigned i = 0; i < count && i < RW_MAX_BUFFERS; i++)
+		if (buffers[i] != nil)
+			[buffers[i] retain];
+	for (unsigned i = 0; i < textureCount && i < RW_MAX_BUFFERS; i++)
+		if (textures[i] != nil)
+			[textures[i] retain];
+	for (unsigned i = 0; i < samplerCount && i < RW_MAX_BUFFERS; i++)
+		if (samplers[i] != nil)
+			[samplers[i] retain];
+}
+
+- (void)dealloc
+{
+	if (pipeline != nil)
+		[pipeline release];
+	if (render != nil)
+		[render release];
+	for (unsigned i = 0; i < colorCount && i < 8; i++)
+		if (color[i] != nil)
+			[color[i] release];
+	if (depth != nil)
+		[depth release];
+	if (depthStencilState != nil)
+		[depthStencilState release];
+	if (indexBuffer != nil)
+		[indexBuffer release];
+	for (unsigned i = 0; i < vertexBufferCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexBuffers[i] != nil)
+			[vertexBuffers[i] release];
+	for (unsigned i = 0; i < count && i < RW_MAX_BUFFERS; i++)
+		if (buffers[i] != nil)
+			[buffers[i] release];
+	for (unsigned i = 0; i < textureCount && i < RW_MAX_BUFFERS; i++)
+		if (textures[i] != nil)
+			[textures[i] release];
+	for (unsigned i = 0; i < samplerCount && i < RW_MAX_BUFFERS; i++)
+		if (samplers[i] != nil)
+			[samplers[i] release];
+	[super dealloc];
+}
 @end
 
 /*
@@ -3990,6 +4133,7 @@ enum {
 
 - (void)recordWork:(HakiosMetalWork *)work
 {
+	[work keepObjects];
 	[_work addObject:work];
 }
 
@@ -4001,10 +4145,11 @@ enum {
 	char why[512] = { 0 };
 
 	_status = RW_CB_COMMITTED;
+	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
 	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
 	 * updates are built on. */
-	if (mesa.texture_read != NULL) {
+	if (mesa.texture_read != NULL && getenv("RWA_DUMP") != NULL) {
 		static struct timespec last_in;
 		struct timespec now_in;
 
@@ -4144,9 +4289,11 @@ enum {
 	}
 	for (HakiosMetalWork *work in run) {
 		if (work->render != nil) {
+			rw_trace("commit: draw work");
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
 			}
+			rw_trace("commit: draw work done");
 			continue;
 		}
 		struct rwa_buffer *buffers[RW_MAX_BUFFERS] = { NULL };
@@ -4201,6 +4348,16 @@ enum {
 			goto done;
 		}
 	}
+	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
+	 * this command buffer have all been recorded by now, so one submit here is what the display needs
+	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
+	 * per draw and made this slower than the CPU renderer.
+	 */
+	if (mesa.finish != NULL) {
+		rw_trace("commit: finish begin");
+		mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		rw_trace("commit: finish done");
+	}
 	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
 	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
 	 * wallpaper and nothing above it. Every draw of this command buffer has run by now, so the last render
@@ -4220,7 +4377,7 @@ enum {
 				last_label = [w->render labelString];
 			}
 		}
-		if (last != nil && mesa.texture_read != NULL) {
+		if (last != nil && mesa.texture_read != NULL && getenv("RWA_DUMP") != NULL) {
 			id tex = last->color[0];
 			unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
 
@@ -4385,13 +4542,16 @@ enum {
 	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
+	rw_trace("commit: done");
 	/* The queue's slot goes back here and on every way out of this method, a failed draw
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
 	[self hakiosReturnSlot];
+	rw_trace("commit: slot returned");
 	/* and only then the handlers, so that a handler which makes the next command buffer
 	 * is not waiting for a slot this one still holds */
 	[self hakiosDeliverHandlers];
+	rw_trace("commit: handlers delivered");
 }
 
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
@@ -4399,6 +4559,7 @@ done:
  * mean a struct whose fields mean different things depending on a flag. */
 - (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
 {
+	rw_trace("runDraw: begin");
 	struct rwa_texture *color[8] = { NULL };
 	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] = { NULL };
 	struct rwa_vertex_stream vertex_streams[RW_MAX_BUFFERS] = { { NULL, 0 } };
@@ -4547,10 +4708,38 @@ done:
 		return NO;
 	}
 
-	if (mesa.render_draw([work->render render], &draw, why, size) != 0) {
-		rw_print("the draw failed: %s\n", why);
-		[self failWith:why];
-		return NO;
+	{
+		/* (hakios) how much of a frame this driver's own draw calls cost, once a second: the whole of why the
+		 * panel can be slow while the GPU sits idle (fps_log prints both sides). */
+		static struct timespec last_draws;
+		static unsigned long long inside;
+		static unsigned long calls;
+		struct timespec began, now;
+		int dread;
+
+		clock_gettime(CLOCK_MONOTONIC, &began);
+		rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
+			 [work->render labelString] ? [work->render labelString] : "-",
+			 work->colorCount, work->vertexCount);
+		dread = mesa.render_draw([work->render render], &draw, why, size);
+		rw_trace("runDraw: render_draw returned %d", dread);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		inside += (unsigned long long) (now.tv_sec - began.tv_sec) * 1000000000ull +
+		          (unsigned long long) (now.tv_nsec - began.tv_nsec);
+		calls++;
+		if (last_draws.tv_sec == 0 || now.tv_sec != last_draws.tv_sec) {
+			if (last_draws.tv_sec != 0 && calls != 0)
+				rw_print("draws: %lu calls, %llu us inside them, %llu us each, in the last second\n",
+				         calls, inside / 1000, inside / 1000 / calls);
+			last_draws = now;
+			inside = 0;
+			calls = 0;
+		}
+		if (dread != 0) {
+			rw_print("the draw failed: %s\n", why);
+			[self failWith:why];
+			return NO;
+		}
 	}
 	/*
 	 * (hakios, metal drill) What is drawn, once a second: draws and the vertices and instances they cover, and how
@@ -4625,7 +4814,8 @@ done:
 				    "%ux%u fmt %u)\n", s1_draws, s1_tex, s1_slot, s1_w, s1_h, s1_fmt);
 				s1_draws = s1_tex = 0;
 				/* (hakios, metal drill) and what that sampled layer holds: 64x64 at its middle */
-				if (s1_last_tex != nil && [s1_last_tex isKindOfClass:[HakiosMetalTexture class]] &&
+				if (rw_probe_on() && s1_last_tex != nil &&
+				    [s1_last_tex isKindOfClass:[HakiosMetalTexture class]] &&
 				    mesa.texture_read != NULL && s1_w >= 128 && s1_h >= 128) {
 					unsigned origin2[3] = { s1_w / 2 - 32, s1_h / 2 - 32, 0 };
 					unsigned size2[3] = { 64, 64, 1 };
@@ -4735,7 +4925,8 @@ done:
 			 * same surface is black; this says whether the renderer wrote one pixel, one region, or all of it
 			 * in black.
 			 */
-			if (sid0 != 0 && target != nil && [target isKindOfClass:[HakiosMetalTexture class]] &&
+			if (rw_probe_on() && sid0 != 0 && target != nil &&
+			    [target isKindOfClass:[HakiosMetalTexture class]] &&
 			    mesa.texture_read != NULL && w >= 64 && h >= 64 &&
 			    [target pixelFormat] == 80) {
 				static struct timespec last_full;
@@ -4878,6 +5069,7 @@ done:
 			last = now;
 		}
 	}
+	rw_trace("runDraw: done");
 	return YES;
 }
 

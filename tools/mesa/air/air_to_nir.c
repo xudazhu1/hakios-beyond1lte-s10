@@ -937,10 +937,25 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    nir_def *off = ptr_offset(c, ptr);
    nir_def *res;
    switch (ptr.class) {
-   case AIR_PTR_UBO:
+   case AIR_PTR_UBO: {
+      /* (hakios) how much of this uniform buffer the shader reads: the driver uploads an unaligned binding
+       * to an aligned staging area, and this is the size it copies (nir_air.h, ubo_max_bytes). */
+      unsigned bytes = (bits / 8) * comps;
+      unsigned base = 0;
+
+      if (nir_src_is_const(nir_src_for_ssa(off)))
+         base = nir_src_as_uint(nir_src_for_ssa(off));
+      {
+         unsigned b = ptr.binding < ARRAY_SIZE(c->info->ubo_max) ? ptr.binding : 0;
+
+         if (base + bytes > c->info->ubo_max[b])
+            c->info->ubo_max[b] = base + bytes;
+      }
+
       res = nir_load_ubo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
                          .align_mul = align, .align_offset = 0, .range_base = 0, .range = ~0);
       break;
+   }
    case AIR_PTR_SSBO:
       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
                           .align_mul = align, .align_offset = 0);
@@ -1471,8 +1486,24 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    const struct glsl_type *gt;
    unsigned comps = air_nir_components(t);
    unsigned bits = air_nir_bit_size(c, t);
+   /* (hakios) 16-bit VARYINGS: the two stages here disagree about them, so neither is
+    * 16-bit. panfrost's fragment compiler lowers every 16-bit input to 32 (except flat and
+    * texture-coordinate varyings) at nir_lower_mediump_io in bifrost_compile.c, while its
+    * vertex stage leaves 16-bit outputs as they are -- in GL the varyings are 32-bit
+    * already, so that pair agrees by accident, and nothing links these two shaders here.
+    * CoreAnimation's colour output is <4 x half>, and the fragment read it at 32 bits per
+    * component: (0,0,0,1) came out as (0, 0.0078125, .., ..), which is (0,2,0,0) in an
+    * 8-bit attachment. The store widens and the load narrows, at the boundary, below.
+    */
+   /* (hakios) every float IO variable this makes is 32-bit. Nothing is lost by the rule being
+    * unconditional: the only variables that arrive here are varyings -- vertex attributes are built
+    * by translate_vertex_attribute, which already declares glsl_vec_type -- and the store widens
+    * what the module computed in 16 bits while the load narrows it back, so the module's own
+    * arithmetic is unchanged. See the note above about why 16-bit varyings cannot be carried
+    * between these two stages.
+    */
    if (air_type_is_float(air_type_scalar(t)))
-      gt = bits == 16 ? glsl_f16vec_type(comps) : glsl_vec_type(comps);
+      gt = glsl_vec_type(comps);
    else
       gt = glsl_vector_type(bits == 16 ? GLSL_TYPE_INT16 : GLSL_TYPE_INT, comps);
 
@@ -2526,6 +2557,11 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
          add_varying(c, name, slot, air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
+      /* (hakios) the variable is 32-bit whatever the module said (see make_io_var): back
+       * to the module's own width, so every use of it here is the type it declared. */
+      if (loaded->bit_size == 32 && air_type_is_float(air_type_scalar(t)) &&
+          air_nir_bit_size(c, t) == 16)
+         loaded = nir_f2fN(&c->b, loaded, 16);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
       c->params[param] = air_val_ssa(c, loaded);
@@ -3696,6 +3732,9 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          nir_def *d = v->elems[i]->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
+         /* (hakios) the varying is 32-bit (see make_io_var): widen this store */
+         if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt->members[i])))
+            d = nir_f2fN(&c->b, d, 32);
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -3705,7 +3744,14 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       return air_error(c, "instruction: a returned value that is not a number");
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
+   {
+      nir_def *d = v->def;
+
+      /* (hakios) same as the struct's fields above */
+      if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt)))
+         d = nir_f2fN(&c->b, d, 32);
+      nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
+   }
    return true;
 }
 
