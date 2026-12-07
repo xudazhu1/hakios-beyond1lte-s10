@@ -1301,6 +1301,12 @@ struct rwa_draw {
 	unsigned vertex_buffer_table_count;
 	const struct rwa_buffer_bind *fragment_buffer_table;
 	unsigned fragment_buffer_table_count;
+
+	/* (hakios) THE SCISSOR: MTLScissorRect as -setScissorRect: gave it -- x, y, width, height in
+	 * fragments -- or NULL for the whole attachment, which is Metal's default. Appended, as every
+	 * field of this struct is, so a driver built against the older shape keeps its offsets.
+	 */
+	const int32_t *scissor;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

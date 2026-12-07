@@ -104,6 +104,7 @@
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
 #include <unistd.h>
+#include <time.h>
 
 /* The contract with Mesa's side, copied here rather than included: this file is built by
  * userland/build.sh, which knows nothing of Mesa's tree, and the declarations are few.
@@ -308,6 +309,8 @@ struct rwa_draw {
 	unsigned vertex_buffer_table_count;
 	const struct rwa_buffer_bind *fragment_buffer_table;
 	unsigned fragment_buffer_table_count;
+	/* (hakios) MTLScissorRect as x, y, width, height, or NULL for the whole attachment. */
+	const int32_t *scissor;
 };
 
 /*
@@ -487,6 +490,11 @@ static struct {
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
+	/* (hakios) a texture over an IOSurface, by its ID: the kernel's 0x7e, on either GPU, and panfrost's
+	 * panfrost_resource_from_handle under it (see -newTextureWithDescriptor:iosurface:plane:) */
+	struct rwa_texture *(*texture_from_surface)(struct rwa_device *,
+						    const struct rwa_texture_shape *, int, unsigned,
+						    unsigned, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			     const unsigned[3], const void *, size_t, char *, size_t);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -551,6 +559,9 @@ mesa_available(void)
 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
+	/* looked up like the rest but allowed to be absent, like drawing: whether the GPU is the Mali is the branch
+	 * that decides, and a library without the call is one that only knows the Adreno's road */
+	*(void **)&mesa.texture_from_surface = dlsym(mesa.handle, "rwa_texture_from_surface");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -990,8 +1001,10 @@ struct gem_close { uint32_t handle, pad; };
 	HakiosMetalDevice *_owner;
 	struct rwa_render *_render;
 	struct rwa_render_info _info;
+	char _label[80];           /* the descriptor's label, for the diagnostics */
 }
 - (struct rwa_render *)render;
+- (const char *)labelString;
 /* Not part of any Metal protocol: whether this pipeline's fragment shader stores to
  * [[depth]], which only whoever read the shader knows. A pass without a depth attachment
  * drops those writes -- Metal's own behaviour -- and a draw that says so is the difference
@@ -1059,6 +1072,9 @@ struct gem_close { uint32_t handle, pad; };
 	id samplers[RW_MAX_BUFFERS];
 	unsigned count, textureCount, samplerCount;
 	unsigned groups[3], size[3];
+	/* (hakios) the encoder's scissor for this draw: x, y, width, height, or hasScissor 0 */
+	int32_t scissor[4];
+	BOOL hasScissor;
 }
 @end
 
@@ -1066,8 +1082,11 @@ struct gem_close { uint32_t handle, pad; };
 	HakiosMetalDevice *_owner;
 	struct rwa_texture *_texture;
 	struct rwa_texture_shape _shape;
+	unsigned _surfaceID;       /* the IOSurface it was imported from, 0 for a texture of its own (diagnostics) */
 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
 }
+- (unsigned)hakiosSurfaceID;
+- (void)hakiosSetSurfaceID:(unsigned)surface;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -1138,6 +1157,28 @@ struct gem_close { uint32_t handle, pad; };
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	ensure_spi([self class]);
+
+	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
+	if (scion_boot_arg_set("mtl_solid"))
+		setenv("RWA_SOLID", "1", 1);
+	/* (hakios, metal drill) and the experiment that hides the wallpaper layer: what was it covering? */
+	if (scion_boot_arg_set("mtl_hidebig"))
+		setenv("RWA_HIDE_BIG", "1", 1);
+	/* (hakios, metal drill) and the one that keeps only the UI layers, for a photograph of them */
+	if (scion_boot_arg_set("mtl_ui"))
+		setenv("RWA_UI_ONLY", "1", 1);
+	/* (hakios, metal drill) and the one that draws nothing at all */
+	if (scion_boot_arg_set("mtl_none"))
+		setenv("RWA_HIDE_ALL", "1", 1);
+	/* (hakios, metal drill) and the green frame: is a frame drawn here the frame shown? */
+	if (scion_boot_arg_set("mtl_green"))
+		setenv("RWA_GREEN", "1", 1);
+	/* (hakios, metal drill) and the one that runs the UI layers last */
+	if (scion_boot_arg_set("mtl_uilast"))
+		setenv("RWA_UI_LAST", "1", 1);
+	/* (hakios, metal drill) and the one that draws the icons alone, on green */
+	if (scion_boot_arg_set("mtl_icon"))
+		setenv("RWA_ICON_ONLY", "1", 1);
 
 	self = [super init];
 	if (self == nil) {
@@ -1277,6 +1318,22 @@ struct gem_close { uint32_t handle, pad; };
  * shader of the corpus, 255 of them compared pixel by pixel (docs/air.md). A descriptor that
  * does name one passes both modules and nothing is generated.
  */
+/* (hakios, metal drill) DOES ANYBODY SPECIALISE? CoreAnimation's pipeline labels (Timg, Tcim, Tmua) and
+ * the fact that every pipeline this driver builds has the same fragment entry say it picks a variant with
+ * function constants; this records the request without acting on it, so the boot answers whether that is
+ * true before the machinery to carry the values is written. */
+- (id)newFunctionWithName:(NSString *)name constantValues:(id)values error:(NSError **)error
+{
+	static unsigned told;
+
+	if (told < 20) {
+		told++;
+		rw_print("function %s asked for with constant values (%p)\n",
+			 name != nil ? [name UTF8String] : "(nil)", values);
+	}
+	return [self newFunctionWithName:name];
+}
+
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
@@ -1476,6 +1533,37 @@ struct gem_close { uint32_t handle, pad; };
 			rw_print("this pipeline's vertex descriptor configures %u "
 			         "attribute%s, the highest from buffer index %u\n", configured,
 			         configured == 1 ? "" : "s", highest);
+			/* (hakios, metal drill) the attributes themselves, the first few pipelines only */
+			{
+				static unsigned told;
+				if (told < 12) {
+					char line[400];
+					int at = 0;
+
+					told++;
+					at += snprintf(line + at, sizeof(line) - at, "drawable: vertex attributes");
+					for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES && at < 320; i++) {
+						MTLVertexAttributeDescriptor *a =
+						    [[vd attributes] objectAtIndexedSubscript:i];
+						if (a == nil || (unsigned)[a format] == 0)
+							continue;
+						at += snprintf(line + at, sizeof(line) - at,
+						    "; %u: fmt %u offset %u buffer %u", i, (unsigned)[a format],
+						    (unsigned)[a offset], (unsigned)[a bufferIndex]);
+					}
+					for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS && at < 360; k++) {
+						MTLVertexBufferLayoutDescriptor *l =
+						    [[vd layouts] objectAtIndexedSubscript:k];
+						if (l == nil || (unsigned)[l stride] == 0)
+							continue;
+						at += snprintf(line + at, sizeof(line) - at,
+						    "; layout %u stride %u step %u", k, (unsigned)[l stride],
+						    (unsigned)[l stepFunction]);
+					}
+					snprintf(line + at, sizeof(line) - at, "\n");
+					rw_print("%s", line);
+				}
+			}
 		}
 	}
 
@@ -2314,15 +2402,132 @@ struct gem_close { uint32_t handle, pad; };
 	shape.mip_levels = (unsigned)[d mipmapLevelCount];
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
-	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
-					  &took, why, sizeof(why));
+	uint32_t imported_surface = 0;
+
+	/*
+	 * (hakios) Without an Adreno the surface comes the other road: rwa_texture_from_surface takes its ID, the shim
+	 * (tools/mesa/hakios-drm) turns that into the kernel's kHakiosSurface, and panfrost's
+	 * panfrost_resource_from_handle lays a texture over the same pages. The Adreno's road below is kept for the
+	 * other GPU.
+	 */
+	static uint32_t (*surface_id)(void *);
+	static size_t (*surface_row_bytes)(void *);
+
+	if (surface_id == NULL) {
+		surface_id = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+		surface_row_bytes = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+	}
+
+	if (_gpu == IO_OBJECT_NULL && mesa.texture_from_surface != NULL && surface_id != NULL &&
+	    surface_row_bytes != NULL) {
+		static uint32_t (*surface_fourcc)(void *);
+		static size_t (*surface_width)(void *), (*surface_height)(void *);
+		static void *(*base_of)(void *);
+		static void *(*base_of_plane)(void *, size_t);
+		uint32_t id = surface_id(s);
+		size_t row = surface_row_bytes(s);
+		unsigned offset = 0;
+		uint32_t fourcc = 0;
+
+		if (surface_fourcc == NULL) {
+			surface_fourcc = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+			surface_width = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+			surface_height = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+			base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+			base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
+									 "IOSurfaceGetBaseAddressOfPlane");
+		}
+		if (surface_fourcc != NULL) {
+			fourcc = surface_fourcc(s);
+
+			/*
+			 * A biplanar YUV surface ('420f' full range, '420v' video range): each plane is a texture of its
+			 * own, at its own offset into the surface. CoreAnimation asks with plane 0 or 1, and the library
+			 * has to be told which by the format: plane 0 is luma (R8Unorm), plane 1 chroma (RG8Unorm).
+			 */
+			static const struct {
+				uint32_t fourcc;
+				unsigned format[2];
+				const char *what;
+			} yuv[] = {
+				{ 0x34323066u, { 10, 30 }, "420f (full range)" },
+				{ 0x34323076u, { 10, 30 }, "420v (video range)" },
+			};
+			bool yuv_surface = false;
+
+			for (size_t k = 0; k < sizeof(yuv) / sizeof(yuv[0]); k++) {
+				if (fourcc != yuv[k].fourcc)
+					continue;
+				yuv_surface = true;
+				shape.pixel_format = yuv[k].format[p < 2 ? p : 0];
+				if (base_of_plane != NULL && base_of != NULL) {
+					void *surface_base = base_of(s);
+					void *plane_base = base_of_plane(s, (size_t)p);
+
+					if (plane_base != NULL && surface_base != NULL &&
+					    (uintptr_t)plane_base >= (uintptr_t)surface_base) {
+						offset = (unsigned)((uintptr_t)plane_base -
+								    (uintptr_t)surface_base);
+					}
+				}
+				rw_print("drawable: the surface is biplanar YUV (%c%c%c%c), plane %lu: format %u "
+					 "at offset %u, %u bytes a row\n",
+					 (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
+					 (char)fourcc, (unsigned long)p, shape.pixel_format, offset, (unsigned)row);
+				break;
+			}
+			if (!yuv_surface) {
+				/* Known eight- and ten-bit formats are taken as the descriptor has them; an unknown one is
+				 * replaced by what the surface's fourcc means, and both are printed so a mismatch is read
+				 * rather than guessed. */
+				static const struct {
+					uint32_t fourcc;
+					unsigned format;
+					const char *what;
+				} by_surface[] = {
+					{ 0x42475241u, 80, "BGRA8Unorm" },      /* 'BGRA' */
+					{ 0x6c313072u, 552, "BGR10A2Unorm" },   /* 'l10r' */
+					{ 0x77333072u, 553, "BGR10A2Unorm" },   /* 'w30r' */
+				};
+
+				for (size_t k = 0; k < sizeof(by_surface) / sizeof(by_surface[0]); k++) {
+					if (fourcc == by_surface[k].fourcc &&
+					    shape.pixel_format != by_surface[k].format) {
+						rw_print("drawable: the descriptor says format %u and the surface is "
+							 "(%c%c%c%c); the surface's %s is used\n", shape.pixel_format,
+							 (char)(fourcc >> 24), (char)(fourcc >> 16),
+							 (char)(fourcc >> 8), (char)fourcc, by_surface[k].what);
+						shape.pixel_format = by_surface[k].format;
+						break;
+					}
+				}
+			}
+		}
+		if (surface_width != NULL) {
+			rw_print("drawable: <%s> format %u, %ux%u, type %u, usage %#x; surface %u: '%c%c%c%c' "
+				 "%zux%zu, %zu bytes a row\n", object_getClassName(d), (unsigned)[d pixelFormat],
+				 (unsigned)[d width], (unsigned)[d height], (unsigned)[d textureType],
+				 (unsigned)[d usage], id, (char)(fourcc >> 24), (char)(fourcc >> 16),
+				 (char)(fourcc >> 8), (char)fourcc, surface_width(s), surface_height(s), row);
+		}
+		texture = mesa.texture_from_surface(_mesa, &shape, (int)id, offset, (unsigned)row, why,
+						    sizeof(why));
+		imported_surface = id;
+	} else {
+		texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
+						  &took, why, sizeof(why));
+	}
 	if (texture == NULL) {
 		RW_AGAIN("no drawable: %s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:self
-							 texture:texture
-							   shape:&shape];
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
+									   texture:texture
+									     shape:&shape];
+
+	/* (hakios) the IOSurface it was imported from, 0 for a texture of its own: the diagnostics count draws by it */
+	[made hakiosSetSurfaceID:imported_surface];
+	return made;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
 - (id)newBufferWithBytesNoCopy:(void *)bytes
@@ -2736,6 +2941,8 @@ struct gem_close { uint32_t handle, pad; };
 @end
 
 @implementation HakiosMetalTexture
+- (unsigned)hakiosSurfaceID { return _surfaceID; }
+- (void)hakiosSetSurfaceID:(unsigned)surface { _surfaceID = surface; }
 
 + (void)load
 {
@@ -3199,6 +3406,8 @@ struct gem_close { uint32_t handle, pad; };
 	_owner = device;
 	_render = render;
 	_info = *info;
+	snprintf(_label, sizeof(_label), "%s",
+		 [descriptor label] != nil ? [[descriptor label] UTF8String] : "(no label)");
 	if (info->generated_vertex_stage) {
 		rw_print("this pipeline's vertex stage was generated, so what it "
 		         "draws is the fragment shader over the whole attachment\n");
@@ -3227,6 +3436,7 @@ struct gem_close { uint32_t handle, pad; };
 }
 
 - (struct rwa_render *)render { return _render; }
+- (const char *)labelString { return _label; }
 - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
 - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
 - (unsigned)vertexStreamCount { return _info.vertex_streams; }
@@ -3619,6 +3829,7 @@ enum {
 	NSUInteger _status;
 	BOOL _owesSlot;                 /* this buffer holds one of the queue's slots */
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
+	NSMutableArray *_presented;                /* addPresentedHandler:, delivered after the fence */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 }
 
@@ -3752,7 +3963,20 @@ enum {
 /* The rest of what MTLCommandBuffer requires of a driver. Each declines rather than being
  * absent, for the reason the device's own 44 were answered: a missing selector aborts the
  * caller, and these are the four that were still missing. */
-- (id)blitCommandEncoder          { return nil; }
+- (id)blitCommandEncoder
+{
+	/* (hakios, metal drill) nil swallows the copy: a caller that gets nil and then sends
+	 * -copyFromTexture:toTexture: has asked a nil object for a copy, and a layer texture that never
+	 * received its content looks, at the composite, exactly like a shader that samples nothing. */
+	static unsigned told;
+
+	if (told < 1) {
+		told++;
+		rw_print("a blit encoder was asked for: this driver has none, so every copy encoded "
+		         "into it is dropped\n");
+	}
+	return nil;
+}
 - (id)resourceStateCommandEncoder { return nil; }
 - (id)accelerationStructureCommandEncoder { return nil; }
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
@@ -3777,7 +4001,148 @@ enum {
 	char why[512] = { 0 };
 
 	_status = RW_CB_COMMITTED;
-	for (HakiosMetalWork *work in _work) {
+	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
+	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
+	 * updates are built on. */
+	if (mesa.texture_read != NULL) {
+		static struct timespec last_in;
+		struct timespec now_in;
+
+		clock_gettime(CLOCK_MONOTONIC, &now_in);
+		if (last_in.tv_sec == 0 || now_in.tv_sec - last_in.tv_sec >= 2) {
+			unsigned seen[4] = { 0 }, count = 0, checked = 0;
+
+			last_in = now_in;
+			for (HakiosMetalWork *w in _work) {
+				id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
+				unsigned sid;
+				bool dup = false;
+
+				if (c0 == nil || ![c0 isKindOfClass:[HakiosMetalTexture class]])
+					continue;
+				sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
+				for (unsigned k = 0; k < count; k++)
+					if (seen[k] == sid)
+						dup = true;
+				if (dup || count >= 4 || [c0 width] < 1000 || [c0 pixelFormat] != 80)
+					continue;
+				seen[count++] = sid;
+			}
+			for (unsigned k = 0; k < count; k++) {
+				id tex = nil;
+
+				for (HakiosMetalWork *w in _work) {
+					id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
+
+					if (c0 != nil && [c0 isKindOfClass:[HakiosMetalTexture class]] &&
+					    [(HakiosMetalTexture *) c0 hakiosSurfaceID] == seen[k]) {
+						tex = c0;
+						break;
+					}
+				}
+				if (tex == nil)
+					continue;
+				{
+					unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
+					unsigned char *px = malloc((size_t) tw * th * 4);
+					char iwhy[128] = { 0 };
+
+					if (px != NULL) {
+						if (mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0,
+								      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ tw, th, 1 },
+								      px, 0, iwhy, sizeof(iwhy)) == 0) {
+							unsigned long long sr = 0, sg = 0, sb = 0, white = 0;
+							unsigned long n = (unsigned long) tw * th;
+
+							for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
+								sb += px[i];
+								sg += px[i + 1];
+								sr += px[i + 2];
+								if ((px[i] + px[i + 1] + px[i + 2]) / 3 > 230)
+									white++;
+							}
+							rw_print("inherit: surface %u %ux%u enters with mean rgb %llu %llu %llu, "
+							         "%llu near-white\n", seen[k], tw, th, sr / n, sg / n, sb / n,
+							         white);
+							checked++;
+						}
+						free(px);
+					}
+				}
+			}
+		}
+	}
+	/* (hakios, metal drill) what this frame is made of: wallpaper-sized layers, icon-sized layers, the rest. */
+	{
+		static struct timespec last_kinds;
+		struct timespec now_kinds;
+
+		clock_gettime(CLOCK_MONOTONIC, &now_kinds);
+		if (last_kinds.tv_sec == 0 || now_kinds.tv_sec - last_kinds.tv_sec >= 2) {
+			unsigned bg = 0, icons = 0, other = 0;
+
+			last_kinds = now_kinds;
+			for (HakiosMetalWork *w in _work) {
+				bool big = false, icon = false;
+
+				if (w->render == nil)
+					continue;
+				for (unsigned i = 0; i < w->textureCount; i++) {
+					id tex = w->textures[i];
+
+					if (tex == nil)
+						continue;
+					if ([tex width] >= 1000)
+						big = true;
+					if ([tex width] >= 150 && [tex width] <= 320 &&
+					    [tex height] >= 150 && [tex height] <= 320)
+						icon = true;
+				}
+				if (big)
+					bg++;
+				else if (icon)
+					icons++;
+				else
+					other++;
+			}
+			rw_print("layers: %u wallpaper-sized, %u icon-sized, %u other\n", bg, icons, other);
+		}
+	}
+	NSMutableArray *run = _work;
+
+	/* (hakios, metal drill) RWA_UI_LAST: the draws that sample a UI-sized texture last, everything else
+	 * first, with each group keeping its own order. A measurement of whether the UI is drawn under a
+	 * full-screen layer, not a behaviour: the boot line asks for it. */
+	if (getenv("RWA_UI_LAST") != NULL) {
+		run = [NSMutableArray arrayWithCapacity:[_work count]];
+		for (HakiosMetalWork *w in _work) {
+			bool ui = false;
+
+			for (unsigned i = 0; i < w->textureCount; i++) {
+				id tex = w->textures[i];
+
+				if (tex != nil && [tex width] >= 16 && [tex width] <= 900 &&
+				    [tex height] >= 16 && [tex height] <= 900)
+					ui = true;
+			}
+			if (!ui)
+				[run addObject:w];
+		}
+		for (HakiosMetalWork *w in _work) {
+			bool ui = false;
+
+			for (unsigned i = 0; i < w->textureCount; i++) {
+				id tex = w->textures[i];
+
+				if (tex != nil && [tex width] >= 16 && [tex width] <= 900 &&
+				    [tex height] >= 16 && [tex height] <= 900)
+					ui = true;
+			}
+			if (ui)
+				[run addObject:w];
+		}
+	}
+	for (HakiosMetalWork *work in run) {
 		if (work->render != nil) {
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
@@ -3834,6 +4199,188 @@ enum {
 				     retain];
 			_status = RW_CB_ERROR;
 			goto done;
+		}
+	}
+	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
+	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
+	 * wallpaper and nothing above it. Every draw of this command buffer has run by now, so the last render
+	 * target on a DISPLAY surface (one with an IOSurface id) is the frame the screen is about to show. */
+	{
+		HakiosMetalWork *last = nil;
+		unsigned last_sid = 0;
+		const char *last_label = "(none)";
+
+		for (HakiosMetalWork *w in _work) {
+			id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
+
+			if (c0 != nil && [c0 isKindOfClass:[HakiosMetalTexture class]] &&
+			    [(HakiosMetalTexture *) c0 hakiosSurfaceID] != 0) {
+				last = w;
+				last_sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
+				last_label = [w->render labelString];
+			}
+		}
+		if (last != nil && mesa.texture_read != NULL) {
+			id tex = last->color[0];
+			unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
+
+			if (tw >= 1000 && th >= 1000 && [tex pixelFormat] != 80) {
+				static unsigned told_fmt;
+
+				if (told_fmt < 3) {
+					told_fmt++;
+					rw_print("frame: the last draw's target is format %lu and this readback "
+					         "reads BGRA8 (format 80) only\n", (unsigned long) [tex pixelFormat]);
+				}
+			}
+			if (tw >= 1000 && th >= 1000 && [tex pixelFormat] == 80) {
+				static struct timespec last_frame;
+				struct timespec nowf;
+
+				clock_gettime(CLOCK_MONOTONIC, &nowf);
+				if (last_frame.tv_sec == 0 || nowf.tv_sec - last_frame.tv_sec >= 2) {
+					size_t bytes = (size_t) tw * th * 4;
+					unsigned char *pixels = malloc(bytes);
+					char fwhy[128] = { 0 };
+
+					last_frame = nowf;
+					if (pixels != NULL &&
+					    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0,
+							      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ tw, th, 1 },
+							      pixels, 0, fwhy, sizeof(fwhy)) == 0) {
+						enum { fc = 16, fr = 32 };
+						static const char shades[] = " .:-=+*#%@";
+						unsigned long white = 0, brightest = 0, bx = 0, by = 0;
+						unsigned long sumr = 0, sumg = 0, sumb = 0;
+						char line[fc + 1];
+
+						for (unsigned y = 0; y < th; y++) {
+							const unsigned char *row = pixels + (size_t) y * tw * 4;
+
+							for (unsigned x = 0; x < tw; x++) {
+								const unsigned char *q = row + (size_t) x * 4;
+								unsigned lum = (q[0] + q[1] + q[2]) / 3;
+
+								sumb += q[0];
+								sumg += q[1];
+								sumr += q[2];
+								if (lum > 230)
+									white++;
+								if (lum > brightest) {
+									brightest = lum;
+									bx = x;
+									by = y;
+								}
+							}
+						}
+						/* (hakios, metal drill) the icon's own region, out of EVERY display surface this
+						 * command buffer touched: 440..690 x 990..1280 is where the 194x237 layer is drawn. */
+						if (tw == 1125 && th == 2376) {
+							unsigned seen[4] = { 0 }, count = 0;
+
+							for (HakiosMetalWork *w2 in _work) {
+								id c2 = w2->render != nil && w2->colorCount > 0 ? w2->color[0] : nil;
+								bool dup = false;
+
+								if (c2 == nil || ![c2 isKindOfClass:[HakiosMetalTexture class]] ||
+								    [c2 width] != 1125 || [c2 pixelFormat] != 80)
+									continue;
+								for (unsigned k = 0; k < count; k++)
+									if (seen[k] == [(HakiosMetalTexture *) c2 hakiosSurfaceID])
+										dup = true;
+								if (!dup && count < 4)
+									seen[count++] = [(HakiosMetalTexture *) c2 hakiosSurfaceID];
+							}
+							for (unsigned k = 0; k < count; k++) {
+								unsigned bw = 250, bh = 290;
+								unsigned char *box = malloc((size_t) bw * bh * 4);
+								char bwhy2[128] = { 0 };
+
+								for (HakiosMetalWork *w2 in _work) {
+									id c2 = w2->render != nil && w2->colorCount > 0 ? w2->color[0] : nil;
+
+									if (c2 == nil || ![c2 isKindOfClass:[HakiosMetalTexture class]] ||
+									    [(HakiosMetalTexture *) c2 hakiosSurfaceID] != seen[k])
+										continue;
+									if (box != NULL && mesa.texture_read(
+										[(HakiosMetalTexture *) c2 mesaTexture], 0, 0,
+										(unsigned[3]){ 440, 990, 0 }, (unsigned[3]){ bw, bh, 1 },
+										box, 0, bwhy2, sizeof(bwhy2)) == 0) {
+										unsigned long long br = 0, bg2 = 0, bb = 0;
+										unsigned long n = (unsigned long) bw * bh;
+
+										for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
+											bb += box[i];
+											bg2 += box[i + 1];
+											br += box[i + 2];
+										}
+										rw_print("frame: surface %u icon box at the end: mean rgb %llu %llu "
+										         "%llu\n", seen[k], br / n, bg2 / n, bb / n);
+									}
+									break;
+								}
+								free(box);
+							}
+						}
+						rw_print("frame: surface %u, %ux%u, last draw %s, %lu near-white, "
+						         "brightest %lu at (%lu,%lu), mean rgb %lu %lu %lu "
+						         "(map: space dark, . grey, r g b a channel, # bright):\n", last_sid,
+						         tw, th, last_label, white, brightest, bx, by,
+						         sumr / ((unsigned long) tw * th), sumg / ((unsigned long) tw * th),
+						         sumb / ((unsigned long) tw * th));
+						for (unsigned cy = 0; cy < fr; cy++) {
+							unsigned sy0 = (unsigned) ((unsigned long long) cy * th / fr);
+							unsigned sy1 = (unsigned) ((unsigned long long) (cy + 1) * th / fr);
+
+							for (unsigned cx = 0; cx < fc; cx++) {
+								unsigned sx0 = (unsigned) ((unsigned long long) cx * tw / fc);
+								unsigned sx1 = (unsigned) ((unsigned long long) (cx + 1) * tw / fc);
+								unsigned long long br = 0, bg = 0, bb = 0;
+								unsigned long n = 0;
+								unsigned rr, gg, blo, lum, hi, lo;
+
+								for (unsigned sy = sy0; sy < sy1; sy += 4) {
+									const unsigned char *row = pixels + (size_t) sy * tw * 4;
+
+									for (unsigned sx = sx0; sx < sx1; sx += 4) {
+										const unsigned char *q = row + (size_t) sx * 4;
+
+										bb += q[0];
+										bg += q[1];
+										br += q[2];
+										n++;
+									}
+								}
+								if (n == 0)
+									n = 1;
+								rr = (unsigned) (br / n);
+								gg = (unsigned) (bg / n);
+								blo = (unsigned) (bb / n);
+								lum = (rr + gg + blo) / 3;
+								hi = rr > gg ? (rr > blo ? rr : blo) : (gg > blo ? gg : blo);
+								lo = rr < gg ? (rr < blo ? rr : blo) : (gg < blo ? gg : blo);
+								if (lum < 24)
+									line[cx] = ' ';
+								else if (lum > 205 && hi - lo < 40)
+									line[cx] = '#';
+								else if (hi - lo < 24)
+									line[cx] = '.';
+								else if (hi == blo)
+									line[cx] = 'b';
+								else if (hi == rr)
+									line[cx] = 'r';
+								else
+									line[cx] = 'g';
+							}
+							line[fc] = 0;
+							rw_print("frame: |%s|\n", line);
+						}
+					} else {
+						rw_print("frame: readback refused: %s\n", fwhy);
+					}
+					free(pixels);
+				}
+			}
 		}
 	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
@@ -3943,6 +4490,7 @@ done:
 		.color = color,
 		.color_count = work->colorCount,
 		.clear_color = work->clears ? work->clearColor : NULL,
+		.scissor = work->hasScissor ? work->scissor : NULL,
 		/* The depth attachment, its two load actions, the state that was bound and
 		 * the depth range of the viewport -- which is where the quad's own depth
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
@@ -4003,6 +4551,332 @@ done:
 		rw_print("the draw failed: %s\n", why);
 		[self failWith:why];
 		return NO;
+	}
+	/*
+	 * (hakios, metal drill) What is drawn, once a second: draws and the vertices and instances they cover, and how
+	 * many of them go into the display drawable -- 1125 x 2376, the surface every swap carries and the kernel's
+	 * diagnostic finds black. A draw here names a texture the library accepted; if none names the display drawable,
+	 * the frame is blank because CoreAnimation drew nothing into it, not because the GPU's writes went elsewhere.
+	 */
+	{
+		static unsigned long draws, verts, one, two, other;
+		static struct timespec last;
+		struct timespec now;
+		unsigned long w = work->colorCount > 0 ? [work->color[0] width] : 0;
+		unsigned long h = work->colorCount > 0 ? [work->color[0] height] : 0;
+		unsigned long n = (unsigned long) work->vertexCount * (unsigned long) work->instanceCount;
+		unsigned sid0 = 0;
+		id target = work->colorCount > 0 ? work->color[0] : nil;
+
+		if (target != nil && [target isKindOfClass:[HakiosMetalTexture class]]) {
+			sid0 = [(HakiosMetalTexture *)target hakiosSurfaceID];
+		}
+		draws++;
+		verts += n;
+		/* (hakios, metal drill) the drawing order: which CoreAnimation pipeline each display draw used */
+		{
+			static time_t last_lbl;
+			static unsigned told_lbl;
+			time_t now_lbl = time(NULL);
+
+			if (now_lbl != last_lbl) {
+				last_lbl = now_lbl;
+				told_lbl = 0;
+			}
+			if (told_lbl < 60 && w >= 1000) {
+				unsigned lsid = 0;
+
+				if (work->colorCount > 0 &&
+				    [work->color[0] isKindOfClass:[HakiosMetalTexture class]])
+					lsid = [(HakiosMetalTexture *) work->color[0] hakiosSurfaceID];
+				told_lbl++;
+				rw_print("draw: surface %u %lux%lu, %s, %u vertices, %u textures\n",
+					 lsid, (unsigned long) w, (unsigned long) h,
+					 [work->render labelString], work->vertexCount, work->textureCount);
+			}
+		}
+		/* (hakios, metal drill) the draws into the display drawable, and how many of them sample anything */
+		{
+			static unsigned long s1_draws, s1_tex, s1_seen;
+			static unsigned s1_w, s1_h, s1_fmt, s1_slot;
+
+			s1_seen++;
+			static id s1_last_tex;
+
+			if (sid0 == 1 && w == 1125 && h == 2376) {
+				s1_draws++;
+				for (unsigned t = 0; t < work->textureCount; t++) {
+					id tex = work->textures[t];
+
+					if (tex == nil) {
+						continue;
+					}
+					s1_tex++;
+					s1_slot = t;
+					s1_w = (unsigned)[tex width];
+					s1_h = (unsigned)[tex height];
+					s1_fmt = (unsigned)[tex pixelFormat];
+					s1_last_tex = tex;
+					break;
+				}
+			}
+			if ((s1_seen % 60) == 0) {
+				rw_print("draws: into the display drawable %lu draws, %lu of them sample a texture (last slot %u, "
+				    "%ux%u fmt %u)\n", s1_draws, s1_tex, s1_slot, s1_w, s1_h, s1_fmt);
+				s1_draws = s1_tex = 0;
+				/* (hakios, metal drill) and what that sampled layer holds: 64x64 at its middle */
+				if (s1_last_tex != nil && [s1_last_tex isKindOfClass:[HakiosMetalTexture class]] &&
+				    mesa.texture_read != NULL && s1_w >= 128 && s1_h >= 128) {
+					unsigned origin2[3] = { s1_w / 2 - 32, s1_h / 2 - 32, 0 };
+					unsigned size2[3] = { 64, 64, 1 };
+					unsigned char block[64 * 64 * 4];
+					char why2[128] = { 0 };
+
+					if (mesa.texture_read([(HakiosMetalTexture *)s1_last_tex mesaTexture], 0, 0,
+							      origin2, size2, block, 0, why2, sizeof(why2)) == 0) {
+						unsigned long r2 = 0, g2 = 0, b2 = 0, lit2 = 0;
+
+						for (unsigned i2 = 0; i2 < sizeof(block); i2 += 4) {
+							b2 += block[i2];
+							g2 += block[i2 + 1];
+							r2 += block[i2 + 2];
+							if (block[i2] || block[i2 + 1] || block[i2 + 2])
+								lit2++;
+						}
+						{
+							unsigned long a2 = 0;
+
+							for (unsigned i2 = 0; i2 < sizeof(block); i2 += 4)
+								a2 += block[i2 + 3];
+							rw_print("draws: the sampled layer %ux%u: mean rgb %lu %lu %lu alpha %lu, %lu of "
+							    "4096 pixels not black, first %02x %02x %02x %02x\n", s1_w, s1_h,
+							    r2 / 4096, g2 / 4096, b2 / 4096, a2 / 4096, lit2, block[0], block[1],
+							    block[2], block[3]);
+						}
+					}
+				}
+			}
+		}
+		/* (hakios, metal drill) any real texture in this draw, not just the last one's slots */
+		{
+			static unsigned long with_tex, draws_total;
+			static unsigned last_slot, last_w, last_h, last_fmt, last_sid;
+
+			draws_total++;
+			for (unsigned t = 0; t < work->textureCount; t++) {
+				id tex = work->textures[t];
+
+				if (tex == nil) {
+					continue;
+				}
+				with_tex++;
+				last_slot = t;
+				last_w = (unsigned)[tex width];
+				last_h = (unsigned)[tex height];
+				last_fmt = (unsigned)[tex pixelFormat];
+				last_sid = [tex isKindOfClass:[HakiosMetalTexture class]]
+					       ? [(HakiosMetalTexture *)tex hakiosSurfaceID] : 0;
+				break;
+			}
+			if ((draws_total % 60) == 0) {
+				rw_print("draws: %lu of %lu draws bound a fragment texture; last was slot %u, %ux%u fmt %u "
+				    "surface %u\n", with_tex, draws_total, last_slot, last_w, last_h, last_fmt,
+				    last_sid);
+			}
+		}
+		if (w == 1125 && h == 2376) {
+			if (sid0 == 1) {
+				one++;
+			} else if (sid0 == 2) {
+				two++;
+			} else {
+				other++;
+			}
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (last.tv_sec == 0) {
+			last = now;
+		}
+		if (now.tv_sec - last.tv_sec >= 1) {
+			rw_print("draws: %lu (%lu vertices) in %ld s; 1125x2376: surface 1 %lu, surface 2 %lu, other %lu; last "
+			    "target %lux%lu surface %u, %u colour attachments, clears %u\n", draws, verts,
+			    (long) (now.tv_sec - last.tv_sec), one, two, other, w, h, sid0, work->colorCount,
+			    work->clears);
+			rw_print("draws: the last draw: %u vertices from %u, %u instances from %u, primitive %u, "
+			    "indexed %s\n", work->vertexCount, work->vertexStart, work->instanceCount,
+			    work->baseInstance, work->primitive, work->indexBuffer != nil ? "yes" : "no");
+			rw_print("draws: it samples %u texture%s", work->textureCount,
+			    work->textureCount == 1 ? "" : "s");
+			for (unsigned t = 0; t < work->textureCount && t < 4; t++) {
+				id tex = work->textures[t];
+				unsigned tsid = 0;
+
+				if (tex != nil && [tex isKindOfClass:[HakiosMetalTexture class]]) {
+					tsid = [(HakiosMetalTexture *)tex hakiosSurfaceID];
+				}
+				rw_print("; %u: %lux%lu fmt %lu surface %u", t, tex != nil ? (unsigned long)[tex width] : 0,
+				    tex != nil ? (unsigned long)[tex height] : 0,
+				    tex != nil ? (unsigned long)[tex pixelFormat] : 0, tsid);
+			}
+			rw_print("\n");
+			/* (hakios, metal drill) the buffer-argument offsets: a uniform block bound with a non-zero offset
+			 * is read from 0 by this library, which is a wrong picture rather than a missing one. */
+			if (work->vertexBufferCount > 0) {
+				rw_print("draws: vertex buffers %u: 0 at %lu, 1 at %lu, 2 at %lu, 3 at %lu; streams %#x\n",
+				    work->vertexBufferCount, (unsigned long) work->vertexBufferOffsets[0],
+				    (unsigned long) work->vertexBufferOffsets[1],
+				    (unsigned long) work->vertexBufferOffsets[2],
+				    (unsigned long) work->vertexBufferOffsets[3],
+				    (unsigned) [work->render vertexStreamMask]);
+			}
+			/*
+			 * (hakios, metal drill) What the GPU's own resource holds, over the whole surface, every other
+			 * second: how many pixels are not black and where the outside ones are. The kernel's map of the
+			 * same surface is black; this says whether the renderer wrote one pixel, one region, or all of it
+			 * in black.
+			 */
+			if (sid0 != 0 && target != nil && [target isKindOfClass:[HakiosMetalTexture class]] &&
+			    mesa.texture_read != NULL && w >= 64 && h >= 64 &&
+			    [target pixelFormat] == 80) {
+				static struct timespec last_full;
+
+				if (last_full.tv_sec == 0 || now.tv_sec - last_full.tv_sec >= 2) {
+					struct rwa_texture *t = [(HakiosMetalTexture *)target mesaTexture];
+					unsigned origin[3] = { 0, 0, 0 };
+					unsigned size[3] = { (unsigned) w, (unsigned) h, 1 };
+					size_t bytes = (size_t) w * h * 4;
+					unsigned char *pixels = malloc(bytes);
+					char why[128] = { 0 };
+
+					last_full = now;
+					if (pixels == NULL) {
+						rw_print("draws: no memory for a %zu-byte readback\n", bytes);
+					} else if (mesa.texture_read(t, 0, 0, origin, size, pixels, 0, why,
+								     sizeof(why)) != 0) {
+						rw_print("draws: readback of surface %u: %s\n", sid0, why);
+					} else {
+						unsigned long lit = 0, r = 0, g = 0, b = 0, white = 0;
+						unsigned x0 = (unsigned) w, y0 = (unsigned) h, x1 = 0, y1 = 0;
+						unsigned brightest = 0, bx = 0, by = 0;
+						unsigned y;
+
+						for (y = 0; y < h; y++) {
+							unsigned char *row = pixels + (size_t) y * w * 4;
+							unsigned x;
+
+							for (x = 0; x < w; x++) {
+								unsigned char *p = row + (size_t) x * 4;
+
+								unsigned lum = (p[0] + p[1] + p[2]) / 3;
+
+								b += p[0];
+								g += p[1];
+								r += p[2];
+								if (lum > 230) {
+									white++;
+								}
+								if (lum > brightest) {
+									brightest = lum;
+									bx = x;
+									by = y;
+								}
+								if (p[0] || p[1] || p[2]) {
+									lit++;
+									if (x < x0) x0 = x;
+									if (x > x1) x1 = x;
+									if (y < y0) y0 = y;
+									if (y > y1) y1 = y;
+								}
+							}
+						}
+						rw_print("draws: full readback of surface %u: %lu of %lu pixels not black, "
+						    "bbox (%u,%u)-(%u,%u), mean rgb %lu %lu %lu, %lu near-white, "
+						    "brightest %u at (%u,%u)\n", sid0, lit,
+						    (unsigned long) w * h, lit ? x0 : 0, lit ? y0 : 0, lit ? x1 : 0,
+						    lit ? y1 : 0, r / ((unsigned long) w * h), g / ((unsigned long) w * h),
+						    b / ((unsigned long) w * h), white, brightest, bx, by);
+						/* (hakios, metal drill) the same pixels as a coarse luminance map: bright
+						 * cells where the icons should be. A map that is one smooth gradient says the
+						 * layers above the wallpaper never reached this surface. */
+						{
+							static const char shades[] = " .:-=+*#%@";
+							enum { map_cols = 16, map_rows = 32 };
+							char line[map_cols + 1];
+
+							rw_print("draws: surface %u, %ux%u luminance (%s):\n", sid0,
+							         map_cols, map_rows, shades);
+							for (unsigned cy = 0; cy < map_rows; cy++) {
+								unsigned sy0 = (unsigned) ((unsigned long) cy * h / map_rows);
+								unsigned sy1 = (unsigned) ((unsigned long) (cy + 1) * h / map_rows);
+
+								for (unsigned cx = 0; cx < map_cols; cx++) {
+									unsigned sx0 = (unsigned) ((unsigned long) cx * w / map_cols);
+									unsigned sx1 = (unsigned) ((unsigned long) (cx + 1) * w / map_cols);
+									unsigned long acc = 0, n = 0;
+									unsigned lum;
+
+									for (unsigned sy = sy0; sy < sy1; sy += 8) {
+										const unsigned char *row = pixels + (size_t) sy * w * 4;
+
+										for (unsigned sx = sx0; sx < sx1; sx += 8) {
+											const unsigned char *p = row + (size_t) sx * 4;
+
+											acc += (p[0] + p[1] + p[2]) / 3;
+											n++;
+										}
+									}
+									lum = n ? (unsigned) (acc / n) : 0;
+									line[cx] = shades[(lum * 9) / 255];
+								}
+								line[map_cols] = 0;
+								rw_print("draws: |%s|\n", line);
+							}
+						}
+						/* (hakios, metal drill) and the second attachment, if this pass has one: the frame
+						 * may be there rather than in the drawable. */
+						for (unsigned a = 1; a < work->colorCount && a < 8; a++) {
+							id other = work->color[a];
+
+							if (other == nil || ![other isKindOfClass:[HakiosMetalTexture class]])
+								continue;
+							unsigned ow = (unsigned)[other width], oh = (unsigned)[other height];
+							unsigned osid = [(HakiosMetalTexture *)other hakiosSurfaceID];
+							size_t obytes = (size_t) ow * oh * 4;
+							unsigned char *op = malloc(obytes);
+							char owhy[128] = { 0 };
+
+							if (op == NULL)
+								continue;
+							if (mesa.texture_read([(HakiosMetalTexture *)other mesaTexture], 0, 0,
+									      origin, (unsigned[3]){ ow, oh, 1 }, op, 0,
+									      owhy, sizeof(owhy)) != 0) {
+								rw_print("draws: readback of attachment %u (surface %u, %ux%u): "
+								    "%s\n", a, osid, ow, oh, owhy);
+								free(op);
+								continue;
+							}
+							unsigned long olit = 0, orr = 0, og = 0, ob = 0;
+
+							for (size_t k = 0; k + 4 <= obytes; k += 4) {
+								ob += op[k];
+								og += op[k + 1];
+								orr += op[k + 2];
+								if (op[k] || op[k + 1] || op[k + 2])
+									olit++;
+							}
+							rw_print("draws: attachment %u is surface %u, %ux%u: %lu of %lu pixels not black, "
+							    "mean rgb %lu %lu %lu\n", a, osid, ow, oh, olit,
+							    (unsigned long) ow * oh, orr / ((unsigned long) ow * oh),
+							    og / ((unsigned long) ow * oh), ob / ((unsigned long) ow * oh));
+							free(op);
+						}
+					}
+					free(pixels);
+				}
+			}
+			draws = verts = one = two = other = 0;
+			last = now;
+		}
 	}
 	return YES;
 }
@@ -4068,6 +4942,49 @@ done:
 	handler(self);
 }
 
+/* (hakios, metal drill) THE PRESENTATION HALF OF MTLCommandBuffer.
+ *
+ * -presentDrawable: is how Metal's own clients say "show this when the work is done", and it was not
+ * answered here at all: the inherited entry is one of _MTLCommandBuffer's abstract ones on this release.
+ * A client that presents that way -- SpringBoard's own layer does -- was either aborting or quietly doing
+ * nothing, and an unlock transition that waits for a frame to be shown would never be told that it was.
+ * The drawable presents itself in this driver (-[HakiosDrawable present]), so the command buffer records
+ * the request, says so once, and delivers the presented handlers after the fence in Metal's order.
+ */
+- (void)presentDrawable:(id<MTLDrawable>)drawable
+{
+	static unsigned told;
+
+	if (told < 3) {
+		told++;
+		rw_print("a drawable was presented through the command buffer%s\n",
+		         drawable != nil ? "" : " (nil)");
+	}
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
+{
+	(void)duration;
+	[self presentDrawable:drawable];
+}
+
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time
+{
+	(void)time;
+	[self presentDrawable:drawable];
+}
+
+- (void)addPresentedHandler:(void (^)(id<MTLDrawable>))handler
+{
+	if (handler == NULL) {
+		return;
+	}
+	if (_presented == nil) {
+		_presented = [[NSMutableArray alloc] init];
+	}
+	[_presented addObject:[[handler copy] autorelease]];
+}
+
 - (void)addScheduledHandler:(void (^)(id))handler
 {
 	if (handler == NULL) {
@@ -4121,6 +5038,12 @@ done:
 	for (id handler in completed) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
+	/* Metal's order: scheduled, completed, presented. */
+	for (id handler in _presented) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[_presented release];
+	_presented = nil;
 	[scheduled release];
 	[completed release];
 }
@@ -4183,6 +5106,14 @@ done:
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount;
 	BOOL _complained;
+	/* (hakios) -setScissorRect:, which Metal makes encoder state and this driver used to drop */
+	MTLScissorRect _scissor;
+	BOOL _hasScissor;
+	/* (hakios, metal drill) the pass's load action is spent by the FIRST draw that carries it:
+	 * Metal clears at the beginning of the pass, and a draw after that writes over what the pass
+	 * already holds rather than starting the attachment again. */
+	BOOL _spentColor, _spentDepth, _spentStencil;
+	unsigned _passDraws;
 }
 
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer
@@ -4404,7 +5335,15 @@ done:
 	_depthRange[1] = (float)viewport.zfar;
 	_hasDepthRange = YES;
 }
-- (void)setScissorRect:(MTLScissorRect)rect           { (void)rect; }
+- (void)setScissorRect:(MTLScissorRect)rect
+{
+	/* (hakios) Metal's rule: the rectangle clips every draw until it is set again, and one that
+	 * reaches past the attachment is clamped there. Kept and passed per draw; the library sets
+	 * Gallium's scissor from it, which is what stops a full-screen fill meant for one damaged
+	 * rectangle from painting over the layers it was not redrawing. */
+	_scissor = rect;
+	_hasScissor = YES;
+}
 - (void)setCullMode:(NSUInteger)mode                  { (void)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }
 - (void)setTriangleFillMode:(NSUInteger)mode          { (void)mode; }
@@ -4477,7 +5416,10 @@ done:
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
 	}
-	work->clears = _clears;
+	work->clears = _clears && !_spentColor;
+	if (work->clears) {
+		_spentColor = YES;
+	}
 	for (unsigned i = 0; i < 4; i++) {
 		work->clearColor[i] = _clearColor[i];
 	}
@@ -4485,8 +5427,15 @@ done:
 	work->depthStencilState = _depthStencilState;
 	work->clearDepth = _clearDepth;
 	work->clearStencil = _clearStencil;
-	work->clearsDepth = _clearsDepth;
-	work->clearsStencil = _clearsStencil;
+	work->clearsDepth = _clearsDepth && !_spentDepth;
+	if (work->clearsDepth) {
+		_spentDepth = YES;
+	}
+	work->clearsStencil = _clearsStencil && !_spentStencil;
+	if (work->clearsStencil) {
+		_spentStencil = YES;
+	}
+	_passDraws++;
 	work->stencilReference[0] = _stencilReference[0];
 	work->stencilReference[1] = _stencilReference[1];
 	work->depthRange[0] = _depthRange[0];
@@ -4501,6 +5450,11 @@ done:
 	work->baseVertex = (int)baseVertex;
 	work->instanceCount = (unsigned)instances;
 	work->baseInstance = (unsigned)baseInstance;
+	work->hasScissor = _hasScissor;
+	work->scissor[0] = (int32_t) _scissor.x;
+	work->scissor[1] = (int32_t) _scissor.y;
+	work->scissor[2] = (int32_t) _scissor.width;
+	work->scissor[3] = (int32_t) _scissor.height;
 	work->vertexBufferCount = _vertexBufferCount;
 	for (unsigned i = 0; i < _vertexBufferCount; i++) {
 		work->vertexBuffers[i] = _vertexBuffers[i];
@@ -5493,6 +6447,33 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  */
 - (void)endEncoding
 {
+	/* (hakios, metal drill) every render encoder of a frame: how many draws it held, whether it cleared,
+	 * and which surface its colour 0 is. A frame in one encoder is the case the per-pass clear is for; a
+	 * frame in several, with a LATER one clearing, would erase what the earlier ones drew. */
+	{
+		static time_t last_pass;
+		static unsigned told_pass;
+		time_t now_pass = time(NULL);
+		unsigned sid = 0;
+		unsigned w = 0, h = 0;
+
+		if (now_pass != last_pass) {
+			last_pass = now_pass;
+			told_pass = 0;
+		}
+		if (_colorCount > 0 && [_color[0] isKindOfClass:[HakiosMetalTexture class]]) {
+			sid = [(HakiosMetalTexture *) _color[0] hakiosSurfaceID];
+			w = (unsigned) [_color[0] width];
+			h = (unsigned) [_color[0] height];
+		}
+		if (told_pass < 40 && w >= 1000) {
+			told_pass++;
+			rw_print("pass: %u draw%s, %u colour attachment%s, cleared colour %s, cleared depth %s, "
+			         "attachment 0 surface %u %ux%u\n", _passDraws, _passDraws == 1 ? "" : "s",
+			         _colorCount, _colorCount == 1 ? "" : "s", _spentColor ? "yes" : "no",
+			         _spentDepth ? "yes" : "no", sid, w, h);
+		}
+	}
 	[super endEncoding];
 }
 
