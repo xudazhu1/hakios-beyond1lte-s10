@@ -532,6 +532,8 @@ static struct {
 			     const unsigned[3], const void *, size_t, char *, size_t);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			    const unsigned[3], void *, size_t, char *, size_t);
+	/* (hakios, metal 170) a multisample attachment resolved into a one-sample texture */
+	int (*texture_resolve)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			  const unsigned[3], float *, uint8_t *, char *, size_t);
 	void (*trace_mark)(const char *, ...);
@@ -599,6 +601,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_from_surface = dlsym(mesa.handle, "rwa_texture_from_surface");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
+	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
@@ -1039,9 +1042,13 @@ struct gem_close { uint32_t handle, pad; };
 	struct rwa_render *_render;
 	struct rwa_render_info _info;
 	char _label[80];           /* the descriptor's label, for the diagnostics */
+	char _frag[80];            /* (metal 150) the fragment function's name, for the diagnostics */
+	char _vert[80];            /* (hakios, metal 261) the vertex function's name, for the same */
 }
 - (struct rwa_render *)render;
 - (const char *)labelString;
+- (const char *)fragmentName;
+- (const char *)vertexName;
 /* Not part of any Metal protocol: whether this pipeline's fragment shader stores to
  * [[depth]], which only whoever read the shader knows. A pass without a depth attachment
  * drops those writes -- Metal's own behaviour -- and a draw that says so is the difference
@@ -1120,10 +1127,17 @@ struct gem_close { uint32_t handle, pad; };
 	struct rwa_texture *_texture;
 	struct rwa_texture_shape _shape;
 	unsigned _surfaceID;       /* the IOSurface it was imported from, 0 for a texture of its own (diagnostics) */
+	void *_surface;            /* (hakios, metal 143) the IOSurface itself, for -iosurface */
+	NSUInteger _surfacePlane;  /* and the plane it was asked for */
 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
 }
 - (unsigned)hakiosSurfaceID;
 - (void)hakiosSetSurfaceID:(unsigned)surface;
+/* (hakios, metal 143) -iosurface and -iosurfacePlane answer the surface this texture was asked for.
+ * They used to answer nil, and that is a key CoreAnimation puts in a dictionary: a texture it has
+ * (because this driver now copies an un-fetchable read-only surface) whose -iosurface is nil made
+ * SpringBoard throw '*** -[__NSDictionaryM setObject:forKeyedSubscript:]: key cannot be nil'. */
+- (void)hakiosSetSurface:(void *)surface plane:(NSUInteger)plane;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -1198,6 +1212,28 @@ struct gem_close { uint32_t handle, pad; };
 	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
 	if (scion_boot_arg_set("mtl_solid"))
 		setenv("RWA_SOLID", "1", 1);
+	/*
+	 * (hakios, metal 259) Only the vibrancy material's fragment, replaced by one opaque
+	 * colour. metal 258 replaced every CoreAnimation fragment and the whole display was
+	 * that colour, which named nothing. This one leaves every other draw alone.
+	 */
+	if (scion_boot_arg_set("mtl_solidbvcm"))
+		setenv("RWA_SOLIDBVCM", "1", 1);
+	/*
+	 * (hakios, metal 260) The vertex colour with alpha forced to one: the corners metal 259
+	 * took away are alpha, and this asks whether the rim is the same alpha or the RGB.
+	 */
+	if (scion_boot_arg_set("mtl_opaque"))
+		setenv("RWA_OPAQUE", "1", 1);
+	/* (hakios, metal 264) the Bvcm draw's own vertex colours, as the buffer holds them */
+	if (scion_boot_arg_set("mtl_vertc"))
+		setenv("RWA_VERTC", "1", 1);
+	/* (hakios, metal 271) only the textured vibrancy draw's pixels */
+	if (scion_boot_arg_set("mtl_hidetimgbvcm"))
+		setenv("RWA_HIDETIMGBVCM", "1", 1);
+	/* (hakios, metal 272) the vibrancy edge's fwidth, fixed instead of a derivative */
+	if (scion_boot_arg_set("mtl_fwidth"))
+		setenv("RWA_FWIDTHFIX", "1", 1);
 	/* (hakios, metal drill) and the experiment that hides the wallpaper layer: what was it covering? */
 	if (scion_boot_arg_set("mtl_hidebig"))
 		setenv("RWA_HIDE_BIG", "1", 1);
@@ -1233,6 +1269,105 @@ struct gem_close { uint32_t handle, pad; };
 	 * the last line a crash leaves names the call that did not come back */
 	if (scion_boot_arg_set("mtl_trace"))
 		setenv("RWA_TRACE", "1", 1);
+	/* (hakios, metal 147) every draw with the pipeline CoreAnimation built and what it draws into
+	 * and samples, for a picture that is wrong and has to be named */
+	if (scion_boot_arg_set("mtl_drawlog"))
+		setenv("RWA_DRAWLOG", "1", 1);
+	/* (hakios, metal 178) A DRILL, NOT A FIX: skip every draw whose primitive is
+	 * MTLPrimitiveTypeLine. The dashed rims and the bounding box with its diagonals are
+	 * the one thing left that the panel should not show, and this answers whether they are
+	 * drawn by the line pipeline at all before anything else is changed. */
+	if (scion_boot_arg_set("mtl_hidelines"))
+		setenv("RWA_HIDE_LINES", "1", 1);
+	/* (hakios, metal 179) WHICH DRAW PAINTS ONE PIXEL. The rims around the Control Center
+	 * modules and the thin box with its diagonals are not drawn by the line pipeline (they
+	 * survived a build that skipped every MTLPrimitiveTypeLine draw), so the next question
+	 * is theirs only: which draw puts them there. Read one pixel of the display surface
+	 * back after every full-screen draw and name the draw that changed it. */
+	if (scion_boot_arg_set("mtl_pixprobe"))
+		setenv("RWA_PIXPROBE", "1", 1);
+	/* (hakios, metal 189) the coverage histogram of the module masks, once each */
+	if (scion_boot_arg_set("mtl_maskstat"))
+		setenv("RWA_MASKSTAT", "1", 1);
+	/* (hakios, metal 190) the dither table CoreAnimation samples, replaced by 0.5 */
+	if (scion_boot_arg_set("mtl_nodither"))
+		setenv("RWA_NODITHER", "1", 1);
+	/* (hakios, metal 191) the small 9-slice pieces a rim is assembled from, as text */
+	if (scion_boot_arg_set("mtl_tinytex"))
+		setenv("RWA_TINYTEX", "1", 1);
+	/* (hakios, metal 197) the white plate CoreAnimation paints under a module */
+	if (scion_boot_arg_set("mtl_hideplate"))
+		setenv("RWA_HIDEPLATE", "1", 1);
+	/* (hakios, metal 199) what CoreAnimation clears with, made magenta */
+	if (scion_boot_arg_set("mtl_clearprobe"))
+		setenv("RWA_CLEARPROBE", "1", 1);
+	/* (hakios, metal 200) the 9-slice pieces, and a census of small textures */
+	if (scion_boot_arg_set("mtl_texsizes"))
+		setenv("RWA_TEXSIZES", "1", 1);
+	if (scion_boot_arg_set("mtl_hide9"))
+		setenv("RWA_HIDE9", "1", 1);
+	/* (hakios, metal 207) the shadow/blur pass that paints black */
+	if (scion_boot_arg_set("mtl_hideshadow"))
+		setenv("RWA_HIDESHADOW", "1", 1);
+	if (scion_boot_arg_set("mtl_noblend"))
+		setenv("RWA_NOBLEND", "1", 1);
+	/*
+	 * (hakios, metal 210) The draw census printed nothing in metal 209 although the same
+	 * boot line carried every other switch, so this says what the process actually read:
+	 * the line's length and its tail, and whether either spelling of the switch was found.
+	 */
+	{
+		const char *bline = scion_boot_line();
+		size_t blen = bline != NULL ? strlen(bline) : 0;
+
+		rw_print("bootline: %zu chars, tail <%s>\n", blen,
+		         blen > 64 ? bline + blen - 64 : (bline != NULL ? bline : "(null)"));
+		rw_print("bootline: mtl_drawbox %d, mtl_box %d, texsizes %d\n",
+		         scion_boot_arg_set("mtl_drawbox"),
+		         scion_boot_arg_set("mtl_box"),
+		         scion_boot_arg_set("mtl_texsizes"));
+	}
+	if (scion_boot_arg_set("mtl_drawbox") || scion_boot_arg_set("mtl_box"))
+		setenv("RWA_DRAWBOX", "1", 1);
+	if (scion_boot_arg_set("mtl_nofilter"))
+		setenv("RWA_NOFILTER", "1", 1);
+	if (scion_boot_arg_set("mtl_hidetatc"))
+		setenv("RWA_HIDETATC", "1", 1);
+	if (scion_boot_arg_set("mtl_hidetcim"))
+		setenv("RWA_HIDETCIM", "1", 1);
+	if (scion_boot_arg_set("mtl_hidetlub"))
+		setenv("RWA_HIDETLUB", "1", 1);
+	if (scion_boot_arg_set("mtl_hidea2s1"))
+		setenv("RWA_HIDEA2S1", "1", 1);
+	if (scion_boot_arg_set("mtl_hidetn19"))
+		setenv("RWA_HIDETN19", "1", 1);
+	if (scion_boot_arg_set("mtl_hidebvcm"))
+		setenv("RWA_HIDEBVCM", "1", 1);
+	if (scion_boot_arg_set("mtl_bvcm"))
+		setenv("RWA_BVCM", "1", 1);
+	if (scion_boot_arg_set("mtl_flat32"))
+		setenv("RWA_NODITHER32", "1", 1);
+	if (scion_boot_arg_set("mtl_flatbig"))
+		setenv("RWA_FLATBIG", "1", 1);
+	if (scion_boot_arg_set("mtl_clamp"))
+		setenv("RWA_CLAMP", "1", 1);
+	if (scion_boot_arg_set("mtl_shift"))
+		setenv("RWA_SHIFT", "1", 1);
+	if (scion_boot_arg_set("mtl_flat167"))
+		setenv("RWA_FLAT167", "1", 1);
+	if (scion_boot_arg_set("mtl_uvdebug"))
+		setenv("RWA_UVDEBUG", "1", 1);
+	/*
+	 * (hakios, metal 258) Every CoreAnimation fragment entry replaced by one opaque
+	 * constant colour. metal 257 named the material that draws the rim: Bvcm arrives with
+	 * fixed_frag_lph_cph, and that function's AIR is a single `ret` of the interpolated
+	 * vertex colour -- no texture, no sample, no uniform. So the rim cannot be a sampling
+	 * fault, and this says which of the two remaining kinds it is: if it survives every
+	 * fragment being this one colour, it is a gap between triangles (the vertex stage);
+	 * if it goes, it is somewhere in what the vertex colour carries.
+	 */
+	if (scion_boot_arg_set("mtl_solid"))
+		setenv("RWA_SOLID", "1", 1);
 
 	self = [super init];
 	if (self == nil) {
@@ -1355,6 +1490,65 @@ struct gem_close { uint32_t handle, pad; };
 	return profile;
 }
 
+/*
+ * (hakios, metal 184) WHAT CORE ANIMATION ASKS THIS DEVICE BEFORE IT USES MULTISAMPLING.
+ *
+ * -supportsSampleCount: says YES for four and yet no pass in any capture is a multisample
+ * one (docs/RIMS-2026-12-09.md), so the decision that keeps CA on its 1-bit coverage path
+ * is made somewhere else -- and the families the profile pushes are the likely place,
+ * because profile 1 claims Apple1 and Apple2 only. This logs every family asked for, once,
+ * and `mtl_family=<n>[,<n>...]` answers YES for those numbers without touching the limits
+ * table (profiles 2, 3 and 5 abort or hang inside Apple's own initLimits).
+ */
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	static unsigned told[64];
+	BOOL answer = [super supportsFamily:family];
+	const char *forced = scion_boot_arg("mtl_family", NULL);
+	BOOL force = NO;
+
+	if (forced != NULL) {
+		const char *at = forced;
+
+		while (*at != '\0') {
+			char *end = NULL;
+			long v = strtol(at, &end, 10);
+
+			if (end == at)
+				break;
+			if (v >= 0 && (NSUInteger) v == (NSUInteger) family)
+				force = YES;
+			at = end;
+			while (*at == ',' || *at == ' ')
+				at++;
+		}
+	}
+	if (force)
+		answer = YES;
+	if (family < 64 && !told[family]) {
+		told[family] = 1;
+		rw_print("supportsFamily %lu -> %s%s\n", (unsigned long) family,
+		         answer ? "YES" : "NO", force ? " (forced)" : "");
+	}
+	return answer;
+}
+
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
+{
+	static unsigned told[256];
+	BOOL answer = [super supportsFeatureSet:featureSet];
+	const char *forced = scion_boot_arg("mtl_featureset", NULL);
+
+	if (forced != NULL && strtoul(forced, NULL, 10) == (unsigned long) featureSet)
+		answer = YES;
+	if ((unsigned long) featureSet < 256 && !told[featureSet]) {
+		told[featureSet] = 1;
+		rw_print("supportsFeatureSet %lu -> %s\n", (unsigned long) featureSet,
+		         answer ? "YES" : "NO");
+	}
+	return answer;
+}
+
 /* A placeholder, and named as one: nothing has yet measured what the kernel's gemNew will
  * give in one allocation. It only has to be non-zero for initLimits to accept it. */
 - (uint64_t)maxBufferLength
@@ -1376,6 +1570,306 @@ struct gem_close { uint32_t handle, pad; };
  * the fact that every pipeline this driver builds has the same fragment entry say it picks a variant with
  * function constants; this records the request without acting on it, so the boot answers whether that is
  * true before the machinery to carry the values is written. */
+/*
+ * (hakios, metal 268) CoreAnimation's own shaders, chosen the way its pipeline library says.
+ *
+ * Until now this driver asked a function for its bitcodeData and compiled that. The library
+ * it read was QuartzCore-default.metallib, and the four uber shaders in it are ONE variant
+ * each -- fixed_frag_lph_cph there is 47 lines of straight passthrough. The window server
+ * does not use that library's variants: CoreAnimation carries 451 variants of the same four
+ * functions in /System/Library/Frameworks/QuartzCore.framework/default.pipelinelib, one per
+ * pipeline shape (305 of them fixed_frag_lph_cpf, 139 fixed_frag_lph_cph, up to 87708 and
+ * 9520 bytes), and picks one by the pipeline's label. Compiling the passthrough for every
+ * pipeline is why the vibrancy material's rim, its corners and every textured surface came
+ * out as flat vertex colour.
+ *
+ * This is HakiosMetalCA.m's hm_ca_* brought over: the same parse of pipelines.desc, the same
+ * label lookup, the same nearest-variant walk for the pipelines CoreAnimation makes at run
+ * time. What it does not do is fall back silently: a function that has no variant keeps its
+ * own module, and that is printed once.
+ */
+#define RWA_CA_PIPELINELIB "/System/Library/Frameworks/QuartzCore.framework/default.pipelinelib"
+
+static NSMutableDictionary *rwa_ca_variants;     /* function label -> NSData of its module */
+static NSMutableDictionary *rwa_ca_pipelines;    /* draw label -> @[vertex label, fragment label] */
+static NSMutableDictionary *rwa_ca_frag_vert;    /* fragment label -> the vertex label of its pipelines */
+
+static const void *
+rwa_memmem(const void *hay, size_t hayn, const void *needle, size_t needn)
+{
+	const uint8_t *h = hay;
+
+	if (needn == 0 || hayn < needn)
+		return NULL;
+	for (size_t i = 0; i + needn <= hayn; i++)
+		if (h[i] == ((const uint8_t *) needle)[0] &&
+		    memcmp(h + i, needle, needn) == 0)
+			return h + i;
+	return NULL;
+}
+
+static NSData *
+rwa_ca_module(const uint8_t *lib, size_t size)
+{
+	uint64_t funcs, bc;
+	uint32_t entry;
+
+	if (size < 0x58 || memcmp(lib, "MTLB", 4) != 0)
+		return nil;
+	memcpy(&funcs, lib + 0x18, 8);
+	memcpy(&bc, lib + 0x48, 8);
+	if (funcs + 8 > size)
+		return nil;
+	memcpy(&entry, lib + funcs + 4, 4);
+	for (uint64_t q = funcs + 8, end = funcs + 4 + entry, offt = ~0ull, mdsz = 0;
+	     q + 6 <= end && q + 6 <= size;) {
+		uint16_t len;
+
+		if (memcmp(lib + q, "ENDT", 4) == 0)
+			break;
+		memcpy(&len, lib + q + 4, 2);
+		if (memcmp(lib + q, "OFFT", 4) == 0 && len == 24 && q + 6 + 24 <= size)
+			memcpy(&offt, lib + q + 6 + 16, 8);
+		else if (memcmp(lib + q, "MDSZ", 4) == 0 && len == 8 && q + 6 + 8 <= size)
+			memcpy(&mdsz, lib + q + 6, 8);
+		q += 6 + len;
+		if (offt != ~0ull && mdsz != 0 && bc + offt + mdsz <= size)
+			return [NSData dataWithBytes:lib + bc + offt length:(NSUInteger) mdsz];
+	}
+	return nil;
+}
+
+static void
+rwa_ca_load(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		NSData *desc = [NSData dataWithContentsOfFile:@RWA_CA_PIPELINELIB "/pipelines.desc"];
+		NSData *funcs = [[NSData alloc] initWithContentsOfFile:@RWA_CA_PIPELINELIB "/functions"
+							      options:NSDataReadingMappedIfSafe error:NULL];
+		const uint8_t *d = [desc bytes], *f = [funcs bytes];
+		size_t dn = [desc length], fn = [funcs length], at = 0;
+		uint32_t sections = 0, off[16] = { 0 }, n;
+		NSMutableArray *labels = [NSMutableArray array];
+
+		rwa_ca_variants = [[NSMutableDictionary alloc] init];
+		rwa_ca_pipelines = [[NSMutableDictionary alloc] init];
+		rwa_ca_frag_vert = [[NSMutableDictionary alloc] init];
+		if (desc == nil || funcs == nil || dn < 8) {
+			rw_print("CoreAnimation's pipeline library is not at " RWA_CA_PIPELINELIB
+			         ": every fixed_* function keeps its own module\n");
+			return;
+		}
+		memcpy(&sections, d, 4);
+		if (sections > 16 || 4 + 4 * sections > dn)
+			return;
+		memcpy(off, d + 4, 4 * sections);
+		if (sections > 7 && off[1] + 4 <= dn) {
+			memcpy(&n, d + off[1], 4);
+			for (uint32_t i = 0; i < n && off[1] + 8 + 4 * i <= dn; i++) {
+				uint32_t r;
+
+				memcpy(&r, d + off[1] + 4 + 4 * i, 4);
+				if (off[1] + r + 16 < dn) {
+					const char *label = (const char *) d + off[1] + r + 16;
+
+					[labels addObject:[NSString stringWithUTF8String:
+					    strnlen(label, dn - off[1] - r - 16) < 200 ? label : ""]];
+				}
+			}
+		}
+		for (NSUInteger i = 0; i < [labels count]; i++) {
+			const uint8_t *m = at < fn ? rwa_memmem(f + at, fn - at, "MTLB", 4) : NULL;
+			uint64_t total;
+			NSData *module;
+
+			if (m == NULL || (size_t) (m - f) + 0x18 > fn)
+				break;
+			memcpy(&total, m + 0x10, 8);
+			if ((size_t) (m - f) + total > fn)
+				break;
+			if ((module = rwa_ca_module(m, (size_t) total)) != nil)
+				rwa_ca_variants[labels[i]] = module;
+			at = (size_t) (m - f) + (size_t) total;
+		}
+		if (sections > 8 && off[7] + 4 <= dn) {
+			memcpy(&n, d + off[7], 4);
+			for (uint32_t i = 0; i < n && off[7] + 8 + 4 * i <= dn; i++) {
+				uint32_t r, next = i + 1 < n ? 0 : off[8] - off[7];
+				NSString *draw = nil, *vert = nil, *frag = nil;
+
+				memcpy(&r, d + off[7] + 4 + 4 * i, 4);
+				if (i + 1 < n)
+					memcpy(&next, d + off[7] + 4 + 4 * (i + 1), 4);
+				for (uint32_t q = r; q + 24 < next && off[7] + q + 24 < dn; q++) {
+					const char *s = (const char *) d + off[7] + q;
+
+					if (strncmp(s, "com.apple.coreanimation.", 24) != 0)
+						continue;
+					NSString *label = [NSString stringWithUTF8String:s];
+
+					if ([label hasPrefix:@"com.apple.coreanimation.draw."]) draw = label;
+					else if ([label hasPrefix:@"com.apple.coreanimation.vert."]) vert = label;
+					else if ([label hasPrefix:@"com.apple.coreanimation.frag."]) frag = label;
+					q += (uint32_t) strlen(s);
+				}
+				if (draw != nil && vert != nil) {
+					rwa_ca_pipelines[draw] = frag != nil ? @[vert, frag] : @[vert];
+					if (frag != nil)
+						rwa_ca_frag_vert[frag] = vert;
+				}
+			}
+		}
+		rw_print("CoreAnimation's shaders: %lu labelled variants, %lu pipelines\n",
+		         (unsigned long) [rwa_ca_variants count],
+		         (unsigned long) [rwa_ca_pipelines count]);
+	});
+}
+
+static NSString *
+rwa_ca_nearest(NSString *frag)
+{
+	static NSMutableDictionary *told;
+	static NSRegularExpression *form;
+	static NSString *const prefix = @"com.apple.coreanimation.frag.";
+	NSString *best = nil;
+	NSInteger bestCost = NSIntegerMax;
+
+	if (![frag hasPrefix:prefix])
+		return nil;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		form = [[NSRegularExpression alloc] initWithPattern:@"^(T[a-z0-9]{3})?(B[a-z]{3})?(D[a-z]{2})?(A[0-9])(S[0-9])?(L[a-z]{2})?X([a-z]*)((?:_[A-Za-z0-9]+)*)$"
+							    options:0 error:NULL];
+		told = [[NSMutableDictionary alloc] init];
+	});
+	NSString *(^part)(NSTextCheckingResult *, NSUInteger, NSString *) =
+	    ^NSString *(NSTextCheckingResult *m, NSUInteger i, NSString *of) {
+		NSRange r = [m rangeAtIndex:i];
+
+		return r.location == NSNotFound ? @"" : [of substringWithRange:r];
+	};
+	NSString *want = [frag substringFromIndex:[prefix length]];
+	NSTextCheckingResult *w = [form firstMatchInString:want options:0
+	                                             range:NSMakeRange(0, [want length])];
+
+	if (w == nil)
+		return nil;
+	for (NSString *candidate in rwa_ca_frag_vert) {
+		if (![candidate hasPrefix:prefix] || rwa_ca_variants[candidate] == nil)
+			continue;
+		NSString *have = [candidate substringFromIndex:[prefix length]];
+		NSTextCheckingResult *h = [form firstMatchInString:have options:0
+		                                             range:NSMakeRange(0, [have length])];
+		BOOL same = h != nil;
+		NSInteger cost = 0;
+
+		for (NSUInteger i = 1; same && i <= 6; i++)
+			same = [part(w, i, want) isEqualToString:part(h, i, have)];
+		if (!same)
+			continue;
+		NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+		NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"];
+		NSArray *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+
+		if ([wantIn count] != [haveIn count])
+			continue;
+		for (NSUInteger i = 0; i < [wantIn count]; i++)
+			cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0
+			        : 100 + labs((long) [haveIn[i] length] - (long) [wantIn[i] length]);
+		for (NSUInteger i = 0; i < [wantFlags length]; i++)
+			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+		for (NSUInteger i = 0; i < [haveFlags length]; i++)
+			cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+		if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+			best = candidate;
+			bestCost = cost;
+		}
+	}
+	@synchronized (told) {
+		if (told[frag] == nil) {
+			told[frag] = @YES;
+			rw_print("CoreAnimation's %s is not in the library: %s stands in for it\n",
+			         [want UTF8String],
+			         best != nil ? [[best substringFromIndex:[prefix length]] UTF8String] : "nothing of the same kind");
+		}
+	}
+	return best;
+}
+
+/*
+ * (hakios, metal 269) The entry point a chosen variant carries.
+ *
+ * A variant is not the same function as the one the pipeline's descriptor names: the 139
+ * fixed_frag_lph_cph variants are all fixed_frag_lph_cph-shaped, but the texture ones in
+ * the library are compiled from fixed_frag_lph_cpf (metal 268's refusal says so by name:
+ * "this module's entry point is fixed_frag_lph_cpf"). air_to_nir looks the entry up by
+ * name, so the name has to come from the module that is actually being compiled, not from
+ * the descriptor. The names are in the bitcode's own string table.
+ */
+static const char *
+rwa_ca_entry_name(NSData *bits, BOOL vertex)
+{
+	static const char *const frag_names[] = { "fixed_frag_lph_cpf", "fixed_frag_lph_cph" };
+	static const char *const vert_names[] = {
+		"fixed_vert_lph_gen", "fixed_vert_lph_spc",
+		"fixed_vert_lpf_gen", "fixed_vert_lpf_spc",
+	};
+	const char *const *names = vertex ? vert_names : frag_names;
+	size_t count = vertex ? sizeof(vert_names) / sizeof(vert_names[0])
+	                      : sizeof(frag_names) / sizeof(frag_names[0]);
+	const uint8_t *b = [bits bytes];
+	size_t n = [bits length];
+
+	for (size_t i = 0; i < count; i++) {
+		if (rwa_memmem(b, n, names[i], strlen(names[i]) + 1) != NULL)
+			return names[i];
+	}
+	return NULL;
+}
+
+static NSData *
+rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
+{
+	static unsigned said;
+	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil;
+	NSString *label = nil, *chosen = nil;
+	NSData *own = ((NSData *(*)(id, SEL)) objc_msgSend)(function, sel_getUid("bitcodeData"));
+	NSData *variant = nil;
+
+	if (name == nil || ![name hasPrefix:@"fixed_"])
+		return nil;
+	rwa_ca_load();
+	if ([function respondsToSelector:@selector(label)])
+		label = [function label];
+	if (label != nil && (variant = rwa_ca_variants[label]) != nil) {
+		chosen = label;
+	} else if (pipeline != nil && rwa_ca_pipelines[pipeline] != nil) {
+		NSArray *pair = rwa_ca_pipelines[pipeline];
+
+		chosen = vertex ? pair[0] : ([pair count] > 1 ? pair[1] : nil);
+		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+	} else if (pipeline != nil && [pipeline hasPrefix:@"com.apple.coreanimation.draw."]) {
+		NSString *spec = [pipeline substringFromIndex:[@"com.apple.coreanimation.draw." length]];
+		NSRange under = [spec rangeOfString:@"_"];
+		NSString *frag = under.location != NSNotFound ?
+		    [@"com.apple.coreanimation.frag." stringByAppendingString:[spec substringFromIndex:NSMaxRange(under)]] : nil;
+
+		if (frag != nil && rwa_ca_variants[frag] == nil)
+			frag = rwa_ca_nearest(frag);
+		chosen = frag == nil ? nil : (vertex ? rwa_ca_frag_vert[frag] : frag);
+		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+	}
+	if (said++ < 300)
+		rw_print("variant %s (label %s, pipeline %s): %s%s\n", [name UTF8String],
+		         label ? [label UTF8String] : "none", pipeline ? [pipeline UTF8String] : "none",
+		         variant ? "chose " : "kept its own module",
+		         variant ? [chosen UTF8String] : "");
+	return variant != nil ? variant : own;
+}
+
 - (id)newFunctionWithName:(NSString *)name constantValues:(id)values error:(NSError **)error
 {
 	static unsigned told;
@@ -1429,6 +1923,26 @@ struct gem_close { uint32_t handle, pad; };
 	NSData *fragment_air = ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode);
 	NSData *vertex_air = vertex != nil ?
 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
+	/*
+	 * (hakios, metal 268) ... and then CoreAnimation's own variant for this pipeline, when
+	 * its library has one. The function's own bitcodeData is the single uber-shader variant
+	 * in QuartzCore-default.metallib, which for fixed_frag_lph_cph is a passthrough.
+	 */
+	const char *variant_frag_entry = NULL, *variant_vert_entry = NULL;
+
+	if (getenv("RWA_CAVARIANTS") == NULL) {
+		NSData *fv = rwa_bitcode_for(fragment, [descriptor label], NO);
+		NSData *vv = vertex != nil ? rwa_bitcode_for(vertex, [descriptor label], YES) : nil;
+
+		if (fv != nil) {
+			fragment_air = fv;
+			variant_frag_entry = rwa_ca_entry_name(fv, NO);
+		}
+		if (vv != nil) {
+			vertex_air = vv;
+			variant_vert_entry = rwa_ca_entry_name(vv, YES);
+		}
+	}
 
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
@@ -1567,6 +2081,18 @@ struct gem_close { uint32_t handle, pad; };
 	 * and the formats decide. The range is Apple's 31 of each, from the feature tables,
 	 * and asking past it would raise.
 	 */
+	/* (hakios, metal 234) the render pipeline's real fragment entry name, printed here
+	 * rather than in the compute pipeline (metal 233 printed there and never ran). */
+	{
+		static unsigned rtold;
+		id rf = [descriptor fragmentFunction];
+
+		if (rtold < 24) {
+			rtold++;
+			rw_print("render fragment: %s\n",
+			         rf != nil && [rf name] != nil ? [[rf name] UTF8String] : "-");
+		}
+	}
 	MTLVertexDescriptor *vd = [descriptor vertexDescriptor];
 
 	if (vd != nil) {
@@ -1605,8 +2131,13 @@ struct gem_close { uint32_t handle, pad; };
 			         configured == 1 ? "" : "s", highest);
 			/* (hakios, metal drill) the attributes themselves, the first few pipelines only */
 			{
+				/*
+				 * (hakios, metal 225) Raised from 12 to 64: the pipelines that matter for the
+				 * rim (the vibrancy material's 48-vertex triangles) are created when Control
+				 * Center first opens, long after the first twelve.
+				 */
 				static unsigned told;
-				if (told < 12) {
+				if (told < 64) {
 					char line[400];
 					int at = 0;
 
@@ -1637,16 +2168,84 @@ struct gem_close { uint32_t handle, pad; };
 		}
 	}
 
+	/*
+	 * (hakios, metal 262) Every Bvcm pipeline's vertex descriptor, however many pipelines
+	 * came before it. fixed_vert_lph_spc takes position at attribute 0, two texcoords at 1
+	 * and 2 (both marked unused) and colour at 3, and metal 260 showed the colour arriving
+	 * as texture coordinates -- so the offsets and stride CA configured are what to see.
+	 */
+	{
+		NSString *plabel = [descriptor label];
+
+		if (plabel != nil && strstr([plabel UTF8String], "Bvcm") != NULL) {
+			static unsigned vtold;
+
+			if (vtold < 24 && vd != nil) {
+				char line[400];
+				int at = 0;
+
+				vtold++;
+				at += snprintf(line + at, sizeof(line) - at, "bvcm vertex %s:",
+				               [plabel UTF8String]);
+				for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES && at < 300; i++) {
+					MTLVertexAttributeDescriptor *a =
+					    [[vd attributes] objectAtIndexedSubscript:i];
+					if (a == nil || (unsigned)[a format] == 0)
+						continue;
+					at += snprintf(line + at, sizeof(line) - at,
+					    "; a%u fmt %u off %u buf %u", i, (unsigned)[a format],
+					    (unsigned)[a offset], (unsigned)[a bufferIndex]);
+				}
+				for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS && at < 350; k++) {
+					MTLVertexBufferLayoutDescriptor *l =
+					    [[vd layouts] objectAtIndexedSubscript:k];
+					if (l == nil || (unsigned)[l stride] == 0)
+						continue;
+					at += snprintf(line + at, sizeof(line) - at,
+					    "; l%u stride %u step %u", k, (unsigned)[l stride],
+					    (unsigned)[l stepFunction]);
+				}
+				snprintf(line + at, sizeof(line) - at, "\n");
+				rw_print("%s", line);
+			}
+		}
+	}
 	char why[512] = { 0 };
 	struct rwa_render_info info = { 0 };
 	rw_trace("pipeline: render_create begin (%s / %s)",
 		 vertex != nil ? [[vertex name] UTF8String] : "(generated)",
 		 fragment != nil ? [[fragment name] UTF8String] : "(none)");
+	/*
+	 * (hakios, metal 259) One pipeline, by the label CoreAnimation gave it, gets the
+	 * library's constant-colour fragment instead of its own. The label is the only thing
+	 * that tells the vibrancy material apart -- it and every other draw share the fragment
+	 * entry fixed_frag_lph_cph (metal 257).
+	 */
+	const char *frag_entry = variant_frag_entry != NULL
+	                             ? variant_frag_entry
+	                             : (fragment != nil && [fragment name] != nil
+	                                ? [[fragment name] UTF8String] : NULL);
+	const char *vert_entry = variant_vert_entry != NULL
+	                             ? variant_vert_entry
+	                             : (vertex != nil && [vertex name] != nil
+	                                ? [[vertex name] UTF8String] : NULL);
+	{
+		NSString *plabel = [descriptor label];
+
+		if (getenv("RWA_SOLIDBVCM") != NULL && plabel != nil &&
+		    strstr([plabel UTF8String], "Bvcm") != NULL) {
+			static unsigned sbold;
+
+			frag_entry = "hakios-solid";
+			if (sbold++ < 8)
+				rw_print("solidbvcm: %s -> one colour\n", [plabel UTF8String]);
+		}
+	}
 	struct rwa_render *render = mesa.render_create(_mesa,
 	    vertex_air != nil ? [vertex_air bytes] : NULL,
 	    vertex_air != nil ? [vertex_air length] : 0,
-	    vertex != nil ? [[vertex name] UTF8String] : NULL,
-	    [fragment_air bytes], [fragment_air length], [[fragment name] UTF8String],
+	    vert_entry,
+	    [fragment_air bytes], [fragment_air length], frag_entry,
 	    &shape, &info, why, sizeof(why));
 	rw_trace("pipeline: render_create returned %p", (void *) render);
 
@@ -2394,7 +2993,15 @@ struct gem_close { uint32_t handle, pad; };
  * both, and without it that forward would die on an unrecognized selector naming OUR
  * class (docs/metal.md 10.1's trap).
  */
-- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)count
+{
+	/* (hakios, metal 170) 4 is the count CoreAnimation antialiases its strokes with, and
+	 * metal 170 made the resolve real (rwa_texture_resolve), which is what this answer was
+	 * waiting for. 2 is answered for the same reason and costs nothing: it is the same
+	 * blit. 8 is not: no pass has asked for it and Mali's tile buffer is not being
+	 * measured at that width. */
+	return count == 1 || count == 2 || count == 4;
+}
 - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
 			     pixelFormat:(NSUInteger)format
 			     sampleCount:(NSUInteger)samples
@@ -2592,16 +3199,166 @@ struct gem_close { uint32_t handle, pad; };
 						  &took, why, sizeof(why));
 	}
 	if (texture == NULL) {
-		/* (hakios, metal 140) A surface whose pitch this GPU cannot fetch from is REFUSED again.
-		 * metal 132 answered it with a private copy of the surface's pixels, and that copy is
-		 * wrong for a surface CoreAnimation draws into or presents: the draws land in the copy,
-		 * the surface keeps its old picture, and the panel shows a frame of something else --
-		 * the coloured flash when an application opens. A refusal is a nil CoreAnimation logs
-		 * ("Failed to allocate MTLTexture from IOSurface") and draws around; a copy is a picture
-		 * that is not the frame. The real answer is to make the surface's pitch one this GPU can
-		 * fetch (the kernel's IOSurface row alignment), not to shadow it. */
-		RW_AGAIN("no drawable: %s\n", why);
-		return nil;
+		/* (hakios, metal 142) A surface this GPU cannot fetch from, copied when it is READ-ONLY.
+		 *
+		 * The 2026-12-08 crash log's pictures do not draw: CoreAnimation asks for a texture over an
+		 * IOSurface whose row is not a multiple of 64 (LA08 glyph masks at 224/480/736 bytes a row,
+		 * BGRA images at 2016/2400/2528), panfrost refuses it, and the icon -- a Mail account's
+		 * provider, every Control Center glyph, an App Library folder's decoration -- is a nil the
+		 * log counts 220 times in twenty seconds.
+		 *
+		 * metal 132 copied every such surface, and that was wrong for the ones CoreAnimation draws
+		 * into and presents (usage RenderTarget, 0x5): the draws land in the copy, the surface keeps
+		 * its old picture, and the panel shows a frame of something else -- the coloured flash when
+		 * an application opens. THIS copy is only for a texture nothing writes but the shader reads
+		 * (usage 0x1): a glyph or an image, complete when it is imported, so a private 64-row copy of
+		 * its pixels is the picture. Render targets are still refused, and are still a nil.
+		 */
+		unsigned usage = (unsigned) [d usage];
+		static void *(*base_of)(void *);
+		static void *(*base_of_plane)(void *, size_t);
+		static size_t (*row_bytes_of)(void *);
+		static size_t (*row_bytes_of_plane)(void *, size_t);
+		void *base = NULL;
+		size_t row = 0;
+
+		if ((usage & 0x6) == 0) {
+			unsigned the_id = surface_id != NULL ? surface_id(s) : 0;
+			static unsigned copy_told;
+
+			if (base_of == NULL) {
+				base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+				base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
+										 "IOSurfaceGetBaseAddressOfPlane");
+				row_bytes_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+				row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
+										      "IOSurfaceGetBytesPerRowOfPlane");
+			}
+			if (p != 0 && base_of_plane != NULL && row_bytes_of_plane != NULL) {
+				base = base_of_plane(s, p);
+				row = row_bytes_of_plane(s, p);
+			} else if (base_of != NULL && row_bytes_of != NULL) {
+				base = base_of(s);
+				row = row_bytes_of(s);
+			}
+
+			if (base != NULL && row != 0 && mesa.texture_write != NULL &&
+			    mesa.texture_create != NULL) {
+				struct rwa_texture *copy = mesa.texture_create(_mesa, &shape, why,
+									       sizeof(why));
+
+				if (copy != NULL) {
+					unsigned size[3] = { shape.width, shape.height, 1 };
+					unsigned origin[3] = { 0, 0, 0 };
+
+					if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
+							       sizeof(why)) != 0) {
+						mesa.texture_destroy(copy);
+						copy = NULL;
+					}
+				}
+				if (copy != NULL) {
+					if (copy_told < 24) {
+						const unsigned char *b = (const unsigned char *) base;
+						size_t nbytes = row * (size_t) shape.height;
+						unsigned long nz = 0, sum = 0;
+						size_t i, first = 0;
+
+						for (i = 0; i < nbytes; i++) {
+							unsigned char c = b[i];
+
+							sum += c;
+							if (c != 0) {
+								if (nz == 0 && i + 1 < nbytes)
+									first = i;
+								nz++;
+							}
+						}
+						copy_told++;
+						rw_print("copy: surface %u %ux%u fmt %u row %zu base %p: "
+							 "nonzero %lu of %zu, sum %lu; first pair @%zu: "
+							 "%02x %02x\n",
+							 the_id, shape.width, shape.height, shape.pixel_format,
+							 row, base, nz, nbytes, sum, first,
+							 first + 1 < nbytes ? b[first] : 0,
+							 first + 1 < nbytes ? b[first + 1] : 0);
+						/* (hakios, metal 188) IS THE MASK EDGE A RAMP OR A STIPPLE?
+						 * The rims the panel should not show are a white plate under a
+						 * module seen through that module's mask; the plate shows through
+						 * in dashes, so the question is whether the mask's own edge holds
+						 * coverage values between 0 and 255 or only 0 and 255. A ramp is a
+						 * mask drawn with antialiasing and the dither is added later; a
+						 * stipple means the dither is already baked into the mask and the
+						 * draw that wrote it is the one to fix.
+						 */
+						{
+							unsigned long h[7] = { 0 };
+							size_t hy;
+
+							for (hy = 0; hy < shape.height; hy++) {
+								const unsigned char *r = b + hy * row;
+								size_t hx;
+
+								for (hx = 0; hx < shape.width; hx++) {
+									unsigned v = r[hx * 2] > r[hx * 2 + 1]
+									                ? r[hx * 2] : r[hx * 2 + 1];
+
+									if (v == 0) h[0]++;
+									else if (v < 16) h[1]++;
+									else if (v < 64) h[2]++;
+									else if (v < 128) h[3]++;
+									else if (v < 192) h[4]++;
+									else if (v < 255) h[5]++;
+									else h[6]++;
+								}
+							}
+							rw_print("mask %u coverage: 0:%lu 1-15:%lu 16-63:%lu "
+							         "64-127:%lu 128-191:%lu 192-254:%lu 255:%lu\n",
+							         the_id, h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+						}
+						/* (hakios, metal 155) what the mask holds, as text: 56 x 24 cells,
+						 * each the larger of its pixel's two bytes. A rounded rectangle
+						 * reads as a filled frame; a glyph reads as the glyph. */
+						{
+							static const char ramp[] = " .:-=+*#%@";
+							unsigned cols = 56, rows_of_art = 24, cx, ry;
+
+							rw_print("mask %u:\n", the_id);
+							for (ry = 0; ry < rows_of_art; ry++) {
+								char art[60];
+								size_t y = ((size_t) ry * shape.height +
+									    shape.height / 2) / rows_of_art;
+
+								for (cx = 0; cx < cols; cx++) {
+									size_t x = ((size_t) cx * shape.width +
+										    shape.width / 2) / cols;
+									size_t o = y * row + x * 2;
+									unsigned v = 0;
+
+									if (o + 1 < nbytes)
+										v = b[o] > b[o + 1] ? b[o] : b[o + 1];
+									art[cx] = ramp[v / 26];
+								}
+								art[cols] = '\0';
+								rw_print("|%s|\n", art);
+							}
+						}
+					}
+					RW_ONCE("a read-only surface's pitch is not one this GPU can fetch "
+						"from; its pixels were copied into a texture of this driver's "
+						"(read-only surfaces change only by being imported again)\n");
+					texture = copy;
+				} else if (copy_told < 24) {
+					copy_told++;
+					rw_print("copy: surface %u %ux%u fmt %u row %zu failed: %s\n",
+						 the_id, shape.width, shape.height, shape.pixel_format, row, why);
+				}
+			}
+		}
+		if (texture == NULL) {
+			RW_AGAIN("no drawable: %s\n", why);
+			return nil;
+		}
 	}
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
 									   texture:texture
@@ -2609,6 +3366,9 @@ struct gem_close { uint32_t handle, pad; };
 
 	/* (hakios) the IOSurface it was imported from, 0 for a texture of its own: the diagnostics count draws by it */
 	[made hakiosSetSurfaceID:imported_surface];
+	/* (hakios, metal 143) and the surface itself, for -iosurface and -iosurfacePlane: a copied
+	 * read-only surface is still the surface CoreAnimation asked this texture to be over. */
+	[made hakiosSetSurface:s plane:p];
 	return made;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
@@ -3025,6 +3785,7 @@ struct gem_close { uint32_t handle, pad; };
 @implementation HakiosMetalTexture
 - (unsigned)hakiosSurfaceID { return _surfaceID; }
 - (void)hakiosSetSurfaceID:(unsigned)surface { _surfaceID = surface; }
+- (void)hakiosSetSurface:(void *)surface plane:(NSUInteger)plane { _surface = surface; _surfacePlane = plane; }
 
 + (void)load
 {
@@ -3091,8 +3852,8 @@ struct gem_close { uint32_t handle, pad; };
 - (id)buffer                       { return nil; }
 - (NSUInteger)bufferOffset         { return 0; }
 - (NSUInteger)bufferBytesPerRow    { return 0; }
-- (id)iosurface                    { return nil; }
-- (NSUInteger)iosurfacePlane       { return 0; }
+- (id)iosurface                    { return _surface; }
+- (NSUInteger)iosurfacePlane       { return _surfacePlane; }
 /* MTLStorageModeShared, except for a multisample texture, which Metal does not allow to be
  * one: "MTLTextureDescriptor: Multisample textures cannot be allocated with
  * MTLStorageModeShared on this device" is Metal's own sentence, in the framework's own
@@ -3490,6 +4251,34 @@ struct gem_close { uint32_t handle, pad; };
 	_info = *info;
 	snprintf(_label, sizeof(_label), "%s",
 		 [descriptor label] != nil ? [[descriptor label] UTF8String] : "(no label)");
+	{
+		id frag = [descriptor fragmentFunction];
+
+		snprintf(_frag, sizeof(_frag), "%s", frag != nil && [frag name] != nil
+			 ? [[frag name] UTF8String] : "-");
+	}
+	/*
+	 * (hakios, metal 261) Which vertex entry this pipeline was built with. The fragment
+	 * entry alone cannot say whether a varying slot means the same thing on both sides:
+	 * fixed_vert_lph_gen writes five (four texcoords then colour) and fixed_vert_lph_spc
+	 * writes one (colour), and the slot of a fragment input is its position in the list.
+	 */
+	{
+		id vert = [descriptor vertexFunction];
+
+		snprintf(_vert, sizeof(_vert), "%s", vert != nil && [vert name] != nil
+			 ? [[vert name] UTF8String] : "(generated)");
+	}
+	/* (hakios, metal 233) the fragment entry the pipeline really carries, because metal
+	 * 232's RWA_UVDEBUG matched on "fixed_frag" and changed nothing. */
+	{
+		static unsigned ftold;
+
+		if (ftold < 24) {
+			ftold++;
+			rw_print("pipeline fragment: %s\n", _frag);
+		}
+	}
 	if (info->generated_vertex_stage) {
 		rw_print("this pipeline's vertex stage was generated, so what it "
 		         "draws is the fragment shader over the whole attachment\n");
@@ -3519,6 +4308,8 @@ struct gem_close { uint32_t handle, pad; };
 
 - (struct rwa_render *)render { return _render; }
 - (const char *)labelString { return _label; }
+- (const char *)fragmentName { return _frag; }
+- (const char *)vertexName { return _vert; }
 - (BOOL)writesDepth           { return _info.fragment_writes_depth != 0; }
 - (unsigned)vertexStreamMask  { return _info.vertex_stream_mask; }
 - (unsigned)vertexStreamCount { return _info.vertex_streams; }
@@ -4560,6 +5351,14 @@ done:
 - (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
 {
 	rw_trace("runDraw: begin");
+	if (getenv("RWA_HIDE_LINES") != NULL && work->primitive == 1) {
+		static unsigned long hidden;
+		hidden++;
+		if ((hidden % 50) == 1)
+			rw_print("hid %lu line draws (label %s)\n", hidden,
+				 [work->render labelString] != NULL ? [work->render labelString] : "-");
+		return YES;
+	}
 	struct rwa_texture *color[8] = { NULL };
 	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] = { NULL };
 	struct rwa_vertex_stream vertex_streams[RW_MAX_BUFFERS] = { { NULL, 0 } };
@@ -4709,6 +5508,51 @@ done:
 	}
 
 	{
+		/* (hakios, metal 147) RWA_DRAWLOG: every draw, with the pipeline CoreAnimation built and
+		 * what it draws into and samples. The three pictures still wrong (the App Library's folder
+		 * frames, Control Center's glyphs, and the opaque fill Reduce Transparency substitutes for
+		 * a backdrop) are each one pipeline of a hundred, and the names are what tell them apart.
+		 * Off unless the boot line says mtl_drawlog; at most 600 lines a second. */
+		if (getenv("RWA_DRAWLOG") != NULL) {
+			static time_t last_log;
+			static unsigned long lines;
+			time_t now_log = time(NULL);
+
+			if (now_log != last_log) {
+				last_log = now_log;
+				lines = 0;
+			}
+			if (lines++ < 600) {
+				char line[512];
+				int at = 0;
+				unsigned sid = 0, tw = 0, th = 0;
+
+				if (work->colorCount > 0 && [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
+					sid = [(HakiosMetalTexture *) work->color[0] hakiosSurfaceID];
+					tw = (unsigned) [work->color[0] width];
+					th = (unsigned) [work->color[0] height];
+				}
+				at += snprintf(line + at, sizeof(line) - at, "drawlog: %s [%s] -> surface %u %ux%u, %u colours, prim %u, %u verts, %u tex",
+					       [work->render labelString] ? [work->render labelString] : "(none)",
+					       [work->render fragmentName] ? [work->render fragmentName] : "-",
+					       sid, tw, th, work->colorCount, work->primitive,
+					       work->vertexCount, work->textureCount);
+				for (unsigned t = 0; t < work->textureCount && t < 4 && at < 400; t++) {
+					id tex = work->textures[t];
+					unsigned tsid = 0;
+
+					if (tex != nil && [tex isKindOfClass:[HakiosMetalTexture class]])
+						tsid = [(HakiosMetalTexture *) tex hakiosSurfaceID];
+					at += snprintf(line + at, sizeof(line) - at, "; t%u %lux%lu fmt %lu sid %u",
+						       t, tex != nil ? (unsigned long) [tex width] : 0,
+						       tex != nil ? (unsigned long) [tex height] : 0,
+						       tex != nil ? (unsigned long) [tex pixelFormat] : 0, tsid);
+				}
+				rw_print("%s\n", line);
+			}
+		}
+	}
+	{
 		/* (hakios) how much of a frame this driver's own draw calls cost, once a second: the whole of why the
 		 * panel can be slow while the GPU sits idle (fps_log prints both sides). */
 		static struct timespec last_draws;
@@ -4721,8 +5565,539 @@ done:
 		rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
 			 [work->render labelString] ? [work->render labelString] : "-",
 			 work->colorCount, work->vertexCount);
+	if (getenv("RWA_HIDEPLATE") != NULL) {
+		const char *lbl = [work->render labelString];
+
+		/* (hakios, metal 198) matched by SUFFIX, and the first match is printed with an
+		 * offset into the string, because metal 197's exact strcmp hid nothing and the
+		 * two candidates are "the label is not what the drawlog printed" and "the plate is
+		 * another pipeline". This answers both in one line. */
+		if (lbl != NULL) {
+			const char *tail = strstr(lbl, "PBGRAXm_A2Xhf");
+			static unsigned told_labels;
+
+			if (told_labels < 12) {
+				told_labels++;
+				rw_print("label %u: <%s>\n", told_labels, lbl);
+			}
+			if (tail != NULL && tail[sizeof("PBGRAXm_A2Xhf") - 1] == '\0') {
+				static unsigned long hidden;
+
+				hidden++;
+				if (hidden == 1)
+					rw_print("hid plate: <%s> at %ld\n", lbl, (long) (tail - lbl));
+				return YES;
+			}
+		}
+	}
+	{
+		static unsigned said;
+
+		if (!said) {
+			said = 1;
+			rw_print("tinytex: site reached, env %s, read %s, %u textures\n",
+			         getenv("RWA_TINYTEX") != NULL ? "set" : "unset",
+			         mesa.texture_read != NULL ? "yes" : "no", work->textureCount);
+		}
+	}
+	if (getenv("RWA_TINYTEX") != NULL && mesa.texture_read != NULL) {
+		/* (hakios, metal 194) counted, not flagged by slot: a 1px texture that fails its
+		 * readback used to mark the slot and hide every later one in the same slot. */
+		static unsigned printed;
+
+		for (unsigned t = 0; t < work->textureCount && t < 4 && printed < 8; t++) {
+			id tex = work->textures[t];
+			unsigned w, h;
+
+			if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
+				continue;
+			w = (unsigned)[tex width];
+			h = (unsigned)[tex height];
+			if (w == 0 || h == 0 || w > 32 || h > 160 || w * h > 4096)
+				continue;
+			if ([tex pixelFormat] != 70)
+				continue;
+			printed++;
+			{
+				unsigned char *px = malloc((size_t) w * h * 4);
+				unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
+				char why[128] = { 0 };
+
+				if (px != NULL &&
+				    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0, org, sz,
+						      px, 0, why, sizeof(why)) == 0) {
+					/* one line, because the console ring drops new lines under the
+					 * drawlog's flood: the middle column down the slice's length, and
+					 * one row across its width, one hex digit each */
+					{
+						char col[24];
+						char row[24];
+						unsigned x = w / 2;
+						int at = 0, at2 = 0;
+
+						for (unsigned y = 0; y < h && at < 20; y++)
+							col[at++] = "0123456789abcdef"[px[((size_t) y * w + x) * 4 + 3] >> 4];
+						col[at] = 0;
+						for (x = 0; x < w && at2 < 20; x++)
+							row[at2++] = "0123456789abcdef"[px[((size_t) (h / 2) * w + x) * 4 + 3] >> 4];
+						row[at2] = 0;
+						rw_print("tinytex %ux%u %s col=%s row=%s\n", w, h,
+						         [work->render labelString] != NULL
+						            ? [work->render labelString] : "-",
+						         col, row);
+					}
+				}
+				free(px);
+			}
+		}
+	}
+	if (getenv("RWA_MASKSTAT") != NULL && mesa.texture_read != NULL) {
+		static unsigned told[128];
+
+		for (unsigned t = 0; t < work->textureCount && t < 4; t++) {
+			id tex = work->textures[t];
+			unsigned w, h, sid, slot;
+
+			if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
+				continue;
+			if ([tex pixelFormat] != 30)
+				continue;
+			w = (unsigned)[tex width];
+			h = (unsigned)[tex height];
+			if (w < 64 || h < 64)
+				continue;
+			sid = [(HakiosMetalTexture *) tex hakiosSurfaceID];
+			slot = sid & 127;
+			if (told[slot])
+				continue;
+			told[slot] = 1;
+			{
+				unsigned char *px = malloc((size_t) w * h * 2);
+				unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
+				char why[128] = { 0 };
+
+				if (px != NULL &&
+				    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0, org, sz,
+						      px, 0, why, sizeof(why)) == 0) {
+					unsigned long b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+					size_t i, n = (size_t) w * h;
+
+					for (i = 0; i < n; i++) {
+						unsigned a = px[i * 2], c = px[i * 2 + 1];
+						unsigned v = a > c ? a : c;
+
+						if (v == 0) b0++;
+						else if (v < 16) b1++;
+						else if (v < 64) b2++;
+						else if (v < 128) b3++;
+						else if (v < 192) b4++;
+						else if (v < 255) b5++;
+						else b6++;
+					}
+					rw_print("maskstat %ux%u sid %u: 0:%lu 1-15:%lu 16-63:%lu "
+					         "64-127:%lu 128-191:%lu 192-254:%lu 255:%lu\n",
+					         w, h, sid, b0, b1, b2, b3, b4, b5, b6);
+				} else if (px != NULL) {
+					rw_print("maskstat %ux%u sid %u: readback refused: %s\n", w, h, sid,
+					         why);
+				}
+				free(px);
+			}
+		}
+	}
+		/*
+		 * (hakios, metal 200) The module rims are 9-slice pieces: the drawlog showed 6x79
+		 * and 6x6 tiles around a module and the dash period matches 6 px. Two switches:
+		 * RWA_TEXSIZES names every small sampled texture once, with its pipeline, so
+		 * the census does not depend on catching a capture window; RWA_HIDE9 skips
+		 * every draw that samples one of those pieces and prints a count -- a rim that
+		 * disappears is then answered by arithmetic, not by a lucky capture.
+		 */
+		if (getenv("RWA_TEXSIZES") != NULL || getenv("RWA_HIDE9") != NULL) {
+			{
+				static unsigned armed;
+
+				if (!armed) {
+					armed = 1;
+					rw_print("hide9: texsizes %s, hide9 %s, %u textures\n",
+					         getenv("RWA_TEXSIZES") != NULL ? "set" : "unset",
+					         getenv("RWA_HIDE9") != NULL ? "set" : "unset",
+					         work->textureCount);
+				}
+			}
+			unsigned nine = 0;
+
+			for (unsigned t = 0; t < work->textureCount && t < 8; t++) {
+				id tex = work->textures[t];
+				unsigned tw, th;
+
+				if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
+					continue;
+				tw = (unsigned)[tex width];
+				th = (unsigned)[tex height];
+				if (tw == 0 || th == 0 || tw > 1024 || th > 1024)
+					continue;
+				if (tw == 6 && th == 79)
+					nine = 1;
+				else if (tw == 6 && th == 6)
+					nine = 2;
+				if (getenv("RWA_TEXSIZES") != NULL) {
+					static unsigned long seen;
+					unsigned tw0 = 0, th0 = 0;
+
+					/* (hakios, metal 201) the target as well: a rim that comes from a mask
+					 * is interesting mostly because of the size it is stretched over. */
+					if (work->colorCount > 0 &&
+					    [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
+						tw0 = (unsigned)[work->color[0] width];
+						th0 = (unsigned)[work->color[0] height];
+					}
+					static unsigned short pairs[40][2];
+					static unsigned npairs;
+					unsigned k;
+
+					for (k = 0; k < npairs && k < 40; k++)
+						if (pairs[k][0] == tw && pairs[k][1] == th)
+							break;
+					if (k == npairs && npairs < 40) {
+						pairs[npairs][0] = (unsigned short)tw;
+						pairs[npairs][1] = (unsigned short)th;
+						npairs++;
+						rw_print("texsize %ux%u first in <%s> target %ux%u\n", tw, th,
+						         [work->render labelString], tw0, th0);
+					}
+					seen++;
+				}
+				if (nine)
+					break;
+			}
+			if (getenv("RWA_HIDE9") != NULL && nine) {
+				static unsigned long hid9;
+
+				hid9++;
+				if (hid9 <= 8)
+					rw_print("hid9 %lu: %s in <%s>\n", hid9,
+				         nine == 1 ? "6x79" : "6x6",
+				         [work->render labelString]);
+				return YES;
+			}
+		}
+		/*
+		 * (hakios, metal 207) Tn19A2Xhf: the pixel probe saw it write 0 0 0 over the
+		 * module's content, and the black blocks around the widgets came back with the
+		 * probe, so this pass is the first suspect for both the black corners and the
+		 * striped rim. Skipping it costs a shadow and answers both.
+		 */
+		if (getenv("RWA_HIDESHADOW") != NULL) {
+			const char *slbl = [work->render labelString];
+
+			if (slbl != NULL && strstr(slbl, "Tn19A2Xhf") != NULL) {
+				static unsigned long hidsh;
+
+				hidsh++;
+				if (hidsh <= 8)
+					rw_print("hidsh %lu: <%s>\n", hidsh, slbl);
+				return YES;
+			}
+		}
+		/*
+		 * (hakios, metal 209) Observation only: no draw is skipped, no state is written,
+		 * nothing is read back (metal 205 showed that a readback between draws breaks the
+		 * tile state). Each draw's label, target size and scissor are printed, with a '*'
+		 * when the scissor covers (400,378) -- the strip that measure came from. The
+		 * question this answers is which draws can even touch that pixel.
+		 */
+		if (getenv("RWA_DRAWBOX") != NULL) {
+			static unsigned long boxseq;
+			unsigned btw = 0, bth = 0;
+			const char *blbl = [work->render labelString];
+			int covers = 0;
+
+			boxseq++;
+			if (work->colorCount > 0 &&
+			    [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
+				btw = (unsigned)[work->color[0] width];
+				bth = (unsigned)[work->color[0] height];
+			}
+			if (!work->hasScissor)
+				covers = 1;
+			else if (400 >= work->scissor[0] &&
+			         400 < work->scissor[0] + work->scissor[2] &&
+			         378 >= work->scissor[1] &&
+			         378 < work->scissor[1] + work->scissor[3])
+				covers = 1;
+			if (boxseq <= 500)
+				rw_print("draw %lu%s: <%s> target %ux%u scissor %d,%d,%d,%d verts %u\n",
+				         boxseq, covers ? " *" : "",
+				         blbl != NULL ? blbl : "(none)", btw, bth,
+				         work->scissor[0], work->scissor[1],
+				         work->scissor[2], work->scissor[3], work->vertexCount);
+		}
+		/*
+		 * (hakios, metal 213) Tatc: the attachment-copy quad that opens each module's run
+		 * of draws. An empty scissor keeps the draw in the stream (metal 207 showed that
+		 * dropping one deadlocks the window server) and only stops it writing pixels, so
+		 * "the strip is gone" is a real answer and not a crash.
+		 */
+		/*
+		 * (hakios, metal 214) Tcim: the module's content drawn through its clip mask.
+		 * Same treatment as Tatc -- an empty scissor, so the draw still runs -- because
+		 * the strip follows the rounded outline and a clip mask is the one thing in the
+		 * run of draws that knows that outline.
+		 */
+		/*
+		 * (hakios, metal 215) Tlub: the luma-boost pass, which samples CoreAnimation's
+		 * 128 x 1 curve table and covers the whole module. The strip is a brightness
+		 * difference of exactly the kind that table exists to make, so it is the next
+		 * draw to take out of the picture -- again by scissor, so it still runs.
+		 */
+		/*
+		 * (hakios, metal 216) The A2S1 pair: "attachment 2, surface 1". Tatc's A2S1 quad
+		 * was already taken out in metal 213 with no change, so these two are what is
+		 * left of that run of draws. Empty scissor again: the draws still execute.
+		 */
+		/*
+		 * (hakios, metal 217) Tn19: the pass the pixel probe saw write 0 0 0. metal 207
+		 * skipped it outright and the window server never came up, so this time it stays
+		 * in the stream and only loses its pixels. If the strip goes with it, the black
+		 * blocks and the rim are the same pipeline seen from two sides.
+		 */
+		/*
+		 * (hakios, metal 218) Bvcm: the vibrancy material, the last draw the pixel probe
+		 * saw take the pixel over. metal 217 showed Tn19 owns the Dock's background and
+		 * its rim but not Control Center's, so Control Center's module background is a
+		 * different pass -- this one.
+		 */
+		/*
+		 * (hakios, metal 219) What the vibrancy material samples. metal 218 showed that
+		 * this one draw owns both a module's background and its rim, and that the rim is
+		 * the background seen through sub-pixel gaps between the 48 vertices' segments.
+		 * The 10 textures decide whether a stretched 9-slice mask is among them: a 6-wide
+		 * mask over a 207 px module is 34.5 px a texel, which is the 36 px period measured.
+		 */
+		/*
+		 * (hakios, metal 220) Unconditional. metal 219 carried mtl_bvcm on a complete boot
+		 * line and still printed nothing, while mtl_hidetcim (the same mechanism, same
+		 * position) worked in 214, so the switch is the thing to remove, not the print.
+		 */
+		if (1) {
+			const char *blv = [work->render labelString];
+
+			if (blv != NULL && strstr(blv, "Bvcm") != NULL) {
+				static unsigned bv_told;
+
+				if (bv_told < 20) {
+					char line[512];
+					size_t at = 0;
+
+					bv_told++;
+					at += (size_t) snprintf(line + at, sizeof(line) - at,
+					                        "bvcm %s: prim %u verts %u, %u tex:",
+					                        blv, work->primitive,
+					                        work->vertexCount, work->textureCount);
+					for (unsigned t = 0; t < work->textureCount && t < 12 &&
+					     at + 24 < sizeof(line); t++) {
+						id tex = work->textures[t];
+
+						if (tex == nil ||
+						    ![tex isKindOfClass:[HakiosMetalTexture class]])
+							continue;
+						at += (size_t) snprintf(line + at, sizeof(line) - at,
+						                        " %ux%u/%u",
+						                        (unsigned)[tex width],
+						                        (unsigned)[tex height],
+						                        (unsigned)[tex pixelFormat]);
+					}
+					rw_print("%s\n", line);
+				}
+			}
+		}
+		/*
+		 * (hakios, metal 264) The 48 vertices' own colours, read out of the vertex buffer
+		 * metal 262 said CoreAnimation fills (attribute 3, Half4 at offset 32, stride 48).
+		 * metal 263 forced alpha to one and every rim stayed; metal 259 made the whole
+		 * fragment one colour and they all went -- so the rim is in RGB, and the only place
+		 * an RGB value comes from here is this array. If these are all one colour the rim is
+		 * not their colour and the next question is the blend; if they differ in a repeating
+		 * pattern, that difference is the rim.
+		 */
+		{
+			const char *vclbl = [work->render labelString];
+
+			if (vclbl != NULL && strstr(vclbl, "Bvcm") != NULL &&
+			    getenv("RWA_VERTC") != NULL) {
+				static unsigned vcold;
+
+				if (vcold < 12 && work->vertexBufferCount > 1 &&
+				    work->vertexBuffers[1] != nil) {
+					id vb = work->vertexBuffers[1];
+					const uint8_t *base = (const uint8_t *) [vb contents];
+					unsigned n = work->vertexCount < 64 ? work->vertexCount : 64;
+
+					vcold++;
+					if (base != NULL) {
+						char line[900];
+						int at = 0;
+
+						at += snprintf(line + at, sizeof(line) - at,
+						               "vertc %s: %u verts, stride 48:",
+						               vclbl, work->vertexCount);
+						for (unsigned i = 0; i < n && at < 820; i++) {
+							const _Float16 *h =
+							    (const _Float16 *) (base + (size_t) i * 48 + 32);
+
+							at += snprintf(line + at, sizeof(line) - at,
+							               " %u:%.3f/%.3f/%.3f/%.3f", i,
+							               (double) h[0], (double) h[1],
+							               (double) h[2], (double) h[3]);
+						}
+						snprintf(line + at, sizeof(line) - at, "\n");
+						rw_print("%s", line);
+					}
+				}
+			}
+		}
+		if (getenv("RWA_HIDEBVCM") != NULL) {
+			const char *vlbl = [work->render labelString];
+
+			if (vlbl != NULL && strstr(vlbl, "Bvcm") != NULL) {
+				static const int32_t nothingv[4] = { 0, 0, 0, 0 };
+				static unsigned long hbvcm;
+
+				hbvcm++;
+				if (hbvcm <= 8)
+					rw_print("hidebvcm %lu: <%s>\n", hbvcm, vlbl);
+				draw.scissor = nothingv;
+			}
+		}
+		/*
+		 * (hakios, metal 271) Only the textured vibrancy draw, by the one label that names it.
+		 * Its fragment (268's variant frag.TimgBvcmA2Xhf_Isup, 192 lines) is not a
+		 * passthrough at all: it builds a rounded-rectangle distance field from fabs(texcoord),
+		 * mixes two radii out of the uniform, saturates it and, above 0.8, makes the edge with
+		 * fwidth. metal 259 replaced every fragment with one colour and the rim went, metal 263
+		 * only forced alpha to one and the rim stayed -- so the rim is in this colour. This
+		 * hides this draw alone (an empty scissor, so the stream is unchanged) to say whether
+		 * the rim is its pixels at all.
+		 */
+		if (getenv("RWA_HIDETIMGBVCM") != NULL) {
+			const char *tlbl = [work->render labelString];
+
+			if (tlbl != NULL && strstr(tlbl, "TimgBvcm") != NULL) {
+				static const int32_t nothingt[4] = { 0, 0, 0, 0 };
+				static unsigned htimg;
+
+				htimg++;
+				if (htimg <= 8)
+					rw_print("hidetimgbvcm %u: <%s>\n", htimg, tlbl);
+				draw.scissor = nothingt;
+			}
+		}
+		if (getenv("RWA_HIDETN19") != NULL) {
+			const char *nlbl = [work->render labelString];
+
+			if (nlbl != NULL && strstr(nlbl, "Tn19") != NULL) {
+				static const int32_t nothingn[4] = { 0, 0, 0, 0 };
+				static unsigned long htn19;
+
+				htn19++;
+				if (htn19 <= 8)
+					rw_print("hidetn19 %lu: <%s>\n", htn19, nlbl);
+				draw.scissor = nothingn;
+			}
+		}
+		if (getenv("RWA_HIDEA2S1") != NULL) {
+			const char *albl = [work->render labelString];
+
+			if (albl != NULL && strstr(albl, "A2S1") != NULL) {
+				static const int32_t nothinga[4] = { 0, 0, 0, 0 };
+				static unsigned long ha2s1;
+
+				ha2s1++;
+				if (ha2s1 <= 8)
+					rw_print("hidea2s1 %lu: <%s>\n", ha2s1, albl);
+				draw.scissor = nothinga;
+			}
+		}
+		if (getenv("RWA_HIDETLUB") != NULL) {
+			const char *llbl = [work->render labelString];
+
+			if (llbl != NULL && strstr(llbl, "Tlub") != NULL) {
+				static const int32_t nothingl[4] = { 0, 0, 0, 0 };
+				static unsigned long htlub;
+
+				htlub++;
+				if (htlub <= 8)
+					rw_print("hidetlub %lu: <%s>\n", htlub, llbl);
+				draw.scissor = nothingl;
+			}
+		}
+		if (getenv("RWA_HIDETCIM") != NULL) {
+			const char *clbl = [work->render labelString];
+
+			if (clbl != NULL && strstr(clbl, "Tcim") != NULL) {
+				static const int32_t nothingc[4] = { 0, 0, 0, 0 };
+				static unsigned long htcim;
+
+				htcim++;
+				if (htcim <= 8)
+					rw_print("hidetcim %lu: <%s>\n", htcim, clbl);
+				draw.scissor = nothingc;
+			}
+		}
+		if (getenv("RWA_HIDETATC") != NULL) {
+			const char *tlbl = [work->render labelString];
+
+			if (tlbl != NULL && strstr(tlbl, "Tatc") != NULL) {
+				static const int32_t nothing[4] = { 0, 0, 0, 0 };
+				static unsigned long htc;
+
+				htc++;
+				if (htc <= 8)
+					rw_print("hidetatc %lu: <%s>\n", htc, tlbl);
+				draw.scissor = nothing;
+			}
+		}
 		dread = mesa.render_draw([work->render render], &draw, why, size);
 		rw_trace("runDraw: render_draw returned %d", dread);
+		/* (hakios, metal 179) the pixel the modules' rim runs through, after every draw */
+		if (dread == 0 && getenv("RWA_PIXPROBE") != NULL && work->colorCount > 0 &&
+		    [work->color[0] isKindOfClass:[HakiosMetalTexture class]] &&
+		    [work->color[0] width] >= 1000 && mesa.texture_read != NULL) {
+			/* (hakios, metal 181) TWO PIXELS, the dash at (225,385) and the solid
+			 * hairline at (225,393): one readback each, named by index. */
+			static const int probe_at[2][2] = { { 225, 385 }, { 225, 394 } };
+			unsigned char px[4] = { 0 };
+			char pwhy[96] = { 0 };
+
+			for (unsigned k = 0; k < 2; k++) {
+				unsigned org[3] = { (unsigned) probe_at[k][0], (unsigned) probe_at[k][1], 0 };
+				unsigned sz[3] = { 1, 1, 1 };
+
+				if (mesa.texture_read([(HakiosMetalTexture *) work->color[0] mesaTexture],
+						      0, 0, org, sz, px, 0, pwhy,
+						      sizeof(pwhy)) != 0)
+					continue;
+				{
+					static unsigned char last[2][4];
+					static int have[2];
+
+					if (!have[k] || px[0] != last[k][0] || px[1] != last[k][1] ||
+					    px[2] != last[k][2]) {
+						have[k] = 1;
+						last[k][0] = px[0];
+						last[k][1] = px[1];
+						last[k][2] = px[2];
+						last[k][3] = px[3];
+						rw_print("pixprobe[%u] at (%d,%d): %u %u %u by %s\n",
+							 k, probe_at[k][0], probe_at[k][1], px[0],
+							 px[1], px[2],
+							 [work->render labelString] != NULL
+							    ? [work->render labelString] : "-");
+					}
+				}
+			}
+		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		inside += (unsigned long long) (now.tv_sec - began.tv_sec) * 1000000000ull +
 		          (unsigned long long) (now.tv_nsec - began.tv_nsec);
@@ -5278,6 +6653,9 @@ done:
 	HakiosMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	HakiosMetalRenderPipeline *_pipeline;
 	id _color[8];
+	/* (hakios, metal 170) the one-sample texture this pass resolves its colour attachment
+	 * into, per attachment; nil when the pass asked for no resolve */
+	id _resolve[8];
 	unsigned _colorCount;
 	float _clearColor[4];
 	BOOL _clears;
@@ -5342,15 +6720,27 @@ done:
 		 */
 		NSUInteger store = [attachment storeAction];
 
+		/*
+		 * (hakios, metal 170) A resolve is now performed rather than refused: the
+		 * attachment is a multisample texture, the resolveTexture is the one-sample
+		 * texture the application reads afterwards, and -endEncoding blits one into
+		 * the other (air_metal.c, rwa_texture_resolve). Metal also allows a resolve
+		 * whose resolveTexture is nil -- the store action alone asks for the
+		 * multisample texture to be reduced in place -- and there is nothing to
+		 * reduce it into, so that case stays a sentence.
+		 */
 		if (store == MTLStoreActionMultisampleResolve ||
 		    store == MTLStoreActionStoreAndMultisampleResolve ||
 		    [attachment resolveTexture] != nil) {
-			rw_print("colour attachment %u asks for a multisample "
-			         "resolve (storeAction %lu%s) and this driver resolves nothing: "
-			         "the attachment itself is stored and the resolve texture is "
-			         "left as it was\n", i, (unsigned long)store,
-			         [attachment resolveTexture] != nil ? ", with a resolveTexture"
-								  : "");
+			id into = [attachment resolveTexture];
+
+			if (into == nil || ![into isKindOfClass:[HakiosMetalTexture class]]) {
+				rw_print("colour attachment %u asks for a multisample resolve "
+				         "(storeAction %lu) with no resolveTexture: nothing to "
+				         "resolve into\n", i, (unsigned long)store);
+			} else {
+				_resolve[i] = into;
+			}
 		}
 		if (i == 0 && [attachment loadAction] == MTLLoadActionClear) {
 			MTLClearColor c = [attachment clearColor];
@@ -5359,6 +6749,31 @@ done:
 			_clearColor[1] = (float)c.green;
 			_clearColor[2] = (float)c.blue;
 			_clearColor[3] = (float)c.alpha;
+			/*
+			 * (hakios, metal 199) the pixel probe saw "PBGRAXm_A2Xhf -> 255 255 255"
+			 * and skipping that pipeline changed nothing (metal 197/198 proved the
+			 * label matched and the draw really was skipped). So the white can be this
+			 * clear, spent by whichever draw comes first. Print the colour CA asks for
+			 * together with the target it is asked on, then paint it magenta: a rim
+			 * that turns magenta is the clear showing through, not a 9-slice.
+			 */
+			if (getenv("RWA_CLEARPROBE") != NULL) {
+				static unsigned clear_said;
+				id ctex = [attachment texture];
+				unsigned cw = ctex == nil ? 0 : (unsigned)[ctex width];
+				unsigned ch = ctex == nil ? 0 : (unsigned)[ctex height];
+
+				if (clear_said < 24) {
+					clear_said++;
+					rw_print("clear %ux%u: %.3f %.3f %.3f %.3f\n", cw, ch,
+					         (double)c.red, (double)c.green,
+					         (double)c.blue, (double)c.alpha);
+				}
+				_clearColor[0] = 1.0f;
+				_clearColor[1] = 0.0f;
+				_clearColor[2] = 1.0f;
+				_clearColor[3] = 1.0f;
+			}
 			_clears = YES;
 		}
 	}
@@ -5447,6 +6862,86 @@ done:
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
 		return;
+	}
+	/*
+	 * (hakios, metal 242) The first constant buffers the fragment stage is given, as
+	 * floats. metal 241 showed the coordinate is interpolated correctly, so a texture
+	 * coordinate that shears across a scroll must be computed from these numbers here.
+	 */
+	{
+		static unsigned bftold;
+		const uint8_t *raw = buffer != nil ? (const uint8_t *)[buffer contents] : NULL;
+
+		/*
+		 * (hakios, metal 249) The config buffer: 52 bytes at fragment buffer 0, whose
+		 * second byte is "layout". fixed_frag_lph_cpf takes the [[point_coord]] path when
+		 * layout == 2 and texcoord0A otherwise, and the point coordinate of a triangle is
+		 * undefined -- so if this byte is 2, that is the rim's cause, not a texture.
+		 */
+		if (raw != NULL && index == 0 && [buffer length] >= offset + 52) {
+			static unsigned cftold;
+
+			if (cftold < 12) {
+				cftold++;
+				rw_print("config[0]: layout %u texture_function %u blend %u dest %u "
+				         "image_count %u dest_index %u dest_count %u noise_width %u\n",
+				         raw[offset + 1], raw[offset + 2], raw[offset + 3],
+				         raw[offset + 4], raw[offset + 5], raw[offset + 6],
+				         raw[offset + 7], raw[offset + 8]);
+			}
+		}
+		if (raw != NULL && [buffer length] >= offset + 128 && bftold < 60) {
+			float *f = (float *) (raw + offset);
+
+			/*
+			 * (hakios, metal 247) 0.00782681 is about 1/127.8 and appears four times
+			 * beside the rectangles "466 1013" and "660 1013"; a texture coordinate scale
+			 * is the one number here that decides which texel an edge falls on. Zeroed to
+			 * test whether the travelling rim comes from it.
+			 */
+			for (unsigned k = 0; k < 32; k++)
+				if (f[k] == 0.00782681f)
+					f[k] = 0.0f;
+			bftold++;
+			rw_print("fragbuf[%lu] off %lu: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",
+			         (unsigned long) index, (unsigned long) offset,
+			         f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+			         f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+			rw_print("fragbuf[%lu] +16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",
+			         (unsigned long) index,
+			         f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23],
+			         f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31]);
+		}
+	}
+	/*
+	 * (hakios, metal 251) Which indices the fragment stage really binds, and how big
+	 * each is. metal 249 assumed the config sat at index 0 and printed nothing, so the
+	 * index is the thing to learn first.
+	 */
+	{
+		static unsigned bitold;
+
+		/*
+		 * (hakios, metal 252) No cap: metal 251's 24 were spent before backboardd ever
+		 * bound its material, which is why that log had none. The first bytes of a
+		 * 52-byte binding are printed too -- that shape is the FragmentShaderConfig.
+		 */
+		/*
+		 * (hakios, metal 253) Only the 52-byte binding, not the first 400 of everything:
+		 * 400 bindings pass in the first second, long before backboardd binds its
+		 * material, which is why metal 252 printed none of them either.
+		 */
+		if (buffer != nil && [buffer length] == 52 && bitold < 400) {
+			const uint8_t *b = (const uint8_t *) [buffer contents];
+
+			bitold++;
+			if (b != NULL) {
+				rw_print("config[%lu]: layout %u texture_function %u blend %u dest %u "
+				         "image_count %u dest_index %u dest_count %u noise_width %u\n",
+				         (unsigned long) index, b[0], b[1], b[2], b[3], b[4], b[5],
+				         b[6], b[7]);
+			}
+		}
 	}
 	_fragmentBuffers[index] = buffer;
 	_fragmentBufferOffsets[index] = offset;
@@ -5576,6 +7071,106 @@ done:
 		         _pipeline == nil ? "no pipeline state" : "nothing to draw into");
 		[work release];
 		return;
+	}
+	/*
+	 * (hakios, metal 257) Every distinct (label, fragment entry) pair this process draws
+	 * with, printed the first time it is used. metal 233's "pipeline fragment:" was capped
+	 * at the first 24 pipelines a process built, and backboardd builds far more before it
+	 * draws a module -- so the material that draws the rim was never in that list. A draw
+	 * is what has to be named here, not a pipeline creation, and the pair is what tells
+	 * one material from another: CoreAnimation reuses a fragment entry across labels
+	 * (metal 233 saw fixed_frag_lph_cph nine times), so neither half alone identifies it.
+	 */
+	{
+		static char seen[96][192];
+		static unsigned nseen;
+		const char *dlb = [_pipeline labelString];
+		const char *dfn = [_pipeline fragmentName];
+		char key[192];
+		unsigned i;
+		int dup = 0;
+
+		const char *dvn = [_pipeline vertexName];
+
+		snprintf(key, sizeof(key), "%s | %s | %s",
+		         dlb != NULL ? dlb : "?", dvn != NULL ? dvn : "?",
+		         dfn != NULL ? dfn : "?");
+		for (i = 0; i < nseen; i++) {
+			if (strcmp(seen[i], key) == 0) {
+				dup = 1;
+				break;
+			}
+		}
+		if (!dup) {
+			if (nseen < 96)
+				snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
+			rw_print("drawpipe: %s\n", key);
+		}
+		/*
+		 * (hakios, metal 265) Where a Bvcm draw's vertices actually are, and what colour
+		 * they carry. metal 264 read buffer index 1 and printed nothing, so the index the
+		 * descriptor names is not necessarily the one the encoder has a buffer at. This
+		 * prints every bound vertex buffer -- its index, length and mapped pointer -- and
+		 * the Half4 at offset 32 of the first few stride-48 vertices of each, which is the
+		 * colour fixed_vert_lph_spc passes straight through.
+		 */
+		if (strstr(key, "Bvcm") != NULL) {
+			static unsigned vb2old;
+
+			if (vb2old < 16) {
+				vb2old++;
+				rw_print("vertbuf %s: %u bound:", key, _vertexBufferCount);
+				for (unsigned i = 0; i < _vertexBufferCount; i++) {
+					id vb = _vertexBuffers[i];
+
+					rw_print(" %u:len %lu off %lu at %p", i,
+					         vb != nil ? (unsigned long) [vb length] : 0,
+					         (unsigned long) _vertexBufferOffsets[i],
+					         vb != nil ? [vb contents] : NULL);
+				}
+				rw_print("\n");
+				for (unsigned i = 0; i < _vertexBufferCount; i++) {
+					id vb = _vertexBuffers[i];
+					const uint8_t *b =
+					    vb != nil ? (const uint8_t *) [vb contents] : NULL;
+					unsigned n;
+
+					/*
+					 * (hakios, metal 266) metal 265 read every buffer from its base and got
+					 * the same garbage from all four: they are one allocation bound four
+					 * times at four offsets. This one starts where the encoder said.
+					 */
+					b = b != NULL ? b + _vertexBufferOffsets[i] : NULL;
+					if (b == NULL || [vb length] < 48)
+						continue;
+					n = (unsigned) (([vb length] - _vertexBufferOffsets[i]) / 48);
+					if (n > 8)
+						n = 8;
+					rw_print("vertc %s buf %u off %lu count %u:", key, i,
+					         (unsigned long) _vertexBufferOffsets[i],
+					         (unsigned) count);
+					n = count < 64 ? (unsigned) count : 64;
+					if ((unsigned long) n * 48 > [vb length] - _vertexBufferOffsets[i])
+						n = (unsigned) (([vb length] - _vertexBufferOffsets[i]) / 48);
+					for (unsigned k = 0; k < n; k++) {
+						const _Float16 *h =
+						    (const _Float16 *) (b + (size_t) k * 48 + 32);
+
+						rw_print(" %.4f/%.4f", (double) h[0], (double) h[3]);
+					}
+					rw_print("\n");
+					rw_print("vertgba %s buf %u rgb:", key, i);
+					for (unsigned k = 0; k < n; k++) {
+						const _Float16 *h =
+						    (const _Float16 *) (b + (size_t) k * 48 + 32);
+
+						rw_print(" %.3f/%.3f/%.3f", (double) h[0],
+						         (double) h[1], (double) h[2]);
+					}
+					rw_print("\n");
+				}
+			}
+		}
 	}
 	/*
 	 * What the contract carries in 32 bits and Metal hands over in 64. These are not
@@ -6664,6 +8259,25 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			         "attachment 0 surface %u %ux%u\n", _passDraws, _passDraws == 1 ? "" : "s",
 			         _colorCount, _colorCount == 1 ? "" : "s", _spentColor ? "yes" : "no",
 			         _spentDepth ? "yes" : "no", sid, w, h);
+		}
+	}
+	/* (hakios, metal 170) the resolves this pass asked for, before the encoder gives the
+	 * command buffer back. Each is a blit queued after the pass's own draws, so the order
+	 * inside the buffer is the order Metal means. */
+	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
+		char why[256] = { 0 };
+
+		if (_resolve[i] == nil || ![_color[i] isKindOfClass:[HakiosMetalTexture class]])
+			continue;
+		if (mesa.texture_resolve == NULL) {
+			RW_ONCE("this library has no rwa_texture_resolve, so a multisample pass "
+				"cannot be resolved\n");
+			break;
+		}
+		if (mesa.texture_resolve([(HakiosMetalTexture *) _resolve[i] mesaTexture],
+					 [(HakiosMetalTexture *) _color[i] mesaTexture], why,
+					 sizeof(why)) != 0) {
+			rw_print("the resolve of colour attachment %u was refused: %s\n", i, why);
 		}
 	}
 	[super endEncoding];

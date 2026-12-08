@@ -38,6 +38,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_air.h"
+#include "air_module.h"
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -1145,6 +1146,25 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
    { 113, "MTLPixelFormatRGBA16Uint",      PIPE_FORMAT_R16G16B16A16_UINT },
    { 114, "MTLPixelFormatRGBA16Sint",      PIPE_FORMAT_R16G16B16A16_SINT },
    { 115, "MTLPixelFormatRGBA16Float",     PIPE_FORMAT_R16G16B16A16_FLOAT },
+   /* (hakios, metal 186) THE XR (WIDE COLOUR) FORMATS CoreAnimation reaches for once
+    * the device claims iOS_GPUFamily3_v1: it builds P0551Xm_Tlut... against pixel format
+    * 551 and refuses to start the window server without it (metal185's boot loop). 551 is
+    * not in the public MTLPixelFormat enum; 552..555 are the BGRA10_XR/BGR10_XR pair and
+    * their sRGB twins, and 551 sits with them, so all five are 10-bit BGR with a 2-bit
+    * alpha. But the memory under one of these surfaces is NOT ten-bit: the kernel's
+    * MiniIOSurface.cpp substitutes 'b3a8', 'w40a', 'w30r' and 'l10r' with 'BGRA' of the
+    * same geometry (userland/src/hakiosdrawable.m's table says the same), so the honest
+    * mapping for all six is BGRA8 -- the values a shader writes are clamped to [0, 1]
+    * either way, and a ten-bit pipe format over eight-bit pixels would compute the wrong
+    * colours rather than fail. metal 186 mapped 551 to B10G10R10A2, which built and then
+    * hit 550; this is the mapping the kernel actually backs.
+    */
+   { 550, "MTLPixelFormat(550)",           PIPE_FORMAT_B8G8R8A8_UNORM },
+   { 551, "MTLPixelFormat(551)",           PIPE_FORMAT_B8G8R8A8_UNORM },
+   { 552, "MTLPixelFormatBGRA10_XR",       PIPE_FORMAT_B8G8R8A8_UNORM },
+   { 553, "MTLPixelFormatBGRA10_XR_sRGB",  PIPE_FORMAT_B8G8R8A8_UNORM },
+   { 554, "MTLPixelFormatBGR10_XR",        PIPE_FORMAT_B8G8R8A8_UNORM },
+   { 555, "MTLPixelFormatBGR10_XR_sRGB",   PIPE_FORMAT_B8G8R8A8_UNORM },
    { 123, "MTLPixelFormatRGBA32Uint",      PIPE_FORMAT_R32G32B32A32_UINT },
    { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
    { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
@@ -2004,6 +2024,82 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
    return 0;
 }
 
+/*
+ * (hakios, metal 170) A MULTISAMPLE ATTACHMENT RESOLVED INTO A ONE-SAMPLE TEXTURE.
+ *
+ * Metal's MTLStoreActionMultisampleResolve: the pass drew into a texture with four samples
+ * per texel, and the application reads the one-sample resolveTexture afterwards. Gallium
+ * spells the same operation as a blit between two textures of different sample counts, and
+ * util_blitter (which panfrost's blit calls) has the four-to-one shaders for it
+ * (GET_MSAA_RESOLVE_FS_IDX in u_blitter.c). The samples are averaged, which is what Metal
+ * stores: average, not sample zero.
+ *
+ * Refusals are sentences rather than best effort, for the reason every other one in this
+ * library is: a resolve that quietly did something else would come back as a picture that
+ * is almost right, which is the hardest kind to attribute.
+ */
+int
+rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
+                    size_t why_size)
+{
+   if (!src || !dst) {
+      say(why, why_size, "a resolve of %s", !src ? "nothing" : "nothing into");
+      return -1;
+   }
+   RWA_LOCK(src->device);
+   struct rwa_device *device = src->device;
+   struct pipe_context *pipe = device->pipe;
+
+   if (dst->device != device) {
+      say(why, why_size, "a resolve between two textures of different devices");
+      return -1;
+   }
+   if (src->res->nr_samples < 2) {
+      say(why, why_size, "a resolve from a %s of %u samples per texel: there is nothing to "
+                         "average", src->format_name, src->res->nr_samples);
+      return -1;
+   }
+   if (dst->res->nr_samples > 1) {
+      say(why, why_size, "a resolve into a %s of %u samples per texel: the destination of a "
+                         "resolve is the one-sample texture the application reads",
+          dst->format_name, dst->res->nr_samples);
+      return -1;
+   }
+   if (src->res->format != dst->res->format) {
+      say(why, why_size, "a resolve from %s into %s: the two have to be the same format",
+          src->format_name, dst->format_name);
+      return -1;
+   }
+   if (src->shape.width != dst->shape.width || src->shape.height != dst->shape.height) {
+      say(why, why_size, "a resolve from %ux%u into %ux%u: a resolve does not scale",
+          src->shape.width, src->shape.height, dst->shape.width, dst->shape.height);
+      return -1;
+   }
+   if (pipe->blit == NULL) {
+      say(why, why_size, "%s has no blit, and a resolve is one", rwa_device_name(device));
+      return -1;
+   }
+
+   struct pipe_blit_info info = { 0 };
+   const unsigned w = src->shape.width;
+   const unsigned h = src->shape.height ? src->shape.height : 1;
+
+   info.dst.resource = dst->res;
+   info.dst.level = 0;
+   info.dst.format = dst->res->format;
+   info.dst.box = (struct pipe_box){ .x = 0, .y = 0, .z = 0, .width = w, .height = h, .depth = 1 };
+   info.src.resource = src->res;
+   info.src.level = 0;
+   info.src.format = src->res->format;
+   info.src.box = info.dst.box;
+   info.mask = PIPE_MASK_RGBA;
+   info.filter = PIPE_TEX_FILTER_NEAREST;
+   info.scissor_enable = false;
+
+   pipe->blit(pipe, &info);
+   return 0;
+}
+
 /* Defined with the draw path below; a readback finishes what was drawn before it reads (rwa_texture_read). */
 static int finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                              char *why, size_t why_size);
@@ -2269,13 +2365,28 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
    };
 
    *out = (struct pipe_sampler_state){
-      .wrap_s = wrap[st->address[0]],
-      .wrap_t = wrap[st->address[1]],
-      .wrap_r = wrap[st->address[2]],
-      .min_img_filter = st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
-                                                            : PIPE_TEX_FILTER_NEAREST,
-      .mag_img_filter = st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
-                                                            : PIPE_TEX_FILTER_NEAREST,
+      /*
+       * (hakios, metal 244) RWA_CLAMP takes every sampler to clamp-to-edge. The rim moves
+       * sideways as the page scrolls, which is what a texture coordinate slightly past
+       * [0,1] does under repeat: the opposite edge comes back in, one period at a time.
+       * Clamping turns that into the edge texel instead of a travelling pattern.
+       */
+      .wrap_s = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[0]],
+      .wrap_t = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[1]],
+      .wrap_r = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[2]],
+      /*
+       * (hakios, metal 211) RWA_NOFILTER takes every sampler to nearest. The rim is a
+       * 1 px line that comes out as dashes, and a line thinner than one texel is
+       * exactly what a linear filter turns into a periodic pattern when the sampling
+       * position drifts: nearest either keeps the line or drops it in whole texels,
+       * and never turns it into something that repeats every 36 px.
+       */
+      .min_img_filter = getenv("RWA_NOFILTER") != NULL ? PIPE_TEX_FILTER_NEAREST
+                        : (st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                              : PIPE_TEX_FILTER_NEAREST),
+      .mag_img_filter = getenv("RWA_NOFILTER") != NULL ? PIPE_TEX_FILTER_NEAREST
+                        : (st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                              : PIPE_TEX_FILTER_NEAREST),
       .min_mip_filter = mip[st->mip_filter],
       /* Metal decides at the SAMPLE CALL whether a comparison happens
        * (sample_compare) and not in the sampler, so this state is the one a plain
@@ -2681,6 +2792,9 @@ rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned i
    return 0;
 }
 
+/* (hakios, metal 230) defined below, used by the argument-buffer encoder as well */
+static struct rwa_texture *flat167_texture(struct rwa_device *device);
+
 int
 rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                           struct rwa_texture *texture, char *why, size_t why_size)
@@ -2699,6 +2813,20 @@ rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned 
    if (texture->device != dest->device) {
       say(why, why_size, "the texture encoded at id %u belongs to another device", id);
       return -1;
+   }
+   /*
+    * (hakios, metal 230) The module's own backdrop, replaced here as well as in
+    * bind_stage. CoreAnimation's material pipeline takes its textures through an
+    * argument buffer, which bind_stage never sees, so a replacement made only there
+    * changes nothing -- which is what metal 227/229 showed.
+    */
+   if (texture->shape.width >= 160 && texture->shape.width <= 175 &&
+       texture->shape.height >= 360 && texture->shape.height <= 385 &&
+       texture->shape.pixel_format == 80) {
+      struct rwa_texture *flat = flat167_texture(dest->device);
+
+      if (flat != NULL)
+         texture = flat;
    }
    if (!e->slot[id].set)
       e->members++;
@@ -3908,6 +4036,114 @@ struct rwa_bound {
  * shadow texture instruction reads, which is what decides, per slot, which of a
  * sampler's two state objects is bound.
  */
+/* (hakios, metal 190) the 1 x 1 half-float 0.5 that a dither table is replaced with */
+static struct rwa_texture *nodither_tex;
+
+static struct rwa_texture *
+nodither_texture(struct rwa_device *device)
+{
+   if (nodither_tex == NULL) {
+      struct rwa_texture_shape shape = {
+         .width = 1, .height = 1, .depth = 1, .pixel_format = 115,
+         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
+      char why[128] = { 0 };
+      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
+
+      if (t != NULL) {
+         const uint16_t half[4] = { 0x3800, 0x3800, 0x3800, 0x3800 };
+         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
+
+         if (rwa_texture_write(t, 0, 0, org, sz, half, 8, why, sizeof(why)) != 0) {
+            rwa_texture_destroy(t);
+            t = NULL;
+         }
+      }
+      nodither_tex = t;
+   }
+   return nodither_tex;
+}
+
+/* (hakios, metal 226) a 1 x 1 BGRA8 grey, for a module's own 167 x 371 backdrop */
+static struct rwa_texture *flat167_tex;
+
+static struct rwa_texture *
+flat167_texture(struct rwa_device *device)
+{
+   if (flat167_tex == NULL) {
+      struct rwa_texture_shape shape = {
+         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
+         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
+      char why[128] = { 0 };
+      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
+
+      if (t != NULL) {
+         const uint8_t px[4] = { 128, 128, 128, 255 };
+         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
+
+         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
+            rwa_texture_destroy(t);
+            t = NULL;
+         }
+      }
+      flat167_tex = t;
+   }
+   return flat167_tex;
+}
+
+/* (hakios, metal 222) a 1 x 1 BGRA8 grey, for the material's 1127 x 2378 backdrop */
+static struct rwa_texture *flatbig_tex;
+
+static struct rwa_texture *
+flatbig_texture(struct rwa_device *device)
+{
+   if (flatbig_tex == NULL) {
+      struct rwa_texture_shape shape = {
+         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
+         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
+      char why[128] = { 0 };
+      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
+
+      if (t != NULL) {
+         const uint8_t px[4] = { 128, 128, 128, 255 };
+         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
+
+         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
+            rwa_texture_destroy(t);
+            t = NULL;
+         }
+      }
+      flatbig_tex = t;
+   }
+   return flatbig_tex;
+}
+
+/* (hakios, metal 221) a 1 x 1 BGRA8 grey, for the 32 x 32 table the material samples */
+static struct rwa_texture *flat32_tex;
+
+static struct rwa_texture *
+flat32_texture(struct rwa_device *device)
+{
+   if (flat32_tex == NULL) {
+      struct rwa_texture_shape shape = {
+         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
+         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
+      char why[128] = { 0 };
+      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
+
+      if (t != NULL) {
+         const uint8_t px[4] = { 128, 128, 128, 128 };
+         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
+
+         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
+            rwa_texture_destroy(t);
+            t = NULL;
+         }
+      }
+      flat32_tex = t;
+   }
+   return flat32_tex;
+}
+
 static int
 bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
            const struct air_shader_info *info, void **own_sampler,
@@ -4111,6 +4347,97 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
 
       case AIR_RESOURCE_TEXTURE:
+         /* (hakios, metal 190) A DRILL: CoreAnimation's dither table as a constant.
+          *
+          * The rims are a white plate seen through a mask whose edge is smooth (metal
+          * 189's maskstat: ~16k pixels between 0 and 255), so the dashes are added while
+          * compositing; the only texture in that path able to add a 1 px pattern is CA's
+          * 256 x 1 noise table (MTLPixelFormatRGBA16Float, sampled by the pipeline whose
+          * label carries hfn). With mtl_nodither=1 such a texture is replaced by a 1 x 1
+          * half-float 0.5, the value a dither is centred on.
+          */
+         if (getenv("RWA_NODITHER") != NULL && t != NULL && t->shape.width == 256 &&
+             t->shape.height == 1 && t->shape.pixel_format == 115) {
+            struct rwa_texture *flat = nodither_texture(device);
+
+            if (flat != NULL)
+               t = flat;
+         }
+         /*
+          * (hakios, metal 221) The vibrancy material binds a 32 x 32 BGRA8 table next to
+          * its 1127 x 2378 backdrop. A 32 px table repeated over a 1125 px panel is the
+          * period the strip's dashes were measured at, and a 2-D table explains the
+          * slope, so this replaces it with one grey texel: if the dashes are gone, the
+          * table was a dither and metal 190 simply missed it.
+          */
+         /*
+          * (hakios, metal 222) The 1127 x 2378 backdrop, replaced by one grey texel. The
+          * dashes were measured as the background colour showing through, so if this
+          * texture carries them the strip changes colour or vanishes entirely; if the
+          * strip survives a flat backdrop, it is the geometry's gaps and not the texels.
+          */
+         /*
+          * (hakios, metal 226) A module's own backdrop is 167 x 371 and the module is
+          * drawn larger than that, so its texels are magnified and a one-texel line
+          * lands between samples. Replacing it with one grey texel separates "the rim
+          * is in this texture" from "the rim is how this texture is sampled".
+          */
+         /*
+          * (hakios, metal 228) What the bind actually sees, for the sizes a module's own
+          * backdrop would have. metal 227 replaced 167 x 371 unconditionally and nothing
+          * changed, and Control Center is drawn during boot rather than when it is
+          * opened, so the condition -- not the timing -- has to be wrong.
+          */
+         if (t != NULL && t->shape.width >= 120 && t->shape.width <= 300 &&
+             t->shape.height >= 120 && t->shape.height <= 600) {
+            static unsigned sz_told;
+            static unsigned short sz_seen[24][3];
+            unsigned k;
+
+            for (k = 0; k < sz_told && k < 24; k++)
+               if (sz_seen[k][0] == (unsigned short)t->shape.width &&
+                   sz_seen[k][1] == (unsigned short)t->shape.height &&
+                   sz_seen[k][2] == (unsigned short)t->shape.pixel_format)
+                  break;
+            if (k == sz_told && sz_told < 24) {
+               sz_seen[sz_told][0] = (unsigned short)t->shape.width;
+               sz_seen[sz_told][1] = (unsigned short)t->shape.height;
+               sz_seen[sz_told][2] = (unsigned short)t->shape.pixel_format;
+               sz_told++;
+               fprintf(stderr, "air bind size %ux%u fmt %u\n", t->shape.width,
+                       t->shape.height, t->shape.pixel_format);
+            }
+         }
+         /*
+          * (hakios, metal 229) A range rather than 167 x 371 exactly, because metal 227's
+          * exact size replaced nothing and nothing changed -- either the shape this
+          * library keeps is rounded up from what the encoder reports, or the size belongs
+          * to another path. The format is still fixed at BGRA8.
+          */
+         if (t != NULL && t->shape.width >= 160 && t->shape.width <= 175 &&
+             t->shape.height >= 360 && t->shape.height <= 385 &&
+             t->shape.pixel_format == 80) {
+            struct rwa_texture *flat = flat167_texture(device);
+
+            if (flat != NULL)
+               t = flat;
+         }
+         if (getenv("RWA_FLATBIG") != NULL && t != NULL &&
+             t->shape.width == 1127 && t->shape.height == 2378 &&
+             t->shape.pixel_format == 80) {
+            struct rwa_texture *flat = flatbig_texture(device);
+
+            if (flat != NULL)
+               t = flat;
+         }
+         if (getenv("RWA_NODITHER32") != NULL && t != NULL &&
+             t->shape.width == 32 && t->shape.height == 32 &&
+             t->shape.pixel_format == 80) {
+            struct rwa_texture *flat = flat32_texture(device);
+
+            if (flat != NULL)
+               t = flat;
+         }
          /* (hakios, metal drill) once: what the fragment stage's texture slots came to */
          if (stage == PIPE_SHADER_FRAGMENT) {
             static unsigned told;
@@ -4472,12 +4799,87 @@ solid_fragment_shader(const struct nir_shader_compiler_options *options, float r
    return nb.shader;
 }
 
+/*
+ * (hakios, metal 231) The first varying, as a colour. RWA_UVDEBUG replaces a fragment
+ * stage with this and the panel shows u in red and v in green, so an interpolated
+ * coordinate that is sheared (u depends on y) is visible as bands instead of guessed at
+ * from a one-pixel rim.
+ */
+/*
+ * (hakios, metal 260) The same vertex colour with its alpha forced to one, RGB kept.
+ * metal 259 replaced the vibrancy material's whole fragment with one colour: the rim
+ * went and so did the rounded corners, so both live in what the vertex stage hands the
+ * fragment. The corners can only be alpha (a mesh that fades at its border), and the
+ * question this asks is whether the rim is the same alpha or the colour beside it: a rim
+ * that survives now is in RGB and the corners are not.
+ *
+ * The only varying fixed_frag_lph_cph declares is its colour (`cph.ll`: one
+ * air.fragment_input, generated(5colorDv4_Dh)), and the frontend hands out slots in the
+ * order the inputs appear, so it is VARYING_SLOT_VAR0.
+ */
+static nir_shader *
+opaque_color_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "opaque");
+   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec4_type(), "vcolor");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   nir_def *c;
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   c = nir_load_var(&nb, in);
+   nir_store_var(&nb, out,
+                 nir_vec4(&nb, nir_channel(&nb, c, 0), nir_channel(&nb, c, 1),
+                          nir_channel(&nb, c, 2), nir_imm_float(&nb, 1.0f)),
+                 0xf);
+   nb.shader->num_inputs = 1;
+   nb.shader->num_outputs = 1;
+   return nb.shader;
+}
+
+static nir_shader *
+uv_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "uvdebug");
+
+   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "v6");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   nir_def *uv;
+
+   in->data.location = VARYING_SLOT_VAR6;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   /* (hakios, metal 248) VAR6, which fixed_frag_lph_cpf uses as the sampling
+    * coordinate (%202 = %7 in its AIR). Red is its x, green its y: a shear in the
+    * interpolation shows as a diagonal band that moves when the page scrolls. */
+   uv = nir_load_var(&nb, in);
+
+   nir_store_var(&nb, out,
+                 nir_vec4(&nb, nir_channel(&nb, uv, 0), nir_channel(&nb, uv, 1),
+                          nir_imm_float(&nb, 0.0f), nir_imm_float(&nb, 1.0f)),
+                 0xf);
+   nb.shader->num_inputs = 1;
+   nb.shader->num_outputs = 1;
+   return nb.shader;
+}
+
 /* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
 static bool
 mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size)
 {
    switch (p) {
    case 0: *out = MESA_PRIM_POINTS;         return true;
+   /* (hakios, metal 183) Metal's Line, back to GL's lines. metal 177 drew it as a strip
+    * on the theory that CoreAnimation hands over a polyline; the rims did not change and
+    * desktop widgets lost their rounded corners (a strip joins segments that were meant to
+    * be separate), so the reading was wrong. The dashes are not this: metal 182's probe
+    * shows the rim is a white A2Xhf plate showing through a quantised mask edge.
+    */
    case 1: *out = MESA_PRIM_LINES;          return true;
    case 2: *out = MESA_PRIM_LINE_STRIP;     return true;
    case 3: *out = MESA_PRIM_TRIANGLES;      return true;
@@ -6261,6 +6663,18 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       }
 
       rt->blend_enable = 1;
+      /*
+       * (hakios, metal 208) RWA_NOBLEND takes the blender out of every pipeline without
+       * dropping a single draw. The strip under a module's top edge is the background
+       * at about 66%, so the question is whether it is blended at all: an unblended
+       * run turns it into a solid colour or removes it, while "no change" means it is
+       * in the sampled texture and the blender is innocent. Nothing here can hang the
+       * window server the way skipping a pipeline did (metal 207).
+       */
+      if (getenv("RWA_NOBLEND") != NULL) {
+         rt->blend_enable = 0;
+         continue;
+      }
       *enabled_mask |= 1u << i;
 
       snprintf(what, sizeof(what), "colour attachment %u's rgbBlendOperation", i);
@@ -6395,6 +6809,44 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       out->independent_blend_enable = 1;
    }
    return true;
+}
+
+/*
+ * (hakios, metal 270) The entry the module really carries.
+ *
+ * metal 269 handed CoreAnimation's variant to this library but kept the descriptor's entry
+ * name, and the variant's own entry is a different one: the texture variants are built from
+ * fixed_frag_lph_cpf while the pipeline named fixed_frag_lph_cph, so every such pipeline was
+ * refused with "this module's entry point is fixed_frag_lph_cpf" and backboardd restarted.
+ * The module is read here once, and the name is taken from what it has: cpf/cph for a
+ * fragment, gen/spc (and the _lpf forms) for a vertex. A name the module does have is
+ * returned unchanged, which is every pipeline built from a function's own bitcode.
+ */
+static const char *
+air_pick_entry(void *mem_ctx, const void *bitcode, size_t size, const char *entry, bool vertex)
+{
+   static const char *const frag_names[] = { "fixed_frag_lph_cpf", "fixed_frag_lph_cph" };
+   static const char *const vert_names[] = {
+      "fixed_vert_lph_gen", "fixed_vert_lph_spc",
+      "fixed_vert_lpf_gen", "fixed_vert_lpf_spc",
+   };
+   const char *const *names = vertex ? vert_names : frag_names;
+   unsigned count = vertex ? 4 : 2;
+   const char *error = NULL;
+   struct air_module *m;
+
+   if (bitcode == NULL || size == 0 || entry == NULL)
+      return entry;
+
+   m = air_module_read(mem_ctx, bitcode, size, &error);
+   if (m == NULL || air_module_find_function(m, entry) != NULL)
+      return entry;
+
+   for (unsigned i = 0; i < count; i++) {
+      if (air_module_find_function(m, names[i]) != NULL)
+         return names[i];
+   }
+   return entry;
 }
 
 struct rwa_render *
@@ -6565,17 +7017,49 @@ rwa_render_create(struct rwa_device *device,
     * error between the stages cannot surface until the draw, because ir3 compiles and
     * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
     */
-   struct air_constant_value *ffc;
-   unsigned num_ffc =
-      air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
-   const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = num_ffc };
-   const char *error;
-   nir_shader *fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
-                               fragment_entry, &fopts, device->nir_options, &render->finfo,
-                               &error);
+   /*
+    * (hakios, metal 259) "hakios-solid" is not a function in any module: asking for it
+    * says make this pipeline with one opaque constant colour instead of the fragment the
+    * application handed over. The plug-in asks for it on exactly one pipeline -- the
+    * vibrancy material metal 257 named -- because metal 258 replaced every CoreAnimation
+    * fragment and left nothing on screen to look at. The picture this one makes is the
+    * test: that material's own pixels become magenta while everything under and over it
+    * stays, so a rim that survives is not in the fragment's output.
+    */
+   nir_shader *fs;
+   const char *error = NULL;
+
+   if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-solid") == 0) {
+      fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
+      memset(&render->finfo, 0, sizeof(render->finfo));
+      render->finfo.stage = MESA_SHADER_FRAGMENT;
+      render->finfo.entry_point = "hakios-solid";
+   } else {
+      fragment_entry = air_pick_entry(render->mem_ctx, fragment_bitcode, fragment_size,
+                                       fragment_entry, false);
+      struct air_constant_value *ffc;
+      unsigned num_ffc =
+         air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+      const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = num_ffc };
+
+      fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
+                      fragment_entry, &fopts, device->nir_options, &render->finfo,
+                      &error);
+   }
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
       goto fail;
+   }
+   /*
+    * (hakios, metal 235) No entry-name test. metal 232 matched "fixed_frag" and nothing
+    * changed, and the name this CoreAnimation build hands over is not known to include
+    * it -- so the switch alone decides, and every fragment stage becomes the UV view.
+    */
+   if (render->finfo.entry_point != NULL && getenv("RWA_UVDEBUG") != NULL) {
+      fs = uv_fragment_shader(device->nir_options);
+      memset(&render->finfo, 0, sizeof(render->finfo));
+      render->finfo.stage = MESA_SHADER_FRAGMENT;
+      render->finfo.entry_point = "uvdebug";
    }
    if (render->finfo.entry_point != NULL && strstr(render->finfo.entry_point, "fixed_frag") != NULL &&
        getenv("RWA_SOLID") != NULL) {
@@ -6588,6 +7072,24 @@ rwa_render_create(struct rwa_device *device,
       memset(&render->finfo, 0, sizeof(render->finfo));
       render->finfo.stage = MESA_SHADER_FRAGMENT;
       render->finfo.entry_point = "solid";
+   }
+   /*
+    * (hakios, metal 262) What the fragment stage's varyings really are. metal 260 declared
+    * a vec4 at VARYING_SLOT_VAR0 for fixed_frag_lph_cph and the screen showed texture
+    * coordinates, so either the colour is not at VAR0 or the half the module declares and
+    * the float this driver builds are not the same slot. This prints what the frontend
+    * made -- location, driver_location and width -- for every input, through stdout
+    * because stderr from this library has never reached the console.
+    */
+   if (getenv("RWA_SLOTLOG") != NULL) {
+      nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
+         printf("air slotlog: %s in %s loc %u driver %u bits %u\n",
+                render->finfo.entry_point ? render->finfo.entry_point : "(none)",
+                var->name ? var->name : "(noname)", var->data.location,
+                var->data.driver_location,
+                glsl_base_type_get_bit_size(var->type->base_type));
+      }
+      fflush(stdout);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -6649,6 +7151,8 @@ rwa_render_create(struct rwa_device *device,
     */
    nir_shader *vs;
    if (vertex_bitcode) {
+      vertex_entry = air_pick_entry(render->mem_ctx, vertex_bitcode, vertex_size,
+                                     vertex_entry, true);
       if (vertex_size < 4) {
          say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
          goto fail;
@@ -6841,6 +7345,19 @@ rwa_render_create(struct rwa_device *device,
    render->rast = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         /* (hakios, metal 176) ONE PIXEL WIDE, BECAUSE ZERO IS NOT "THE DEFAULT".
+          *
+          * CoreAnimation strokes the border of a Control Center module, the frame of an
+          * App Library folder and a hairline in a glyph cache with MTLPrimitiveTypeLine --
+          * 82 of the draws in one Control Center capture, every one of them labelled
+          * ...TcmaA2LlnXhf, "Lln" for line. panfrost programs the line width constant from
+          * this field (pan_cmdstream.h: cfg.constant = points ? point_size : line_width),
+          * and a zeroed pipe_rasterizer_state leaves it at 0.0, so the hardware drew each
+          * segment with a width of nothing and the panel showed a dashed rim. Metal has no
+          * line width of its own -- a Metal line is one pixel -- so one is the answer for
+          * every draw, and point_size gets its 1.0 for the same reason.
+          */
+         .line_width = 1.0f, .point_size = 1.0f,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1,
          /* Metal's default scissor is the whole attachment, and the encoder here never
@@ -7619,8 +8136,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * it is landed against -- it must turn from (100+x, 200+y, ...) into
        * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
        */
+      /*
+       * (hakios, metal 224) RWA_SHIFT moves every draw half a pixel. The rim is drawn by
+       * sixteen independent triangles (prim 3, 48 vertices) whose shared edges are only
+       * equal in the vertices CoreAnimation sent; if the dashes come from those edges
+       * landing between samples, a half-pixel phase moves them, and if they do not move
+       * at all the gap is in the texture the triangles sample.
+       */
       .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
-      .translate = { w / 2.0f, h / 2.0f, znear } });
+      .translate = { w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+                     h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+                     znear } });
    /* (hakios, air drill) and the scissor. Metal's default is the whole attachment, and the encoder names a
     * rectangle with -setScissorRect: -- which CoreAnimation uses for every damage rectangle it redraws. Ignoring
     * it painted a fill meant for one rectangle over the whole attachment, erasing the layers it was not

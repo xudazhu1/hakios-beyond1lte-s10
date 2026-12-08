@@ -952,13 +952,21 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
             c->info->ubo_max[b] = base + bytes;
       }
 
+      /*
+       * (hakios, metal 245) align_mul is four, not the vector's own alignment.
+       * CoreAnimation binds its fragment constants at offsets like 444 (27 x 16 + 12), which
+       * is fine on Apple's GPU but not under an alignment assumption of 16: the backend then
+       * reads the 16-byte value from a wrongly aligned address, and a mat2 read that way is
+       * a shear -- exactly the travelling rim. x86sim's "uint4 alignment fix" is the same
+       * bug on another translator.
+       */
       res = nir_load_ubo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
-                         .align_mul = align, .align_offset = 0, .range_base = 0, .range = ~0);
+                         .align_mul = 4, .align_offset = 0, .range_base = 0, .range = ~0);
       break;
    }
    case AIR_PTR_SSBO:
       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
-                          .align_mul = align, .align_offset = 0);
+                          .align_mul = 4, .align_offset = 0);
       break;
    case AIR_PTR_SHARED:
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
@@ -1354,6 +1362,8 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_FRONT_FACING: return nir_load_front_face(&c->b, 1);
    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
+   /* (hakios, metal 254) the constant (0.5, 0.5) tried here changed nothing, so the
+    * material does not take the layout == 2 branch: back to the real load. */
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
@@ -2546,6 +2556,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);
       var->data.driver_location = c->nir->num_inputs++;
+      /* (hakios, metal 256) forcing NOPERSPECTIVE changed nothing, so the w the
+       * interpolation divides by is not where the rim comes from. */
       if (md_key(node, "air.flat") >= 0)
          var->data.interpolation = INTERP_MODE_FLAT;
       else if (md_key(node, "air.no_perspective") >= 0)
@@ -3674,6 +3686,27 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/*
+ * (hakios, metal 263) RWA_OPAQUE: the colour a fragment writes, with alpha forced to one.
+ *
+ * metal 260 tried this by building a fragment shader of its own at VARYING_SLOT_VAR0 and
+ * the panel showed texture coordinates, which says the slot was a guess and a wrong one.
+ * Here there is no slot to guess: this is the value the module itself stores into its
+ * render target, in the module's own types, so only the alpha component changes. metal
+ * 259 showed that one opaque constant colour takes away the vibrancy material's rim AND
+ * its rounded corners, so both are in this colour; this keeps RGB and asks which.
+ */
+static nir_def *
+hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
+{
+   if (getenv("RWA_OPAQUE") == NULL || c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return d;
+   if (d->num_components != 4 || d->bit_size != 32)
+      return d;
+   return nir_vec4(&c->b, nir_channel(&c->b, d, 0), nir_channel(&c->b, d, 1),
+                   nir_channel(&c->b, d, 2), nir_imm_float(&c->b, 1.0f));
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3735,6 +3768,9 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          /* (hakios) the varying is 32-bit (see make_io_var): widen this store */
          if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt->members[i])))
             d = nir_f2fN(&c->b, d, 32);
+         if (c->outputs[i].var->data.location >= FRAG_RESULT_DATA0 &&
+             c->outputs[i].var->data.location < FRAG_RESULT_DATA0 + 8)
+            d = hakios_opaque_alpha(c, d);
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -3750,6 +3786,9 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       /* (hakios) same as the struct's fields above */
       if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt)))
          d = nir_f2fN(&c->b, d, 32);
+      if (c->outputs[0].var->data.location >= FRAG_RESULT_DATA0 &&
+          c->outputs[0].var->data.location < FRAG_RESULT_DATA0 + 8)
+         d = hakios_opaque_alpha(c, d);
       nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    }
    return true;

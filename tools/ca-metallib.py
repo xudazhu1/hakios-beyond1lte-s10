@@ -31,7 +31,13 @@ AIR64 = 0x01000017
 def air64_slice(path):
     with open(path, 'rb') as f:
         magic, n = struct.unpack('>II', f.read(8))
-        assert magic == 0xcafebabe, '%s: not a universal file' % path
+    if magic == 0x4d544c42:          # 'MTLB': already one slice, air64 on this phone
+        with open(path, 'rb') as f:
+            return f.read()
+    if magic != 0xcafebabe:
+        raise SystemExit('%s: not a universal file and not a metallib' % path)
+    with open(path, 'rb') as f:
+        f.read(8)
         for _ in range(n):
             cputype, _sub, off, size, _align = struct.unpack('>iiIII', f.read(20))
             if cputype == AIR64:

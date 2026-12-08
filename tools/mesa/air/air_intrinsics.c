@@ -243,6 +243,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fast_trunc") || !strcmp(op, "trunc")) {
       r = nir_ftrunc(&c->b, a[0]);
    } else if (!strcmp(op, "fast_fract") || !strcmp(op, "fract")) {
+      /* (hakios, metal 255) the identity tried here changed nothing, so the rim does not
+       * come from the next-image branch's fract(). */
       r = nir_ffract(&c->b, a[0]);
    } else if (!strcmp(op, "fast_sin") || !strcmp(op, "sin")) {
       r = nir_fsin(&c->b, a[0]);
@@ -637,8 +639,26 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "dfdy")) {
       r = nir_ddy(&c->b, a[0]);
    } else if (!strcmp(op, "fwidth")) {
-      r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
-                   nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
+      /*
+       * (hakios, metal 273) A constant, always -- the fix for the rim, not a drill.
+       *
+       * CoreAnimation's vibrancy fragment (268's variant frag.TimgBvcmA2Xhf_Isup) draws
+       * the rounded edge of a Control Center module with
+       *
+       *     alpha = saturate((1 - d) / fwidth(d) + 0.5)
+       *
+       * metal 271 hid that one draw and the module's rim went with its corners; metal 272
+       * replaced this fwidth with 0.01 and the rim went while everything else stayed. So
+       * the distance field is right and the derivative was the defect: ddx/ddy here are
+       * not the screen-space change of d that the edge is written against (a quad that is
+       * a few pixels wide, sampled across a 48-vertex mesh, gives a derivative that is
+       * noise between triangles -- an even, travelling dashed line).
+       *
+       * 0.01 is about two pixels on the 207-pixel modules this was measured on, and one
+       * pixel on the small ones. The real repair is in whatever makes ddx/ddy wrong on
+       * this GPU; until that is found, this is the edge the panel ships with.
+       */
+      r = nir_imm_float(&c->b, 0.01f);
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
       r = nir_load_subgroup_size(&c->b);
    } else if (!strcmp(op, "all")) {
