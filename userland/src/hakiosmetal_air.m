@@ -223,6 +223,8 @@ struct rwa_render_shape {
 	 * writeMask is All. */
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
+	/* (hakios, metal 278) APPENDED: see air_metal.h's rwa_render_shape */
+	unsigned fwidth_const;
 };
 struct rwa_render_info {
 	unsigned vertex_buffers, fragment_buffers, fragment_textures, fragment_samplers;
@@ -420,7 +422,7 @@ _Static_assert((int)MTLColorWriteMaskNone == 0 && (int)MTLColorWriteMaskAlpha ==
  * the failure that is invisible.
  */
 _Static_assert(sizeof(struct rwa_color_blend) == 32 &&
-		   sizeof(struct rwa_render_shape) == 1052 &&
+		   sizeof(struct rwa_render_shape) == 1056 &&
 		   offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
 		   offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
 		   offsetof(struct rwa_render_shape, color_blend) == 792 &&
@@ -1234,6 +1236,15 @@ struct gem_close { uint32_t handle, pad; };
 	/* (hakios, metal 272) the vibrancy edge's fwidth, fixed instead of a derivative */
 	if (scion_boot_arg_set("mtl_fwidth"))
 		setenv("RWA_FWIDTHFIX", "1", 1);
+	/* (hakios, metal 274) Icir pipelines keep their own module */
+	if (scion_boot_arg_set("mtl_novariant_icir"))
+		setenv("RWA_NOVARIANT_ICIR", "1", 1);
+	/* (hakios, metal 275) only the vibrancy family keeps its variant */
+	if (scion_boot_arg_set("mtl_onlybvcm"))
+		setenv("RWA_ONLYBVCM", "1", 1);
+	/* (hakios, metal 276) every fixed_* function keeps its own module, as metal 256 did */
+	if (scion_boot_arg_set("mtl_novariants"))
+		setenv("RWA_CAVARIANTS", "1", 1);
 	/* (hakios, metal drill) and the experiment that hides the wallpaper layer: what was it covering? */
 	if (scion_boot_arg_set("mtl_hidebig"))
 		setenv("RWA_HIDE_BIG", "1", 1);
@@ -1841,6 +1852,40 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 
 	if (name == nil || ![name hasPrefix:@"fixed_"])
 		return nil;
+	/*
+	 * (hakios, metal 275) The other half of 274's bisection: only the vibrancy family keeps
+	 * its variant, everything else goes back to the module the function itself carries --
+	 * metal 256's behaviour. The rim's fix lives in frag.TimgBvcmA2Xhf_Isup, so it stays;
+	 * if the icon-removal button's black square and the transparent surfaces go away, the
+	 * variants that draw them are the defect and the next pass enables them by kind.
+	 */
+	/*
+	 * (hakios, metal 279) Default, not a drill: only the vibrancy family gets a variant.
+	 *
+	 * Every other variant was tried in metal 270 and the icon-removal button's square came
+	 * out black while the icon editor's surfaces went transparent; metal 275 showed that
+	 * keeping just Bvcm takes the black square away, and metal 278 showed that the editor's
+	 * alpha needs the real derivative while the module's rim needs the constant. The rest
+	 * of CoreAnimation's variants are a later pass, one kind at a time.
+	 */
+	if (pipeline == nil || [pipeline rangeOfString:@"Bvcm"].location == NSNotFound)
+		return nil;
+	/*
+	 * (hakios, metal 274) A drill, by kind: every circular draw keeps its own module.
+	 * metal 256 (no variants at all) draws the icon-removal button correctly; metal 270/271
+	 * fill its square with black. The button's family is the Icir labels, so this is the
+	 * first half of the bisection: if the square is clean now, one of these variants is the
+	 * one that has no business being chosen; if it is not, the culprit is another label and
+	 * the next pass takes Ired/Ialp as well.
+	 */
+	if (getenv("RWA_NOVARIANT_ICIR") != NULL && pipeline != nil &&
+	    [pipeline rangeOfString:@"Icir"].location != NSNotFound) {
+		static unsigned icirtold;
+
+		if (icirtold++ < 12)
+			rw_print("novariant: %s keeps its own module\n", [pipeline UTF8String]);
+		return nil;
+	}
 	rwa_ca_load();
 	if ([function respondsToSelector:@selector(label)])
 		label = [function label];
@@ -1949,6 +1994,17 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	}
 
 	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
+	/*
+	 * (hakios, metal 278) Only the vibrancy material's fragment gets the constant fwidth:
+	 * its SDF edge is the dashed rim, and every other fragment keeps the derivative the
+	 * icon editor needs.
+	 */
+	{
+		NSString *fwlabel = [descriptor label];
+
+		if (fwlabel != nil && strstr([fwlabel UTF8String], "Bvcm") != NULL)
+			shape.fwidth_const = 1;
+	}
 
 	/*
 	 * THE COLOUR ATTACHMENTS, each one's format AND ITS BLEND STATE.

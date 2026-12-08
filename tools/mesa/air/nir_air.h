@@ -529,6 +529,9 @@ struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
 
+   /* (hakios, metal 278) air.fwidth is a constant for this stage (see rwa_render_shape) */
+   bool fwidth_const;
+
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the
     * return value written to device buffer 1 at offset 0, one thread. Metal's

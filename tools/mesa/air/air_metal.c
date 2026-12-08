@@ -6270,9 +6270,10 @@ vertex_reads_attributes(nir_shader *vs)
  * while moving everything after it -- which is the failure that leaves no trace. The
  * blend state took rwa_render_shape from 792 bytes to 1052 (260 bytes at offset 792,
  * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
+ * metal 278's fwidth_const is four more, at 1052, for the same reason.
  */
 static_assert(sizeof(struct rwa_color_blend) == 32 &&
-                 sizeof(struct rwa_render_shape) == 1052 &&
+                 sizeof(struct rwa_render_shape) == 1056 &&
                  offsetof(struct rwa_render_shape, vertex_attribute) == 48 &&
                  offsetof(struct rwa_render_shape, vertex_layout) == 420 &&
                  offsetof(struct rwa_render_shape, color_blend) == 792 &&
@@ -7040,7 +7041,11 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *ffc;
       unsigned num_ffc =
          air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
-      const struct air_to_nir_options fopts = { .constants = ffc, .num_constants = num_ffc };
+      const struct air_to_nir_options fopts = {
+         .constants = ffc,
+         .num_constants = num_ffc,
+         .fwidth_const = shape->fwidth_const != 0,
+      };
 
       fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,
                       fragment_entry, &fopts, device->nir_options, &render->finfo,

@@ -200,6 +200,24 @@ int rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer
 		     size_t stride, char *why, size_t why_size);
 
 /*
+ * A multisample texture resolved into a one-sample one: Metal's
+ * MTLStoreActionMultisampleResolve, and a blit between two sample counts in Gallium. Same
+ * size and format, no scaling, and the average of the samples is what arrives. 0, or -1
+ * and a sentence.
+ */
+int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
+			size_t why_size);
+
+/*
+ * A multisample texture resolved into a one-sample one: Metal's
+ * MTLStoreActionMultisampleResolve, and a blit between two sample counts in Gallium. Same
+ * size and format, no scaling, and the average of the samples is what arrives. 0, or -1
+ * and a sentence.
+ */
+int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
+			size_t why_size);
+
+/*
  * What a depth/stencil texture holds, by aspect, which is the reading rwa_texture_read
  * cannot give.
  *
@@ -862,6 +880,16 @@ struct rwa_render_shape {
 	 */
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
+	/*
+	 * (hakios, metal 278) APPENDED, after every field the driver already fills: this
+	 * pipeline's fragment stage wants air.fwidth as a constant. CoreAnimation's vibrancy
+	 * material (frag.TimgBvcmA2Xhf_Isup) draws a module's rounded edge with
+	 * saturate((1 - d) / fwidth(d) + 0.5), and ddx/ddy across its 48-vertex mesh are noise,
+	 * which made the edge a dashed line. A constant fixes that draw and breaks the icon
+	 * editor's alpha, which is what fwidth is really for -- so it is per pipeline, set from
+	 * the pipeline's label, not a global switch.
+	 */
+	unsigned fwidth_const;
 };
 
 /*

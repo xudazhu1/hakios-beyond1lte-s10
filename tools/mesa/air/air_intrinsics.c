@@ -640,25 +640,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ddy(&c->b, a[0]);
    } else if (!strcmp(op, "fwidth")) {
       /*
-       * (hakios, metal 273) A constant, always -- the fix for the rim, not a drill.
+       * (hakios, metal 278) A constant for the one pipeline that asks (see
+       * rwa_render_shape), the real derivative for every other.
        *
-       * CoreAnimation's vibrancy fragment (268's variant frag.TimgBvcmA2Xhf_Isup) draws
-       * the rounded edge of a Control Center module with
-       *
-       *     alpha = saturate((1 - d) / fwidth(d) + 0.5)
-       *
-       * metal 271 hid that one draw and the module's rim went with its corners; metal 272
-       * replaced this fwidth with 0.01 and the rim went while everything else stayed. So
-       * the distance field is right and the derivative was the defect: ddx/ddy here are
-       * not the screen-space change of d that the edge is written against (a quad that is
-       * a few pixels wide, sampled across a 48-vertex mesh, gives a derivative that is
-       * noise between triangles -- an even, travelling dashed line).
-       *
-       * 0.01 is about two pixels on the 207-pixel modules this was measured on, and one
-       * pixel on the small ones. The real repair is in whatever makes ddx/ddy wrong on
-       * this GPU; until that is found, this is the edge the panel ships with.
+       * CoreAnimation's vibrancy fragment (frag.TimgBvcmA2Xhf_Isup) draws a Control Center
+       * module's rounded edge with saturate((1 - d) / fwidth(d) + 0.5); ddx/ddy across its
+       * 48-vertex mesh are noise between triangles, which made the edge a dashed line.
+       * metal 272/273 used the constant everywhere and the rim went -- but so did the icon
+       * editor's alpha, because fwidth is what draws that edge too. The flag travels from
+       * the plug-in's pipeline label through rwa_render_shape.
        */
-      r = nir_imm_float(&c->b, 0.01f);
+      if (c->options != NULL && c->options->fwidth_const)
+         r = nir_imm_float(&c->b, 0.01f);
+      else
+         r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
+                      nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
       r = nir_load_subgroup_size(&c->b);
    } else if (!strcmp(op, "all")) {
