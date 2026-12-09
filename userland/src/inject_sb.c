@@ -959,6 +959,163 @@ lock_long_press(id self, SEL selector, id recognizer)
 	original_lock_long_press(self, selector, recognizer);
 }
 
+/* ---- the side button: lock and wake ------------------------------------------------------------- */
+
+/*
+ * The side button is the PMIC's PWRON -- S2MPS19's INT1, bit 0 pressed and bit 1 released (the kernel's
+ * drivers/input/hakios.exynos_keys.c) -- not a GPIO. inject.c, in backboardd, turns the kernel's button
+ * events into the Darwin notification com.hakios.button.lock: 2 while it is held, 1 when it is let go.
+ * SpringBoard's own side button goes backboardd -> SBLockHardwareButton -> SBLockScreenManager; here
+ * the last of the three is called directly.
+ *
+ * A lit screen -- the lock screen or an application -- is darkened first and locked after; a dark
+ * screen is lit on the lock screen. What this iOS has, found by asking the classes at start-up and
+ * then by trying (docs/KEYS-2026-12-10.zh.md): lockUIFromSource:withOptions:completion: to lock,
+ * setBacklightState:source: with Off = 3, screenIsOn to tell lit from dark. The three names the older
+ * iOSes used (lockScreenWithAnimation:, lockScreenAndShowHUDForDuration:, lockScreen) are not there.
+ */
+#define BACKLIGHT_OFF   3       /* the value that darkens the display; 1 and 2 leave it lit */
+
+static bool
+screen_locked(void)
+{
+	Class cls = objc_getClass("SBLockScreenManager");
+	SEL shared = sel_registerName("sharedInstance"), locked = sel_registerName("isUILocked");
+	id manager;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL) {
+		return false;
+	}
+	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	return manager != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(manager, locked);
+}
+
+static void
+backlight_set(long state, const char *why)
+{
+	Class cls = objc_getClass("SBBacklightController");
+	SEL shared = sel_registerName("sharedInstance"), set = sel_registerName("setBacklightState:source:");
+	id controller;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, set) == NULL) {
+		say("hakios: backlight: no way to set it (%s)\n", why);
+		return;
+	}
+	controller = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	if (controller == NULL) {
+		say("hakios: backlight: no controller yet (%s)\n", why);
+		return;
+	}
+	say("hakios: backlight: set %ld (source 0, %s)\n", state, why);
+	((void (*)(id, SEL, long, long))objc_msgSend)(controller, set, state, 0);
+}
+
+/* the lock screen is what is showing, not merely what isUILocked says */
+static bool
+lock_screen_visible(void)
+{
+	Class cls = objc_getClass("SBLockScreenManager");
+	SEL shared = sel_registerName("sharedInstance"), visible = sel_registerName("isLockScreenVisible");
+	id manager;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, visible) == NULL) {
+		return screen_locked();
+	}
+	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	return manager != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(manager, visible);
+}
+
+static void
+lock(void)
+{
+	Class cls = objc_getClass("SBLockScreenManager");
+	SEL shared = sel_registerName("sharedInstance");
+	SEL lock_ui = sel_registerName("lockUIFromSource:withOptions:completion:");
+	SEL really = sel_registerName("_reallySetUILocked:");
+	static id done;
+	id manager;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL) {
+		say("hakios: lock: SBLockScreenManager is not what it was\n");
+		return;
+	}
+	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	if (manager == NULL) {
+		say("hakios: lock: no lock screen manager yet\n");
+		return;
+	}
+	/* The completion must not be NULL: SpringBoard calls it once the lock has taken, and calling a
+	 * NULL block raises an uncaught exception that aborts it (metal 391). It is copied once and kept
+	 * for the life of the process -- thirty bytes -- because SpringBoard holds it until then and
+	 * freeing it under that call crashed it too (metal 392).
+	 */
+	if (done == nil) {
+		done = (id) Block_copy(^(BOOL finished) {
+			say("hakios: lock: taken %d\n", finished);
+		});
+	}
+	if (class_getInstanceMethod(cls, lock_ui) != NULL) {
+		/* 24 is the source the lock screen itself passes to unlockUIFromSource: (the remote
+		 * control section below); the locking side takes it the same way.
+		 */
+		((void (*)(id, SEL, long, id, id))objc_msgSend)(manager, lock_ui, 24, NULL, done);
+	} else if (class_getInstanceMethod(cls, really) != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(manager, really, YES);
+	} else {
+		say("hakios: lock: no way to lock the screen\n");
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		say("hakios: lock: lock screen visible %d\n", lock_screen_visible());
+	});
+}
+
+static void
+wake(void)
+{
+	Class cls = objc_getClass("SBBacklightController");
+	SEL shared = sel_registerName("sharedInstance"), on = sel_registerName("turnOnScreenFullyWithBacklightSource:");
+	id controller;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, on) == NULL) {
+		say("hakios: wake: no way to turn the display on\n");
+		return;
+	}
+	controller = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	if (controller == NULL) {
+		say("hakios: wake: no backlight controller yet\n");
+		return;
+	}
+	/* 0 as the source is "not known", which is what a press that has no HID event of its own is. */
+	((void (*)(id, SEL, long))objc_msgSend)(controller, on, 0);
+}
+
+static bool
+screen_on_now(void)
+{
+	Class cls = objc_getClass("SBBacklightController");
+	SEL shared = sel_registerName("sharedInstance"), on = sel_registerName("screenIsOn");
+	id controller;
+
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, on) == NULL) {
+		return false;
+	}
+	controller = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
+	return controller != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(controller, on);
+}
+
+static void
+button_lock_pressed(void)
+{
+	if (!screen_on_now()) {
+		wake();
+		return;
+	}
+	backlight_set(BACKLIGHT_OFF, "side button");
+	if (!lock_screen_visible()) {
+		lock();
+	}
+}
+
 /* ---- remote control ------------------------------------------------------------------------------ */
 
 #define UNLOCK_SOURCE_COVER_SHEET       24      /* what the lock screen itself passes */
@@ -3895,6 +4052,23 @@ hakios_springboard_init(void)
 	});
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();
+	});
+	/* (hakios, metal 383) the side button: held (2) locks or wakes, let go (1) is left alone */
+	notify_register_dispatch("com.hakios.button.wake", &token, dispatch_get_main_queue(), ^(int t) {
+		uint64_t state = 0;
+
+		if (notify_get_state(t, &state) == NOTIFY_STATUS_OK && state == 2) {
+			wake();
+		}
+	});
+	notify_register_dispatch("com.hakios.button.lock", &token, dispatch_get_main_queue(), ^(int t) {
+		uint64_t state = 0;
+		bool ok = notify_get_state(t, &state) == NOTIFY_STATUS_OK;
+
+		say("hakios: side button: told %s state %llu\n", ok ? "of" : "nothing of", (unsigned long long) state);
+		if (ok && state == 2) {
+			button_lock_pressed();
+		}
 	});
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();

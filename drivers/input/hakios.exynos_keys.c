@@ -27,6 +27,7 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos_soc.h>
+#include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 
@@ -38,6 +39,7 @@
 #define BANK_GPA2       EXYNOS_KEYS_BANK_GPA2
 #define BANK_CON        0x00
 #define BANK_DAT        0x04
+#define BANK_PUD        0x08
 
 #define POLL_MS         10
 #define MINUTE_TICKS    (60 * 1000 / POLL_MS)
@@ -52,7 +54,12 @@ static struct key {
 	bool last;                      /* the previous look */
 	uint32_t presses;
 } keys[] = {
-	{ "power", BANK_GPA2, 4, HAKIOS_BUTTON_LOCK },
+	/* (hakios, metal 380) THE PINS AS THE PHONE ANSWERS. beyond1lte_eur_open_20.dts puts volume
+	 * down on gpa0-3, up on gpa0-6 and Bixby on gpa0-4; pressed on the phone, 379 reported exactly
+	 * the wrong three -- the key that answered "down" was the one the user called up, and the key
+	 * that answered "up" was Bixby's. So this board is gpa0-3 volume up, gpa0-4 volume down,
+	 * gpa0-6 Bixby. Power is not a gpio key: it is the PMIC's KPDPWR (max77705), still to come.
+	 */
 	{ "volume-up", BANK_GPA0, 3, HAKIOS_BUTTON_VOLUME_UP },
 	{ "volume-down", BANK_GPA0, 4, HAKIOS_BUTTON_VOLUME_DOWN },
 	{ "bixby", BANK_GPA0, 6, HAKIOS_BUTTON_HOME },
@@ -60,6 +67,12 @@ static struct key {
 #define NKEYS (sizeof(keys) / sizeof(keys[0]))
 
 static vm_offset_t alive;
+
+/* (hakios, metal 389) the side key is not a GPIO: it is the S2MPS19's PWRON, its INT1 (register 0x00,
+ * bit 0 pressed and bit 1 released; Samsung's drivers/mfd/s2mps19_irq.c), through the APM. Read every
+ * 100 ms, which is what clears the bits, so a press between two looks is not lost.
+ */
+static uint32_t power_presses;
 
 static inline uint32_t
 rd(uint32_t off)
@@ -78,6 +91,7 @@ static void
 keys_poll(void)
 {
 	uint32_t gpa0 = rd(BANK_GPA0 + BANK_DAT), gpa2 = rd(BANK_GPA2 + BANK_DAT);
+
 
 	for (unsigned i = 0; i < NKEYS; i++) {
 		struct key *k = &keys[i];
@@ -106,6 +120,34 @@ keys_poll(void)
 			say("exynos_keys: %s %s\n", k->name, now ? "down" : "up");
 		}
 	}
+
+	/* (hakios, metal 389) the side key's own bits: S2MPS19's INT1, register 0x00 (the PMIC's block 1,
+	 * register 1 in this driver's naming: Samsung's own table, drivers/mfd/s2mps19_irq.c, has
+	 * PWRONF_INT1 on bit 0, PWRONR_INT1 on bit 1 and PWRON1S_INT1 -- a second held -- on bit 6).
+	 * The register is the interrupt's, so a bit stays up from the press until it is read and reading
+	 * it is what clears it: every press between two looks is in it. What 382..388 looked at was
+	 * register 0x01, which is INT2 -- AC (charger) interrupts, nothing to do with the key, and steady
+	 * enough that no press could ever have been seen there.
+	 */
+	{
+		static unsigned looks;
+		uint8_t v = 0;
+
+		if (++looks % 10 == 0 && hakios_acpm_pmic_read(1, 0x00, &v) == 0 && v != 0) {
+			if (v & 0x01) {
+				power_presses++;
+				hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+				say("exynos_keys: power down (INT1 %02x)\n", v);
+			}
+			if (v & 0x02) {
+				hakios_touch_post(HAKIOS_BUTTON_UP, HAKIOS_BUTTON_LOCK, 0, 0);
+				say("exynos_keys: power up (INT1 %02x)\n", v);
+			}
+			if (v & 0x40) {
+				say("exynos_keys: power held a second (INT1 %02x)\n", v);
+			}
+		}
+	}
 }
 
 static void
@@ -118,6 +160,17 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 		say("exynos_keys: cannot map the ALIVE GPIO block at 0x%lx\n", ALIVE_PA);
 		thread_terminate(current_thread());
 		return;
+	}
+	/* (hakios, metal 375) THE VOLUME PINS' PULL-UP. Samsung's pinctrl sets pud=1 on gpa0-3 and
+	 * gpa0-4; S10's firmware left gpa0-3 without it, so it read as held from the first look and
+	 * no release was ever believed. Written once here, and the "reads as held" line below says
+	 * whether it took.
+	 */
+	{
+		uint32_t *pud = (uint32_t *) (alive + BANK_GPA0 + BANK_PUD);
+
+		*pud |= (1u << (2 * 3)) | (1u << (2 * 4)) | (1u << (2 * 6));
+		__asm__ volatile ("dsb sy" ::: "memory");
 	}
 	gpa0 = rd(BANK_GPA0 + BANK_DAT);
 	gpa2 = rd(BANK_GPA2 + BANK_DAT);
@@ -132,12 +185,33 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 		    con == 0 ? "input" : con == 0xf ? "interrupt" : "SOMETHING ELSE: not a key here, left alone",
 		    k->last ? "reads as held: believed once it has been seen released" : "released");
 	}
+	(void) hakios_acpm_init(say);
 	say("exynos_keys: watching every %u ms: power is the side button, Bixby the home button\n", POLL_MS);
 	for (unsigned tick = 1;; tick++) {
 		keys_poll();
+		/* (hakios, metal 381) WHICH PMIC REGISTER MOVES: the side key is not a GPIO on this phone,
+		 * it is the S2MPS19's PWRON, reached through the APM (ACPM). This reads the PMIC's first
+		 * blocks twice a second and prints a register whose value changed: press the side key and
+		 * the line names the block and the register. Remove with the answer.
+		 */
+		if (tick % 50 == 0) {
+			static uint8_t was[3][16];
+			static bool began;
+
+			for (unsigned t = 0; t < 3; t++) {
+				for (unsigned r = 0; r < 16; r++) {
+					uint8_t v = 0;
+
+					if (hakios_acpm_pmic_read(t, r, &v) == 0 && began && v != was[t][r])
+						say("exynos_keys: pmic type %u reg %02x: %02x (was %02x)\n", t, r, v, was[t][r]);
+					was[t][r] = v;
+				}
+			}
+			began = true;
+		}
 		if (tick % MINUTE_TICKS == 0) {
-			say("exynos_keys: a minute: presses power %u, volume-up %u, volume-down %u, bixby %u\n",
-			    keys[0].presses, keys[1].presses, keys[2].presses, keys[3].presses);
+			say("exynos_keys: a minute: presses volume-up %u, volume-down %u, bixby %u\n",
+			    keys[0].presses, keys[1].presses, keys[2].presses);
 		}
 		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 	}

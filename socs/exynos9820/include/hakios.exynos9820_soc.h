@@ -61,9 +61,13 @@
 /* PERIC0: the touch screen's HSI2C (USI03) and its pins */
 #define EXYNOS_GPIO_PERIC0_PA                 0x10430000UL   /* B */
 #define EXYNOS_GPIO_ALIVE_PA                  0x15850000UL   /* B */
-/* the ALIVE block's banks for the keys (gpio_keys in the device tree): GPA0 +0x20, GPA2 +0x60, CON +0, DAT +4 */
-#define EXYNOS_KEYS_BANK_GPA0                 0x020
-#define EXYNOS_KEYS_BANK_GPA2                 0x060
+/* (hakios, metal 379) the ALIVE block's banks for the keys, from Samsung's own pinctrl for this SoC
+ * (pinctrl-exynos-arm64.c, exynos9820_pin_banks0): gpa0 +0x000, gpa1 +0x020, gpa2 +0x040, gpa3 +0x060.
+ * The S9's values were +0x020 and +0x060, which on the S10 are gpa1 and gpa3 -- the driver read the
+ * wrong banks, which is why no key ever responded. CON +0, DAT +4, PUD +8.
+ */
+#define EXYNOS_KEYS_BANK_GPA0                 0x000
+#define EXYNOS_KEYS_BANK_GPA2                 0x040
 #define EXYNOS_CMU_PERIC0_PA                  0x10400000UL   /* B */
 #define EXYNOS_PERIC0_USI03_MODE_PA           0x1042101CUL   /* B: usi_3's mode word */
 #define EXYNOS_PERIC0_USI03_HSI2C_PA          0x104B0000UL   /* B: hsi2c_10 */

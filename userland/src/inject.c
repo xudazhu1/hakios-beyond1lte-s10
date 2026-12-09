@@ -766,7 +766,6 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define HID_USAGE_TOUCH_SCREEN          0x04
 #define HID_PAGE_CONSUMER               0x0c
 #define HID_USAGE_CONSUMER_CONTROL      0x01
-#define HID_USAGE_POWER                 0x30    /* the lock button */
 #define HID_USAGE_MENU                  0x40    /* the home button */
 #define HID_USAGE_VOLUME_UP             0xe9
 #define HID_USAGE_VOLUME_DOWN           0xea
@@ -1089,9 +1088,11 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
 }
 
 /*
- * Whether the side button is held right now, for our code in SpringBoard (inject_sb.c,
- * lock_long_press()): kept as the state of a Darwin notification, 2 = held, 1 = released
- * (0, what a name nobody has set says, = not known), and set before the event is sent.
+ * Whether the side button is held right now, for our code in SpringBoard (inject_sb.c): kept as the
+ * state of a Darwin notification, 2 = held, 1 = released (0, what a name nobody has set says, = not
+ * known), and set before the event is sent. The state is what inject_sb.c's long-press hook reads;
+ * the post is what makes SpringBoard's dispatch of it run -- a state set without a post is delivered
+ * to nobody, which is why the first try (metal 383) locked nothing (metal 384).
  */
 static void
 publish_lock_button(bool down)
@@ -1103,21 +1104,53 @@ publish_lock_button(bool down)
 		return;
 	}
 	notify_set_state(token, down ? 2 : 1);
+	notify_post("com.hakios.button.lock");
+}
+
+/*
+ * (hakios, metal 387) The tap on a dark screen is not the side button. It used to press the lock button
+ * (below, tap_to_wake), which was right while that only woke the display; now that the lock button locks,
+ * every tap on the screen locked it again -- and a tap is every finger's landing. It has a notification
+ * of its own, and SpringBoard only wakes the display for it.
+ */
+static void
+publish_wake_button(bool down)
+{
+	static int token = NOTIFY_TOKEN_INVALID;
+
+	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.button.wake", &token) != NOTIFY_STATUS_OK) {
+		token = NOTIFY_TOKEN_INVALID;
+		return;
+	}
+	notify_set_state(token, down ? 2 : 1);
+	notify_post("com.hakios.button.wake");
 }
 
 static void
 send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
-	uint32_t usage = t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
+	uint32_t usage = t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
 	    t->finger == HAKIOS_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == HAKIOS_BUTTON_VOLUME_DOWN ?
 	    HID_USAGE_VOLUME_DOWN : 0;
 	IOHIDEventRef event;
 
-	if (usage == 0) {
+	if (t->finger == HAKIOS_BUTTON_WAKE) {
+		publish_wake_button(t->type == HAKIOS_BUTTON_DOWN);
 		return;
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
+		/* (hakios, metal 385) NOT as a consumer Power key. Consumer 0x30 does reach iOS as the side
+		 * button -- a press of it brought up Siri's set-up sheet, which is what a LONG press of the
+		 * side button does -- but under this renderer the press and the release are seen so far
+		 * apart that every press counted as a long one, and no press ever locked the screen. The
+		 * notification is handed to SpringBoard instead, which calls the lock screen manager
+		 * directly (inject_sb.c): no HID event, no long-press clock, no Siri.
+		 */
 		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
+		return;
+	}
+	if (usage == 0) {
+		return;
 	}
 	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == HAKIOS_BUTTON_DOWN, 0);
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
@@ -1638,7 +1671,9 @@ sensors_start(void)
  * Tap to wake. While the display is off the window server asks the touch screen for TOUCH_MODE_WAKE (Settings >
  * Accessibility > Touch > Tap to Wake), and Apple's multitouch controller then reports a TAP: one finger, down and up
  * again quickly, close to where it landed. The S6SY761 has no such gesture of its own here and reports every contact,
- * so the tap is recognised here, and only a tap presses the lock button (what wakes the display; SpringBoard then
+ * so the tap is recognised here, and only a tap asks for the display to be woken -- com.hakios.button.wake,
+ * not the lock button (the side button locks now; a tap that pressed it would lock the screen instead of
+ * waking it; SpringBoard then
  * shows the lock screen). Until 13 November any finger landing woke it: a palm, the phone picked up or put down, a
  * cable pushed in while holding the phone, cloth in a pocket -- each a wake "for no reason" (build33: the lock screen
  * lit at 00:17:38 by a "Lock" press 0.3 ms long with no side-button press under it, the touch count up by one).
@@ -1685,7 +1720,7 @@ tap_to_wake(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	if (t->type == HAKIOS_TOUCH_UP) {
 		held &= ~bit;
 		if (candidate && held == 0 && wake) {
-			struct hakios_touch press = { .time = t->time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+			struct hakios_touch press = { .time = t->time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_WAKE };
 
 			send_button(buttons, &press);
 			press.type = HAKIOS_BUTTON_UP;
