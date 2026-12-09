@@ -914,6 +914,10 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	BOOL _assertions;                   /* Metal's own assertion switch, stored for it */
 	struct MTLTargetDeviceArch _target;     /* answered by pointer; see -targetDeviceInfo */
 	char _targetName[96];               /* the bytes _target.name points at, inside the object */
+	/* (hakios, metal 324) setVertexBytes/setFragmentBytes write here instead of allocating a
+	 * buffer a draw: one arena, sliced until the next commit's finish, then reused. */
+	id _arena;
+	NSUInteger _arenaUsed, _arenaSize;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
@@ -922,6 +926,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
  * why it has to): the layout is read out of the function's own bitcode, which is the one
  * thing Metal has here and its reflection has not. */
 - (id)hakiosArgumentEncoderForFunction:(id)function bufferIndex:(NSUInteger)index;
+/* (hakios, metal 324) transient storage for -setVertexBytes:/-setFragmentBytes: */
+- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
+- (void)hakiosArenaReset;
 @end
 
 /* Declaring the protocol is the gate both assertions in MTLAddDevice read. Done at +load
@@ -3621,6 +3628,58 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	return buffer;
 }
 
+/*
+ * (hakios, metal 324) THE BYTES A DRAW BINDS, WITHOUT A BUFFER A DRAW.
+ *
+ * Every -setVertexBytes:/-setFragmentBytes: used to make a kernel buffer (a GEM allocation,
+ * its page tables, the client's mapping) and copy the bytes into it, then drop it when the
+ * command buffer ended. The window server calls them for the uniform block of every draw,
+ * and that allocation was the frame: 56 commits a second with 1.4 ms of GPU and 51 ms of
+ * draw_vbo still left most of a 100 ms frame unaccounted for.
+ *
+ * One buffer serves them all. Each call takes the next 256-byte-aligned slice, so the draws
+ * of a frame address different bytes, and -commit's finish -- this driver's completion --
+ * resets it: no draw is still reading the arena when the next frame writes it. The size only
+ * grows (to what the busiest frame needs), so after a few frames nothing is allocated.
+ */
+- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
+{
+	NSUInteger need, size;
+	id fresh;
+
+	if (length == 0 || bytes == NULL)
+		return nil;
+	need = (length + 255) & ~(NSUInteger) 255;
+	if (_arena != nil && _arenaUsed + need <= _arenaSize) {
+		*offset = _arenaUsed;
+		_arenaUsed += need;
+		memcpy((uint8_t *) [_arena contents] + *offset, bytes, length);
+		return _arena;
+	}
+	size = _arenaSize != 0 ? _arenaSize : (1u << 20);
+	while (size < _arenaUsed + need && size < (32u << 20))
+		size <<= 1;
+	if (size < _arenaUsed + need)
+		size = _arenaUsed + need;
+	fresh = [self newBufferWithLength:size options:0];
+	if (fresh == nil)
+		return nil;
+	if (_arena != nil)
+		[_arena release];
+	_arena = fresh;
+	_arenaSize = size;
+	_arenaUsed = 0;
+	*offset = 0;
+	_arenaUsed = need;
+	memcpy((uint8_t *) [_arena contents], bytes, length);
+	return _arena;
+}
+
+- (void)hakiosArenaReset
+{
+	_arenaUsed = 0;
+}
+
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
  * not supported, and saying otherwise would be a lie Metal would act on. */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count
@@ -5201,9 +5260,32 @@ enum {
 	 * per draw and made this slower than the CPU renderer.
 	 */
 	if (mesa.finish != NULL) {
+		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
+		static unsigned long long finish_ns;
+		static unsigned long finished;
+		static time_t last_finish;
+		struct timespec f0, f1;
+
 		rw_trace("commit: finish begin");
+		clock_gettime(CLOCK_MONOTONIC, &f0);
 		mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		clock_gettime(CLOCK_MONOTONIC, &f1);
 		rw_trace("commit: finish done");
+		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
+			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
+		finished++;
+		{
+			time_t now = time(NULL);
+
+			if (now != last_finish) {
+				if (last_finish != 0 && finished != 0)
+					rw_print("commit finish: %lu commits, %llu us each, %llu us total\n",
+					         finished, finish_ns / finished / 1000, finish_ns / 1000);
+				last_finish = now;
+				finish_ns = 0;
+				finished = 0;
+			}
+		}
 	}
 	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
 	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
@@ -5394,6 +5476,7 @@ done:
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
 	[self hakiosReturnSlot];
+	[((HakiosMetalDevice *) [_queue device]) hakiosArenaReset];
 	rw_trace("commit: slot returned");
 	/* and only then the handlers, so that a handler which makes the next command buffer
 	 * is not waiting for a slot this one still holds */
@@ -7008,19 +7091,21 @@ done:
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setVertexBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setFragmentBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
 }
 
@@ -8451,10 +8536,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  * the shader's binding is. */
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setBuffer:buffer offset:offset atIndex:index];
 	}
 }
 

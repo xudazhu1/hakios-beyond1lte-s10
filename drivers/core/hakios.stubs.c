@@ -295,7 +295,7 @@ bool hakios_usb_gadget_host(void) { return false; }
 int hakios_usb_picture(uintptr_t rgb, uint32_t width, uint32_t height, const char *what);
 int hakios_usb_picture(__unused uintptr_t rgb, __unused uint32_t width, __unused uint32_t height, __unused const char *what) { return -1; }
 #endif
-#ifndef HAKIOS_EXYNOS_M3
+#if !defined(HAKIOS_EXYNOS_M3) && !defined(HAKIOS_EXYNOS_9820_CPU)
 int hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr);
 /* before CPU_ON (psci_smp.c, patch 1508): go ahead, nothing to prepare */
 int hakios_psci_cpu_on_prepare(__unused int cpu, __unused uint32_t mpidr) { return 0; }

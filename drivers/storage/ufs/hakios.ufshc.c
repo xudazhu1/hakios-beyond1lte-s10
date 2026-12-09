@@ -1161,6 +1161,14 @@ hc_hang(uint32_t slot)
 static void
 hc_off(void)
 {
+	{
+		static int said;
+
+		if (!said) {
+			said = 1;
+			hc_say("ufs: native: the path is turned off (from %p)\n", __builtin_return_address(0));
+		}
+	}
 	hc_dead = true;
 	lck_mtx_lock(&hc_lock);
 	wakeup(&hc_free);
@@ -1684,6 +1692,13 @@ hc_rw(uint8_t lun, uint64_t offset, uint8_t *buf, uint64_t len, bool write)
 	int error = 0;
 
 	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			hc_say("ufs: native: reads off now (usable %d, in %d, dead %d, closed %d)\n", hc_usable ? 1 : 0,
+			    hc_in ? 1 : 0, hc_dead ? 1 : 0, hc_closed ? 1 : 0);
+		}
 		return ENXIO;
 	}
 	if (write && (offset % BLOCK || len % BLOCK)) {
@@ -2479,6 +2494,16 @@ ufshc_speed(char *buf, size_t size)
 	}
 	hc_speed_line(buf, size);
 	return true;
+}
+
+/* The state and counters in one line, for the USB console ("ufs"): own mode's reads are not ufs_request()'s */
+void
+ufshc_state(char *buf, size_t size)
+{
+	snprintf(buf, size, "ufs: native: requests %llu, errors %llu, bytes %llu, %llu in flight, list in %d, dead %d, "
+	    "usable %d, closed %d%s", hc_requests, hc_errors, hc_bytes, (uint64_t)hc_in_flight, hc_in ? 1 : 0,
+	    hc_dead ? 1 : 0, hc_usable ? 1 : 0, hc_closed ? 1 : 0,
+	    hc_dead ? " (THE PATH IS OFF)" : "");
 }
 
 void

@@ -25,6 +25,7 @@ struct platform {
 	uint64_t timer_hz;               /* the timer's frequency where CNTFRQ_EL0 reads 0 (the firmware never set it), 0: none */
 	uint64_t recovery_pmu;           /* Samsung: the PMU whose INFORM registers send a restart into recovery (recovery_after_reset) */
 	uint32_t pmu_swreset;            /* ... and its SWRESET register's offset: the restart itself (platform_restart), 0: none */
+	uint64_t reset_marker_pmu;       /* the PMU whose INFORM3 (+0x80C) gets "LOAD" right before platform_restart's reset, 0: none */
 	uint64_t gic_redist_size;        /* the redistributors' region, where it is not 1 MB (GICv4 frames are 256 KB a core) */
 	const char *compatible;          /* told apart by this in the device tree's root "compatible" instead (platform_from_fdt) */
 	uint64_t exynos_wdt;             /* Samsung Exynos: the cluster watchdog armed for the run (exynos_wdt_start), 0: none */

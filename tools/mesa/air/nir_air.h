@@ -368,6 +368,12 @@ struct air_shader_info {
     */
    unsigned ubo_max[32];
 
+   /* (hakios, metal 337) One bit per binding whose uniform reads the translator could NOT
+    * fold to a constant offset -- a uniform index into an array, say. ubo_max then holds
+    * only the width of the load and not how far into the block it reads, so it is not a
+    * bound on what the shader can touch and the driver must not size a copy by it. */
+   unsigned ubo_dynamic;
+
    unsigned num_render_targets;
    /* The render targets a fragment shader READS -- Metal's `[[color(n)]]` argument,
     * framebuffer fetch -- one bit per target. It is separate from num_render_targets,

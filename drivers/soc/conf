@@ -26,6 +26,12 @@ driver EXYNOS_TEE
 	help    HMAC of a test value; neither has run on a phone. Every answer logged; no daemon, no RPMB, no EFS.
 	help    Off unless asked, in nobody's default line
 
+driver EXYNOS_9820_CPU
+	file    bsd/dev/hakios.exynos9820_cpu.c
+	default n
+	help    the Exynos 9820's per-core PMU fields before PSCI CPU_ON: the GRP2 interrupt bank and the core's INT_EN bit that
+	help    Samsung's kernel writes in pmucal_lpm_init. Without them CPU_ON is taken and the core never arrives (cpus=4 hangs).
+
 driver EXYNOS_M3
 	file    bsd/dev/hakios.exynos_m3.c
 	requires EXYNOS_ACPM

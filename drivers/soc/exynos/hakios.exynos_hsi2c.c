@@ -12,12 +12,80 @@
  * Sources: i2c-exynos5.c and soc/samsung/usi_v2.c of Samsung's GPL kernel and the 9810's CMU tables (read for these facts,
  * not copied); the WoA port for the S9+ (github.com/ntdevlabs/exynos9810-woa).
  */
+#include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/debug.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+
+/* (pexpert.h declares these only for XNU_KERNEL_PRIVATE; say it here as well, the same types) */
+extern struct embedded_panic_header *panic_info;
+extern vm_offset_t gPanicBase;
+extern unsigned int gPanicSize;
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.xnu.h>
+
+/* hsi2c_dbg=1 (a boot arg the drivers set): say every block mapped and every register read or written before it. */
+int hakios_hsi2c_dbg;
+
+/*
+ * The same line, into the panic-log region: the loader prints it on the next boot ("--- the last session's panic
+ * log ---"), so a register access that hangs the SoC before USB has sent anything still leaves its last step.
+ */
+void
+hakios_hsi2c_note(const char *format, ...)
+{
+	char line[200];
+	va_list ap;
+	int n;
+	struct embedded_panic_header *h = panic_info;
+
+	if (gPanicBase == 0 || gPanicSize == 0) {
+		return;
+	}
+	if (h == NULL || h->eph_magic != EMBEDDED_PANIC_MAGIC || h->eph_panic_log_offset == 0) {
+		PE_init_panicheader();
+		h = panic_info;
+		if (h == NULL) {
+			return;
+		}
+	}
+	if (h->eph_panic_log_offset == 0 || h->eph_panic_log_offset >= gPanicSize) {
+		h->eph_panic_log_offset = sizeof(struct embedded_panic_header);
+	}
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if ((uint32_t)n > sizeof(line) - 1) {
+		n = sizeof(line) - 1;
+	}
+	uint32_t off = h->eph_panic_log_offset, len = h->eph_panic_log_len;
+
+	if (len >= gPanicSize - off - 1) {
+		return;
+	}
+	if ((uint32_t)n > gPanicSize - off - len - 1) {
+		n = (int)(gPanicSize - off - len - 1);
+	}
+	memcpy((char *)gPanicBase + off + len, line, (size_t)n);
+	h->eph_panic_log_len = len + (uint32_t)n;
+	__builtin_arm_dsb(0xF);         /* the region is mapped write-combining: get it out before an access may hang */
+}
+
+/* ... and a moment to let it out over USB before an access that may hang the bus. */
+#define BSAY_PAUSE(bus) do { if (hakios_hsi2c_dbg != 0) { IOSleep(200); } } while (0)
+#define BSAY(bus, ...) \
+	do { \
+		if (hakios_hsi2c_dbg != 0) { \
+			if ((bus)->crumb) { hakios_hsi2c_note(__VA_ARGS__); } \
+			if ((bus)->log != NULL) { (bus)->log(__VA_ARGS__); } \
+		} \
+	} while (0)
 
 
 #define CTL                     0x00
@@ -90,16 +158,35 @@ map_word(uint64_t pa)
 bool
 hakios_hsi2c_map(struct hakios_hsi2c *bus, int (*say)(const char *, ...))
 {
+	bus->log = say;
+	BSAY(bus, "%s: map: HSI2C registers at %#llx\n", bus->name, bus->regs_pa);
 	bus->regs = ml_io_map(bus->regs_pa, 0x1000);
+	BSAY(bus, "%s: map: HSI2C at %#lx\n", bus->name, (unsigned long)bus->regs);
+	BSAY(bus, "%s: map: USI mode word at %#llx\n", bus->name, bus->usi_mode_pa);
 	bus->usi = bus->usi_mode_pa ? map_word(bus->usi_mode_pa) : 0;       /* (0: an HSI2C of its own, no USI block) */
+	BSAY(bus, "%s: map: USI at %#lx\n", bus->name, (unsigned long)bus->usi);
+	BSAY(bus, "%s: map: CMU at %#llx (size %#x)\n", bus->name, bus->cmu_pa, bus->cmu_size);
 	bus->cmu = bus->cmu_pa ? ml_io_map(bus->cmu_pa, bus->cmu_size) : 0;
+	BSAY(bus, "%s: map: CMU at %#lx\n", bus->name, (unsigned long)bus->cmu);
+	BSAY(bus, "%s: map: pins at %#llx\n", bus->name, bus->pins_pa);
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
 	if (!bus->regs || (bus->usi_mode_pa && !bus->usi) || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);
 		return false;
 	}
+	if (bus->usi) {
+		BSAY(bus, "%s: map: read the USI mode word\n", bus->name);
+		BSAY_PAUSE(bus);
+		BSAY(bus, "%s: map: USI mode %#x\n", bus->name, *(volatile uint32_t *)bus->usi);
+	}
 	if (bus->cmu) {
+		BSAY(bus, "%s: map: read the CMU mux (+%#x)\n", bus->name, bus->mux);
+		BSAY_PAUSE(bus);
+		BSAY(bus, "%s: map: CMU mux %#x\n", bus->name, rd(bus->cmu, bus->mux));
+		BSAY(bus, "%s: map: read the CMU divider (+%#x)\n", bus->name, bus->div);
+		BSAY_PAUSE(bus);
 		uint32_t div = rd(bus->cmu, bus->div);
+		BSAY(bus, "%s: map: CMU divider %#x\n", bus->name, div);
 
 		say("%s: USI mode %x (4 is I2C), CMU mux %x, divider %x (400 MHz / %u = %u MHz if the mux takes the 400 MHz "
 		    "branch; assumed %u), gates %x %x %x %x, Q-channel %x\n", bus->name, bus->usi ? *(volatile uint32_t *)bus->usi : USI_MODE_I2C,
@@ -118,15 +205,22 @@ void
 hakios_hsi2c_power(struct hakios_hsi2c *bus)
 {
 	for (uint32_t i = 0; bus->cmu && i < bus->ngates; i++) {
+		BSAY(bus, "%s: power: gate +%#x was %#x, forcing it on\n", bus->name, bus->gates[i],
+		    rd(bus->cmu, bus->gates[i]));
 		wr(bus->cmu, bus->gates[i], rd(bus->cmu, bus->gates[i]) | CMU_GATE_MANUAL | CMU_GATE_ON);
 	}
 	if (bus->cmu && bus->qch) {
+		BSAY(bus, "%s: power: Q-channel +%#x was %#x\n", bus->name, bus->qch, rd(bus->cmu, bus->qch));
 		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3);
 	}
 	if (bus->usi) {
+		BSAY(bus, "%s: power: writing the USI mode word (4, I2C)\n", bus->name);
+		BSAY_PAUSE(bus);
 		*(volatile uint32_t *)bus->usi = USI_MODE_I2C;
+		BSAY(bus, "%s: power: USI mode is %#x\n", bus->name, *(volatile uint32_t *)bus->usi);
 	}
 	if (bus->pins) {
+		BSAY(bus, "%s: power: pins CON is %#x\n", bus->name, *(volatile uint32_t *)bus->pins);
 		uint32_t con = *(volatile uint32_t *)bus->pins;
 
 		if ((con & bus->pins_mask) != bus->pins_want) {
@@ -164,6 +258,8 @@ hakios_hsi2c_reset(struct hakios_hsi2c *bus)
 {
 	vm_offset_t r = bus->regs;
 
+	BSAY(bus, "%s: reset: the controller at %#lx\n", bus->name, (unsigned long)r);
+	BSAY_PAUSE(bus);
 	wr(r, USI_CON, 0);
 	wr(r, INT_STAT, rd(r, INT_STAT));
 	wr(r, CTL, rd(r, CTL) | CTL_SW_RST);
@@ -185,6 +281,8 @@ hakios_hsi2c_message(struct hakios_hsi2c *bus, uint8_t addr, bool reading, uint8
 	bool late = false;
 
 	bus->transfers++;
+	BSAY(bus, "%s: msg: addr %#x %s len %u stop %d\n", bus->name, addr, reading ? "read" : "write", len, stop ? 1 : 0);
+	BSAY_PAUSE(bus);
 	wr(r, INT_STAT, rd(r, INT_STAT));
 	wr(r, FIFO_CTL, 0x3 | trigger << 4 | trigger << 16);
 	wr(r, CTL, CTL_MASTER | (reading ? CTL_RXCHON : CTL_TXCHON));

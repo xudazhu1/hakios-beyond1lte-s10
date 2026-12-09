@@ -221,6 +221,10 @@ struct drm_panfrost_madvise {
 	uint32_t handle, madv, retained;
 };
 
+/* (hakios, metal 310) ours, in PANFROST_BO_*'s unused bit: the CPU mapping is write-back and the
+ * owner flushes the ranges it wrote; the GPU reads memory, so that is enough. */
+#define MALI_BO_CACHED          (1u << 2)
+
 #define MALI_BUFFERS            4096
 #define MALI_BUFFER_MAX         (256ull << 20)
 
@@ -230,6 +234,7 @@ struct mali_buffer {
 	uint64_t address, size;
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
 	bool user;                              /* pages of the client's, wired while the buffer is there (userBuffer) */
+	bool cached;                            /* (metal 310) mapped write-back; the owner flushed what it wrote */
 };
 
 static IOLock * gMaliLock;
@@ -263,6 +268,24 @@ static IOLock * gMaliLock;
  * every job that names a surface, whatever its seed (as before the seed was looked at, for comparing).
  */
 static uint32_t gMaliFlush = 1;
+
+/*
+ * (hakios, metal 306) Buffers this client makes, in ordinary cached memory rather than write-combined.
+ *
+ * The window server uploads a 64 KiB uniform block per draw (air_metal.c: an unaligned
+ * `constant` binding is served as a user_buffer, and panfrost copies it into its batch
+ * pool). Write-combined memory makes that copy a store per cache line to DRAM, and
+ * docs/metal.md measured about 800 us a draw -- the frame-rate ceiling of this port.
+ * The GPU here is not coherent with the processors (COHERENCY_ENABLE = 31), so the
+ * lines have to be pushed out before a submission that may read the buffer, and pulled
+ * in before a program reads what a job wrote: submit() cleans, WAIT_BO invalidates.
+ * Boot-arg gpu_cached=0 keeps the old mapping (and is what to compare against).
+ */
+static uint32_t gMaliCached = 0;
+
+/* (hakios, metal 316) what the window server asks of this driver, per two seconds */
+static uint64_t gMaliStatSubmits, gMaliStatBos, gMaliStatNamed, gMaliStatCachedBos,
+    gMaliStatLoggedAt;
 
 static void
 flushSurface(MiniIOSurface * s)
@@ -335,6 +358,7 @@ HakiosMaliStart(void)
 
 	gMaliLock = IOLockAlloc();
 	(void)PE_parse_boot_argn("mali_flush", &gMaliFlush, sizeof(gMaliFlush));
+	(void)PE_parse_boot_argn("gpu_cached", &gMaliCached, sizeof(gMaliCached));
 	gpu = OSTypeAlloc(HakiosMali);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
 		OSSafeReleaseNULL(gpu);
@@ -502,10 +526,16 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 		return kIOReturnBadArgument;
 	}
 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-	    kIOMapWriteCombineCache, (vm_size_t) size, PAGE_SIZE);
+	    ((gMaliCached || (request->flags & MALI_BO_CACHED)) ? 0 : kIOMapWriteCombineCache),
+	    (vm_size_t) size, PAGE_SIZE);
 	if (memory == NULL) {
 		IOLog("HakiosMali: no memory for a buffer of %llu bytes\n", size);
 		return kIOReturnNoMemory;
+	}
+	if (gMaliCached || (request->flags & MALI_BO_CACHED)) {
+		/* the pages come zeroed; making them cached leaves the zeroes in the cache until something
+		 * needs them out, and the GPU reads memory */
+		FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), (size_t) size);
 	}
 	b = newBuffer(memory, 0, size, &request->handle, request->flags);
 	if (b == NULL) {
@@ -513,6 +543,18 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 		return kIOReturnNoMemory;
 	}
 	b->memory = memory;
+	b->cached = (request->flags & MALI_BO_CACHED) != 0;
+	if (b->cached) {
+		gMaliStatCachedBos++;
+	}
+	{
+		static uint32_t logged;
+
+		if (logged++ < 8) {
+			IOLog("HakiosMali: createBO %llu bytes flags %#x cached %d\n",
+			    size, request->flags, (int) b->cached);
+		}
+	}
 	request->offset = b->address;
 	hakios_mali_tag(b->address, 1, 0, 0, 0, 0, 0);
 	return kIOReturnSuccess;
@@ -690,6 +732,33 @@ flushPhysical(uint64_t phys, uint64_t length)
 	}
 }
 
+/*
+ * (hakios, metal 306) The lines of a buffer of this client's, out to memory and forgotten: what a
+ * submission may read, and what a program is about to read after the GPU wrote it. Through the
+ * physical segments because a buffer here is an IOMemoryDescriptor, not necessarily the
+ * IOBufferMemoryDescriptor createBO made.
+ */
+static void
+flushBuffer(struct mali_buffer * b)
+{
+	if (b == NULL || b->memory == NULL || b->surface != NULL || b->user) {
+		return;
+	}
+	for (uint64_t offset = 0; offset < b->size;) {
+		IOByteCount length = 0;
+		addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+		if (phys == 0 || length == 0) {
+			break;
+		}
+		if (length > b->size - offset) {
+			length = (IOByteCount) (b->size - offset);
+		}
+		flushPhysical(phys, length);
+		offset += length;
+	}
+}
+
 IOReturn
 HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 {
@@ -710,6 +779,8 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 	if (b->user) {
 		memory = b->memory;
 		memory->retain();
+	} else if (gMaliCached) {
+		flushBuffer(b);
 	} else if (b->surface != NULL && gMaliFlush && b->surface->kpixels != NULL && b->surface->scanPhys == 0 &&
 	    request->offset < b->surface->info.allocSize) {
 		uint64_t stop = end < b->surface->info.allocSize ? end : b->surface->info.allocSize;
@@ -794,6 +865,22 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		cleaned = 0;
 	}
 	IOLockLock(gMaliLock);
+	/*
+	 * (hakios, metal 307) WHAT THE GPU READS GOES TO MEMORY FIRST, and this has to be BEFORE the
+	 * job is queued: hakios_mali_enqueue_for() hands the chain to the GPU, which can read any
+	 * buffer it names at once. metal 306 cleaned in the loop below (after the queue), so the
+	 * first frames read the previous contents of every cached buffer -- the screen flashed and
+	 * went black. A submission that only reads a surface is served above; this is the client's
+	 * own buffers in cached memory (flushBuffer skips surfaces and user pages).
+	 */
+	for (uint32_t i = 0; gMaliCached && i < count; i++) {
+		struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
+
+		if (b != NULL && b->cached) {
+			continue;       /* (metal 310) its owner flushed every range it wrote */
+		}
+		flushBuffer(b);
+	}
 	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {
 		IOLockUnlock(gMaliLock);
 		hakios_mali_room();
@@ -805,6 +892,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			continue;
 		}
 		b->last_seq = seq;
+		gMaliStatNamed += b->size;
 		if (b->surface != NULL && !(handles[i] & kMaliSubmitSampled)) {
 			b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
 			if ((handles[i] & kMaliSubmitWritten) && wrote < 16 && (written[wrote] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
@@ -813,6 +901,21 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		}
 	}
 	IOLockUnlock(gMaliLock);
+	gMaliStatSubmits++;
+	gMaliStatBos += count;
+	{
+		uint64_t two = 0;
+
+		nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &two);
+		if (gMaliStatLoggedAt == 0) {
+			gMaliStatLoggedAt = mach_absolute_time();
+		} else if (mach_absolute_time() - gMaliStatLoggedAt >= two) {
+			IOLog("HakiosMali: %llu submits, %llu bos, %llu MB named, %llu cached bos\n",
+			    gMaliStatSubmits, gMaliStatBos, gMaliStatNamed >> 20, gMaliStatCachedBos);
+			gMaliStatSubmits = gMaliStatBos = gMaliStatNamed = gMaliStatCachedBos = 0;
+			gMaliStatLoggedAt = mach_absolute_time();
+		}
+	}
 	for (uint32_t k = 0; k < wrote; k++) {
 		MiniIOSurfaceWritten(written[k]);
 		MiniIOSurfaceDrop(written[k]);
@@ -956,6 +1059,10 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			b = buffer(r.wait.handle);
 			if (b != NULL && b->surface != NULL) {
 				flushSurface(b->surface);
+			} else if (gMaliCached && b != NULL && !b->cached) {
+				/* (hakios, metal 306) and a buffer of this client's in cached memory: what the GPU
+				 * wrote must not be hidden behind lines the processor fetched before it */
+				flushBuffer(b);
 			}
 			IOLockUnlock(gMaliLock);
 		}

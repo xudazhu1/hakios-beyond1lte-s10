@@ -242,6 +242,23 @@ typedef struct efi_cpu_arch {
 } efi_cpu_arch;
 
 #define EFI_MEMORY_UC           0x1ull
+#define EFI_MEMORY_RP           0x0000000000002000ull
+#define EFI_MEMORY_XP           0x0000000000004000ull
+#define EFI_MEMORY_RO           0x0000000000020000ull
+
+/*
+ * EFI_MEMORY_ATTRIBUTE_PROTOCOL (MdePkg/Include/Protocol/MemoryAttribute.h; Mu's CpuDxe implements it and its
+ * ClearMemoryAttributes knows EFI_MEMORY_XP). The CPU arch protocol's SetMemoryAttributes can only add, this can
+ * take away.
+ */
+typedef struct efi_memory_attribute {
+	efi_status (EFIAPI *get_memory_attributes)(struct efi_memory_attribute *self, uint64_t base, uint64_t length,
+	    uint64_t *attributes);
+	efi_status (EFIAPI *set_memory_attributes)(struct efi_memory_attribute *self, uint64_t base, uint64_t length,
+	    uint64_t attributes);
+	efi_status (EFIAPI *clear_memory_attributes)(struct efi_memory_attribute *self, uint64_t base, uint64_t length,
+	    uint64_t attributes);
+} efi_memory_attribute;
 
 /* Index of fields in EFI_SYSTEM_CONTEXT_AARCH64 viewed as an array of u64 */
 enum { EXC_CTX_FP = 29, EXC_CTX_LR = 30, EXC_CTX_SP = 31, EXC_CTX_ELR = 96, EXC_CTX_SPSR = 97, EXC_CTX_ESR = 99, EXC_CTX_FAR = 100 };

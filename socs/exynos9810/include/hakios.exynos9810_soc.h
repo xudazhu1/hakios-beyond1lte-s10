@@ -70,6 +70,19 @@
 #define EXYNOS_DPU_DMA_PA                       0x16070000UL
 #define EXYNOS_DSIM0_PA                         0x16080000UL
 
+/* The G3D's power domain and its clock, as drivers/gpu/mali/hakios.mali.c reads them: Samsung's 9810 pmucal_g3d and
+   cmucal-sfr.c. PLL_G3D is inside CMU_G3D (EXYNOS_CMU_G3D_PA, above). */
+#define EXYNOS_MALI_PLL_PA                     EXYNOS_CMU_G3D_PA
+#define EXYNOS_MALI_PLL_LOCKTIME               0x000u
+#define EXYNOS_MALI_PMU_G3D_CONFIGURATION      0x4040u         /* PMU + 0x4040: [3:0] = 0xF on */
+#define EXYNOS_MALI_PMU_G3D_STATUS             0x4044u
+#define EXYNOS_MALI_PMU_G3D_ON                 0xfu
+#define EXYNOS_MALI_PMU_SIZE                   0x5000u
+#define EXYNOS_MALI_DTZPC_GROUP                0u              /* the SMC's fourth argument */
+#define EXYNOS_MALI_GPU_ID                     0x6221u         /* GPU_ID >> 16: a Mali-G72 */
+#define EXYNOS_MALI_NAME                       "Mali-G72"
+#define EXYNOS_MALI_DVFS_INDEX                 4u              /* acpm_dvfs_exynos9810.h: dvfs_g3d */
+
 /* GPU */
 #define EXYNOS_MALI_PA                          0x17500000UL
 
@@ -108,6 +121,17 @@
 #define EXYNOS_PERIC0_USI01_MODE_PA             0x1041100CUL
 #define EXYNOS_PERIC0_USI03_MODE_PA             0x1041101CUL
 #define EXYNOS_PERIC0_USI03_HSI2C_PA            0x104B0000UL
+#define EXYNOS_PERIC0_USI03_GATE0               0x2018u        /* CLK_CON_GAT_GATE_CLK_PERIC0_USI03_USI */
+#define EXYNOS_PERIC0_USI03_GATE1               0x206Cu        /* RSTNSYNC_CLK_PERIC0_USI03_USI */
+#define EXYNOS_PERIC0_USI03_GATE2               0x20DCu        /* USI03_USI IPCLK */
+#define EXYNOS_PERIC0_USI03_GATE3               0x20E0u        /* USI03_USI PCLK */
+#define EXYNOS_PERIC0_USI03_NGATES              4
+#define EXYNOS_PERIC0_USI03_QCH                 0x3038u        /* QCH_CON_USI03_USI_QCH */
+#define EXYNOS_PERIC0_USI03_DIV                 0x1810u
+#define EXYNOS_PERIC0_USI03_MUX                 0x0120u
+/* the touch screen supplies in the S2MPS18: tsp_io (1.8 V) and tsp_avdd (3.0 V) */
+#define EXYNOS_TOUCH_LDO_DVDD                   0x6Cu
+#define EXYNOS_TOUCH_LDO_AVDD                   0x74u
 #define EXYNOS_PERIC0_USI00_SPI_PA              0x10450000UL
 #define EXYNOS_PERIC0_USI01_SPI_PA              0x10470000UL
 #define EXYNOS_PERIC1_USI07_MODE_PA             0x10811024UL

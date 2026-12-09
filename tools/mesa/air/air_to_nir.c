@@ -950,6 +950,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
 
          if (base + bytes > c->info->ubo_max[b])
             c->info->ubo_max[b] = base + bytes;
+         /* (hakios, metal 337) counted from zero: how far it really reads is unknown */
+         if (!nir_src_is_const(nir_src_for_ssa(off)))
+            c->info->ubo_dynamic |= 1u << b;
       }
 
       /*

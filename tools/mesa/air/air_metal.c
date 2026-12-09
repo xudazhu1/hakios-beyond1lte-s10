@@ -183,7 +183,13 @@ __attribute__((constructor))
 static void
 rwa_trace_init(void)
 {
-   rwa_trace_on = 1;
+   /* (hakios, metal 342) THE TRACE RING IS NOT FREE. It was left unconditional for a crash
+    * capture, and every draw writes eight to twelve lines into it: three snprintf passes
+    * each, about a thousand draws a frame. The ring is kept, and paid for only when the
+    * boot line asks (mtl_trace sets RWA_TRACE): a capture that says nothing is a frame's
+    * worth of milliseconds spent saying it.
+    */
+   rwa_trace_on = getenv("RWA_TRACE") != NULL;
    rwa_trace_console = getenv("RWA_TRACE_CONSOLE") != NULL;
    pan_trace_fn = rwa_trace_mark;
    rwa_trace_install();
@@ -4279,7 +4285,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
              * makes (nir_air.h, ubo_max_bytes), rounded to 16 and clamped by what is left and by panfrost's
              * own 64 KiB descriptor limit. A guess was wrong in both directions before: 4 KiB truncated a
              * block and a layer vanished for a frame, and 64 KiB copied a megabyte's worth per draw. */
-            size_t need = r->size;
+            /* (hakios, metal 338) NOT air.buffer_size. metal 337 sized the copy by it
+             * where the module declared one and the picture flashed during animations:
+             * the declared size has been wrong before (metal 309, same symptom), so the
+             * only number trusted here is the largest constant read the translator saw,
+             * with a floor (1 KiB) wide enough that a short window cannot cut a draw. */
+            size_t need = 0;
             size_t want;
             unsigned the_window = 0, the_shader_max = 0, the_index = 0;
 
@@ -4299,19 +4310,60 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                   if (window == 0)
                      window = shader_max;
                }
-               if (need == 0 && window != 0)
-                  need = ((size_t) window + 15) & ~(size_t) 15;
+               /* (hakios, metal 337) THE WINDOW IS A BOUND ONLY WHEN EVERY READ IN IT WAS
+                * AT A CONSTANT OFFSET. air_to_nir counts the largest offset+size it folded;
+                * a read at a uniform index is counted at zero and can land anywhere in the
+                * block, so one such read in the shader and the binding keeps the whole
+                * 16 KiB copy. This is what 309 got wrong: it copied a shrunk window that
+                * a runtime index then read past. */
+               /* (hakios, metal 338) A MEMBER OF AN ARGUMENT BUFFER KEEPS THE WHOLE COPY:
+                * its Metal index is one this frontend allocated and the translator's
+                * table can name a different binding under that number, so the window
+                * found there is another buffer's. And the floor of 1024 keeps a window
+                * that is right but short from cutting the next field the shader reads
+                * through a pointer this analysis did not follow. */
+               if (need == 0 && window != 0 && r->argbuf_set == ~0u &&
+                   !(info != NULL && info->ubo_dynamic != 0))
+                  need = MAX2((size_t) 512, ((size_t) window + 15) & ~(size_t) 15);
 
                the_window = window;
                the_shader_max = shader_max;
                the_index = looked;
             }
-            /* (hakios) 64 KiB -- panfrost's own descriptor clamp -- whatever the window says, because the
-             * shader's uniform offsets are computed at runtime and a static window cannot bound them
-             * (metal 128 measured 4 bytes and flashed). The copy is cheap now that the batch pool's slab is
-             * 512 KiB: before, a slab of exactly this size was a kernel allocation per draw. */
+            /* (hakios, metal 309) THE COPY IS THE BLOCK, NOT 64 KiB.
+             *
+             * 308 bound the shader's own buffer directly by asking panfrost for a four-byte UBO
+             * offset: it was the first build that did not crawl, and it tore during animations,
+             * because a frame encodes many draws over the same uniform buffer and the GPU runs
+             * them later -- every draw then read the last contents written, not its own. So the
+             * copy stays (one per draw), and what 308 proved is that its SIZE is the cost.
+             *
+             * `need` is air.buffer_size when the module carries it, else the largest uniform
+             * load the fragment stage makes (nir_air.h, ubo_max), rounded to 16. That is the
+             * block the shader can read, and it is tens of bytes where 64 KiB was copied. When
+             * neither answer exists the old 64 KiB is kept: a guessed window is what made metal
+             * 128 flash, so no window is better than a wrong one.
+             */
+            /* (hakios, metal 310) BACK TO THE WHOLE BLOCK. 309 copied `need` and tore
+             * during animations: the window a shader declares is not a bound on a uniform
+             * array indexed at run time. The copy is the price of correctness, and metal 310
+             * makes it cheap where it happens -- the pool's slabs are cached memory and the
+             * upload flushes exactly what it wrote (pan_pool.h). */
             (void) need;
-            want = MIN2(left, (size_t) 65536);
+            /* (hakios, metal 321) SIXTEEN KIBIBYTES, not 64: the copy is the fragment
+             * state's 300-800 us a draw (bn draw, metal 320), and everything the window
+             * server's fragment shaders read so far fits in this. The module's declared
+             * size was wrong once (metal 309 flashed), so this is a flat floor rather
+             * than a guess from the metadata: if a shader needs more it reads the wrong
+             * words, and the build is reverted. 64 KiB is panfrost's descriptor clamp,
+             * not what any of these shaders use.
+             */
+            /* (hakios, metal 337) THE COPY IS THE BLOCK THE SHADER DECLARED, NOT 16 KiB.
+             * `need` is air.buffer_size, or the largest constant uniform read, rounded to
+             * 16 -- and zero when neither bounds the shader, which keeps the old 16 KiB.
+             * metal 310 reverted 309's attempt because 309 shrank the window past a
+             * runtime index; metal 337 refuses to shrink that case (ubo_dynamic). */
+            want = MIN2(left, need != 0 ? need : (size_t) 16384);
 
             if (getenv("RWA_TIME") != NULL) {
                static size_t biggest;
@@ -7600,6 +7652,21 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
    return true;
 }
 
+/* (hakios, metal 345) THE AIR TIMERS TOO. Four clock_gettime per draw, and the sums that
+ * go with them, ran whether or not anything printed -- at a thousand draws a frame that is
+ * thousands of calls a frame, measuring a draw that was never asked about. One getenv, and
+ * the four calls happen only when RWA_TIME asked for them.
+ */
+static bool
+air_time_on(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("RWA_TIME") != NULL;
+   return on != 0;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
@@ -7609,7 +7676,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct pipe_context *pipe = device->pipe;
    struct timespec t_begin, t_pre, t_vbo, t_end;
 
-   clock_gettime(CLOCK_MONOTONIC, &t_begin);
+   if (air_time_on())
+      clock_gettime(CLOCK_MONOTONIC, &t_begin);
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
 
@@ -8593,6 +8661,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          if (!keep)
             hide_big = true;
       }
+      if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);
       rwa_trace("draw: draw_vbo %s %ux%u prim %u verts %u %s", fname, w, h, (unsigned) prim,
                 draw->vertex_count, hide_big ? "HIDDEN" : "run");
@@ -8607,7 +8676,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                     hidden);
       }
    }
-   clock_gettime(CLOCK_MONOTONIC, &t_vbo);
+   if (air_time_on())
+      clock_gettime(CLOCK_MONOTONIC, &t_vbo);
    rwa_trace("draw: draw_vbo returned");
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
@@ -8921,9 +8991,10 @@ unbind:
     * rwa_device's `bound` record). rwa_texture_destroy unbinds it when a bound surface goes away.
     */
 
-   clock_gettime(CLOCK_MONOTONIC, &t_end);
+   if (air_time_on())
+      clock_gettime(CLOCK_MONOTONIC, &t_end);
    rwa_trace("draw end");
-   {
+   if (air_time_on()) {
       /* (hakios, air drill) the draw's four milliseconds, split. */
       static unsigned long long setup_ns, vbo_ns, tail_ns;
       static unsigned long timed;

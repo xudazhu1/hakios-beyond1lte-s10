@@ -7281,6 +7281,8 @@ sweep_every_class(void)
 int
 main(int argc, char **argv)
 {
+	/* (hakios) unbuffered: a program that stops in an assert used to take its whole account of the steps with it */
+	setvbuf(stdout, NULL, _IONBF, 0);
 	struct sigaction sa = { 0 };
 
 	/* First, before anything: --time reports the distance from here to the first drawn

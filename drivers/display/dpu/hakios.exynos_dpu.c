@@ -53,6 +53,9 @@
  *     0x1008/0x100C + 0x30 w.
  *   DMA channel numbers (DATA_PATH_CONTROL_1) to IDMA blocks: 0 VG0, 1 VGF0, 2 VGF1, 3 G1, 4 VG1, 5 G0; the blocks
  *     in the order G0, G1, VG0, VG1, VGF0, VGF1 at 0x1000 steps from 0x16071000 (IDMA) and 0x16021000 (DPP).
+ *   The 9820 (DECON20) wires them differently: 0 GF0, 1 VGRFS, 2 GF1, 3 VGF, 4 VG, 5 VGS (DPU_CH2DMA in Samsung's
+ *     dpu20/cal_9820/decon_reg.c); its VGS SFRs sit at +0x4000 and VGF's at +0x5000, and the scaler fb_dpp uses is
+ *     VGRFS (type 5) on channel 1. It ran on the Galaxy S10 (beyond1lte) first.
  *   IDMA: ENABLE 0x000 (bit 4 SFR update force, bit 2 busy), IRQ 0x004 (status bits 21 config error, 19 read slave
  *     error, 17 deadlock), IN_CON 0x008 (bits 11-15 format, 3 block, 6-7 AFBC, 8-10 rotation), OUT_CON 0x00C,
  *     SRC_SIZE 0x010 (width in pixels = the stride, height), SRC_OFFSET 0x014, IMG_SIZE 0x018, IN_BASE_ADDR_Y/C
@@ -170,8 +173,36 @@ int hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lowe
 #define IDMA_VGF0               4               /* the blocks' order: G0 G1 VG0 VG1 VGF0 VGF1 */
 #define CHANNEL_VGF0            1
 
+/* Which IDMA block scans a window: DATA_PATH_CONTROL_1 holds the DECON's channel, and each SoC wires the channels to
+ * the blocks its own way (Samsung's DPU_CH2DMA: dpu20/cal_9820/decon_reg.c and cal_9810/decon_reg.c). */
+#if EXYNOS_DECON_PA == 0x19030000UL             /* the Exynos 9820's DECON20 */
+#define IDMA_IS_9820            1
+static const int type_of_channel[8] = { 0, 5, 1, 3, 2, 4, -1, -1 };
+static const char *const type_name[6] = { "GF0", "GF1", "VG", "VGF", "VGS", "VGRFS" };
+/* regs-dpp.h: the 9820's VGS SFRs come at +0x4000 and VGF's at +0x5000, the other way round from the enum's order */
+static unsigned
+type_step(unsigned type)
+{
+	static const unsigned step[6] = { 1, 2, 3, 5, 4, 6 };
+
+	return step[type];
+}
+#define type_has_scaler(t)      ((t) == 3 || (t) == 5)
+/* the block fb_dpp scales on, on the channel CHANNEL_VGF0 (1 on both chips): the 9820's channel 1 is VGRFS, whose DPP
+   has the widest scaler; VGF0 (type 4) is VGS there and has none (the DT's dpp nodes, regs-dpp.h) */
+#define IDMA_SCALER             5
+#else
+#define IDMA_IS_9820            0
 static const int type_of_channel[8] = { 2, 4, 5, 1, 3, 0, -1, -1 };
 static const char *const type_name[6] = { "G0", "G1", "VG0", "VG1", "VGF0", "VGF1" };
+static unsigned
+type_step(unsigned type)
+{
+	return type + 1;
+}
+#define type_has_scaler(t)      ((t) >= IDMA_VGF0)
+#define IDMA_SCALER             IDMA_VGF0
+#endif
 
 static vm_offset_t decon, dpp, dma;
 static int probed;                      /* 0 until probed; 1 if the DECON is as expected; -1 if not (nothing written) */
@@ -184,7 +215,7 @@ static unsigned nbuffers;
 
 static inline uint32_t rd(vm_offset_t base, uint32_t offset) { return *(volatile uint32_t *)(base + offset); }
 static inline void wr(vm_offset_t base, uint32_t offset, uint32_t value) { *(volatile uint32_t *)(base + offset) = value; }
-static inline vm_offset_t idma(unsigned type) { return dma + 0x1000 * (type + 1); }
+static inline vm_offset_t idma(unsigned type) { return dma + 0x1000 * type_step(type); }
 static inline vm_offset_t dppc(unsigned type) { return dpp + 0x1000 * (type + 1); }
 
 /* the shadow update taken (all of it: the DECON's request register reads 0); up to `ms` milliseconds */
@@ -211,8 +242,8 @@ dump_channel(const char *what, unsigned type)
 	    rd(i, IDMA_SRC_SIZE), rd(i, IDMA_SRC_OFFSET), rd(i, IDMA_IMG_SIZE), rd(i, IDMA_BASE_Y), rd(i, IDMA_BASE_C),
 	    rd(i, IDMA_DEADLOCK), rd(i, IDMA_BUS_CON), rd(i, IDMA_GATING), rd(i, IDMA_REQ_DEST), rd(i, IDMA_CFG_ERR),
 	    rd(d, DPP_ENABLE), rd(d, DPP_IRQ), rd(d, DPP_IN_CON), rd(d, DPP_IMG_SIZE),
-	    type >= IDMA_VGF0 ? rd(d, DPP_SCALED_SIZE) : 0, type >= 2 ? rd(d, DPP_H_RATIO) : 0,
-	    type >= 2 ? rd(d, DPP_V_RATIO) : 0, rd(d, DPP_CFG_ERR));
+	    type_has_scaler(type) ? rd(d, DPP_SCALED_SIZE) : 0, type_has_scaler(type) ? rd(d, DPP_H_RATIO) : 0,
+	    type_has_scaler(type) ? rd(d, DPP_V_RATIO) : 0, rd(d, DPP_CFG_ERR));
 }
 
 /*
@@ -233,9 +264,11 @@ hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t
 		return probed > 0 ? 0 : -1;
 	}
 	probed = -1;
-	if (fb_phys != 0xCC000000ULL || width != 1440 || height != 2960 || rowbytes != 1440 * 4) {
+	if (!((fb_phys == 0xCC000000ULL && width == 1440 && height == 2960 && rowbytes == 1440 * 4) ||
+	    (fb_phys == 0xCA000000ULL && width == 1440 && height == 3040 && rowbytes == 5760))) {
 		say("exynos_dpu: the boot framebuffer is at %#llx, %ux%u, %u bytes a row: not the S9's (0xcc000000, "
-		    "1440x2960): the DECON is left alone\n", fb_phys, width, height, rowbytes);
+		    "1440x2960) nor the S10's (0xca000000, 1440x3040): the DECON is left alone\n", fb_phys, width, height,
+		    rowbytes);
 		return -1;
 	}
 	decon = ml_io_map(DECON_PA, 0x2000);
@@ -607,7 +640,7 @@ setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 	coefficients(c);
 	setup_taps(d);
 	setup_ratio(d, sw, sh, dw, dh);
-	say("exynos_dpu: VGF0 scaler: %ux%u to %ux%u, ratio %x/%x, phases %d/%d, Catmull-Rom taps at half a pixel "
+	say("exynos_dpu: the scaler: %ux%u to %ux%u, ratio %x/%x, phases %d/%d, Catmull-Rom taps at half a pixel "
 	    "%d %d %d %d\n", sw, sh, dw, dh, rd(d, DPP_H_RATIO), rd(d, DPP_V_RATIO), (int32_t)rd(d, DPP_YH_POS),
 	    (int32_t)rd(d, DPP_YV_POS), c[8][0], c[8][1], c[8][2], c[8][3]);
 }
@@ -624,7 +657,7 @@ setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
  * and hakios_scanout_flip() take the lower window away in the update they ask for.
  *
  * The first time, VGF1 is set up and tried unseen: the lower window is turned on under the top one while that is still
- * opaque (alpha per frame, 255), three refreshes are waited for and VGF1's error state is read, as attach_vgf0() does.
+ * opaque (alpha per frame, 255), three refreshes are waited for and VGF1's error state is read, as attach_scaler() does.
  * Only then is the top window made to blend. Any error, and the planes are never asked for again (-1: the caller blends
  * on the processor, as before).
  *
@@ -897,13 +930,13 @@ hakios_scanout_detach(const char *why)
 }
 
 /*
- * VGF0 set up to read `phys` (width x height, rowbytes a row) and scale it to the boot window's size; then the window
- * is moved to it.
+ * The scaler (VGF0, or the 9820's VGRFS) set up to read `phys` (width x height, rowbytes a row) and scale it to the boot
+ * window's size; then the window is moved to it.
  */
 static int
-attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
+attach_scaler(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 {
-	vm_offset_t bi = idma(boot_type), bd = dppc(boot_type), i = idma(IDMA_VGF0), d = dppc(IDMA_VGF0);
+	vm_offset_t bi = idma(boot_type), bd = dppc(boot_type), i = idma(IDMA_SCALER), d = dppc(IDMA_SCALER);
 	uint32_t path1 = boot_data_path_1, in_con = rd(bi, IDMA_IN_CON), dpp_in = rd(bd, DPP_IN_CON);
 	uint32_t pw = rd(decon, WIN_END(win)) & 0x3fff, ph = rd(decon, WIN_END(win)) >> 16 & 0x3fff;
 	uint32_t frames, errors_i, errors_d, irq_i, irq_d;
@@ -912,22 +945,22 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	ph += 1;
 	for (unsigned w = 0; w < WINDOWS; w++) {
 		if (((path1 >> (4 * w)) & 7) == CHANNEL_VGF0 && (rd(decon, DATA_PATH_0) & (1u << (4 * w)))) {
-			say("exynos_dpu: VGF0 is window %u's already: not taken\n", w);
+			say("exynos_dpu: %s is window %u's already: not taken\n", type_name[IDMA_SCALER], w);
 			return -1;
 		}
 	}
-	if (boot_type == IDMA_VGF0 || (in_con & IN_CON_ODD) || (dpp_in & 7) != 0 || (rowbytes & 3) || rowbytes / 4 < width ||
+	if (boot_type == IDMA_SCALER || (in_con & IN_CON_ODD) || (dpp_in & 7) != 0 || (rowbytes & 3) || rowbytes / 4 < width ||
 	    width < 16 || height < 16 || pw > 4096 || ph > 4096 || width > 2 * pw || height > 2 * ph ||
 	    ph > 8 * height || pw > 8 * width || phys >> 32 || (phys & 0xff)) {
-		say("exynos_dpu: VGF0 cannot take it: in %x, DPP in %x, %ux%u (%u bytes a row) at %#llx to %ux%u\n", in_con,
-		    dpp_in, width, height, rowbytes, phys, pw, ph);
+		say("exynos_dpu: %s cannot take it: in %x, DPP in %x, %ux%u (%u bytes a row) at %#llx to %ux%u\n",
+		    type_name[IDMA_SCALER], in_con, dpp_in, width, height, rowbytes, phys, pw, ph);
 		return -1;
 	}
 	if (rd(i, IDMA_ENABLE) & OP_BUSY) {
-		say("exynos_dpu: VGF0's IDMA is busy: not taken\n");
+		say("exynos_dpu: %s's IDMA is busy: not taken\n", type_name[IDMA_SCALER]);
 		return -1;
 	}
-	dump_channel("before,", IDMA_VGF0);
+	dump_channel("before,", IDMA_SCALER);
 	/* IDMA: the boot channel's format and bus settings; this buffer and its sizes */
 	wr(i, IDMA_IN_CON, in_con & IN_CON_KEEP);
 	wr(i, IDMA_OUT_CON, rd(bi, IDMA_OUT_CON));
@@ -946,18 +979,18 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	wr(d, DPP_SCALED_SIZE, ph << 16 | pw);
 	setup_scaler(d, width, height, pw, ph);
 	wr(d, DPP_GATING, rd(bd, DPP_GATING));
-	/* VGF0 is idle, so its registers are taken now rather than at a frame of its own */
+	/* the scaler is idle, so its registers are taken now rather than at a frame of its own */
 	wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | SFR_UPDATE_FORCE);
 	wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | SFR_UPDATE_FORCE);
-	dump_channel("set up,", IDMA_VGF0);
+	dump_channel("set up,", IDMA_SCALER);
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: a shadow update is still pending (%x): not taken\n", rd(decon, SHADOW_REQ));
 		return -1;
 	}
-	/* move the window to VGF0 */
+	/* move the window to the scaler */
 	frames = rd(decon, FRAME_COUNT);
 	mode = 2;
-	channel_type = IDMA_VGF0;
+	channel_type = IDMA_SCALER;
 	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * win))) | (uint32_t)CHANNEL_VGF0 << (4 * win));
 	__asm__ volatile ("dsb sy" ::: "memory");
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
@@ -965,7 +998,7 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 		hakios_scanout_detach("the DECON did not take the window's new channel in 100 ms");
 		return -1;
 	}
-	/* wait for three refreshes on the new channel, then read VGF0's error state */
+	/* wait for three refreshes on the new channel, then read the scaler's error state */
 	for (unsigned ms = 0; ms < 100 && rd(decon, FRAME_COUNT) - frames < 3; ms++) {
 		IOSleep(1);
 	}
@@ -973,11 +1006,12 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
 	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
 	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
-	dump_channel("after the switch,", IDMA_VGF0);
-	say("exynos_dpu: VGF0 after %u refreshes: IDMA configuration errors %x, DPP's %x, IDMA error status %x, DPP's %x\n",
+	dump_channel("after the switch,", IDMA_SCALER);
+	say("exynos_dpu: %s after %u refreshes: IDMA configuration errors %x, DPP's %x, IDMA error status %x, DPP's %x\n",
+	    type_name[IDMA_SCALER],
 	    rd(decon, FRAME_COUNT) - frames, errors_i, errors_d, irq_i, irq_d);
 	if (errors_i || errors_d || irq_i || irq_d) {
-		hakios_scanout_detach("VGF0 reports errors");
+		hakios_scanout_detach("the scaler reports errors");
 		return -1;
 	}
 	return 0;
@@ -985,14 +1019,15 @@ attach_vgf0(uint64_t phys, uint32_t width, uint32_t height, uint32_t rowbytes)
 
 /*
  * The display driver hands over its buffers (physical addresses; `count` of them, `shown` the one already drawn) and
- * asks for mode 1 (flips on the boot loader's channel; buffers of the panel's size) or 2 (VGF0 scales). 0 if taken.
+ * asks for mode 1 (flips on the boot loader's channel; buffers of the panel's size) or 2 (the scaler takes it). 0 if
+ * taken.
  */
 int
 hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t width, uint32_t height, uint32_t rowbytes,
     unsigned shown)
 {
 	say("exynos_dpu: attach: %s asked for, %u buffers of %ux%u (%u bytes a row), the first at %#llx, %u drawn\n",
-	    want == 2 ? "VGF0's scaler (fb_dpp)" : want == 1 ? "flips (fb_flip)" : "nothing", count, width, height, rowbytes,
+	    want == 2 ? "the scaler (fb_dpp)" : want == 1 ? "flips (fb_flip)" : "nothing", count, width, height, rowbytes,
 	    count ? phys[0] : 0, shown);
 	if (probed <= 0 || mode != 0 || count < 2 || count > 4 || shown >= count) {
 		say("exynos_dpu: attach: refused (probe %d, mode %d, %u buffers, buffer %u drawn)\n", probed, mode, count, shown);
@@ -1023,9 +1058,10 @@ hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t w
 		}
 		return 0;
 	}
-	if (want == 2 && attach_vgf0(phys[shown], width, height, rowbytes) == 0) {
+	if (want == 2 && attach_scaler(phys[shown], width, height, rowbytes) == 0) {
 		scan_rowbytes = shown_rowbytes = rowbytes;
-		say("exynos_dpu: VGF0 scales %ux%u to the panel; flips between %u buffers\n", width, height, count);
+		say("exynos_dpu: %s scales %ux%u to the panel; flips between %u buffers\n", type_name[IDMA_SCALER], width,
+		    height, count);
 		if (PE_parse_boot_argn("fb_psr", &psr_ms, sizeof(psr_ms)) && psr_ms >= 50 && psr_ms <= 5000) {
 			psr_last_frame = mach_absolute_time();
 			psr_call = thread_call_allocate(psr_tick, NULL);
@@ -1037,7 +1073,7 @@ hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t w
 		return 0;
 	}
 	say("exynos_dpu: attach: %s not taken: the boot loader's window and buffer stay\n",
-	    want == 2 ? "VGF0's scaler" : "this mode");
+	    want == 2 ? "the scaler" : "this mode");
 	nbuffers = 0;
 	return -1;
 }

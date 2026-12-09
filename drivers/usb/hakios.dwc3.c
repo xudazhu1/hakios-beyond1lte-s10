@@ -1645,6 +1645,202 @@ console_usb(const char *arg)
 	}
 }
 
+/* hex operand of a console command, 0 if there is none */
+static uint64_t
+console_hex(const char **arg)
+{
+	uint64_t v = 0;
+	bool any = false;
+
+	while (**arg == ' ') {
+		(*arg)++;
+	}
+	if ((*arg)[0] == '0' && ((*arg)[1] == 'x' || (*arg)[1] == 'X')) {
+		*arg += 2;
+	}
+	for (;; (*arg)++) {
+		char c = **arg;
+		unsigned d;
+
+		if (c >= '0' && c <= '9') {
+			d = (unsigned)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			d = (unsigned)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			d = (unsigned)(c - 'A' + 10);
+		} else {
+			break;
+		}
+		v = (v << 4) | d;
+		any = true;
+	}
+	return any ? v : 0;
+}
+
+static void
+console_smc4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t answer[4])
+{
+	register uint64_t x0 __asm__("x0") = a0;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	answer[0] = x0;
+	answer[1] = x1;
+	answer[2] = x2;
+	answer[3] = x3;
+}
+
+/* smc A0 A1 A2 A3, all hex: what EL3 answers, as it answers it */
+static void
+console_smc(const char *arg)
+{
+	uint64_t a[4], r[4];
+
+	for (unsigned i = 0; i < 4; i++) {
+		a[i] = console_hex(&arg);
+	}
+	console_smc4(a[0], a[1], a[2], a[3], r);
+	con("usb: smc(%#llx, %#llx, %#llx, %#llx) -> %#llx %#llx %#llx %#llx\n", a[0], a[1], a[2], a[3], r[0], r[1],
+	    r[2], r[3]);
+}
+
+/*
+ * ppmpu [PA] [CH]: the PPMPU's latched illegal access(es). PA is where EL3 writes the fail info (hex; default
+ * 0xeb300000, free DRAM below the pstore block), CH the channel count (default 4, the 9820's).
+ */
+static void
+console_ppmpu(const char *arg)
+{
+	uint64_t pa = console_hex(&arg);
+	uint32_t ch = console_number(&arg, 4, 1, 4);
+	uint64_t r[4];
+
+	if (pa == 0) {
+		pa = 0xEB300000ULL;
+	}
+	con("usb: ppmpu: buffer %#llx, %u channels\n", pa, ch);
+	console_smc4(0x8200211BULL, ch, 28, 0, r);
+	con("usb: ppmpu: check(%u, 28) -> %#llx %#llx %#llx %#llx (0xA00A bad ch, 0xA00B bad size)\n", ch, r[0], r[1],
+	    r[2], r[3]);
+	for (uint32_t dir = 0; dir < 2; dir++) {
+		for (uint32_t c = 0; c < ch; c++) {
+			volatile uint32_t *f;
+			vm_offset_t va;
+
+			console_smc4(0x8200211AULL, pa, ((uint64_t)dir << 16) | c, 0x50504D50ULL, r);
+			con("usb: ppmpu: get(dir %u, ch %u) -> %#llx (0x1EED need log, 0x2419 skip)\n", dir, c, r[0]);
+			va = ml_io_map(pa, 0x1000);
+			if (va == 0) {
+				continue;
+			}
+			f = (volatile uint32_t *)va;
+			for (uint32_t i = 0; i < ch; i++) {
+				volatile uint32_t *e = f + i * 7;
+
+				if (e[0] == 0) {
+					continue;
+				}
+				con("usb: ppmpu:  ch%u stat %08x read %02x%08x id/vc %08x write %02x%08x id/vc %08x\n", i,
+				    e[0], e[2] & 0xFF, e[1], e[3], e[5] & 0xFF, e[4], e[6]);
+			}
+		}
+	}
+}
+
+/* pmu OFF [N]: N words of the PMU, through the driver's mapping (OFF is a byte offset in hex) */
+static void
+console_pmu(const char *arg)
+{
+	uint32_t off = (uint32_t)console_hex(&arg);
+	uint32_t n = console_number(&arg, 4, 1, 64);
+
+	con("usb: pmu +%#x, %u words (the driver's mapping)\n", off, n);
+	for (uint32_t i = 0; i < n; i += 4) {
+		con("usb: pmu %#06x: %08x %08x %08x %08x\n", off + i * 4,
+		    hakios_pmu_read(off + (i + 0) * 4), hakios_pmu_read(off + (i + 1) * 4),
+		    hakios_pmu_read(off + (i + 2) * 4), hakios_pmu_read(off + (i + 3) * 4));
+	}
+}
+
+/* peek ADDR [LEN]: hex and ascii of a physical range, ADDR in hex, LEN decimal (64 by default) */
+static void
+console_peek(const char *arg)
+{
+	uint64_t addr = console_hex(&arg);
+	uint32_t len = console_number(&arg, 64, 1, 4096);
+	uint64_t base = addr & ~0xFFFULL, off = addr - base;
+	uint64_t size = (off + len + 0xFFF) & ~0xFFFULL;
+	volatile unsigned char *va = (volatile unsigned char *)ml_io_map(base, size);
+
+	if (va == NULL) {
+		con("usb: peek: %#llx cannot be mapped\n", addr);
+		return;
+	}
+	con("usb: peek %#llx, %u bytes\n", addr, len);
+	for (uint32_t i = 0; i < len; i += 16) {
+		char ascii[17];
+		unsigned j;
+
+		for (j = 0; j < 16 && i + j < len; j++) {
+			unsigned char c = va[off + i + j];
+
+			ascii[j] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+		}
+		ascii[j] = 0;
+		con("usb: %08llx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x  %s\n",
+		    addr + i,
+		    i + 0 < len ? va[off + i + 0] : 0, i + 1 < len ? va[off + i + 1] : 0,
+		    i + 2 < len ? va[off + i + 2] : 0, i + 3 < len ? va[off + i + 3] : 0,
+		    i + 4 < len ? va[off + i + 4] : 0, i + 5 < len ? va[off + i + 5] : 0,
+		    i + 6 < len ? va[off + i + 6] : 0, i + 7 < len ? va[off + i + 7] : 0,
+		    i + 8 < len ? va[off + i + 8] : 0, i + 9 < len ? va[off + i + 9] : 0,
+		    i + 10 < len ? va[off + i + 10] : 0, i + 11 < len ? va[off + i + 11] : 0,
+		    i + 12 < len ? va[off + i + 12] : 0, i + 13 < len ? va[off + i + 13] : 0,
+		    i + 14 < len ? va[off + i + 14] : 0, i + 15 < len ? va[off + i + 15] : 0,
+		    ascii);
+	}
+}
+
+/*
+ * seclog [HWIRQ]: the vendor kernel's SMC_CMD_SEC_LOG_INFO (0x82000610) with the secure log's buffer
+ * (SECLOG_LOG_BUF_BASE 0xC0000000, 64K a CPU) and the interrupt EL3 raises when it has logged (SPI 224, so
+ * hwirq 256). The SPI is masked first: XNU has no handler for it, and the buffer is read by hand anyway.
+ */
+static void
+console_seclog(const char *arg)
+{
+	uint32_t hwirq = console_number(&arg, 256, 0, 1023);
+	uint64_t base = console_hex(&arg);
+	uint32_t spi = hwirq >= 32 ? hwirq - 32 : hwirq;
+	volatile uint32_t *gic = (volatile uint32_t *)ml_io_map(0x10101000, 0x1000);
+	uint64_t r[4];
+
+	if (base == 0) {
+		base = 0xC0000000ULL;
+	}
+	while (*arg == ' ') {
+		arg++;
+	}
+	if (strncmp(arg, "on", 2) == 0) {
+		/* leave it enabled (the vendor registers the IRQ before the SMC) */
+		if (gic != NULL) {
+			gic[(0x100 / 4) + (spi / 32)] = 1u << (spi % 32);
+			con("usb: seclog: SPI %u enabled (ISENABLER %08x)\n", spi, gic[(0x100 / 4) + (spi / 32)]);
+		}
+	} else if (gic != NULL) {
+		gic[(0x180 / 4) + (spi / 32)] = 1u << (spi % 32);
+		con("usb: seclog: SPI %u masked; ICENABLER now %08x\n", spi, gic[(0x180 / 4) + (spi / 32)]);
+	} else {
+		con("usb: seclog: the GIC cannot be mapped; the SPI stays as it is\n");
+	}
+	console_smc4(0x82000610ULL, base, 0x80000ULL, hwirq, r);
+	con("usb: seclog: SMC 0x82000610(%#llx, size %#x, hwirq %u) -> %#llx %#llx %#llx %#llx\n", base, 0x80000, hwirq,
+	    r[0], r[1], r[2], r[3]);
+}
+
 static void
 console(char *line)
 {
@@ -1665,7 +1861,7 @@ console(char *line)
 		    "log (the kernel's log again from its start), shot [N] (the panel's picture, binary: tools/usb-shot.py), "
 		    "camshot [N] [tp] (the S9's front camera, cam_s9=6: tools/usb-shot.py --cam), "
 		    "irshot [N] (the S9's iris camera, iris_s9=5: tools/usb-shot.py --iris), "
-		    "ufs (the storage's ufs=3 summary), "
+		    "ufs (the storage's ufs=3 summary), fwlog [MASK] (the firmware's log areas: 1 secmagic, 2 pstore, 4 seclog, 8/16/32 dss), smc A0 A1 A2 A3 (hex: one SMC to EL3), seclog [HWIRQ] [PA] [on] (SMC 0x82000610: EL3 logs into PA, default 0xC0000000; on leaves its SPI enabled), peek ADDR [LEN] (hex+ascii of a physical range; ADDR hex), pmu OFF [N] (PMU words by byte offset, through the driver's mapping), ppmpu [PA] [CH] (EL3's PPMPU fail info), "
 		    "abox [tone [S] | rec [S] | r BLOCK OFF [N] | w BLOCK OFF VALUE | set NAME VALUE] (the S9's speaker path, abox=N; "
 		    "rec: S seconds of the codec's microphone, sent as a camshot's bytes), "
 		    "codec [power | r REG [N] | w REG VALUE] (the S9's audio codec, cs47l93=N), "
@@ -1744,6 +1940,18 @@ console(char *line)
 		hakios_bt_console(arg);
 	} else if (strcmp(line, "ufs") == 0) {
 		hakios_ufs_summary("asked on the USB console", 1);
+	} else if (strcmp(line, "fwlog") == 0) {
+		hakios_fwlog_dump((uint32_t)console_number(&arg, 1, 0, 63));
+	} else if (strcmp(line, "smc") == 0) {
+		console_smc(arg);
+	} else if (strcmp(line, "seclog") == 0) {
+		console_seclog(arg);
+	} else if (strcmp(line, "peek") == 0) {
+		console_peek(arg);
+	} else if (strcmp(line, "pmu") == 0) {
+		console_pmu(arg);
+	} else if (strcmp(line, "ppmpu") == 0) {
+		console_ppmpu(arg);
 	} else if (strcmp(line, "sh") == 0) {
 		console_devsh(arg);
 	} else if (strcmp(line, "warm") == 0) {

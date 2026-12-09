@@ -187,6 +187,32 @@ flash_root(const char *dev)
 	    bind_dir(in_image("/xpc"), "/flash/System/Library/xpc"), "our launchd jobs, not Darwin's");
 	check(bind_dir(in_image("/hal"), "/flash/System/Library/Audio/Plug-Ins/HAL"),
 	    "our audio device, not Apple's plug-ins");
+	{
+		struct stat ext_st;
+
+		if (stat(in_image("/extensions"), &ext_st) == 0) {
+			ok = mount("bindfs", "/flash/System/Library/Extensions", MNT_RDONLY | MNT_UNION,
+			    (void *)in_image("/extensions")) == 0;
+			if (!ok) {
+				printf("  bindfs the image's extensions on /flash/System/Library/Extensions, union: %s\n",
+				    strerror(errno));
+			}
+			check(ok, "the Metal bundle in /System/Library/Extensions");
+		}
+	}
+	{
+		struct stat qc_st;
+
+		if (stat(in_image("/quartzcore"), &qc_st) == 0) {
+			ok = mount("bindfs", "/flash/System/Library/Frameworks/QuartzCore.framework",
+			    MNT_RDONLY | MNT_UNION, (void *)in_image("/quartzcore")) == 0;
+			if (!ok) {
+				printf("  bindfs default.metallib on the flash's QuartzCore.framework, union: %s\n",
+				    strerror(errno));
+			}
+			check(ok, "default.metallib in QuartzCore.framework");
+		}
+	}
 	if (stat("/fw", &fw_st) == 0) {
 		/* the audio DSP's firmware and the speakers' configuration, from the RAM image as in a RAM boot */
 		check(synthetic_dir("/flash/fw") && bind_dir("/fw", "/flash/fw"), "the firmware on /fw (adsp=1, sound=N)");
@@ -887,6 +913,14 @@ mount_data_volume(void)
 		return 0;
 	}
 	printf("  /private/var: HFS Plus from %s, kept between boots\n", dev);
+	/*
+	 * mkfs.hfsplus leaves the volume's root directory 0:0 with mode 0: only root can enter it, and every user service
+	 * fails with EACCES at /var (launchd: "Unable to set current working directory ... error 0xd"). The images are
+	 * made with -U 0 -G 0 -M 0755 now; this fixes one made before that, at every boot (idempotent).
+	 */
+	if (chmod("/private/var", 0755) != 0 || chown("/private/var", 0, 0) != 0) {
+		printf("  /private/var: its root directory cannot be made 0:0 0755: %s\n", strerror(errno));
+	}
 	return 1;
 }
 
@@ -1073,6 +1107,57 @@ forget_launchservices_on_new_image(void)
 	    want, removed);
 }
 
+/*
+ * (hakios, metal 145) The home screen state SpringBoardHome reads through Intents can be torn by a
+ * reset (this port is debugged by resetting the phone). SpringBoard then aborts before it draws
+ * anything -- "*** -[__NSDictionaryM setObject:forKeyedSubscript:]: key cannot be nil", in Intents,
+ * called from SpringBoardHome -- and repeats, so the phone stays black. Move the icon state aside
+ * once (a marker says it was done) and SpringBoard writes a fresh one: the layout and the widgets
+ * are new; the applications, the accounts and everything else in /private/var are not touched.
+ */
+static void
+reset_home_state_once(void)
+{
+	static const char *const state[] = {
+		"/private/var/mobile/Library/SpringBoard/IconState.plist",
+		"/private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
+		"/private/var/mobile/Library/SpringBoard/IconState.plist.bak",
+		"/private/var/mobile/Library/SpringBoard/WidgetState.plist",
+	};
+	const char *marker = "/private/var/.hakios-home-state-reset";
+	struct stat st;
+	int fd;
+
+	if (lstat(marker, &st) == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(state) / sizeof(state[0]); i++) {
+		char to[160];
+		size_t n;
+
+		if (lstat(state[i], &st) != 0) {
+			continue;
+		}
+		n = strlen(state[i]);
+		if (n + 5 > sizeof(to)) {
+			continue;
+		}
+		memcpy(to, state[i], n);
+		memcpy(to + n, ".bad", 5);
+		if (rename(state[i], to) == 0) {
+			printf("  home screen state: %s moved to %s\n", state[i], to);
+		} else {
+			printf("  home screen state: %s cannot be moved: %s\n", state[i],
+			       strerror(errno));
+		}
+	}
+	fd = open(marker, O_WRONLY | O_CREAT, 0644);
+	if (fd >= 0) {
+		close(fd);
+		printf("  home screen state: moved aside once; SpringBoard writes a new one\n");
+	}
+}
+
 static void
 mount_writable(void)
 {
@@ -1087,6 +1172,8 @@ mount_writable(void)
 	printf("\n-- writable filesystem --\n");
 	gettimeofday(&t0, NULL);
 	var_kept = mount_data_volume();
+	if (var_kept)
+		reset_home_state_once();
 	if (var_kept) {
 		static const char *const own[] = { "/private/var/tmp", "/private/var/run", "/private/var/vm" };
 
@@ -1791,6 +1878,55 @@ audio_plugins(void)
 	    "our audio device in the audio server's plug-in directory (the system image has none)");
 }
 
+/*
+ * CoreAnimation's own Metal renderer opens QuartzCore.framework/default.metallib by path; this image, made for the
+ * iPhone X, has only default.pipelinelib there. The image's /quartzcore holds that one file, union-mounted over the
+ * framework so the rest of it stays visible.
+ */
+static void
+quartzcore_metallib(void)
+{
+	static const char framework[] = "/System/Library/Frameworks/QuartzCore.framework";
+	struct stat st;
+
+	if (lstat("/System/Library/Frameworks/QuartzCore.framework/default.metallib", &st) == 0) {
+		return;
+	}
+	if (stat(in_image("/quartzcore"), &st) != 0) {
+		return;
+	}
+	if (mount("bindfs", framework, MNT_RDONLY | MNT_UNION, (void *)in_image("/quartzcore")) == 0) {
+		printf("init: default.metallib in %s, over the image's (union)\n", framework);
+	} else {
+		printf("init: bindfs default.metallib on %s: %s\n", framework, strerror(errno));
+	}
+}
+
+/*
+ * The Metal plug-in: the accelerator names HakiosMetal (boot-arg metal=1, MiniIOMobileFramebuffer.cpp) and Metal opens
+ * /System/Library/Extensions/HakiosMetal.bundle. The system image has that entry only when it was built with SYSTEM=1;
+ * this image's own /extensions (one symlink, to /redwood/lib/HakiosMetal.bundle) goes over the system's as a union,
+ * nothing hidden, as audio_plugins() does for the audio server's plug-ins.
+ */
+static void
+metal_bundle(void)
+{
+	static const char ext[] = "/System/Library/Extensions";
+	struct stat st;
+
+	if (lstat("/System/Library/Extensions/HakiosMetal.bundle", &st) == 0) {
+		return;
+	}
+	if (stat(in_image("/extensions"), &st) != 0) {
+		return;
+	}
+	if (mount("bindfs", ext, MNT_RDONLY | MNT_UNION, (void *)in_image("/extensions")) == 0) {
+		printf("init: the Metal bundle in %s, over the image's (union)\n", ext);
+	} else {
+		printf("init: bindfs the Metal bundle on %s: %s\n", ext, strerror(errno));
+	}
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1848,6 +1984,8 @@ main(int argc, char **argv, char **envp)
 	configure_inject();
 	configure_vnodes();
 	audio_plugins();
+	metal_bundle();
+	quartzcore_metallib();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

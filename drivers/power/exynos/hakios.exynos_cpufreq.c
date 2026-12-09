@@ -167,6 +167,7 @@ extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
 extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
 extern uint64_t hakios_exynos_tmu_age_ms(void);       /* since its last reading */
 extern int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
+extern int32_t hakios_acpm_tmu_celsius(void);         /* the APM's TMU, Celsius; -273 until one (drivers/core/hakios.platform.c) */
 extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 extern void *cpu_to_processor(int cpu);
 extern void *thread_bind(void *processor);
@@ -273,6 +274,7 @@ static int boost_event;
 /* the policy (see the head): written by the boot-arg and kern.hakios.gov_policy, read by this file's thread */
 static uint32_t gov_policy = 1;
 static uint32_t gov_stat = 1;
+static uint32_t acpm_temp, big_unlock;          /* cpufreq_gov_acpm_temp / cpufreq_gov_big_unlock (the 9820's, see the head) */
 static uint64_t burst_span, hold_span;
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
 static struct scion_park park;
@@ -1087,8 +1089,18 @@ ocpg_top(struct cluster *c)
 static uint32_t
 big_held(struct cluster *c, uint32_t max)
 {
-	static bool said;
-	uint32_t held = ceil_big(max, ocpg_top(c));
+	static bool said, unlock_said;
+	uint32_t held;
+
+	if (big_unlock != 0) {
+		if (!unlock_said) {
+			unlock_said = true;
+			say("cpufreq_gov: big: the 1794 MHz clip is off (cpufreq_gov_big_unlock=1): the OCP guard is NOT running; the "
+			    "ceiling is the online count's (%u kHz with %u on)\n", big_online_limit(c->online), c->online);
+		}
+		return max;
+	}
+	held = ceil_big(max, ocpg_top(c));
 
 	if (held == CEIL_HELD_KHZ && max > held && !said) {
 		said = true;
@@ -1693,6 +1705,13 @@ read_temp(struct cluster *c)
 	static bool compared[2];
 	int32_t mc = hakios_exynos_tmu_zone_mc(c->tmu_zone);
 
+	if (mc == NOT_READ_MC && acpm_temp != 0) {
+		int32_t acpm = hakios_acpm_tmu_celsius() * 1000;
+
+		if (acpm > 0) {
+			mc = acpm;
+		}
+	}
 	if (!compared[c->tmu_zone] && mc != NOT_READ_MC) {
 		int value = NOT_READ_MC;
 		size_t size = sizeof(value);
@@ -1964,6 +1983,8 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("cpufreq_gov_lit_min", &lit_min, sizeof(lit_min));
 	(void)PE_parse_boot_argn("cpufreq_gov_big_max", &big_max, sizeof(big_max));
 	(void)PE_parse_boot_argn("cpufreq_gov_big_min", &big_min, sizeof(big_min));
+	(void)PE_parse_boot_argn("cpufreq_gov_acpm_temp", &acpm_temp, sizeof(acpm_temp));
+	(void)PE_parse_boot_argn("cpufreq_gov_big_unlock", &big_unlock, sizeof(big_unlock));
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));

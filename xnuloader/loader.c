@@ -350,6 +350,21 @@ core_number(const struct platform *plat, uint64_t mpidr)
 
 static int starts_with(const char *s, const char *prefix);
 
+/* diag=1 among the kernel's arguments: the bring-up diagnostics (the PMU record, the loader's log kept in RAM). */
+static int
+diag_wanted(const char *cmdline)
+{
+	for (const char *c = cmdline; c != NULL && *c; c++) {
+		if (c != cmdline && c[-1] != ' ') {
+			continue;
+		}
+		if (starts_with(c, "diag=1") && (c[6] == 0 || c[6] == ' ')) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /*
  * loader_platform=NAME on the payload's command line: the platform of that name in place of `plat`, if it is one of
  * plat's siblings (sibling_platforms: the same SoC, board and memory map, only the name differs), else `plat` as it was.
@@ -394,6 +409,8 @@ static struct platform platform_qemu_virt_gicv2;
  * restart and not a power-off; INFORM3 (+0x80C) 0x12345674, recovery. recovery=0 on the command line: back into BOOT.
  */
 static const struct platform *PLAT;      /* (the device found, below) */
+static uint64_t psci_low_entry_pa;
+static void psci_low_serve(uint64_t low, uint64_t entry);
 static int reset_to_recovery = 1;
 
 static void
@@ -451,6 +468,19 @@ platform_restart(void)
 			flush_log();
 		}
 		recovery_after_reset();
+	}
+	/*
+	 * Reset-marker test: say in INFORM3 that the loader is the one resetting, in a word a software reset keeps.
+	 * The kernel writes "BOOT" (0x544f4f42) at its start; if that is still there next boot, no loader restart
+	 * happened and the reset came from outside this image. 0x44414f4c reads "LOAD".
+	 */
+	if (PLAT != NULL && PLAT->reset_marker_pmu != 0) {
+		*(volatile uint32_t *)(uintptr_t)(PLAT->reset_marker_pmu + 0x80C) = 0x44414f4cu;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		if (!again) {
+			print("restart: INFORM3 44414f4c (the loader's marker; the kernel wrote 544f4f42)\n");
+			flush_log();
+		}
 	}
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
@@ -1130,6 +1160,8 @@ extra_ram_claim(void)
  */
 static int starts_with(const char *s, const char *prefix);
 
+static void diag_save_before_kernel(void);
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -1570,6 +1602,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ba->commandLine[n++] = *c;
 		}
 	}
+	if (psci_low_entry_pa != 0) {
+		const char *prefix = "psci_low_entry=0x";
+		static const char hex[] = "0123456789abcdef";
+
+		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		for (int shift = 60; shift >= 0; shift -= 4) {
+			ba->commandLine[n++] = hex[(psci_low_entry_pa >> shift) & 0xf];
+		}
+		ba->commandLine[n++] = ' ';
+	}
 	/* the root is the first RAM disk unless the payload says otherwise */
 	int own_root = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
@@ -1820,7 +1864,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* Panic log region: RAM outside XNU's window (tail of the payload reservation). */
 	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
-	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+	/* PANIC_LOG_KEEP: a panic from the session before this one is left for the kernel to print ("FUNK") */
+	if (*(volatile uint32_t *)(uintptr_t)PANIC_LOG_BASE != 0x46554e4b) {
+		memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+	}
 	dt_begin(&w, "pram");
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
@@ -1876,7 +1923,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
-				if (state == 1 || state == PSCI_NOT_SUPPORTED || (state == 0 && plat->affinity_unreliable)) {
+				if (plat->affinity_unreliable || state == 1 || state == PSCI_NOT_SUPPORTED || state < 0) {
+					if (plat->affinity_unreliable && state != 1) {
+						print("core %x: AFFINITY_INFO said %d; listed anyway (affinity_unreliable)\n", mpidr,
+						    (int)state);
+					}
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
@@ -2021,6 +2072,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		clean_dcache(0xCA800000, 0xCA800000 + 2048);
 		flush_dcache(phys_base, top);
+		if (psci_low_entry_pa != 0) {
+			psci_low_serve(psci_low_entry_pa, entry_va + slide);
+		}
+		if (diag_wanted(pi.cmdline)) {
+			diag_save_before_kernel();
+		}
 		jump_to_kernel(entry_va + slide, ba_pa);
 	}
 	flush_log();
@@ -2579,6 +2636,136 @@ print_banner(void)
 	print("\n");
 }
 
+/*
+ * The CPU_ON trampoline in the loader's low page (see efi_main). The kernel's entry is a physical address above
+ * 4 GB; the 9820's PSCI truncates it. The code turns the MMU off, drops an EL2/EL3 core to EL1, and branches to
+ * the entry with x0-x3 untouched (scripts/lowtramp.S has it as assembly).
+ */
+static void
+psci_low_serve(uint64_t low, uint64_t entry)
+{
+	static const uint32_t code[] = {
+		0xD2800009,
+		0xF2A00009,
+		0x5294342A,
+		0xB900012A,
+		0xD538100B,
+		0xB900192B,
+		0x927FF96B,
+		0xD518100B,
+		0xD5033FDF,
+		0x58000670,
+		0x5294544A,
+		0xB900052A,
+		0xB940020B,
+		0xB900092B,
+		0x5294746A,
+		0xB9000D2A,
+		0xD538424B,
+		0xB900112B,
+		0xD53800AB,
+		0xB900152B,
+		0xD538040B,
+		0xB9001D2B,
+		0x5294948A,
+		0xB900212A,
+		0xD538424B,
+		0xD342FD6B,
+		0xF100097F,
+		0x540000A0,
+		0xF1000D7F,
+		0x54000240,
+		0x580003D0,
+		0xD61F0200,
+		0x5294B4AA,
+		0xB900252A,
+		0x58000350,
+		0xD51C4030,
+		0xD28078AB,
+		0xD51C400B,
+		0xD53C110B,
+		0xD2A1000C,
+		0x8A2C016B,
+		0xD2C0008C,
+		0x8A2C016B,
+		0xB261016B,
+		0xD51C110B,
+		0xD5033FDF,
+		0xD69F03E0,
+		0x5294D4CA,
+		0xB900292A,
+		0x58000170,
+		0xD51E4030,
+		0xD28078AB,
+		0xD51E400B,
+		0xD53E110B,
+		0xB240016B,
+		0xD280800C,
+		0xAA0C016B,
+		0xD51E110B,
+		0xD5033FDF,
+		0xD69F03E0,
+	};
+	volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)low;
+	uint32_t marker_lo = (uint32_t)((low + 0x100) & 0xffff);
+	uint32_t marker_hi = (uint32_t)(((low + 0x100) >> 16) & 0xffff);
+	unsigned i;
+
+	/*
+	 * A pattern first: a page whose write does not come back is not one to put code in (the kernel reads the
+	 * same words back and logs them).
+	 */
+	w[0] = 0xfeedface;
+	if (w[0] != 0xfeedface) {
+		print("psci: the low page at %x does not hold a write\n", low);
+	}
+	for (i = 0; i < sizeof(code) / sizeof(code[0]); i++) {
+		w[i] = code[i];
+	}
+	w[0] = 0xD2800009 | (marker_lo << 5);       /* movz x9, #lo16(marker) */
+	w[1] = 0xF2A00009 | (marker_hi << 5);       /* movk x9, #hi16(marker), lsl 16 */
+	*(volatile uint64_t *)(uintptr_t)(low + 0xF0) = entry;
+	*(volatile uint32_t *)(uintptr_t)(low + 0x3F4) = 0x4c4f5754;    /* "LOWT": written, kernel leaves it alone */
+	clean_dcache(low, low + 0x1000);
+	flush_dcache(low, low + 0x1000);
+	print("psci: the low page at %x carries the trampoline to %x\n", low, entry);
+}
+
+/*
+ * Bring-up evidence that outlives a restart.  The console is gone when the phone resets, and the loader's
+ * log is otherwise written only when a kernel comes back (write_logs): write it to the platform's RAM log
+ * now, and keep the panic log region as this boot found it -- the session before this one's panic text, or
+ * the last crumb hsi2c_note() left before the SoC hung -- in the payload reservation, just under the panic
+ * log.  Both are outside XNU's window, so the kernel's console can read them after the next start:
+ * "peek eb30c000" (the loader's log) and the DIAG_PANIC_COPY_PA ("KPAN", the panic log).
+ */
+#define DIAG_PANIC_COPY_PA  (PANIC_LOG_BASE - 0x100000ULL)
+
+static void
+diag_save_before_kernel(void)
+{
+	const struct payload_header *ph = (const struct payload_header *)payload_base;
+	volatile const uint32_t *src = (volatile const uint32_t *)(uintptr_t)PANIC_LOG_BASE;
+	volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)DIAG_PANIC_COPY_PA;
+	uint32_t was = src[0];
+
+	if (ph->magic == PAYLOAD_MAGIC && (uint64_t)ph->size > DIAG_PANIC_COPY_PA - payload_base) {
+		print("diag: the payload reaches %x: the panic log is not kept there\n", DIAG_PANIC_COPY_PA);
+	} else {
+		dst[0] = 0x4E41504B;            /* "KPAN" */
+		dst[1] = PANIC_LOG_SIZE;
+		dst[2] = was;
+		for (uint64_t i = 0; i < PANIC_LOG_SIZE / 4; i++) {
+			dst[3 + i] = src[i];
+		}
+		clean_dcache(DIAG_PANIC_COPY_PA, DIAG_PANIC_COPY_PA + 12 + PANIC_LOG_SIZE);
+		print("diag: panic log %x -> %x (first word %08x); the loader's log goes to %x\n",
+		    PANIC_LOG_BASE, DIAG_PANIC_COPY_PA, was, ram_log_base);
+	}
+	compose_logs(NULL, 0);
+	write_ram_log();
+}
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -2590,6 +2777,26 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
+	{
+		/*
+		 * The record S-Boot leaves at the start of the second DRAM bank: RST_STAT, and, when the hypervisor (uH,
+		 * TIMA/RKP) stopped the AP, TIMA_RKP_POLICY_VIOLATION or TIMA_RKP_VMM_PANIC. XNU's RAM window starts in
+		 * that bank, so this is the last moment it can be read. Copied to 0xeb300000 (free DRAM under the pstore
+		 * block) with the tag "TIMA", for the kernel's console to read after boot.
+		 */
+		volatile uint32_t *src = (volatile uint32_t *)(uintptr_t)0x880000000ULL;
+		volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)0xEB300000ULL;
+		unsigned i;
+
+		dst[0] = 0x414d4954;    /* "TIMA" */
+		dst[1] = 128;           /* the words that follow */
+		for (i = 0; i < 128; i++) {
+			dst[2 + i] = src[i];
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		print("tima: 0x880000000 -> 0xeb300000, tag %08x, first: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    dst[0], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7], dst[8], dst[9]);
+	}
 	/* no payload in memory (nobody put one there): the volume this loader came from may have one, as a UEFI boot loader's does */
 	if (((const struct payload_header *)PAYLOAD_BASE)->magic != PAYLOAD_MAGIC) {
 		load_payload_from_volume();
@@ -2673,6 +2880,18 @@ efi_main(efi_handle image, efi_system_table *st)
 		print("platform %s: a GICv3 by its description, but this processor has no GICv3 registers\n", PLAT->name);
 	}
 	loader_gic_sysregs = PLAT->gic_cpu == 0;
+	/*
+	 * The PMU's record of the last reset, printed before the kernel writes its own INFORM3 ("BOOT") and before the
+	 * console exists: this is the copy that diag_save_before_kernel() leaves at 0xEB30C000 for "peek" after boot.
+	 * RST_STAT's bit 29 (0x20000000) is SW_RST, the PMU's software reset -- the hypervisor's (uH, SWRESET=3) or
+	 * EL3's (PSCI SYSTEM_RESET); a watchdog bite sets its own bit. INFORM2/3 are the retained words S-Boot leaves.
+	 */
+	if (PLAT->reset_marker_pmu != 0 && diag_wanted(pi.cmdline)) {
+		volatile const uint32_t *last = (volatile const uint32_t *)(uintptr_t)PLAT->reset_marker_pmu;
+
+		print("pmu: last reset RST_STAT %x INFORM2 %x INFORM3 %x\n",
+		    (uint64_t)last[0x404 / 4], (uint64_t)last[0x808 / 4], (uint64_t)last[0x80C / 4]);
+	}
 	ram_log_base = PLAT->ram_log, ram_log_size = PLAT->ram_log_size;
 	ram_dump_base = PLAT->ram_dump, ram_dump_size = PLAT->ram_dump_size;
 	clear_ram_dump();

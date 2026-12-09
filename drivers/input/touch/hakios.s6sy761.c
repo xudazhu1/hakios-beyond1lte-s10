@@ -34,7 +34,7 @@
 /* (every line also goes to the loader's log, as in the other drivers: see drivers/input/hakios.buttons.c) */
 
 /* ---- where things are ---- */
-#define ALIVE_PA                0x14050000UL
+#define ALIVE_PA                EXYNOS_GPIO_ALIVE_PA
 #define GPA1                    0x040
 #define IRQ_PIN                 0
 #define CHIP                    0x48
@@ -50,11 +50,12 @@
  */
 static struct hakios_hsi2c bus = {
 	.name = "s6sy761",
-	.regs_pa = EXYNOS_PERIC0_USI03_HSI2C_PA,                  /* hsi2c@104B0000: USI03 of PERIC0 */
+	.regs_pa = EXYNOS_PERIC0_USI03_HSI2C_PA,                  /* hsi2c@104B0000: USI03 of PERIC0 (9810 and 9820) */
 	.usi_mode_pa = EXYNOS_PERIC0_USI03_MODE_PA,              /* SYSREG_PERIC0: USI03's mode */
 	.cmu_pa = EXYNOS_CMU_PERIC0_PA, .cmu_size = 0x4000,       /* CMU_PERIC0 */
-	.gates = { 0x2018, 0x206C, 0x20DC, 0x20E0 }, .ngates = 4,
-	.qch = 0x3038, .div = 0x1810, .mux = 0x0120,
+	.gates = { EXYNOS_PERIC0_USI03_GATE0, EXYNOS_PERIC0_USI03_GATE1, EXYNOS_PERIC0_USI03_GATE2,
+	    EXYNOS_PERIC0_USI03_GATE3 }, .ngates = EXYNOS_PERIC0_USI03_NGATES,
+	.qch = EXYNOS_PERIC0_USI03_QCH, .div = EXYNOS_PERIC0_USI03_DIV, .mux = EXYNOS_PERIC0_USI03_MUX,
 	.pins_pa = EXYNOS_GPIO_PERIC0_PA + 0x20,                  /* PERIC0 GPIO, bank gpp1: SCL pin 4, SDA pin 5 */
 	.pins_mask = 0xffu << 16, .pins_want = 0x22u << 16,
 	.ipclk_mhz = 400, .bus_hz = 400000,       /* CMU divider 0 on the 400 MHz branch, as seen on the phone */
@@ -247,7 +248,7 @@ read_events(void)
 		return;
 	}
 	handle_event(one);
-	left = one[7] & 0x3f;
+	left = one[7] & 0x1f;               /* y771: bit 5 is max_energy_flag; the count is five bits */
 	if (left == 0) {
 		return;
 	}
@@ -281,8 +282,8 @@ irq_low(void)
  * GPL, read for these facts) finds the controller dead after the hand-over from the previous boot stage, until it
  * sees a power-on reset.
  */
-#define LDO35_CTRL              0x6c    /* tsp_io */
-#define LDO43_CTRL              0x74    /* tsp_avdd */
+#define LDO35_CTRL              EXYNOS_TOUCH_LDO_DVDD    /* tsp_io: S9 LDO35, S10 LDO19 */
+#define LDO43_CTRL              EXYNOS_TOUCH_LDO_AVDD    /* tsp_avdd: S9 LDO43, S10 LDO27 */
 #define LDO_ON_MODE             0xc0
 #define LDO_OFF_MS              2000
 #define LDO_AVDD_TO_DVDD_MS     4       /* sec_ts_power(): off, AVDD, then 4 ms, then DVDD */

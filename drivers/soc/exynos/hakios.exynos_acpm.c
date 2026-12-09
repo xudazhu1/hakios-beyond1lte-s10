@@ -383,6 +383,123 @@ request_buffer(struct channel *c, uint32_t id, uint32_t cmd[4])
 	return 0;
 }
 
+/*
+ * The APM's log ring: struct acpm_framework at SRAM + INITDATA (the fields are u32, so 0x34 log_buf_rear, 0x38
+ * log_buf_front, 0x3c log_data, 0x40 log_entry_size, 0x44 log_entry_len; all offsets from SRAM_PA). Each entry is
+ * [header u32][text, size-8][value u32]; the text is what the firmware says. Read only.
+ */
+void
+hakios_acpm_log_dump(int (*say)(const char *, ...))
+{
+	if (sram == 0) {
+		say("acpm: no SRAM mapped, no log\n");
+		return;
+	}
+	{
+		volatile uint32_t *in = (volatile uint32_t *)(sram + (INITDATA - SRAM_FIRST));
+		uint32_t rear_pa = in[0x34 / 4], front_pa = in[0x38 / 4], data = in[0x3c / 4];
+		uint32_t size = in[0x40 / 4], len = in[0x44 / 4];
+		uint32_t rear, front, n = 0;
+
+		/* (the words at those addresses hold the indexes; Samsung's acpm_log_print reads them there) */
+		if (rear_pa < SRAM_FIRST || rear_pa + 4 > SRAM_SIZE || front_pa < SRAM_FIRST || front_pa + 4 > SRAM_SIZE) {
+			say("acpm: the log's indexes at %#x/%#x are outside the SRAM\n", rear_pa, front_pa);
+			return;
+		}
+		rear = *(volatile uint32_t *)(sram + (rear_pa - SRAM_FIRST));
+		front = *(volatile uint32_t *)(sram + (front_pa - SRAM_FIRST));
+		say("acpm: log rear %u front %u data %#x entry %u len %u\n", rear, front, data, size, len);
+		if (size < 12 || size > 256 || len == 0 || len > 4096 || rear >= len || front >= len ||
+		    data < SRAM_FIRST || (uint64_t)data + (uint64_t)len * size > SRAM_SIZE) {
+			say("acpm: the log's shape is not one this knows\n");
+			return;
+		}
+		while (rear != front && n < 400) {
+			volatile uint32_t *e = (volatile uint32_t *)(sram + (data - SRAM_FIRST) + (uint64_t)rear * size);
+			uint32_t header = e[0];
+			char text[64];
+			uint32_t chars = size - 8;
+
+			if (chars > sizeof(text) - 1) {
+				chars = sizeof(text) - 1;
+			}
+			for (uint32_t i = 0; i < chars; i++) {
+				uint8_t c = (uint8_t)(((volatile uint8_t *)e)[4 + i]);
+				text[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+			}
+			text[chars] = 0;
+			say("acpm log %u: id %u lvl %u: %s (0x%x)\n", rear, header >> 28, (header >> 27) & 1, text, e[(size / 4) - 1]);
+			rear = (rear + 1 == len) ? 0 : rear + 1;
+			n++;
+		}
+		say("acpm: %u log entries\n", n);
+	}
+}
+
+/*
+ * The APM's log ring again, but only the entries added since the last call: a watcher thread's line (read only; rear/front
+ * and the entries are sampled, the ring is not drained).
+ */
+void
+hakios_acpm_log_new(int (*say)(const char *, ...))
+{
+	static uint32_t seen;
+	static int started;
+
+	if (sram == 0) {
+		return;
+	}
+	{
+		volatile uint32_t *in = (volatile uint32_t *)(sram + (INITDATA - SRAM_FIRST));
+		uint32_t rear_pa = in[0x34 / 4], front_pa = in[0x38 / 4], data = in[0x3c / 4];
+		uint32_t size = in[0x40 / 4], len = in[0x44 / 4];
+		uint32_t rear, front, at, count;
+
+		if (rear_pa < SRAM_FIRST || rear_pa + 4 > SRAM_SIZE || front_pa < SRAM_FIRST || front_pa + 4 > SRAM_SIZE) {
+			return;
+		}
+		rear = *(volatile uint32_t *)(sram + (rear_pa - SRAM_FIRST));
+		front = *(volatile uint32_t *)(sram + (front_pa - SRAM_FIRST));
+		if (size < 12 || size > 256 || len == 0 || len > 4096 || rear >= len || front >= len ||
+		    data < SRAM_FIRST || (uint64_t)data + (uint64_t)len * size > SRAM_SIZE) {
+			return;
+		}
+		if (!started) {
+			started = 1;
+			seen = front;
+			return;
+		}
+		if (front == seen) {
+			return;
+		}
+		count = (front + len - seen) % len;
+		at = seen;
+		if (count == 0 || count > len / 2) {
+			at = rear;      /* this watch fell behind: start from the oldest still there */
+		}
+		for (uint32_t n = 0; at != front && n < 200; n++) {
+			volatile uint32_t *e = (volatile uint32_t *)(sram + (data - SRAM_FIRST) + (uint64_t)at * size);
+			uint32_t header = e[0];
+			char text[64];
+			uint32_t chars = size - 8;
+
+			if (chars > sizeof(text) - 1) {
+				chars = sizeof(text) - 1;
+			}
+			for (uint32_t i = 0; i < chars; i++) {
+				uint8_t c = (uint8_t)(((volatile uint8_t *)e)[4 + i]);
+
+				text[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+			}
+			text[chars] = 0;
+			say("acpm log+: id %u lvl %u: %s (0x%x)\n", header >> 28, (header >> 27) & 1, text,
+			    e[(size / 4) - 1]);
+			at = (at + 1 == len) ? 0 : at + 1;
+		}
+		seen = front;
+	}
+}
+
 int
 hakios_acpm_request(uint32_t id, uint32_t cmd[4])
 {
@@ -428,6 +545,49 @@ hakios_acpm_pmic_update(uint32_t type, uint32_t reg, uint8_t value, uint8_t mask
 	int error = hakios_acpm_request(HAKIOS_ACPM_CH_PMIC, cmd);
 
 	return error == 0 && (cmd[1] >> 24) != 0 ? EIO : error;
+}
+
+/*
+ * A 16-byte message to the APM's TMU plugin (Samsung's exynos_acpm_tmu.h): word 0 ctx|fw_use, word 1 type|ret|tzid|temp,
+ * word 2 stat, word 3 reserved. Returns the answer in out[4]. READ_TEMP asks the APM for a zone's temperature (the APM
+ * owns the TMU on this SoC).
+ */
+int
+hakios_acpm_tmu_send(uint32_t ch, uint32_t type, uint32_t tz, uint32_t out[4])
+{
+	uint32_t cmd[4] = { 0, 0, 0, 0 };
+	int error;
+
+	out[0] = out[1] = out[2] = out[3] = 0;
+	if (ch >= CHANNELS_MOST || !channels[ch].usable) {
+		return ENXIO;
+	}
+	cmd[1] = (type & 0xffu) | ((tz & 0xffu) << 16);
+	error = hakios_acpm_request(ch, cmd);
+	for (int i = 0; i < 4; i++) {
+		out[i] = cmd[i];
+	}
+	return error;
+}
+
+/* TMU_IPC_REG_READ (0xFE): the APM reads a TMU register for the AP (tmu: 0 the TOP block, 3 the SUB) */
+int
+hakios_acpm_tmu_reg_read(uint32_t ch, uint32_t tmu, uint32_t off, uint32_t *val, int *ret)
+{
+	uint32_t cmd[4] = { 0, 0, 0, 0 };
+	int error;
+
+	*val = 0;
+	*ret = 0;
+	if (ch >= CHANNELS_MOST || !channels[ch].usable) {
+		return ENXIO;
+	}
+	cmd[1] = 0xFEu | ((tmu & 0xffu) << 16);
+	cmd[2] = off & 0xffffu;
+	error = hakios_acpm_request(ch, cmd);
+	*val = cmd[2];
+	*ret = (int)(int8_t)(cmd[1] >> 8);
+	return error;
 }
 
 int

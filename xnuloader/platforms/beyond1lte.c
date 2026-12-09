@@ -21,6 +21,12 @@ static const struct platform platform_beyond1lte = {
 	.cores = 8,
 	.core_mpidr = (const uint32_t[]){ 0x000, 0x001, 0x002, 0x003, 0x004, 0x005, 0x100, 0x101 },
 	.small_cores = 0x0f,
+	/*
+	 * The 9820's PSCI AFFINITY_INFO answers 0 ("on") for the A55s that S-Boot has already powered down, so the
+	 * loader would list only the boot core and the kernel would stay single-core. List every core the firmware
+	 * does not explicitly say is on; CPU_ON's own answer is what counts, and the kernel logs a refusal.
+	 */
+	.affinity_unreliable = 1,
 	.timer_hz = 26000000,
 	.fb_base = 0xCA000000,
 	/*
@@ -33,6 +39,16 @@ static const struct platform platform_beyond1lte = {
 	.ram_log = 0xEB30C000, .ram_log_size = 0x4000,
 	/* The first bring-up comes back through UEFI's ResetSystem (recovery_pmu 0); a PMU SWRESET is added once the
 	 * phone's INFORM/SWRESET words have been checked on this board. */
+	/*
+	 * The hypervisor's own memory inside XNU's window. Samsung's device tree, reserved-memory:
+	 *   el2_earlymem { compatible = "el2,uh"; reg = <0x09 0xfd800000 0x2800000>; };
+	 * -- the top 40 MiB of 0x880000000..0xA00000000, which is the largest free block this loader picks. The uH
+	 * protects 0x87000000 ("el2_code") from EL1 writes with a stage-2 fault and a PMU SWRESET; its early memory is
+	 * its own the same way. Kept out of the window, or XNU's allocator will eventually write into it.
+	 */
+	.keep_out = { { 0x9FD800000, 0x02800000, "uH: el2_earlymem (0x9fd800000 + 40 MiB, top of the window)" }, { 0, 0, 0 } },
 	.ufs_hc = 0x13D60000,
+	/* reset-marker test: INFORM3 (+0x80C) is written "LOAD" just before platform_restart resets the phone */
+	.reset_marker_pmu = 0x15860000,
 	.data_part = "USERDATA",
 };

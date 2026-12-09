@@ -1,0 +1,12 @@
+# Commands run by the launchd job com.hakios.demo (RC_JOBS=rc.jobs.metalair13).
+#
+# Two questions on one boot, after the window server is up:
+#   1. does a DRAW through libhakiosair's rwa path (panfrost on this Mali) produce the right pixel? air_run translates a
+#      function of Apple's own metallib and reads the quad back;
+#   2. what the accelerator carries now (metal_props show).
+# The numbers air_run prints are the reference LLVM computes on a host; anything else is the finding.
+/redwood/bin/sound_test springboard
+/redwood/bin/rwtouch wait 20
+/redwood/bin/air_run /System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib clearFragment01
+/redwood/bin/air_run /System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib inplace_copy_lph
+/redwood/bin/metal_props show

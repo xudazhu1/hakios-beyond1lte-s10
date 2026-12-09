@@ -598,6 +598,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			python3 ../tools/metal/mkmetallib.py obj/metal_tri.metallib tri_vertex:vertex:obj/tri_vertex.bc \
 				tri_fragment:fragment:obj/tri_fragment.bc tri_fetch:fragment:obj/tri_fetch.bc tri_ycbcr:fragment:obj/tri_ycbcr.bc
 			echo "build.sh: HakiosMetal is Metal on Vulkan (libmetal2vulkan.dylib, $(cat $V/built-from))"
+		elif [ "${METAL_PLUGIN:-}" = air ]; then
+			# METAL_PLUGIN=air: the device over the compiler library (src/hakiosmetal_air.m, src/hakiosdrawable.m),
+			# which dlopens /redwood/lib/libhakiosair.dylib at the first use. That library is rwa: AIR in, Gallium out,
+			# which is panfrost on this Mali (HakiosMali) and freedreno on the Adreno. No ARC (it sends by hand).
+			echo "build.sh: HakiosMetal over the compiler library (src/hakiosmetal_air.m)"
+			$DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc \
+				-o obj/HakiosMetal src/hakiosmetal_air.m src/hakiosdrawable.m
 		elif [ "${METAL_PLUGIN:-}" = ca ]; then
 			# METAL_PLUGIN=ca: the plug-in that serves CoreAnimation's window server (src/HakiosMetalCA.m, vcvkk's with
 			# this tree's shader choice), over hakios-metal built with its compiler (make ios MESA=1); the window server
@@ -1117,9 +1124,11 @@ if [ -n "$BT" ]; then
 fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the
-# 64 MB the loader takes for both (with them it grew from 6.6 to 26 MB).
+# 64 MB the loader takes for both (with them it grew from 6.6 to 26 MB). BIG_MB=N raises the line: BIG_MB=64 keeps
+# Mesa's libOSMesa (15 MB) in the small image, so GL=1 needs only an AP flash and not the 2.6 GB system image.
+BIG_MB=${BIG_MB:-4}
 rm -rf big
-for f in $(cd root && find lib bin -type f -size +4M 2>/dev/null); do
+for f in $(cd root && find lib bin -type f -size +${BIG_MB}M 2>/dev/null); do
 	mkdir -p big/$(dirname $f)
 	mv root/$f big/$f
 	ln -s /usr/local/redwood/$f root/$f

@@ -1,13 +1,14 @@
 #define HAKIOS_SOC_FIXED
 /*
- * Mali-G72 MP18 on the Galaxy S9 (starlte, Exynos 9810): bring-up in nine steps, then the job interface that
- * HakiosMali (drivers/gpu/mali/hakios.mali.cpp) gives Mesa's panfrost. The steps are listed above step_look().
- * Each step's lines go to the loader's log as well as the kernel log. Nothing is touched unless boot-arg mali=N is
- * set, and then only on the starlte SoC.
+ * Mali-G72 MP18 on the Galaxy S9 (starlte, Exynos 9810) and Mali-G76 MP12 on the Galaxy S10 (beyond1lte, Exynos 9820):
+ * bring-up in nine steps, then the job interface that HakiosMali (drivers/gpu/mali/hakios.mali.cpp) gives Mesa's
+ * panfrost. The steps are listed above step_look(). Each step's lines go to the loader's log as well as the kernel log.
+ * Nothing is touched unless boot-arg mali=N is set, and then only on the SoC this kernel is built for.
  *
- * Depends on the Exynos 9810's PMU and CMU_G3D; on the S2MPS18 PMIC (BUCK6, vdd_g3d) through ACPM
- * (hakios.exynos_acpm.c); on the TrustZone protection controller, reached by SMC to EL3 (Carbon at EL2 passes unknown
- * SMCs on to EL3); on the kernel's pmap for physical address checks; and on the TMU zone sensor for the governor
+ * Depends on the SoC's PMU, CMU_G3D and PLL_G3D (9810: the PLL is in CMU_G3D; 9820: in CMU_CMU); on the APM through
+ * ACPM (hakios.exynos_acpm.c) -- on the 9810 for S2MPS18's BUCK6 (vdd_g3d), on the 9820 for its own G3D dvfs domain,
+ * which sets the clock and the voltage; on the TrustZone protection controller, reached by SMC to EL3 (an EL2 in between
+ * passes unknown SMCs on); on the kernel's pmap for physical address checks; and on the TMU zone sensor for the governor
  * (hakios.exynos_tmu.c).
  *
  * Boot-args:
@@ -62,6 +63,7 @@ extern int hakios_mfc_carved(uint64_t phys);                    /* the video dec
 extern int hakios_scanout_carved(uint64_t phys);                /* the DPU's pool (hakios.exynos_dpu.c; stubs.c) */
 extern void hakios_exynos_bus_busy(void);                      /* drivers/soc/exynos/hakios.exynos_acpm.c */
 extern void HakiosMaliStart(void);                              /* drivers/gpu/mali/hakios.mali.cpp */
+static void acpm_g3d_say(const char *when);                     /* the APM's G3D domain, said (below) */
 extern uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;   /* hakios.mali.cpp */
 extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMaliMade[32];
 
@@ -74,13 +76,29 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
  * So step 2 raises B6OUT to 950 mV and reads it back before the GPU's registers are first touched.
  */
 
-#define STARLTE_SOC_BASE        EXYNOS_SOC_BASE_PA    /* the loader's platform "starlte" */
+#define SOC_BASE                EXYNOS_SOC_BASE_PA    /* the loader's platform base, 0x10000000 on both */
 
 #define PMU_PHYS                EXYNOS_PMU_PA    /* the PMU */
-#define PMU_SIZE                0x5000
-#define PMU_G3D_CONFIGURATION   0x4040          /* 0x14064040: [3:0] = 0xF asks for pd-embedded_g3d on, 0 off */
-#define PMU_G3D_STATUS          0x4044          /* 0x14064044: [3:0] = 0xF when it is on */
-#define G3D_ON                  0xfu
+#define PMU_SIZE                EXYNOS_MALI_PMU_SIZE
+#define PMU_G3D_CONFIGURATION   EXYNOS_MALI_PMU_G3D_CONFIGURATION
+#define PMU_G3D_STATUS          EXYNOS_MALI_PMU_G3D_STATUS
+#define G3D_ON                  EXYNOS_MALI_PMU_G3D_ON
+/*
+ * The 9820's domain is switched in two steps (Samsung's flexpmu_cal_local_exynos9820.h embedded_g3d_on): the blkpwr's
+ * G3D_CONFIGURATION/STATUS at PMU +0x2380/+0x2384, EMBEDDED_G3D_OUT at +0x2120 written through the PMU's atomic alias
+ * (+0xC000), then EMBEDDED_G3D_CONFIGURATION/STATUS at +0x2100/+0x2104. The 9810 has only the last pair, at
+ * +0x4040/+0x4044, with all four bits at once. On the 9820 the clock and the voltage are the APM's (no BUCK6 write: its
+ * dvfs_g3d sets both), and PLL_G3D is in CMU_CMU, not in CMU_G3D.
+ */
+#ifdef EXYNOS_MALI_PMU_BLK_CONFIGURATION
+#define G3D_TWO_STEP_POWER      1
+#else
+#define G3D_TWO_STEP_POWER      0
+/* the 9820's registers, so that the code that would touch them still compiles on the 9810 (it never runs there) */
+#define EXYNOS_MALI_PMU_BLK_CONFIGURATION 0x4040u
+#define EXYNOS_MALI_PMU_BLK_STATUS 0x4044u
+#define EXYNOS_MALI_PMU_G3D_OUT 0x4040u
+#endif
 #define G3D_WAIT_US             100000u         /* the S9+ port waits 10 ms */
 /*
  * The G3D's low-power settings from Samsung's pmucal_lpm_init, written before the domain goes off (offset, mask, value).
@@ -95,8 +113,11 @@ static const struct { uint32_t at, mask, value; const char *name; } g3d_lpm[] = 
 };
 
 #define CMU_G3D_PHYS            EXYNOS_CMU_G3D_PA
-#define CMU_G3D_SIZE            0x2000          /* the bus dividers are at +0x1800 */
-#define PLL_LOCKTIME            0x000
+#define CMU_G3D_SIZE            0x8000          /* the bus dividers at +0x1800, the QCH gates at +0x303c */
+#define PLL_PHYS                EXYNOS_MALI_PLL_PA      /* the 9810's inside CMU_G3D, the 9820's in CMU_CMU */
+#define PLL_SIZE                0x2000
+#define PLL_LOCKTIME            EXYNOS_MALI_PLL_LOCKTIME
+#define QCH_BUSIF_HPMG3D        0x303c          /* the 9820's CMU_G3D: the HPM's bus gate, [2] off with the domain */
 #define MUX_G3D_USER            0x100           /* PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_USER: MUX_SEL set on, cleared off */
 #define PLL_CON0                0x140           /* PLL_G3D */
 #define PLL_CON2                0x148           /* PLL_CON2_LOCK while the PLL locks and the domain is on, _OFF after */
@@ -122,15 +143,22 @@ static const struct { uint32_t at, mask, value; const char *name; } g3d_lpm[] = 
  */
 #define G3D_RATES_MOST          4
 static struct g3d_rate { uint32_t mhz, m, p, s, uv; } g3d_rates[G3D_RATES_MOST] = {   /* uv: the APM's, 0 unknown */
+#if G3D_TWO_STEP_POWER
+	/* the 9820's own three of Samsung's nine (gpu_dvfs_table in the phone's device tree): S-Boot leaves it at 156 */
+	{ 156,  96,  4, 2, 0 },                 /* the VCO at 624 MHz */
+	{ 260, 160,  4, 2, 0 },                 /* 1040 */
+	{ 433, 433, 13, 1, 0 },                 /* 866 */
+#else
 	{ 260, 160, 4, 2, 0 },                  /* S-Boot's own: the VCO at 1040 MHz */
 	{ 455, 140, 4, 1, 0 },                  /* 910 */
 	{ 572, 176, 4, 1, 0 },                  /* 1144 */
+#endif
 };
 static unsigned g3d_nrates = 3;                 /* a fourth only with mali_max (g3d_apm_levels()) */
 static uint32_t mali_max, mali_dvs, mali_dvs_margin = 25000, mali_dvs_floor = 800000;
-static uint32_t mali_mhz = 260;
+static uint32_t mali_mhz = G3D_TWO_STEP_POWER ? 156 : 260;
 static bool pll_quiet;                          /* the governor's switches: a line only when one fails */
-static uint32_t mali_pll = 1;                   /* mali_pll=0: PLL_G3D as the boot left it */
+static uint32_t mali_pll = !G3D_TWO_STEP_POWER; /* mali_pll=0: PLL_G3D (9820: and the clock) as the boot left it */
 
 #define DTZPC_SMC               0x82000410u     /* Samsung's SiP call, SMC_CMD_PREPARE_PD_ONOFF */
 #define DTZPC_SAVE              0u              /* before the domain's power goes */
@@ -139,11 +167,12 @@ static uint32_t mali_pll = 1;                   /* mali_pll=0: PLL_G3D as the bo
 
 #define MALI_PHYS               EXYNOS_MALI_PA
 #define MALI_SIZE               0x5000
-#define MALI_G72                0x6221u         /* GPU_ID >> 16 */
+#define MALI_GPU_ID             EXYNOS_MALI_GPU_ID     /* GPU_ID >> 16: a G72 on the 9810, a G76 on the 9820 */
+#define MALI_NAME               EXYNOS_MALI_NAME
 
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's */
 
-static vm_offset_t pmu, cmu_g3d, mali;
+static vm_offset_t pmu, cmu_g3d, cmu_pll, mali;
 static uint32_t reached, gpu_id, shader_mask, l2_mask, last_step, step;
 static bool powered_here;               /* step 2 switched the domain on: off again if the steps end short */
 static bool gpu_answered;               /* step 4 read a G72: a soft reset before the power goes */
@@ -332,9 +361,11 @@ pause_us(uint32_t us)
 }
 
 /*
- * The GPU's registers are at 0x17500000 (0x5000 bytes; the device tree's mali@17500000). A Bifrost GPU needs no
- * firmware. GPU_ID >> 16 reads 0x6221 on this phone: architecture 6.2, product 1, the G72. Interrupts are SPI 282 (job),
- * 281 (MMU) and 283 (GPU), GIC INTIDs 314, 313 and 315 on the GIC-400. They are not used; the driver polls.
+ * The GPU's registers are at 0x17500000 on the 9810 and 0x18500000 on the 9820 (0x5000 bytes; the device tree's
+ * mali@17500000 and mali@18500000). A Bifrost GPU needs no firmware. GPU_ID >> 16 reads 0x6221 on the S9 (architecture
+ * 6.2, product 1, the G72) and 0x7211 on the S10 (7.2, product 1, the G76). The S9's interrupts are SPI 282 (job), 281
+ * (MMU) and 283 (GPU), GIC INTIDs 314, 313 and 315 on the GIC-400; the S10's are 288, 287 and 289 (INTIDs 320, 319 and
+ * 321). They are not used; the driver polls.
  * Coherency is none. The GPU does not look into the processors' caches, so the CPU cleans its cache around what the
  * GPU reads and writes in kernel memory (job pages, page tables). Program buffers are write-combined.
  */
@@ -698,21 +729,21 @@ unmap_pages(uint64_t gpu, uint64_t size)
 static uint32_t
 pll_say(const char *when)
 {
-	uint32_t con0 = rd(cmu_g3d, PLL_CON0);
+	uint32_t con0 = rd(cmu_pll, PLL_CON0);
 	uint32_t m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
 	uint32_t khz = p != 0 ? (uint32_t)(PLL_FIN_KHZ * m / ((uint64_t)p << s)) : 0;
 
 	say("mali: %u: PLL_G3D %s: PLL_CON0 %#x: M %u, P %u, S %u, %u.%03u MHz from 26 MHz; %s, %s; the G3D on %s%s; "
 	    "PLL_CON2 %#x\n", step, when, con0, m, p, s, khz / 1000, khz % 1000, (con0 & PLL_ENABLE) ? "enabled" :
 	    "not enabled", (con0 & PLL_STABLE) ? "stable" : "NOT STABLE", (con0 & MUX_SEL) ? "the PLL" : "the oscillator",
-	    (con0 & MUX_BUSY) ? " (the mux still moving)" : "", rd(cmu_g3d, PLL_CON2));
+	    (con0 & MUX_BUSY) ? " (the mux still moving)" : "", rd(cmu_pll, PLL_CON2));
 	return con0;
 }
 
 static bool
 pll_is(const struct g3d_rate *r)
 {
-	uint32_t con0 = rd(cmu_g3d, PLL_CON0);
+	uint32_t con0 = rd(cmu_pll, PLL_CON0);
 
 	return ((con0 >> 16) & 0x3ff) == r->m && ((con0 >> 8) & 0x3f) == r->p && (con0 & 7) == r->s &&
 	       (con0 & (PLL_ENABLE | PLL_STABLE | MUX_SEL)) == (PLL_ENABLE | PLL_STABLE | MUX_SEL);
@@ -727,7 +758,7 @@ pll_is(const struct g3d_rate *r)
 static bool
 pll_switch(const struct g3d_rate *r)
 {
-	uint32_t old_con0 = rd(cmu_g3d, PLL_CON0), old_locktime = rd(cmu_g3d, PLL_LOCKTIME), v;
+	uint32_t old_con0 = rd(cmu_pll, PLL_CON0), old_locktime = rd(cmu_pll, PLL_LOCKTIME), v;
 	const char *failed;
 
 	if (!pll_quiet) {
@@ -735,24 +766,24 @@ pll_switch(const struct g3d_rate *r)
 		    "oscillator, the PLL relocked, the G3D back on it\n", step, r->mhz, r->m, r->p, r->s, PLL_CON2_LOCK,
 		    r->p * PLL_LOCK_FACTOR);
 	}
-	wr(cmu_g3d, PLL_CON2, PLL_CON2_LOCK);
-	wr(cmu_g3d, PLL_LOCKTIME, r->p * PLL_LOCK_FACTOR);
-	wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) & ~MUX_SEL);
-	if (!wait_for(cmu_g3d, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US)) {
+	wr(cmu_pll, PLL_CON2, PLL_CON2_LOCK);
+	wr(cmu_pll, PLL_LOCKTIME, r->p * PLL_LOCK_FACTOR);
+	wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) & ~MUX_SEL);
+	if (!wait_for(cmu_pll, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US)) {
 		failed = "the mux did not move to the oscillator";
 		goto restore;
 	}
-	v = rd(cmu_g3d, PLL_CON0) & ~(PLL_ENABLE | PLL_PMS);
-	wr(cmu_g3d, PLL_CON0, v);
+	v = rd(cmu_pll, PLL_CON0) & ~(PLL_ENABLE | PLL_PMS);
+	wr(cmu_pll, PLL_CON0, v);
 	v |= r->m << 16 | r->p << 8 | r->s;
-	wr(cmu_g3d, PLL_CON0, v);
-	wr(cmu_g3d, PLL_CON0, v | PLL_ENABLE);
-	if (!wait_for(cmu_g3d, PLL_CON0, PLL_STABLE, PLL_STABLE, PLL_STABLE_US)) {
+	wr(cmu_pll, PLL_CON0, v);
+	wr(cmu_pll, PLL_CON0, v | PLL_ENABLE);
+	if (!wait_for(cmu_pll, PLL_CON0, PLL_STABLE, PLL_STABLE, PLL_STABLE_US)) {
 		failed = "the PLL did not lock";
 		goto restore;
 	}
-	wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) | MUX_SEL);
-	if (!wait_for(cmu_g3d, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US) || !pll_is(r)) {
+	wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) | MUX_SEL);
+	if (!wait_for(cmu_pll, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US) || !pll_is(r)) {
 		failed = "the mux did not move back to the PLL";
 		goto restore;
 	}
@@ -764,14 +795,14 @@ pll_switch(const struct g3d_rate *r)
 restore:
 	(void)pll_say(failed);
 	say("mali: %u: %s: PLL_G3D put back as it was found (PLL_CON0 %#x)\n", step, failed, old_con0);
-	wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) & ~MUX_SEL);
-	if (wait_for(cmu_g3d, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US)) {
-		wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) & ~PLL_ENABLE);
-		wr(cmu_g3d, PLL_LOCKTIME, old_locktime);
-		wr(cmu_g3d, PLL_CON0, old_con0 & ~MUX_SEL);
-		if (!(old_con0 & PLL_ENABLE) || wait_for(cmu_g3d, PLL_CON0, PLL_STABLE, PLL_STABLE, PLL_STABLE_US)) {
-			wr(cmu_g3d, PLL_CON0, old_con0);
-			(void)wait_for(cmu_g3d, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US);
+	wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) & ~MUX_SEL);
+	if (wait_for(cmu_pll, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US)) {
+		wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) & ~PLL_ENABLE);
+		wr(cmu_pll, PLL_LOCKTIME, old_locktime);
+		wr(cmu_pll, PLL_CON0, old_con0 & ~MUX_SEL);
+		if (!(old_con0 & PLL_ENABLE) || wait_for(cmu_pll, PLL_CON0, PLL_STABLE, PLL_STABLE, PLL_STABLE_US)) {
+			wr(cmu_pll, PLL_CON0, old_con0);
+			(void)wait_for(cmu_pll, PLL_CON0, MUX_BUSY, 0, MUX_BUSY_US);
 		}
 	}
 	(void)pll_say("put back");
@@ -867,6 +898,36 @@ g3d_off(void)
 		(void)wait_for(pmu, PMU_G3D_STATUS, G3D_ON, 0, G3D_WAIT_US);
 		goto clocks;
 	}
+	if (G3D_TWO_STEP_POWER) {
+		uint32_t mux = 0;
+
+		say("mali: switching the G3D domain off again, as it was found, in Samsung's order: the protection, the HPM's bus "
+		    "gate and the muxes (all before the power goes: CMU_G3D is in the island), then the domain\n");
+		answer = smc(DTZPC_SMC, DTZPC_SAVE, DTZPC_G3D, EXYNOS_MALI_DTZPC_GROUP);
+		say("mali: SMC %#x (%u, %#x, %u): the DTZPC save, returned %#llx\n", DTZPC_SMC, DTZPC_SAVE, DTZPC_G3D,
+		    EXYNOS_MALI_DTZPC_GROUP, answer);
+		if ((uint32_t)answer != 0) {
+			say("mali: the protection was not saved: the domain is left ON\n");
+			powered_here = false;
+			return;
+		}
+		wr(cmu_g3d, QCH_BUSIF_HPMG3D, rd(cmu_g3d, QCH_BUSIF_HPMG3D) & ~(1u << 2));
+		mux = rd(cmu_g3d, MUX_G3D_USER);
+		wr(cmu_g3d, MUX_G3D_USER, mux & ~MUX_SEL);
+		wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) & ~MUX_SEL);
+		wr(cmu_pll, PLL_CON2, PLL_CON2_OFF);
+		say("mali: CMU_G3D +0x100 %#x -> %#x (on the oscillator), PLL_G3D's mux off and PLL_CON2 %#x\n", mux,
+		    mux & ~MUX_SEL, PLL_CON2_OFF);
+		wr(pmu, PMU_G3D_CONFIGURATION, rd(pmu, PMU_G3D_CONFIGURATION) & ~G3D_ON);
+		if (!wait_for(pmu, PMU_G3D_STATUS, G3D_ON, 0, G3D_WAIT_US)) {
+			say("mali: the domain did not go off: status %#x after %u ms; left as it is (CMU_G3D is not read again)\n",
+			    rd(pmu, PMU_G3D_STATUS), G3D_WAIT_US / 1000);
+		} else {
+			say("mali: the G3D domain is off: status %#x\n", rd(pmu, PMU_G3D_STATUS));
+		}
+		powered_here = false;
+		return;
+	}
 	say("mali: switching the G3D domain off again, as it was found: first Samsung's low-power settings for it\n");
 	for (unsigned i = 0; i < sizeof(g3d_lpm) / sizeof(g3d_lpm[0]); i++) {
 		uint32_t was = rd(pmu, g3d_lpm[i].at);
@@ -874,7 +935,7 @@ g3d_off(void)
 		wr(pmu, g3d_lpm[i].at, (was & ~g3d_lpm[i].mask) | g3d_lpm[i].value);
 		say("mali: PMU +%#x %s: %#x -> %#x\n", g3d_lpm[i].at, g3d_lpm[i].name, was, rd(pmu, g3d_lpm[i].at));
 	}
-	answer = smc(DTZPC_SMC, DTZPC_SAVE, DTZPC_G3D, 0);
+	answer = smc(DTZPC_SMC, DTZPC_SAVE, DTZPC_G3D, EXYNOS_MALI_DTZPC_GROUP);
 	say("mali: SMC %#x (%u, %#x): the DTZPC save, returned %#llx\n", DTZPC_SMC, DTZPC_SAVE, DTZPC_G3D, answer);
 	if ((uint32_t)answer != 0) {
 		say("mali: the protection was not saved: the domain is left ON\n");
@@ -897,11 +958,11 @@ g3d_off(void)
 	}
 clocks:
 	wr(cmu_g3d, MUX_G3D_USER, rd(cmu_g3d, MUX_G3D_USER) & ~MUX_SEL);
-	wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) & ~MUX_SEL);
-	wr(cmu_g3d, PLL_CON2, PLL_CON2_OFF);
+	wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) & ~MUX_SEL);
+	wr(cmu_pll, PLL_CON2, PLL_CON2_OFF);
 	say("mali: the G3D domain: configuration %#x, status %#x; CMU_G3D +0x100 %#x, PLL_CON0 %#x, PLL_CON2 %#x\n",
-	    rd(pmu, PMU_G3D_CONFIGURATION), rd(pmu, PMU_G3D_STATUS), rd(cmu_g3d, MUX_G3D_USER), rd(cmu_g3d, PLL_CON0),
-	    rd(cmu_g3d, PLL_CON2));
+	    rd(pmu, PMU_G3D_CONFIGURATION), rd(pmu, PMU_G3D_STATUS), rd(cmu_g3d, MUX_G3D_USER), rd(cmu_pll, PLL_CON0),
+	    rd(cmu_pll, PLL_CON2));
 	if (rail_changed) {
 		say("mali: BUCK6 back as it was found: B6OUT %#x (%u mV)\n", b6out_found, 300 + b6out_found * 25 / 4);
 		if (b6out_found <= B6OUT_MOST && rail_set(b6out_found)) {
@@ -936,12 +997,13 @@ step_look(void)
 {
 	uint32_t status;
 
-	say("mali: 1: mapping the PMU (%#lx), CMU_G3D (%#lx) and the GPU (%#lx); nothing is written in this step\n", PMU_PHYS,
-	    CMU_G3D_PHYS, MALI_PHYS);
+	say("mali: 1: mapping the PMU (%#lx), CMU_G3D (%#lx), PLL_G3D (%#lx) and the GPU (%#lx); nothing is written in "
+	    "this step\n", PMU_PHYS, CMU_G3D_PHYS, PLL_PHYS, MALI_PHYS);
 	pmu = ml_io_map(PMU_PHYS, PMU_SIZE);
 	cmu_g3d = ml_io_map(CMU_G3D_PHYS, CMU_G3D_SIZE);
+	cmu_pll = PLL_PHYS == CMU_G3D_PHYS ? cmu_g3d : ml_io_map(PLL_PHYS, PLL_SIZE);
 	mali = ml_io_map(MALI_PHYS, MALI_SIZE);
-	if (pmu == 0 || cmu_g3d == 0 || mali == 0) {
+	if (pmu == 0 || cmu_g3d == 0 || cmu_pll == 0 || mali == 0) {
 		say("mali: 1: cannot map them\n");
 		return false;
 	}
@@ -950,30 +1012,67 @@ step_look(void)
 	status = rd(pmu, PMU_G3D_STATUS);
 	say("mali: 1: G3D configuration %#x, status %#x: the domain is %s\n", rd(pmu, PMU_G3D_CONFIGURATION), status,
 	    (status & G3D_ON) == G3D_ON ? "on" : (status & G3D_ON) == 0 ? "off" : "NEITHER ON NOR OFF");
-	say("mali: 1: reading CMU_G3D (outside the domain: it answers with the domain off)\n");
 	(void)pll_say("as found");
-	say("mali: 1: CMU_G3D +0x100 %#x (the G3D on %s), MUX_CLK_G3D_BUSD %#x, DIV_CLK_G3D_BUSD %#x, DIV_CLK_G3D_BUSP %#x\n",
-	    rd(cmu_g3d, MUX_G3D_USER), (rd(cmu_g3d, MUX_G3D_USER) & MUX_SEL) ? "CMU's clock" : "the oscillator",
-	    rd(cmu_g3d, MUX_CLK_G3D_BUSD), rd(cmu_g3d, DIV_CLK_G3D_BUSD), rd(cmu_g3d, DIV_CLK_G3D_BUSP));
-	say("mali: 1: the GPU's own registers are not read before step 2 has raised its supply (S-Boot's 260 MHz at 644 mV "
-	    "hung the S9+'s SoC when its GPU was read and reset)\n");
+	if (G3D_TWO_STEP_POWER && (status & G3D_ON) != G3D_ON) {
+		/*
+		 * The 9820's CMU_G3D (0x18400000) is in the G3D island: Samsung's embedded_g3d_save[] saves its registers
+		 * (0x100, 0x1000, 0x1800, 0x303c ...) around the domain's power, so they are gone while it is off and a read
+		 * then hangs the bus. This is where the first gpu1 image died, a few seconds into the kernel.
+		 */
+		say("mali: 1: the domain is off and the 9820's CMU_G3D is in it: its muxes and dividers are NOT read "
+		    "(step 2's power-on makes them readable)\n");
+	} else {
+		say("mali: 1: CMU_G3D +0x100 %#x (the G3D on %s), MUX_CLK_G3D_BUSD %#x, DIV_CLK_G3D_BUSD %#x, "
+		    "DIV_CLK_G3D_BUSP %#x\n", rd(cmu_g3d, MUX_G3D_USER),
+		    (rd(cmu_g3d, MUX_G3D_USER) & MUX_SEL) ? "CMU's clock" : "the oscillator", rd(cmu_g3d, MUX_CLK_G3D_BUSD),
+		    rd(cmu_g3d, DIV_CLK_G3D_BUSD), rd(cmu_g3d, DIV_CLK_G3D_BUSP));
+	}
+	say("mali: 1: the GPU's own registers are not read before step 2 has %s (on the S9+ S-Boot's 260 MHz at 644 mV hung "
+	    "the SoC when its GPU was read and reset)\n", G3D_TWO_STEP_POWER ? "raised its clock through the APM" :
+	    "raised its supply");
 	if (mali_acpm && (acpm_ok = hakios_acpm_init(say))) {
-		b6out_known = rail_read("as found", &b6out_found);
+		if (G3D_TWO_STEP_POWER) {
+			uint32_t cmd[4];
+
+			acpm_g3d_say("as found");
+			/* the same two requests dvfs_get/set make, with every word of the APM's answer */
+			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
+			int e1 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+			say("mali: 1: APM get 10: %d; %#x %#x %#x %#x\n", e1, cmd[0], cmd[1], cmd[2], cmd[3]);
+			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 702000; cmd[2] = 0; cmd[3] = 0;
+			int e2 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+			say("mali: 1: APM set 10 = 702000: %d; %#x %#x %#x %#x\n", e2, cmd[0], cmd[1], cmd[2], cmd[3]);
+			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
+			int e3 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+			say("mali: 1: APM get 10 after: %d; %#x %#x %#x %#x\n", e3, cmd[0], cmd[1], cmd[2], cmd[3]);
+			cmd[0] = 2; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
+			int e4 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+			say("mali: 1: APM get 2 (CPUCL0, for comparison): %d; %#x %#x %#x %#x\n", e4, cmd[0], cmd[1], cmd[2], cmd[3]);
+		} else {
+			b6out_known = rail_read("as found", &b6out_found);
+		}
 	} else if (mali_acpm) {
-		say("mali: 1: no ACPM: the rail cannot be raised, and step 2 will stop there\n");
+		say("mali: 1: no ACPM: the %s cannot be read%s, and step 2 will stop there\n",
+		    G3D_TWO_STEP_POWER ? "G3D's clock and voltage" : "rail", G3D_TWO_STEP_POWER ? "" : " or raised");
 	}
 	return true;
 }
 
 /*
- * The APM's own G3D levels (fvmap, DVFS index 4: Apollo cal-if/exynos9810/acpm_dvfs_exynos9810.h:7, the mali node's
- * g3d_cmu_cal_id 0xb040004 at star2lte_kor_26.dts:5323): read once, said, each of our rates given the voltage the APM
- * applies with it (or with the slowest of its levels at least as fast), and with mali_max a level above 572 MHz added
- * when the APM has one. Samsung's star2 tree: gpu_dvfs_table 572/546/455/338/299/260 MHz, gpu_max_clock_limit 572000
- * (dts:5330, :5336), gpu_default_voltage 800000 (:5340); BUCK6 (vdd_g3d) regulator-max-microvolt 950000 (:9055).
+ * The APM's own G3D levels (fvmap, DVFS index EXYNOS_MALI_DVFS_INDEX: 4 on the 9810 -- Apollo
+ * cal-if/exynos9810/acpm_dvfs_exynos9810.h:7, the mali node's g3d_cmu_cal_id 0xb040004 at star2lte_kor_26.dts:5323 --
+ * and 10 on the 9820, acpm_dvfs_exynos9820.h: dvfs_g3d): read once, said, each of our rates given the voltage the APM
+ * applies with it (or with the slowest of its levels at least as fast), and with mali_max a level above Samsung's limit
+ * added when the APM has one. Samsung's star2 tree: gpu_dvfs_table 572/546/455/338/299/260 MHz, gpu_max_clock_limit
+ * 572000 (dts:5330, :5336), gpu_default_voltage 800000 (:5340); BUCK6 (vdd_g3d) regulator-max-microvolt 950000 (:9055).
+ * The 9820's own table (beyond1lte's mali node): 702/650/572/433/377/325/260/200/156 MHz.
  */
-#define G3D_DVFS                4
+#define G3D_DVFS                EXYNOS_MALI_DVFS_INDEX
+#if G3D_TWO_STEP_POWER
+#define G3D_SAMSUNG_MAX_MHZ     702             /* the 9820's gpu_max_clock_limit */
+#else
 #define G3D_SAMSUNG_MAX_MHZ     572
+#endif
 #define G3D_UV_MOST             950000u
 #define G3D_APM_LEVELS          24
 
@@ -1054,6 +1153,28 @@ g3d_apm_levels(void)
 	}
 }
 
+/* The APM's G3D domain (dvfs_g3d), said: its rate now and every level of its table, kV and uV. Read only. */
+static void
+acpm_g3d_say(const char *when)
+{
+	uint32_t khz = 0, levels[G3D_APM_LEVELS], uv[G3D_APM_LEVELS], n, len = 0;
+	char line[400];
+
+	int error = hakios_acpm_dvfs_get(G3D_DVFS, &khz);
+
+	say("mali: %u: ACPM: the G3D (DVFS %u) %s: %u kHz (%d)\n", step, G3D_DVFS, when, khz, error);
+	n = hakios_acpm_dvfs_table(G3D_DVFS, levels, uv, G3D_APM_LEVELS, say);
+	if (n == 0) {
+		say("mali: %u: ACPM: the G3D's table was not read: step 2 leaves the clock as it is\n", step);
+		return;
+	}
+	line[0] = 0;
+	for (uint32_t l = 0; l < n && len < sizeof(line) - 24; l++) {
+		len += (uint32_t)snprintf(line + len, sizeof(line) - len, " %u/%u", levels[l], uv[l]);
+	}
+	say("mali: %u: ACPM: the G3D's table (DVFS %u), kHz/uV:%s\n", step, G3D_DVFS, line);
+}
+
 /* 2: the supply, the clock, power. */
 static bool
 step_power(void)
@@ -1064,6 +1185,78 @@ step_power(void)
 	if (status != G3D_ON && status != 0) {
 		say("mali: 2: the domain is neither on nor off (status %#x): left alone\n", rd(pmu, PMU_G3D_STATUS));
 		return false;
+	}
+	if (G3D_TWO_STEP_POWER) {
+		uint32_t was;
+
+		if (!mali_acpm) {
+			say("mali: 2: mali_acpm=0: the APM's G3D clock and voltage are left as found\n");
+		} else if (!acpm_ok) {
+			say("mali: 2: no ACPM: the G3D's clock and voltage cannot be read or moved; the domain is not touched\n");
+			return false;
+		} else if (mali_pll) {
+			/* mali_pll=1 on the 9820 asks the APM for the clock: the fastest of its levels at or below mali_mhz,
+			 * with the voltage it applies there. The APM echoes the rate it took (word 1); its FREQ_GET answers 0
+			 * for every domain, so the echo is what is checked, and PLL_G3D is read to see the reprogramming. */
+			uint32_t levels[G3D_APM_LEVELS], uv[G3D_APM_LEVELS], n, want = 0;
+			uint32_t cmd[4];
+
+			n = hakios_acpm_dvfs_table(G3D_DVFS, levels, uv, G3D_APM_LEVELS, say);
+			for (uint32_t l = 0; l < n; l++) {
+				if (levels[l] <= mali_mhz * 1000) {
+					want = levels[l];
+					break;
+				}
+			}
+			if (want == 0) {
+				say("mali: 2: mali_pll=1: the APM has no G3D level at or below %u MHz\n", mali_mhz);
+			} else {
+				cmd[0] = G3D_DVFS; cmd[1] = want; cmd[2] = 0; cmd[3] = 0;
+				int e = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
+				if (e == 0 && cmd[1] == want) {
+					say("mali: 2: APM: the G3D took %u kHz (echo %#x); PLL_G3D after it:\n", want, cmd[1]);
+				} else {
+					say("mali: 2: APM: the G3D did NOT take %u kHz: %d, echo %#x %#x %#x %#x\n", want, e,
+					    cmd[0], cmd[1], cmd[2], cmd[3]);
+				}
+				(void)pll_say("after the APM's request");
+			}
+		}
+		/* PLL_G3D, as Samsung's embedded_g3d_on writes it: the lock mode, then the G3D's mux on the PLL. M/P/S and
+		 * the enable are the boot's (or the APM's). */
+		was = rd(cmu_pll, PLL_CON2);
+		say("mali: 2: PLL_G3D (%#lx): PLL_CON2 %#x -> %#x, PLL_CON0 |= %#x (was %#x)\n", PLL_PHYS + PLL_CON2, was,
+		    PLL_CON2_LOCK, MUX_SEL, rd(cmu_pll, PLL_CON0));
+		wr(cmu_pll, PLL_CON2, PLL_CON2_LOCK);
+		wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) | MUX_SEL);
+		if (status == G3D_ON) {
+			say("mali: 2: the domain is on already: no power-on; it is left on whatever happens\n");
+			return true;
+		}
+		powered_here = true;            /* from the first write on, the way back is g3d_off() */
+		say("mali: 2: the power-on: G3D_CONFIGURATION (%#lx) bit 0 = 0, waited for; EMBEDDED_G3D_OUT (%#lx) = 2 through "
+		    "the PMU's atomic alias; G3D_CONFIGURATION bit 0 = 1, waited for; EMBEDDED_G3D_CONFIGURATION (%#lx) bit 0 "
+		    "= 1, waited for\n", PMU_PHYS + EXYNOS_MALI_PMU_BLK_CONFIGURATION, PMU_PHYS + EXYNOS_MALI_PMU_G3D_OUT,
+		    PMU_PHYS + PMU_G3D_CONFIGURATION);
+		wr(pmu, EXYNOS_MALI_PMU_BLK_CONFIGURATION, rd(pmu, EXYNOS_MALI_PMU_BLK_CONFIGURATION) & ~1u);
+		if (!wait_for(pmu, EXYNOS_MALI_PMU_BLK_STATUS, 1u, 0, G3D_WAIT_US)) {
+			say("mali: 2: G3D_STATUS (the blkpwr's) did not read 0: %#x\n", rd(pmu, EXYNOS_MALI_PMU_BLK_STATUS));
+			return false;
+		}
+		wr(pmu, EXYNOS_MALI_PMU_G3D_OUT | 0xc000u, 2u);
+		wr(pmu, EXYNOS_MALI_PMU_BLK_CONFIGURATION, rd(pmu, EXYNOS_MALI_PMU_BLK_CONFIGURATION) | 1u);
+		if (!wait_for(pmu, EXYNOS_MALI_PMU_BLK_STATUS, 1u, 1u, G3D_WAIT_US)) {
+			say("mali: 2: G3D_STATUS (the blkpwr's) did not read 1: %#x\n", rd(pmu, EXYNOS_MALI_PMU_BLK_STATUS));
+			return false;
+		}
+		wr(pmu, PMU_G3D_CONFIGURATION, rd(pmu, PMU_G3D_CONFIGURATION) | G3D_ON);
+		if (!wait_for(pmu, PMU_G3D_STATUS, G3D_ON, G3D_ON, G3D_WAIT_US)) {
+			say("mali: 2: the domain did not come up: status %#x after %u ms\n", rd(pmu, PMU_G3D_STATUS),
+			    G3D_WAIT_US / 1000);
+			return false;
+		}
+		say("mali: 2: the domain is on: status %#x\n", rd(pmu, PMU_G3D_STATUS));
+		return true;
 	}
 	/* the rail first, before the clock moves and before anything of the GPU is touched */
 	if (!mali_acpm) {
@@ -1119,10 +1312,10 @@ step_power(void)
 	}
 	/* the power-on: PLL_CON2 and PLL_CON0's MUX_SEL as the switch left them (or the boot, with mali_pll=0) */
 	say("mali: 2: the power-on: PLL_CON2 = %#x (was %#x), PLL_CON0 |= MUX_SEL, CMU_G3D +0x100 |= bit 4 (was %#x)\n",
-	    PLL_CON2_LOCK, rd(cmu_g3d, PLL_CON2), rd(cmu_g3d, MUX_G3D_USER));
+	    PLL_CON2_LOCK, rd(cmu_pll, PLL_CON2), rd(cmu_g3d, MUX_G3D_USER));
 	powered_here = true;            /* from the first write on, the way back is g3d_off() */
-	wr(cmu_g3d, PLL_CON2, PLL_CON2_LOCK);
-	wr(cmu_g3d, PLL_CON0, rd(cmu_g3d, PLL_CON0) | MUX_SEL);
+	wr(cmu_pll, PLL_CON2, PLL_CON2_LOCK);
+	wr(cmu_pll, PLL_CON0, rd(cmu_pll, PLL_CON0) | MUX_SEL);
 	wr(cmu_g3d, MUX_G3D_USER, rd(cmu_g3d, MUX_G3D_USER) | MUX_SEL);
 	say("mali: 2: writing the PMU's G3D configuration [3:0] = 0xf (was %#x), then waiting up to %u ms for its status\n",
 	    rd(pmu, PMU_G3D_CONFIGURATION), G3D_WAIT_US / 1000);
@@ -1149,9 +1342,9 @@ step_dtzpc(void)
 		    "after a power-on of its own); nothing done\n");
 		return true;
 	}
-	say("mali: 3: about to make SMC %#x (%u, %#x, 0): the DTZPC restore, after the G3D's power-on; Carbon, at EL2, passes "
-	    "it on to EL3\n", DTZPC_SMC, DTZPC_RESTORE, DTZPC_G3D);
-	answer = smc(DTZPC_SMC, DTZPC_RESTORE, DTZPC_G3D, 0);
+	say("mali: 3: about to make SMC %#x (%u, %#x, %u): the DTZPC restore, after the G3D's power-on; an EL2 in between "
+	    "passes it on to EL3\n", DTZPC_SMC, DTZPC_RESTORE, DTZPC_G3D, EXYNOS_MALI_DTZPC_GROUP);
+	answer = smc(DTZPC_SMC, DTZPC_RESTORE, DTZPC_G3D, EXYNOS_MALI_DTZPC_GROUP);
 	say("mali: 3: SMC %#x returned %#llx\n", DTZPC_SMC, answer);
 	if ((uint32_t)answer != 0) {
 		say("mali: 3: not 0: %s; the GPU is not read (it would be an SError)\n", (uint32_t)answer == 0xffffffffu ?
@@ -1183,12 +1376,9 @@ step_gpu(void)
 	say("mali: 4: GPU_ID %#x: architecture %u.%u revision %u, product %u, version r%up%u, status %u\n", gpu_id,
 	    gpu_id >> 28, (gpu_id >> 24) & 0xf, (gpu_id >> 20) & 0xf, (gpu_id >> 16) & 0xf, (gpu_id >> 12) & 0xf,
 	    (gpu_id >> 4) & 0xff, gpu_id & 0xf);
-	if ((gpu_id >> 16) != MALI_G72) {
-		if (((gpu_id >> 16) & 0xf00f) != 0x6001) {
-			say("mali: 4: not a Mali-G72 (GPU_ID >> 16 should be %#x): nothing more is done with it\n", MALI_G72);
-			return false;
-		}
-		say("mali: 4: a G72 of another revision than the %#x expected: going on\n", MALI_G72);
+	if ((gpu_id >> 16) != MALI_GPU_ID) {
+		say("mali: 4: not a %s (GPU_ID >> 16 should be %#x): nothing more is done with it\n", MALI_NAME, MALI_GPU_ID);
+		return false;
 	}
 	mmu = rd(mali, GPU_MMU_FEATURES);
 	va_bits = mmu & 0xff;
@@ -1263,7 +1453,7 @@ step_cores(void)
 		    rd(mali, SHADER_READY), rd(mali, TILER_READY));
 		return false;
 	}
-	say("mali: 6: GPU_ID %#x (Mali-G72 r%up%u), %u shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
+	say("mali: 6: GPU_ID %#x (%s r%up%u), %u shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id, MALI_NAME,
 	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, __builtin_popcount(shader_mask), shader_mask, tiler, l2_mask);
 	return true;
 }
@@ -1839,7 +2029,7 @@ static uint32_t sec_jobs;
 static uint32_t
 pll_mhz(void)
 {
-	uint32_t con0 = rd(cmu_g3d, PLL_CON0), m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
+	uint32_t con0 = rd(cmu_pll, PLL_CON0), m = (con0 >> 16) & 0x3ff, p = (con0 >> 8) & 0x3f, s = con0 & 7;
 
 	if (!(con0 & MUX_SEL)) {
 		return (uint32_t)(PLL_FIN_KHZ / 1000);
@@ -2281,7 +2471,7 @@ hakios_mali_wait(uint64_t seq, uint64_t timeout_ns)
 static void
 mali_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	say("mali: the Galaxy S9's Mali-G72: steps 1 to %u of %u (mali=%u)\n", last_step, STEPS, last_step);
+	say("mali: the %s: steps 1 to %u of %u (mali=%u)\n", MALI_NAME, last_step, STEPS, last_step);
 	for (step = 1; step <= last_step; step++) {
 		say("mali: step %u: %s\n", step, steps[step - 1].name);
 		if (!steps[step - 1].make()) {
@@ -2381,9 +2571,9 @@ hakios_mali_init(void)
 	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step)) || last_step == 0) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != STARLTE_SOC_BASE) {
-		say("mali: mali= is for the Galaxy S9 (the loader's platform starlte, registers from %#lx), and this is not it "
-		    "(%#lx): nothing touched\n", STARLTE_SOC_BASE, (unsigned long)pe_arm_get_soc_base_phys());
+	if (pe_arm_get_soc_base_phys() != SOC_BASE) {
+		say("mali: mali= is for the %s (the loader's platform base %#lx), and this is not it (%#lx): nothing touched\n",
+		    MALI_NAME, SOC_BASE, (unsigned long)pe_arm_get_soc_base_phys());
 		return;
 	}
 	if (last_step > STEPS) {

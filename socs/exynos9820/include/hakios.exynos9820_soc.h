@@ -44,7 +44,7 @@
 #define EXYNOS_USB_CON_PA                     0x10B00000UL   /* B: USB 3.1/2.0 PHY (USBCON) */
 #define EXYNOS_USB_PMU_USB_PHY                0x072Cu        /* B: PMU + 0x72C, bit 0 out of isolation */
 #define EXYNOS_USB_PMU_USB_DP_PHY             0x0704u        /* B: DP/SuperSpeed PHY, left alone */
-#define EXYNOS_CMU_TOP_PA                     0x1A240000UL   /* B */
+#define EXYNOS_CMU_TOP_PA                     0x1A240000UL   /* B: CMU_CMU, where PLL_G3D is (+0x140) */
 #define EXYNOS_CMU_FSYS0_PA                   0x10A00000UL   /* B: CMU_FSYS0A */
 #define EXYNOS_USB_TOP_MUX_USB30DRD           0x1054u        /* B: CLKCMU_FSYS0A_USB31DRD */
 #define EXYNOS_USB_TOP_DIV_USB30DRD           0x1848u
@@ -58,16 +58,84 @@
 #define EXYNOS_USB_ANDROID_TOP_MUX            1u              /* B: PLL_SHARED0_DIV4 */
 #define EXYNOS_USB_ANDROID_TOP_DIV            7u              /* B: as Android leaves USB31DRD */
 
+/* PERIC0: the touch screen's HSI2C (USI03) and its pins */
+#define EXYNOS_GPIO_PERIC0_PA                 0x10430000UL   /* B */
+#define EXYNOS_GPIO_ALIVE_PA                  0x15850000UL   /* B */
+/* the ALIVE block's banks for the keys (gpio_keys in the device tree): GPA0 +0x20, GPA2 +0x60, CON +0, DAT +4 */
+#define EXYNOS_KEYS_BANK_GPA0                 0x020
+#define EXYNOS_KEYS_BANK_GPA2                 0x060
+#define EXYNOS_CMU_PERIC0_PA                  0x10400000UL   /* B */
+#define EXYNOS_PERIC0_USI03_MODE_PA           0x1042101CUL   /* B: usi_3's mode word */
+#define EXYNOS_PERIC0_USI03_HSI2C_PA          0x104B0000UL   /* B: hsi2c_10 */
+#define EXYNOS_PERIC0_USI03_GATE0             0x2038u        /* B: RSTNSYNC_CLK_PERIC0_USI03_USI */
+#define EXYNOS_PERIC0_USI03_GATE1             0x209Cu        /* B: USI03_USI IPCLK */
+#define EXYNOS_PERIC0_USI03_GATE2             0x20A0u        /* B: USI03_USI PCLK */
+#define EXYNOS_PERIC0_USI03_GATE3             0x2094u        /* B: USI03_I2C IPCLK (unused; kept in the initializer) */
+#define EXYNOS_PERIC0_USI03_NGATES            3
+#define EXYNOS_PERIC0_USI03_QCH               0x303Cu        /* B: QCH_CON_USI03_USI_QCH */
+#define EXYNOS_PERIC0_USI03_DIV               0x1810u
+#define EXYNOS_PERIC0_USI03_MUX               0x01E0u
+/* CMGP: the battery's MAX77705 (USI_CMGP03's I2C at hsi2c bus 45) and the battery's thermistor (the CMGP ADC) */
+#define EXYNOS_CMU_CMGP_PA                    0x15C00000UL   /* (to be confirmed on this SoC) */
+#define EXYNOS_CMGP_USI03_MODE_PA             0x15C22030UL   /* B: usi_03_cmgp, "i2c" */
+#define EXYNOS_CMGP_USI03_HSI2C_PA            0x15D60000UL   /* B: the controller Mu's UsiLib pairs with 0x15C22030 */
+#define EXYNOS_ADC_PA                         0x15C40000UL   /* B: adc@15C40000, the battery's thermistor on channel 4 */        /* B: PLL_CON0_MUX_CLKCMU_PERIC0_USI03_USI_USER */
+#define EXYNOS_CMU_APM_PA                     0x15800000UL   /* B: CMU_APM, the CMGP bus's own gate */
+#define EXYNOS_CMGP_USI03_GATES               { 0x2088u, 0x208Cu, 0x205Cu }   /* B: IPCLK, PCLK, RSTNSYNC (SYSREG: secure) */
+#define EXYNOS_CMGP_USI03_NGATES              3
+#define EXYNOS_CMGP_USI03_QCH                 0x304Cu
+#define EXYNOS_CMGP_USI03_DIV                 0x1824u
+#define EXYNOS_CMGP_USI03_MUX                 0x1020u
+#define EXYNOS_CMGP_ADC_GATES                 { 0x2004u, 0x2008u }           /* B: ADC_CMGP PCLK S0, S1 */
+#define EXYNOS_CMGP_ADC_QCH                   { 0x3008u, 0x300Cu }
+#define EXYNOS_CMGP_APM_BUS_GATE              0x200Cu                        /* B: in CMU_APM */
+#define EXYNOS_PWM_PA                         0x10510000UL   /* B: pwm@10510000 (the haptic motor) */
+/* the touch screen supplies in the S2MPS19: tsp_io (LDO19, 1.8 V) and tsp_avdd (LDO27, 3.0 V) */
+#define EXYNOS_TOUCH_LDO_DVDD                 0x58u         /* B: S2MPS19_PMIC_REG_L19CTRL */
+#define EXYNOS_TOUCH_LDO_AVDD                 0x60u         /* B: S2MPS19_PMIC_REG_L27CTRL */
+
 /* Display */
 #define EXYNOS_DECON_PA                       0x19030000UL   /* B */
 #define EXYNOS_DPP_PA                         0x19020000UL   /* B */
 #define EXYNOS_DPU_DMA_PA                     0x19070000UL   /* B */
 #define EXYNOS_DSIM0_PA                       0x19080000UL   /* B */
 
+/* The G3D, a Mali-G76 MP12: its power domain, its PLL and its clock, from Samsung's flexpmu_cal_local_exynos9820.h and
+   cmucal-sfr.c (SFR_BLOCK(CMU_G3D, 0x18400000), PLL_G3D in CMU_CMU at +0x140, lock time at +0x8). The pd node's reg
+   0x15862100 is the EMBEDDED_G3D_CONFIGURATION/STATUS pair at PMU +0x2100/+0x2104. */
+#define EXYNOS_CMU_G3D_PA                     0x18400000UL     /* B */
+#define EXYNOS_MALI_PLL_PA                     0x1A240000UL     /* B: CMU_CMU (EXYNOS_CMU_TOP_PA) */
+#define EXYNOS_MALI_PLL_LOCKTIME               0x008u
+#define EXYNOS_MALI_PMU_G3D_CONFIGURATION      0x2100u          /* PMU + 0x2100: EMBEDDED_G3D_CONFIGURATION, bit 0 on */
+#define EXYNOS_MALI_PMU_G3D_STATUS             0x2104u
+#define EXYNOS_MALI_PMU_G3D_ON                 0x1u
+#define EXYNOS_MALI_PMU_BLK_CONFIGURATION      0x2380u          /* PMU + 0x2380: G3D_CONFIGURATION (the blkpwr's switch) */
+#define EXYNOS_MALI_PMU_BLK_STATUS             0x2384u
+#define EXYNOS_MALI_PMU_G3D_OUT                0x2120u          /* PMU + 0x2120: EMBEDDED_G3D_OUT, set at +0xC000 */
+#define EXYNOS_MALI_PMU_SIZE                   0x10000u         /* through the atomic alias at +0xE120 */
+#define EXYNOS_MALI_DTZPC_G3D                  0x18410204u      /* the pd node's need_smc */
+#define EXYNOS_MALI_DTZPC_GROUP                2u               /* RUNTIME_PM_TZPC_GROUP (exynos-el3_mon.h) */
+#define EXYNOS_MALI_GPU_ID                     0x7211u          /* GPU_ID >> 16: a Mali-G76 */
+#define EXYNOS_MALI_NAME                       "Mali-G76"
+#define EXYNOS_MALI_DVFS_INDEX                 10u              /* acpm_dvfs_exynos9820.h: dvfs_g3d */
+
 /* GPU */
-#define EXYNOS_MALI_PA                        0x18500000UL   /* M */
+#define EXYNOS_MALI_PA                          0x18500000UL     /* M */
 
 /* Video */
 #define EXYNOS_MFC_PA                         0x188D0000UL   /* M */
+
+/*
+ * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates
+ * all exist in this SoC's tables): conservative, and only used with gov_policy=3, under cpufreq_gov=1.
+ */
+#define EXYNOS_SCION_GOV { \
+	.big_limit = { { 2, 2314000 }, { 4, 1794000 } }, \
+	.big_floor = 650000, .big_touch = 1469000, .big_frame = 1261000, .big_safe = 1261000, \
+	.lit_floor = 1053000, .lit_touch = 1248000, .lit_safe = 1248000, \
+	.heavy_pct = 62, .idle_pct = 11, .lit_heavy_pct = 20, \
+	.change_ms = 100, \
+	.park_under_mc = 70000, .unpark_at_mc = 78000, \
+}
 
 #endif /* _SYS_HAKIOS_EXYNOS9820_SOC_H_ */

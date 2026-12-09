@@ -397,6 +397,12 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	int64_t status;
 
 	if (ufs_dead) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			printf("ufs: a request refused: the storage path is marked dead\n");
+		}
 		return EIO;
 	}
 	if (hakios_loader_core_taken()) {
@@ -614,6 +620,14 @@ static int
 ufs_read_native(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	if (part >= ufs_parts || ufs_lun[part] == 0xff) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			printf("ufs: a native read of %s: ENXIO (part %u of %u, its unit %u)\n",
+			    part < ufs_parts ? (const char *)ufs_page->part[part].name : "?", part, ufs_parts,
+			    part < ufs_parts ? (uint32_t)ufs_lun[part] : 0xffu);
+		}
 		return ENXIO;
 	}
 	return ufshc_read(ufs_lun[part], ufs_lun_offset[part] + offset, dst, len);
@@ -736,6 +750,8 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  * which is slower and right. Nothing of Darwin waits on this but the writer itself: the data volume
  * is in memory (ramfs) and only its copy for the next boot is written here.
  */
+static int ufs_own_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len);
+
 static int
 ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 {
@@ -761,6 +777,12 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 	}
 	per = ufs_buffer_size / nbs;
 	lck_mtx_lock(&ufs_write_mtx);
+	if (ufs_own) {
+		/* own mode: the one partition ufs_native_write= named, through this kernel's driver (the data volume) */
+		error = ufs_own_write(part, offset, src, len);
+		lck_mtx_unlock(&ufs_write_mtx);
+		return error;
+	}
 	if (ufs_nufs_on) {
 		/* ufs=3: through this kernel's own driver, into USERDATA's window only; never the loader's way as well */
 		error = ufs_nufs_write(part, offset, src, len);
@@ -858,6 +880,13 @@ ufs_data_flush(void)
 {
 	int error;
 
+	if (ufs_own) {
+		/* own mode: the data volume's writes too, its cache flushed through this kernel's driver */
+		lck_mtx_lock(&ufs_write_mtx);
+		error = ufshc_sync();
+		lck_mtx_unlock(&ufs_write_mtx);
+		return error;
+	}
 	if (ufs_nufs_on) {
 		/* ufs=3: the device's cache, through this kernel's own driver (SYNCHRONIZE CACHE to USERDATA's unit) */
 		lck_mtx_lock(&ufs_write_mtx);
@@ -1070,6 +1099,12 @@ ufs_strategy(buf_t bp)
 		return;
 	}
 	if (!ufs_ready || part >= ufs_parts) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			printf("ufs: a buffer read: ENXIO (ready %d, part %u of %u)\n", ufs_ready ? 1 : 0, part, ufs_parts);
+		}
 		buf_seterror(bp, ENXIO);
 		buf_biodone(bp);
 		return;
@@ -2323,7 +2358,24 @@ out:
 
 static uint32_t ufs_make_nodes(void);
 
-/* ufs_native=4: this kernel's own UFS driver has the controller for the run, no loader (1: beside UEFI's; 5: only look) */
+/* ufs_hb=SECONDS: the storage path's state, a line that often (0: none; 5 or more) */
+static void
+ufs_hb_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	uint32_t every = 0;
+	uint64_t seconds = 0;
+
+	(void)PE_parse_boot_argn("ufs_hb", &every, sizeof(every));
+	printf("ufs: hb: the thread runs (every %u s)\n", every);
+	for (;;) {
+		IOSleep(every * 1000);
+		seconds += every;
+		printf("ufs: hb %llu s: ready %d dead %d own %d available %d list_in %d requests %llu errors %llu bytes %llu\n",
+		    seconds, ufs_ready ? 1 : 0, ufs_dead ? 1 : 0, ufs_own ? 1 : 0, ufshc_available() ? 1 : 0,
+		    ufshc_list_in() ? 1 : 0, ufs_requests, ufs_errors, ufs_bytes);
+	}
+}
+
 static void
 ufs_own_init(uint32_t mode)
 {
@@ -2372,6 +2424,19 @@ ufs_own_init(uint32_t mode)
 	ufs_ready = true;
 	printf("ufs: own: %u partitions on %u logical units as /dev/ufs_NAME and /dev/rufs_NAME, read by this kernel's own "
 	    "UFS driver; nothing asked of the loader\n", made, units);
+	{
+		thread_t thread;
+		uint32_t every = 0;
+		int started;
+
+		if (PE_parse_boot_argn("ufs_hb", &every, sizeof(every)) && every >= 5) {
+			started = kernel_thread_start(ufs_hb_thread, NULL, &thread);
+			printf("ufs: hb: every %u s, the thread's start returned %d\n", every, started);
+			if (started == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+		}
+	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		volatile struct loader_block_part *e = &ufs_page->part[i];
 
@@ -2392,6 +2457,25 @@ ufs_own_init(uint32_t mode)
 			printf("ufs: own: ufs_native_write=%s REFUSED: %s; nothing takes writes\n", wname, why);
 		} else {
 			ufs_own_write_part = (int)part;
+			/*
+			 * ... and the data volume (var_hfs=): the same partition as a block device, with the write side of the
+			 * data path (ufs_data_io's writes, ufs_data_flush) pointed at it. ufs_is_data() and ufs_write() check
+			 * ufs_write_part.
+			 */
+			ufs_write_part = (int)part;
+			ufs_write_first = 0;
+			{
+				char node[64];
+
+				snprintf(node, sizeof(node), "ufs_%s_data", wname);
+				if (devfs_make_node(makedev(ufs_bmajor, UFS_DATA_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR,
+				    0640, "%s", node) == NULL) {
+					printf("ufs: own: no /dev/%s for the data volume\n", node);
+				} else {
+					printf("ufs: own: /dev/%s: %llu MB as a block device, for the data volume\n", node,
+					    ufs_part_bytes(part) >> 20);
+				}
+			}
 			printf("ufs: own: /dev/rufs_%s takes writes (whole blocks, LUN %u blocks %llu..%llu); everything else of the "
 			    "storage is read only\n", wname, ufs_lun[part], ufs_page->part[part].start_lba,
 			    ufs_page->part[part].start_lba + ufs_page->part[part].blocks - 1);
@@ -2590,6 +2674,12 @@ hakios_ufs_summary(const char *when, int how)
 		if (ufshc_speed(speed, sizeof(speed))) {
 			nufs_summary_line(how, "%s", speed);
 		}
+	}
+	if (ufs_own) {
+		char state[320];
+
+		ufshc_state(state, sizeof(state));
+		nufs_summary_line(how, "%s", state);
 	}
 }
 

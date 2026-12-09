@@ -61,8 +61,10 @@
  * The clocks forced on are the four of USI_CMGP03 in CMU_CMGP: GATE_CLK_USI_CMGP03 +0x2014, its IPCLK +0x20A8 and PCLK
  * +0x20AC, its RSTnSYNC +0x2074; its Q-channel +0x3050 (cal-if/exynos9810/cmucal-sfr.c of the S9's kernel).
  */
+#include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -79,6 +81,8 @@
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
+
+extern int hakios_hsi2c_dbg;     /* hsi2c_dbg= (drivers/soc/exynos/hakios.exynos_hsi2c.c) */
 
 /* (every line to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
 
@@ -114,7 +118,7 @@
 #define ADC_INT_EN      0x10
 #define ADC_INT_ST      0x14
 #define ADC_CHANNEL     4               /* the battery's thermistor (sec-battery's adc-temp) */
-static const uint32_t adc_gates[] = { 0x2018, 0x201C }, adc_qch[] = { 0x3008, 0x300C };
+static const uint32_t adc_gates[] = EXYNOS_CMGP_ADC_GATES, adc_qch[] = EXYNOS_CMGP_ADC_QCH;
 
 /* the device tree's battery,temp_table_adc and _data: the ADC's reading, and tenths of a degree */
 static const uint16_t temp_adc[] = { 275, 327, 385, 451, 535, 626, 737, 864, 1013, 1210, 1361, 1554, 1769, 2007, 2239,
@@ -138,6 +142,9 @@ static const uint16_t crownlte_temp_adc[] = { 313, 357, 429, 488, 571, 677, 789,
 static const int16_t crownlte_temp_data[] = { 900, 850, 800, 750, 700, 650, 600, 560, 550, 540, 510, 500, 490, 460, 450,
 	                                      440, 410, 400, 390, 350, 300, 250, 200, 160, 150, 140, 110, 100, 90, 60, 50,
 	                                      40, 10, 0, -10, -50, -100, -200, -250 };
+/* The Galaxy S10's own numbers: max77705-fuelgauge capacity 0xCC9 and the battery's temp_table_adc of its device tree. */
+static const uint16_t beyond1lte_temp_adc[] = { 328, 378, 437, 504, 585, 680, 788, 914, 1059, 1224, 1407, 1608, 1828,
+	                                        2058, 2291, 2425, 2747, 2963, 3153, 3321, 3467, 3590, 3689 };
 static const struct battery_board {
 	const char *platform;           /* the loader's platform name, /arm-io's device_type */
 	uint32_t design_mah;            /* the device tree's fuelgauge,capacity */
@@ -148,6 +155,7 @@ static const struct battery_board {
 	{ "starlte", 2967, temp_adc, temp_data, sizeof(temp_adc) / sizeof(temp_adc[0]) },
 	{ "star2lte", 3303, star2lte_temp_adc, temp_data, sizeof(star2lte_temp_adc) / sizeof(star2lte_temp_adc[0]) },
 	{ "crownlte", 3753, crownlte_temp_adc, crownlte_temp_data, sizeof(crownlte_temp_adc) / sizeof(crownlte_temp_adc[0]) },
+	{ "beyond1lte", 3400, beyond1lte_temp_adc, temp_data, sizeof(beyond1lte_temp_adc) / sizeof(beyond1lte_temp_adc[0]) },
 };
 _Static_assert(sizeof(star2lte_temp_adc) / sizeof(star2lte_temp_adc[0]) == sizeof(temp_data) / sizeof(temp_data[0]),
     "the S9+'s table has the S9's temperatures");
@@ -155,17 +163,32 @@ _Static_assert(sizeof(crownlte_temp_adc) / sizeof(crownlte_temp_adc[0]) ==
     sizeof(crownlte_temp_data) / sizeof(crownlte_temp_data[0]), "the Note9's table is in pairs");
 static const struct battery_board *board = &battery_boards[0];
 static vm_offset_t adc;
+static uint32_t adc_pa = EXYNOS_ADC_PA;
 #define POLL_MS         5000
+
+#ifndef EXYNOS_CMGP_USI03_GATES
+/* The Galaxy S9's USI_CMGP03, unless the SoC's header says otherwise (the S10's says so). */
+#define EXYNOS_CMGP_USI03_GATES         { 0x2014, 0x20A8, 0x20AC, 0x2074 }
+#define EXYNOS_CMGP_USI03_NGATES        4
+#define EXYNOS_CMGP_USI03_QCH           0x3050
+#define EXYNOS_CMGP_USI03_DIV           0x1814
+#define EXYNOS_CMGP_USI03_MUX           0x1018
+#endif
+#ifndef EXYNOS_CMGP_ADC_GATES
+#define EXYNOS_CMGP_ADC_GATES           { 0x2018, 0x201C }
+#define EXYNOS_CMGP_ADC_QCH             { 0x3008, 0x300C }
+#endif
 
 static struct hakios_hsi2c bus = {
 	.name = "max77705",
-	.regs_pa = EXYNOS_CMGP_USI03_HSI2C_PA,                  /* hsi2c@14360000: USI03 of CMGP */
-	.usi_mode_pa = EXYNOS_CMGP_USI03_MODE_PA,              /* usi@14212030: its mode word */
+	.regs_pa = EXYNOS_CMGP_USI03_HSI2C_PA,                  /* the CMGP USI03's controller */
+	.usi_mode_pa = EXYNOS_CMGP_USI03_MODE_PA,              /* its mode word */
 	.cmu_pa = EXYNOS_CMU_CMGP_PA, .cmu_size = 0x4000,       /* CMU_CMGP */
-	/* GATE_CLK_USI_CMGP03 (the divider's source), USI_CMGP03 IPCLK and PCLK, its RSTnSYNC: as the touch's bus */
-	.gates = { 0x2014, 0x20A8, 0x20AC, 0x2074 }, .ngates = 4,
-	.qch = 0x3050, .div = 0x1814, .mux = 0x1018,
+	/* the USI_CMGP03 clocks, and its Q-channel; the S9's offsets unless the SoC's header has others */
+	.gates = EXYNOS_CMGP_USI03_GATES, .ngates = EXYNOS_CMGP_USI03_NGATES,
+	.qch = EXYNOS_CMGP_USI03_QCH, .div = EXYNOS_CMGP_USI03_DIV, .mux = EXYNOS_CMGP_USI03_MUX,
 	.pins_pa = 0,                           /* GPM14-0 and GPM15-0: the boot loader talks to the chip, they are set */
+	.crumb = true,                          /* every hsi2c_dbg line also into the panic log (the next boot prints it) */
 	.ipclk_mhz = 400, .bus_hz = 400000,       /* CMU divider 0 on the 400 MHz branch */
 };
 
@@ -217,7 +240,7 @@ adc_wr(uint32_t off, uint32_t v)
 static void
 adc_init(void)
 {
-	adc = ml_io_map(ADC_PA, 0x1000);
+	adc = ml_io_map(adc_pa, 0x1000);
 	if (!adc || !bus.cmu) {
 		adc = 0;
 		return;
@@ -945,6 +968,10 @@ fg_short_say(void)
 	    (int)avg * 3125 / 10000, qh);
 }
 
+static uint32_t pins_setup = 1;          /* max77705_pins=0: leave the pins as the boot loader set them */
+static uint32_t sweep;                   /* max77705_sweep=1: try the other input clocks if the chip does not answer */
+static uint64_t pins_base = 0x14220000ULL;       /* the pin controller (S9); max77705_pinbase= for the S10's 0x15C30000 */
+
 static void
 battery_thread(void *arg, __unused wait_result_t result)
 {
@@ -953,16 +980,33 @@ battery_thread(void *arg, __unused wait_result_t result)
 	thread_t thread;
 	uint8_t rev;
 
-	say("max77705: step 1: map the HSI2C, the CMGP clocks and USI03's mode word\n");
+	hakios_hsi2c_note("max77705: step 1: map the HSI2C, the CMGP clocks and USI03's mode word\n");
+		if (hakios_hsi2c_dbg != 0) {
+		say("max77705: late 2: step 1: map the HSI2C\n");
+	}
+	if (hakios_hsi2c_dbg != 0) {
+		IOSleep(500);
+	}
 	if (!hakios_hsi2c_map(&bus, say) || ++step >= steps) {
 		goto out;
 	}
-	say("max77705: step 2: the clocks of CMGP's USI03 on, USI03 to I2C; the ADC's clocks on, the ADC reset\n");
+	hakios_hsi2c_note("max77705: step 2: the clocks of CMGP's USI03 on, USI03 to I2C; the ADC's clocks on, the ADC reset\n");
+		if (hakios_hsi2c_dbg != 0) {
+		say("max77705: late 3: step 2: the clocks on\n");
+	}
+	if (hakios_hsi2c_dbg != 0) {
+		IOSleep(500);
+	}
 	hakios_hsi2c_power(&bus);
-	{
-		/* the bus's pins: GPM14-0 (SCL) and GPM15-0 (SDA) of CMGP's pin controller (0x14220000; banks at +0x180/+0x1A0,
-		 * CON +0, DAT +4, PUD +8): function 2, no pull (the device tree's hsi2c40-bus) */
-		vm_offset_t g = ml_io_map(0x14220000, 0x1000);
+	hakios_hsi2c_note("max77705: step 2: done\n");
+	if (pins_setup != 0) {
+		/* the bus's pins: GPM12-0 (SCL) and GPM13-0 (SDA) of the CMGP pin controller (S10: 0x15C30000, S9: 0x14220000;
+		 * banks at +0x180/+0x1A0, CON +0, DAT +4, PUD +8): function 2, no pull (the device tree's hsi2c45-bus) */
+		say("max77705: late 3b: the pins at %#llx\n", pins_base);
+		if (hakios_hsi2c_dbg != 0) {
+			IOSleep(500);
+		}
+		vm_offset_t g = ml_io_map(pins_base, 0x1000);
 
 		if (g != 0) {
 			for (uint32_t b = 0x180; b <= 0x1A0; b += 0x20) {
@@ -980,15 +1024,42 @@ battery_thread(void *arg, __unused wait_result_t result)
 	if (++step >= steps) {
 		goto out;
 	}
-	say("max77705: step 3: the bus reset, at %u kHz from %u MHz\n", bus.bus_hz / 1000, bus.ipclk_mhz);
+	hakios_hsi2c_note("max77705: step 3: the bus reset, at %u kHz from %u MHz\n", bus.bus_hz / 1000, bus.ipclk_mhz);
+		if (hakios_hsi2c_dbg != 0) {
+		say("max77705: late 4: step 3: the bus reset\n");
+	}
+	if (hakios_hsi2c_dbg != 0) {
+		IOSleep(500);
+	}
 	hakios_hsi2c_reset(&bus);
+	hakios_hsi2c_note("max77705: step 3: done\n");
+		if (hakios_hsi2c_dbg != 0) {
+		say("max77705: late 5: the reset returned\n");
+	}
 	if (++step >= steps) {
 		goto out;
 	}
+	hakios_hsi2c_note("max77705: step 4: the chip, the gauge, the charger\n");
 	say("max77705: step 4: the chip, the gauge, the charger\n");
 	/* (a first answer missed is not the end: step 5 goes on asking, and reports once one comes) */
 	if (read8(PMIC, 0x01, &rev) != 0) {
 		say("max77705: no answer at 0x%x (%x)\n", PMIC, bus.last_error);
+		if (sweep != 0) {
+			static const uint32_t clocks[] = { 49, 66, 100, 133, 200, 266, 333, 400 };
+
+			for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+				if (clocks[i] == bus.ipclk_mhz) {
+					continue;
+				}
+				bus.ipclk_mhz = clocks[i];
+				hakios_hsi2c_reset(&bus);
+				if (read8(PMIC, 0x01, &rev) == 0) {
+					say("max77705: the bus answers at %u MHz\n", bus.ipclk_mhz);
+					break;
+				}
+				say("max77705: no answer at %u MHz\n", bus.ipclk_mhz);
+			}
+		}
 	} else {
 		say("max77705: version %u, revision %u\n", rev >> 3, rev & 7);
 	}
@@ -1079,17 +1150,132 @@ out:
 	thread_terminate(current_thread());
 }
 
+extern int hakios_hsi2c_dbg;     /* hsi2c_dbg= (drivers/soc/exynos/hakios.exynos_hsi2c.c) */
+
+static uint32_t late_seconds;
+static uint32_t late_steps;
+static uint32_t heartbeat_seconds;
+static uint32_t nobus;                   /* max77705_nobus=1: the delayed thread leaves before it touches the bus */
+
+/* max77705_hb=S: every S seconds, a line that says the kernel is still running (a bus access may hang the SoC). */
+static void
+max77705_heartbeat_thread(void *arg, __unused wait_result_t result)
+{
+	uint64_t start = mach_absolute_time(), ns;
+	uint32_t beats = 0;
+
+	for (;;) {
+		IOSleep(heartbeat_seconds * 1000);
+		uint32_t beat;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+		beat = ++beats;
+		hakios_hsi2c_note("max77705: heartbeat %u at %llu s\n", beat, ns / NSEC_PER_SEC);
+		say("max77705: heartbeat %u: still running, %llu s since the driver started\n", beat, ns / NSEC_PER_SEC);
+	}
+}
+
+/* Started instead of the battery's own thread when max77705_delay= is given: waits, then does the same work. */
+static void
+max77705_late_thread(void *p0, wait_result_t w)
+{
+	if (late_seconds != 0) {
+		IOSleep(late_seconds * 1000);
+	}
+	hakios_hsi2c_note("max77705: the delay is over, the battery's driver starts now\n");
+		if (hakios_hsi2c_dbg != 0) {
+		say("max77705: late 1: awake after the delay\n");
+	}
+	if (hakios_hsi2c_dbg != 0) {
+		IOSleep(500);
+	}
+	if (nobus != 0) {
+		hakios_hsi2c_note("max77705: nobus: no bus access, leaving\n");
+		say("max77705: nobus: no bus access, leaving\n");
+		thread_terminate(current_thread());
+	}
+	battery_thread((void *)(uintptr_t)late_steps, w);
+}
+
 void
 hakios_max77705_init(void)
 {
 	uint32_t enabled = 0, steps = 5;
+	uint32_t given_ipclk = 0, given_pins = 0, given_cmu = 0, given_qch = 0;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("max77705", &enabled, sizeof(enabled)) || enabled == 0) {
 		return;
 	}
 	PE_parse_boot_argn("max77705_steps", &steps, sizeof(steps));
-	PE_parse_boot_argn("max77705_ipclk", &bus.ipclk_mhz, sizeof(bus.ipclk_mhz));
+	(void)PE_parse_boot_argn("max77705_delay", &late_seconds, sizeof(late_seconds));
+	{
+		uint32_t v = 0;
+
+		if (PE_parse_boot_argn("hsi2c_dbg", &v, sizeof(v))) {
+			hakios_hsi2c_dbg = (int)v;
+		}
+		v = 0;
+		if (PE_parse_boot_argn("max77705_hb", &v, sizeof(v)) && v != 0) {
+			heartbeat_seconds = v;
+		}
+		v = 0;
+		if (PE_parse_boot_argn("max77705_nobus", &v, sizeof(v)) && v != 0) {
+			nobus = v;
+		}
+		v = 1;
+		if (PE_parse_boot_argn("max77705_pins", &v, sizeof(v)) && v == 0) {
+			pins_setup = 0;
+		}
+		v = 0;
+		if (PE_parse_boot_argn("max77705_sweep", &v, sizeof(v)) && v != 0) {
+			sweep = v;
+		}
+		if (PE_parse_boot_argn("max77705_pinbase", &v, sizeof(v)) && v != 0) {
+			pins_base = v;
+			given_pins = 1;
+		}
+	}
+	given_ipclk = PE_parse_boot_argn("max77705_ipclk", &bus.ipclk_mhz, sizeof(bus.ipclk_mhz)) ? 1 : 0;
+	{
+		/*
+		 * Another phone's bus without a rebuild: max77705_bus=, max77705_usi=, max77705_adc=, and max77705_cmu=0 to
+		 * leave the CMU's clock gates alone (the boot loader may have left the block clocked, as it needs the
+		 * charger itself).
+		 */
+		uint64_t v = 0;
+
+		if (PE_parse_boot_argn("max77705_bus", &v, sizeof(v)) && v != 0) {
+			bus.regs_pa = v;
+		}
+		v = 0;
+		if (PE_parse_boot_argn("max77705_usi", &v, sizeof(v))) {
+			bus.usi_mode_pa = v;    /* 0: no USI mode word at all */
+		}
+		v = 0;
+		if (PE_parse_boot_argn("max77705_adc", &v, sizeof(v)) && v != 0) {
+			adc_pa = (uint32_t)v;
+		}
+		v = 1;
+		if (PE_parse_boot_argn("max77705_qch", &v, sizeof(v))) {
+			given_qch = 1;
+			if (v == 0) {
+				bus.qch = 0;    /* 0: leave the Q-channel alone (its CMU register hangs this phone) */
+			}
+		}
+		v = 1;
+		if (PE_parse_boot_argn("max77705_cmu", &v, sizeof(v))) {
+			given_cmu = 1;
+			if (v == 0) {
+				bus.cmu_pa = 0;
+				bus.ngates = 0;
+				bus.qch = 0;
+			} else {
+				bus.cmu_pa = v;
+			}
+		}
+		say("max77705: bus %#llx, usi %#llx, adc %#x, cmu %#llx\n", bus.regs_pa, bus.usi_mode_pa, adc_pa, bus.cmu_pa);
+	}
 	if (steps == 0 || bus.ipclk_mhz < 26 || bus.ipclk_mhz > 400) {
 		return;
 	}
@@ -1110,6 +1296,46 @@ hakios_max77705_init(void)
 			}
 		}
 	}
+	if (board->platform != NULL && strcmp(board->platform, "beyond1lte") == 0) {
+		/*
+		 * The S10's own bus: 200 MHz to its HSI2C (the device tree's default-clk), its pins in the CMGP pin controller
+		 * at 0x15C30000, and nothing of the CMU, its Q-channel or the ADC (this phone's CMU gate/Q-channel/ADC
+		 * registers hang the bus; the boot loader leaves the clocks on). An explicit boot arg still wins.
+		 */
+		if (!given_ipclk) {
+			bus.ipclk_mhz = 200;
+		}
+		if (!given_pins) {
+			pins_base = 0x15C30000;
+		}
+		if (!given_cmu) {
+			bus.cmu_pa = 0;
+			bus.ngates = 0;
+		}
+		if (!given_qch) {
+			bus.qch = 0;
+		}
+		say("max77705: the S10's bus: %u MHz, pins at %#llx, no CMU/Q-channel/ADC\n", bus.ipclk_mhz,
+		    pins_base);
+	}
+
+#ifdef EXYNOS_CMGP_APM_BUS_GATE
+	{
+		/*
+		 * The CMGP bus's own gate, in CMU_APM (the S10's): the USI registers are behind it. Set before the bus is
+		 * mapped; the block's gate registers are in CMU_CMGP, which the S9's driver opens by itself.
+		 */
+		vm_offset_t apm = ml_io_map(EXYNOS_CMU_APM_PA, 0x4000);
+
+		if (apm != 0) {
+			uint32_t v = *(volatile uint32_t *)(apm + EXYNOS_CMGP_APM_BUS_GATE);
+			*(volatile uint32_t *)(apm + EXYNOS_CMGP_APM_BUS_GATE) = v | (1u << 20) | (1u << 21);
+			__builtin_arm_dsb(0xF);
+			say("max77705: CMU_APM +0x%x: %08x -> %08x (the CMGP bus's gate)\n", EXYNOS_CMGP_APM_BUS_GATE, v,
+			    *(volatile uint32_t *)(apm + EXYNOS_CMGP_APM_BUS_GATE));
+		}
+	}
+#endif
 	bus_lock = lck_mtx_alloc_init(lck_grp_alloc_init("max77705", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
 	{
 		/* /dev/hakios-haptic made now, before user space starts: the audio server opens it once, at its first sound,
@@ -1124,7 +1350,15 @@ hakios_max77705_init(void)
 			    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") != NULL;
 		}
 	}
-	if (kernel_thread_start(battery_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+	late_steps = steps;
+	hakios_hsi2c_note("max77705: init done: delay %u s, heartbeat %u s, steps %u\n", late_seconds, heartbeat_seconds,
+	    steps);
+	if (heartbeat_seconds != 0 &&
+	    kernel_thread_start(max77705_heartbeat_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+	if (kernel_thread_start(late_seconds != 0 ? max77705_late_thread : battery_thread,
+	    (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }
