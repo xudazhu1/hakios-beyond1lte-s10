@@ -529,8 +529,9 @@ struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
 
-   /* (hakios, metal 278) air.fwidth is a constant for this stage (see rwa_render_shape) */
-   bool fwidth_const;
+   /* (hakios, metal 304) air.fwidth is the triangle's plane derivative for this stage
+    * (see rwa_render_shape) */
+   bool fwidth_analytic;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the

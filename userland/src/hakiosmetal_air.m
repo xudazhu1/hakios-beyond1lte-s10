@@ -224,7 +224,7 @@ struct rwa_render_shape {
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
 	/* (hakios, metal 278) APPENDED: see air_metal.h's rwa_render_shape */
-	unsigned fwidth_const;
+	unsigned fwidth_analytic;
 };
 struct rwa_render_info {
 	unsigned vertex_buffers, fragment_buffers, fragment_textures, fragment_samplers;
@@ -1995,15 +1995,15 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 
 	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
 	/*
-	 * (hakios, metal 278) Only the vibrancy material's fragment gets the constant fwidth:
-	 * its SDF edge is the dashed rim, and every other fragment keeps the derivative the
-	 * icon editor needs.
+	 * (hakios, metal 304) The rule, not a list: every pipeline gets the plane derivative
+	 * except attachment 2 / surface 1, which is the icon editor's own draw and the one
+	 * place the hardware derivative is what draws alpha (metal 276/286/287).
 	 */
 	{
 		NSString *fwlabel = [descriptor label];
 
-		if (fwlabel != nil && strstr([fwlabel UTF8String], "Bvcm") != NULL)
-			shape.fwidth_const = 1;
+		if (fwlabel == nil || strstr([fwlabel UTF8String], "A2S1") == NULL)
+			shape.fwidth_analytic = 1;
 	}
 
 	/*

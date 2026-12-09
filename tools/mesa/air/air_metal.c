@@ -4817,6 +4817,40 @@ solid_fragment_shader(const struct nir_shader_compiler_options *options, float r
  * air.fragment_input, generated(5colorDv4_Dh)), and the frontend hands out slots in the
  * order the inputs appear, so it is VARYING_SLOT_VAR0.
  */
+/*
+ * (hakios, metal 280) fwidth of the first varying, as grey -- the diagnostic that says which
+ * half of the rim is wrong.
+ *
+ * The vibrancy fragment's rim is saturate((1 - d) / fwidth(d) + 0.5) where d is built from
+ * the interpolated texcoord. A constant fwidth removes the rim, but a constant cannot say
+ * WHY: either ddx/ddy are wrong on this GPU (panfrost's quad derivatives), or d itself is
+ * discontinuous across the 48-vertex mesh and the derivative is faithfully reporting that.
+ * This draws fwidth(texcoord.x): a smooth field means the derivative is sound and the mesh
+ * is the problem, bands or blocks along triangle seams mean the derivative is the defect.
+ */
+static nir_shader *
+fwidth_debug_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "fwidthdebug");
+   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "vtex");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   nir_def *c, *u, *d;
+
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   c = nir_load_var(&nb, in);
+   u = nir_channel(&nb, c, 0);
+   d = nir_fadd(&nb, nir_fabs(&nb, nir_ddx(&nb, u)),
+                nir_fabs(&nb, nir_ddy(&nb, u)));
+   nir_store_var(&nb, out, nir_vec4(&nb, d, d, d, nir_imm_float(&nb, 1.0f)), 0xf);
+   nb.shader->num_inputs = 1;
+   nb.shader->num_outputs = 1;
+   return nb.shader;
+}
+
 static nir_shader *
 opaque_color_fragment_shader(const struct nir_shader_compiler_options *options)
 {
@@ -6270,7 +6304,8 @@ vertex_reads_attributes(nir_shader *vs)
  * while moving everything after it -- which is the failure that leaves no trace. The
  * blend state took rwa_render_shape from 792 bytes to 1052 (260 bytes at offset 792,
  * nothing above it moved) and rwa_render_info from 108 to 116 (8 bytes at offset 108).
- * metal 278's fwidth_const is four more, at 1052, for the same reason.
+ * metal 304's fwidth_analytic (metal 278's fwidth_const) is four more, at 1052,
+ * for the same reason.
  */
 static_assert(sizeof(struct rwa_color_blend) == 32 &&
                  sizeof(struct rwa_render_shape) == 1056 &&
@@ -7030,7 +7065,12 @@ rwa_render_create(struct rwa_device *device,
    nir_shader *fs;
    const char *error = NULL;
 
-   if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-solid") == 0) {
+   if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-fwidth") == 0) {
+      fs = fwidth_debug_shader(device->nir_options);
+      memset(&render->finfo, 0, sizeof(render->finfo));
+      render->finfo.stage = MESA_SHADER_FRAGMENT;
+      render->finfo.entry_point = "hakios-fwidth";
+   } else if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-solid") == 0) {
       fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
       memset(&render->finfo, 0, sizeof(render->finfo));
       render->finfo.stage = MESA_SHADER_FRAGMENT;
@@ -7044,7 +7084,7 @@ rwa_render_create(struct rwa_device *device,
       const struct air_to_nir_options fopts = {
          .constants = ffc,
          .num_constants = num_ffc,
-         .fwidth_const = shape->fwidth_const != 0,
+         .fwidth_analytic = shape->fwidth_analytic != 0,
       };
 
       fs = air_to_nir(render->mem_ctx, fragment_bitcode, fragment_size,

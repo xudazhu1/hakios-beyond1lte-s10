@@ -26,6 +26,112 @@
 #include "nir_builtin_builder.h"
 #include "util/u_math.h"
 
+/*
+ * (hakios, metal 304) air.fwidth, computed from the triangle's own interpolation plane.
+ *
+ * metal 280 drew fwidth(texcoord.x) on the vibrancy SDF: the inside of the triangle was
+ * black. The fine derivative is CLPER with lane_op=xor, and on this G76 that permute
+ * lands on its own lane. metal 288-290 moved the lane to ALU and the inside came back,
+ * but every triangle edge carried a line: a 2x2 quad that straddles an edge differences
+ * two interpolation planes, and the SDF's 1px antialiasing band becomes a dashed rim.
+ * That is not fixable by choosing fine or coarse.
+ *
+ * This computes the derivative the way AGX does: take the argument's expression, clone
+ * it, and re-evaluate it at the neighbouring pixel through
+ * load_barycentric_at_offset. The clone is per instruction, so a varying load inside
+ * the expression becomes a load through the offset barycentric; arithmetic stays the
+ * same. The planes are then the current triangle's own, with no quad straddling.
+ *
+ * metal 302 built this on a hash_table_u64 and handed it to nir_instr_clone_deep, whose
+ * remap table is a plain pointer hash table -- the two layouts differ from the first
+ * field on, so the driver read a pointer as a bucket count and the panel went black.
+ * The table here is the one nir_clone expects.
+ *
+ * Only the expression shapes the SDFs use are handled -- ALU and varying loads; an
+ * anything else falls back to the value it already has for that one neighbour.
+ */
+static nir_def *
+neighbor_expr(struct air_ctx *c, nir_def *def, float ox, float oy,
+              struct hash_table *map)
+{
+   struct hash_entry *hit = _mesa_hash_table_search(map, def);
+
+   if (hit != NULL)
+      return hit->data;
+   if (def->parent_instr == NULL)
+      return def;
+
+   nir_instr *instr = def->parent_instr;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+
+      if (in->intrinsic == nir_intrinsic_load_deref) {
+         nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+
+         if (d != NULL && d->deref_type == nir_deref_type_var &&
+             d->var->data.mode == nir_var_shader_in) {
+            nir_intrinsic_instr *bary =
+               nir_intrinsic_instr_create(c->nir, nir_intrinsic_load_barycentric_at_offset);
+            nir_io_semantics sem = { 0 };
+            nir_def *ld;
+
+            nir_def_init(&bary->instr, &bary->def, 2, 32);
+            nir_intrinsic_set_interp_mode(bary, d->var->data.interpolation);
+            bary->src[0] = nir_src_for_ssa(nir_imm_vec2(&c->b, ox, oy));
+            nir_builder_instr_insert(&c->b, &bary->instr);
+
+            sem.location = d->var->data.location;
+            sem.num_slots = 1;
+
+            ld = nir_load_interpolated_input(&c->b, def->num_components,
+                                             def->bit_size, &bary->def,
+                                             nir_imm_int(&c->b, 0),
+                                             .base = d->var->data.driver_location,
+                                             .io_semantics = sem);
+            _mesa_hash_table_insert(map, def, ld);
+            return ld;
+         }
+      }
+      /* a texture, an image, a constant: the neighbour reads the same value */
+      return def;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return def;
+
+   {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      unsigned n = nir_op_infos[alu->op].num_inputs;
+
+      for (unsigned i = 0; i < n; i++) {
+         if (alu->src[i].src.ssa != NULL)
+            neighbor_expr(c, alu->src[i].src.ssa, ox, oy, map);
+      }
+   }
+
+   {
+      nir_instr *copy = nir_instr_clone_deep(c->nir, instr, map);
+      nir_def *out;
+
+      nir_builder_instr_insert(&c->b, copy);
+      /* nir_instr_clone_deep already appended this instruction's def to the map, which
+       * is the same table it was given; a second insert of the same pair is noise. */
+      out = nir_instr_def(copy);
+      return out;
+   }
+}
+
+static nir_def *
+neighbor_at(struct air_ctx *c, nir_def *def, float ox, float oy)
+{
+   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+   nir_def *out = neighbor_expr(c, def, ox, oy, map);
+
+   _mesa_hash_table_destroy(map, NULL);
+   return out;
+}
+
 /* the dot-separated parts of an air.* name, after "air." */
 #define AIR_MAX_PARTS 8
 /* 48 and not 32: air.normalize_function_constant_predicate's first part is 37
@@ -640,19 +746,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ddy(&c->b, a[0]);
    } else if (!strcmp(op, "fwidth")) {
       /*
-       * (hakios, metal 278) A constant for the one pipeline that asks (see
-       * rwa_render_shape), the real derivative for every other.
-       *
-       * CoreAnimation's vibrancy fragment (frag.TimgBvcmA2Xhf_Isup) draws a Control Center
-       * module's rounded edge with saturate((1 - d) / fwidth(d) + 0.5); ddx/ddy across its
-       * 48-vertex mesh are noise between triangles, which made the edge a dashed line.
-       * metal 272/273 used the constant everywhere and the rim went -- but so did the icon
-       * editor's alpha, because fwidth is what draws that edge too. The flag travels from
-       * the plug-in's pipeline label through rwa_render_shape.
+       * (hakios, metal 304) The plane derivative, from neighbor_expr, where the
+       * expression allows it. The constant (metal 287-301) is gone: its width was the
+       * only thing that hid the quad's edge, and it ate the rounded corners with it.
+       * Attachment 2 / surface 1 (the icon editor) keeps the hardware derivative, which
+       * is the one that draws its alpha correctly.
        */
-      if (c->options != NULL && c->options->fwidth_const)
-         r = nir_imm_float(&c->b, 0.01f);
-      else
+      if (c->options != NULL && c->options->fwidth_analytic &&
+          c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         nir_def *nx = neighbor_at(c, a[0], 1.0f, 0.0f);
+         nir_def *ny = neighbor_at(c, a[0], 0.0f, 1.0f);
+
+         r = nir_fadd(&c->b,
+                      nir_fabs(&c->b, nir_fsub(&c->b, nx, a[0])),
+                      nir_fabs(&c->b, nir_fsub(&c->b, ny, a[0])));
+      } else
          r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                       nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {

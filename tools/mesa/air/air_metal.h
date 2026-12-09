@@ -881,15 +881,17 @@ struct rwa_render_shape {
 	struct rwa_color_blend color_blend[8];
 	unsigned color_blend_count;
 	/*
-	 * (hakios, metal 278) APPENDED, after every field the driver already fills: this
-	 * pipeline's fragment stage wants air.fwidth as a constant. CoreAnimation's vibrancy
-	 * material (frag.TimgBvcmA2Xhf_Isup) draws a module's rounded edge with
-	 * saturate((1 - d) / fwidth(d) + 0.5), and ddx/ddy across its 48-vertex mesh are noise,
-	 * which made the edge a dashed line. A constant fixes that draw and breaks the icon
-	 * editor's alpha, which is what fwidth is really for -- so it is per pipeline, set from
-	 * the pipeline's label, not a global switch.
+	 * (hakios, metal 304) APPENDED, after every field the driver already fills: this
+	 * pipeline's fragment stage wants air.fwidth computed from the triangle's own
+	 * interpolation plane instead of the 2x2 quad. CoreAnimation's vibrancy material
+	 * (frag.TimgBvcmA2Xhf_Isup) draws a module's rounded edge with
+	 * saturate((1 - d) / fwidth(d) + 0.5), and a quad that straddles a triangle edge
+	 * differences two planes -- the SDF's 1px band becomes a dashed line, and the constant
+	 * that hid it also ate the rounded corners. The plane derivative is per pipeline, set
+	 * from the pipeline's label, because attachment 2 / surface 1 (the icon editor) draws
+	 * its alpha with the hardware derivative.
 	 */
-	unsigned fwidth_const;
+	unsigned fwidth_analytic;
 };
 
 /*
