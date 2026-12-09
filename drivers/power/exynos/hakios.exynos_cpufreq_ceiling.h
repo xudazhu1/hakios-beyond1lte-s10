@@ -25,8 +25,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define CEIL_HELD_KHZ   1794000u        /* max-freq-wo-ocp: the M3s' ceiling unless the rule allows more */
-#define CEIL_DUAL_KHZ   2314000u        /* hotplug_governor single_freq, dual_freq: the most it ever allows */
+/* (hakios, metal 371) THE TABLE'S OWN TOP, NOT SAMSUNG'S CONSERVATIVE ONE. The APM's big table
+ * has 2400000 at 1112500 uV above 2314000 at 1056250; Samsung's max-freq stops at the latter and
+ * the rule kept it there. The window server's real-time thread is the one thing that wants the
+ * extra 3.7% and runs on that cluster anyway; a frequency the firmware itself lists is a dial,
+ * not a guess at one. */
+#define CEIL_HELD_KHZ   2400000u        /* max-freq-wo-ocp: the M3s' ceiling unless the rule allows more */
+#define CEIL_DUAL_KHZ   2400000u        /* hotplug_governor single_freq, dual_freq: the most it ever allows */
 #define CEIL_DUAL_CORES 2u              /* ... with this many M3s on at most */
 #define CEIL_M3S        4u              /* the Exynos 9810's M3s */
 #define CEIL_COOL_MC    83000           /* BIG's control point */
