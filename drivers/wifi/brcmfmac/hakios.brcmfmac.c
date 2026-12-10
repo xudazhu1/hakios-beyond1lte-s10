@@ -236,6 +236,40 @@ bcmdhd_wifi_file(const char *last, uint64_t *size, char *used, size_t room, cons
 	const char *suffix;
 	const uint8_t *data;
 
+	/* (HakiOS) the S10's BCM4375: brcmfmac4375-pcie.bin and the like, whose bcmdhd names carry the B1 revision */
+	if (strncmp(last, "brcmfmac4375-pcie.", 18) == 0) {
+		/* the S10's board (SEMCO, ES43) first, then the other variants this phone shipped with */
+		static const char *const nvrams_b1[] = {
+			"nvram.txt_1rh_es43_b1", "nvram.txt_CS01_semco_b1", "nvram.txt_semco_b1",
+			"nvram.txt_murata_b1", "nvram.txt_b1",
+		};
+
+		suffix = last + 18;
+		if (strcmp(suffix, "bin") == 0) {
+			snprintf(used, room, "bcmdhd_sta.bin_b1");
+			PE_parse_boot_arg_str("wifi_fw", used, (int)room);
+			return radio_file(used, size, from);
+		}
+		if (strcmp(suffix, "clm_blob") == 0) {
+			snprintf(used, room, "bcmdhd_clm.blob");
+			return radio_file(used, size, from);
+		}
+		if (strcmp(suffix, "txt") == 0) {
+			if (PE_parse_boot_arg_str("wifi_nvram", used, (int)room) && used[0] != 0) {
+				say("brcmfmac: the NVRAM is %s (boot-arg wifi_nvram)\n", used);
+				return radio_file(used, size, from);
+			}
+			for (unsigned n = 0; n < sizeof(nvrams_b1) / sizeof(nvrams_b1[0]); n++) {
+				snprintf(used, room, "%s", nvrams_b1[n]);
+				if ((data = radio_file(used, size, from)) != NULL) {
+					return data;
+				}
+			}
+			return NULL;
+		}
+		return NULL;
+	}
+
 	/* only brcmfmac's own names for this chip: brcmfmac4361b2-pcie.bin and so on (a board's own name is not mapped) */
 	if (strncmp(last, "brcmfmac4361", 12) != 0 || last[12] == 0 || last[13] == 0 || strncmp(last + 14, "-pcie.", 6) != 0) {
 		return NULL;

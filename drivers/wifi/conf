@@ -29,9 +29,14 @@ driver EXYNOS_PCIE
 	help    PHY), WLAN_REG_ON and PERST (active low), the link to the BCM4361 and its ID and BARs (wifi_pcie=N, 5 ends
 	help    stage 1, 6 hands the device to BRCMFMAC's driver); no firmware here (devices/starlte/WIFI.md)
 
+driver EXYNOS9820_PCIE
+	file    bsd/dev/hakios.exynos9820_pcie.c
+	help    the Galaxy S10's Wi-Fi, stage 1 (beyond1lte, Exynos 9820): the "v1" PCIe glue of channel 0 (the LTSSM,
+	help    link state and PM state at other ELBI offsets than the S9's), wifi_pcie=N read only for now:
+	help    PMU PHY isolation, CMU_FSYS1's gate, SYSREG_FSYS1, then ELBI and the DBI's ID when the gate is open
+
 driver BRCMFMAC
 	file    bsd/dev/hakios.brcmfmac.c
-	requires EXYNOS_PCIE
 	help    the Galaxy S9's Wi-Fi, stage 2: Linux's brcmfmac on the BCM4361 (its object, made by tools/mk-brcmfmac.sh,
 	help    is linked in with this unless WIFI's is), on the device stage 1 hands over (wifi_pcie=6, brcmfmac=N, 8 steps:
 	help    4 the firmware's interface, 5 INTx, 6 the phone's address, 7 the station, 8 joining), with WIFI_STA above it

@@ -351,7 +351,15 @@ hakios_input_init(void)
 	hakios_net_init();
 	hakios_adreno_init();
 	hakios_mali_init();
+#if defined(HAKIOS_EXYNOS9820_PCIE)
+	{
+		/* boot-arg wifi_pcie=N on the Galaxy S10: PCIe to the BCM4375, stage 1 (drivers/wifi/brcmfmac/hakios.exynos9820_pcie.c) */
+		extern void hakios_exynos9820_pcie_init(void);
+		hakios_exynos9820_pcie_init();
+	}
+#else
 	hakios_exynos_pcie_init();
+#endif
 	hakios_bcm4361_bt_init();
 	hakios_ssp_init();
 	hakios_wifi_init();

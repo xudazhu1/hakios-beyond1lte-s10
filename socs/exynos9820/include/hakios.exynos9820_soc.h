@@ -115,6 +115,25 @@
 #define EXYNOS_PERIC1_UART_BT_DIV             0x1814u        /* B: CLK_CON_DIV_DIV_CLK_PERIC1_UART_BT */
 #define EXYNOS_PERIC1_UART_BT_MUX             0x1C0u         /* B: PLL_CON0_MUX_CLKCMU_PERIC1_UART_BT_USER */
 #define EXYNOS_PWM_PA                         0x10510000UL   /* B: pwm@10510000 (the haptic motor) */
+
+/*
+ * PCIe (Wi-Fi): the Exynos 9820's controller, channel 0, and the BCM4375 behind it (exynos9820.dts
+ * pcie_0@13ED0000). Its compatible is "samsung,exynos-pcie", which is pcie-exynos-host-v0.c, so the
+ * register layout is the S9's v0 one: LTSSM at ELBI+0x02C, the link state at +0x074, the PM state at
+ * +0x088, QCH at +0x2C8, the resets at +0x1D0/+0x288/+0x28C/+0x290. The "v1" driver is pcie_1, the modem.
+ */
+#define EXYNOS_CMU_FSYS1_PA                   0x13C00000UL   /* B */
+#define EXYNOS_SYSREG_FSYS1_PA                0x13C11000UL   /* B: pcie_0's sysreg 0x13C11044 */
+#define EXYNOS_PCIE_ELBI_PA                   0x13ED0000UL   /* B */
+#define EXYNOS_PCIE_PHY_PA                    0x13EF0000UL   /* B */
+#define EXYNOS_PCIE_PCS_PA                    0x13EE0000UL   /* B */
+#define EXYNOS_PCIE_DBI_PA                    0x13F00000UL   /* B */
+#define EXYNOS_PCIE_CFG_PA                    0x14FFE000UL   /* B */
+#define EXYNOS_PCIE_MEM_PA                    0x14000000UL   /* B: ranges, 0xFF0000 */
+#define EXYNOS_PCIE_IA_PA                     0x13EC0000UL   /* B */
+#define EXYNOS_PCIE_PMU_PCIE_PHY_CONTROL      0x71C          /* B: PMU + 0x71C, bit 0 = the PHY out of isolation */
+#define EXYNOS_PCIE_PMU_WAKEUP_MASK           0x610          /* B */
+#define EXYNOS_PCIE_GATE_SYSMMU               0x2098         /* B: SYSMMU_PCIE's gate in CMU_FSYS1 */
 /* the touch screen supplies in the S2MPS19: tsp_io (LDO19, 1.8 V) and tsp_avdd (LDO27, 3.0 V) */
 #define EXYNOS_TOUCH_LDO_DVDD                 0x58u         /* B: S2MPS19_PMIC_REG_L19CTRL */
 #define EXYNOS_TOUCH_LDO_AVDD                 0x60u         /* B: S2MPS19_PMIC_REG_L27CTRL */

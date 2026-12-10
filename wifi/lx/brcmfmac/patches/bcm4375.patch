@@ -1,0 +1,89 @@
+The BCM4375 (the Galaxy S10's radio, 14e4:4475, chip 0x4375) in Linux 7.0.14's brcmfmac: its PCI ID and chip
+ID, the firmware's name, the RAM base its ARM CR4 boots at, and the one mainline never writes: the
+shared-memory host_cap (offset 84 of the shared struct) that firmware of PCIe shared version 6 and up reads
+before it hands received frames to the host. The z3s Exynos 990 port found that one (docs/WIFI_BRINGUP.md,
+"the final blocker"); without it scans and ioctls work but no data frame ever arrives, so the 4-way handshake
+never starts. Its value is the shared version in the low byte plus H2D_ENABLE_HOSTRDY (0x400), DS_NO_OOB_DW
+(0x1000), EXTENDED_TRAP_DATA (0x20000) and UR_FW_NO_TRAP (0x800000): 0x00821407 at version 7.
+
+INTx, not MSI: the BCM4375's production driver runs the wired INTA path, and this port's lx_pci.c answers
+pci_enable_msi() with ENOTSUP, so brcmfmac keeps INTx as it is.
+
+diff -ruN b4375-o/brcmfmac/chip.c b4375-n/brcmfmac/chip.c
+--- a/brcmfmac/chip.c	2026-12-10 20:03:30.401650005 +0800
++++ b/brcmfmac/chip.c	2026-12-10 20:12:43.407815841 +0800
+@@ -740,6 +740,7 @@
+ 		return 0x160000;
+ 	case BRCM_CC_43751_CHIP_ID:
+ 	case BRCM_CC_43752_CHIP_ID:
++	case BRCM_CC_4375_CHIP_ID:	/* (HakiOS: the S10's BCM4375, same ARM CR4 RAM base) */
+ 	case BRCM_CC_4377_CHIP_ID:
+ 	case BRCM_CC_4347_CHIP_ID:	/* (HakiOS: the BCM4361, as Broadcom's own driver has it) */
+ 	case BRCM_CC_4361_CHIP_ID:
+diff -ruN b4375-o/brcmfmac/pcie.c b4375-n/brcmfmac/pcie.c
+--- a/brcmfmac/pcie.c	2026-12-10 20:03:30.403397711 +0800
++++ b/brcmfmac/pcie.c	2026-12-10 20:12:43.408374008 +0800
+@@ -81,6 +81,7 @@
+ BRCMF_FW_DEF(4366C, "brcmfmac4366c-pcie");
+ BRCMF_FW_DEF(4371, "brcmfmac4371-pcie");
+ BRCMF_FW_CLM_DEF(43752, "brcmfmac43752-pcie");
++BRCMF_FW_CLM_DEF(4375, "brcmfmac4375-pcie");	/* (HakiOS: the S10's BCM4375) */
+ BRCMF_FW_CLM_DEF(4377B3, "brcmfmac4377b3-pcie");
+ BRCMF_FW_CLM_DEF(4378B1, "brcmfmac4378b1-pcie");
+ BRCMF_FW_CLM_DEF(4378B3, "brcmfmac4378b3-pcie");
+@@ -127,6 +128,7 @@
+ 	BRCMF_FW_ENTRY(BRCM_CC_43666_CHIP_ID, 0xFFFFFFF0, 4366C),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4371_CHIP_ID, 0xFFFFFFFF, 4371),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43752_CHIP_ID, 0xFFFFFFFF, 43752),
++	BRCMF_FW_ENTRY(BRCM_CC_4375_CHIP_ID, 0xFFFFFFFF, 4375),	/* (HakiOS: the S10's BCM4375) */
+ 	BRCMF_FW_ENTRY(BRCM_CC_4377_CHIP_ID, 0xFFFFFFFF, 4377B3), /* revision ID 4 */
+ 	BRCMF_FW_ENTRY(BRCM_CC_4378_CHIP_ID, 0x0000000F, 4378B1), /* revision ID 3 */
+ 	BRCMF_FW_ENTRY(BRCM_CC_4378_CHIP_ID, 0xFFFFFFE0, 4378B3), /* revision ID 5 */
+@@ -1685,6 +1687,20 @@
+ 	addr = sharedram_addr + BRCMF_SHARED_RING_INFO_ADDR_OFFSET;
+ 	shared->ring_info_addr = brcmf_pcie_read_tcm32(devinfo, addr);
+ 
++	/*
++	 * (HakiOS) The BCM4375's firmware (PCIe shared version 6 and up) does not DMA received frames into
++	 * the host's buffers until the host says what it can do: host_cap, offset 84 of the shared struct.
++	 * The bits are the ones mainline brcmfmac actually implements (HOSTRDY, no OOB deep-wake, extended
++	 * trap data, no UR trap); the low byte is the shared version.
++	 */
++	if (devinfo->ci->chip == BRCM_CC_4375_CHIP_ID && shared->version >= 6) {
++		u32 host_cap = (u32)shared->version | 0x00000400u | 0x00001000u |
++			       0x00020000u | 0x00800000u;
++
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 84, host_cap);
++		brcmf_dbg(PCIE, "host_cap %08x\n", host_cap);
++	}
++
+ 	brcmf_dbg(PCIE, "max rx buf post %d, rx dataoffset %d\n",
+ 		  shared->max_rxbufpost, shared->rx_dataoffset);
+ 
+@@ -2900,6 +2916,7 @@
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_2G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_5G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4371_DEVICE_ID, WCC),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_4375_DEVICE_ID, WCC_SEED),	/* (HakiOS: the S10's BCM4375) */
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43596_DEVICE_ID, CYW),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4377_DEVICE_ID, WCC_SEED),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4378_DEVICE_ID, WCC_SEED),
+diff -ruN b4375-o/include/brcm_hw_ids.h b4375-n/include/brcm_hw_ids.h
+--- a/include/brcm_hw_ids.h	2026-12-10 20:03:30.402090732 +0800
++++ b/include/brcm_hw_ids.h	2026-12-10 20:12:43.407736514 +0800
+@@ -52,6 +52,7 @@
+ #define BRCM_CC_43664_CHIP_ID		43664
+ #define BRCM_CC_43666_CHIP_ID		43666
+ #define BRCM_CC_4371_CHIP_ID		0x4371
++#define BRCM_CC_4375_CHIP_ID		0x4375	/* (HakiOS: the S10's BCM4375, chipcommon 0x4375) */
+ #define BRCM_CC_4347_CHIP_ID		0x4347	/* the BCM4361 says this or 0x4361 (HakiOS) */
+ #define BRCM_CC_4361_CHIP_ID		0x4361
+ #define BRCM_CC_43751_CHIP_ID		43751
+@@ -90,6 +91,7 @@
+ #define BRCM_PCIE_43602_RAW_DEVICE_ID	43602
+ #define BRCM_PCIE_4364_DEVICE_ID	0x4464
+ #define BRCM_PCIE_4361_DEVICE_ID	0x441f	/* (HakiOS) */
++#define BRCM_PCIE_4375_DEVICE_ID	0x4475	/* (HakiOS: the S10's BCM4375) */
+ #define BRCM_PCIE_4365_DEVICE_ID	0x43ca
+ #define BRCM_PCIE_4365_2G_DEVICE_ID	0x43cb
+ #define BRCM_PCIE_4365_5G_DEVICE_ID	0x43cc

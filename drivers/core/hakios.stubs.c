@@ -178,6 +178,12 @@ void hakios_ssp_console(__unused const char *arg) {}  /* the USB console's "sens
 #endif
 #ifndef HAKIOS_EXYNOS_PCIE
 void hakios_exynos_pcie_init(void) {}
+#endif
+#ifndef HAKIOS_EXYNOS9820_PCIE
+void hakios_exynos9820_pcie_init(void) {}     /* wifi_pcie=N on the S10: no PCIe stage 1 built */
+#endif
+/* whichever root complex is built answers for the radio when the kernel leaves the loader */
+#if !defined(HAKIOS_EXYNOS_PCIE) && !defined(HAKIOS_EXYNOS9820_PCIE)
 void hakios_exynos_pcie_quiesce(void) {}
 #endif
 #ifndef HAKIOS_BRCMFMAC
