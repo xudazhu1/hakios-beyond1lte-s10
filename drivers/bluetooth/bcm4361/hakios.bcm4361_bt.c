@@ -177,12 +177,23 @@ extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint6
 /* UART_BT's clocks in CMU_PERIC1 */
 #define GATE_MANUAL             (1u << 20)
 #define GATE_ON                 (1u << 21)
+#ifdef EXYNOS_PERIC1_UART_BT_PCLK
+/* the 9820's UART_BT has three gates (cmucal-sfr.c), not the 9810's four */
+static const struct { uint16_t off; const char *name; } uart_gates[] = {
+	{ EXYNOS_PERIC1_UART_BT_PCLK, "PCLK" }, { EXYNOS_PERIC1_UART_BT_RSTNSYNC, "RSTNSYNC" },
+	{ EXYNOS_PERIC1_UART_BT_IPCLK, "IPCLK" },
+};
+#define UART_QCH                EXYNOS_PERIC1_UART_BT_QCH
+#define UART_DIV                EXYNOS_PERIC1_UART_BT_DIV
+#define PERIC1_IP_USER_MUX      EXYNOS_PERIC1_UART_BT_MUX
+#else
 static const struct { uint16_t off; const char *name; } uart_gates[] = {
 	{ 0x2034, "GATE_CLK_UART_BT" }, { 0x201C, "RSTNSYNC" }, { 0x20C4, "IPCLK" }, { 0x20C8, "PCLK" },
 };
 #define UART_QCH                0x3028
 #define UART_DIV                0x1814
 #define PERIC1_IP_USER_MUX      0x0120  /* bit 4: 1 = CLKCMU_PERIC1_IP from CMU_TOP, 0 = the oscillator */
+#endif
 
 /* the UART */
 #define ULCON                   0x00
@@ -229,17 +240,18 @@ static const struct { uint16_t off; const char *name; } uart_gates[] = {
 #define UART_PINS_CON           0x2222u
 #define UART_PINS_PUD           0x3333u
 
+#define BT_POWER_MS             100     /* bcm43xx.c:99 */
+#define MINIDRV_MS              50      /* btbcm.c:126 */
+#define LAUNCH_MS               250     /* btbcm.c:162 */
+#define CMD_TIMEOUT_MS          3000
+
+#ifndef EXYNOS_GPIO_CMGP_PA
 /* the expander */
 #define EXPANDER                0x22
 #define PCAL_INPUT              0x00
 #define PCAL_DAT_OUT            0x04
 #define PCAL_CONFIG             0x0C
 #define BT_EN_BIT               7       /* port 0 */
-
-#define BT_POWER_MS             100     /* bcm43xx.c:99 */
-#define MINIDRV_MS              50      /* btbcm.c:126 */
-#define LAUNCH_MS               250     /* btbcm.c:162 */
-#define CMD_TIMEOUT_MS          3000
 
 static struct hakios_hsi2c bus = {
 	.name = "bt-i2c",
@@ -252,6 +264,8 @@ static struct hakios_hsi2c bus = {
 	.pins_mask = 0xff00u, .pins_want = 0x3300u,
 	.ipclk_mhz = 200, .bus_hz = 100000,
 };
+
+#endif
 
 static vm_offset_t uart, cmu, alive, peric0, peric1;
 static uint32_t uart_mhz = 200;
@@ -478,6 +492,7 @@ bt_uart_loopback(void)
 	return true;
 }
 
+#ifndef EXYNOS_GPIO_CMGP_PA
 static bool
 pcal_get(uint8_t reg, uint8_t *value)
 {
@@ -512,6 +527,9 @@ pcal_bt_en_bit(uint8_t reg, bool on)
 	}
 	return true;
 }
+
+#define BT_EN_OUTPUT_LOW()      (pcal_bt_en_bit(PCAL_DAT_OUT, false) && pcal_bt_en_bit(PCAL_CONFIG, false))
+#define BT_EN_OUTPUT_HIGH()     pcal_bt_en_bit(PCAL_DAT_OUT, true)
 
 static bool
 look_expander(const char *when)
@@ -556,12 +574,57 @@ expander_up(void)
 	return look_expander("2");
 }
 
+#else
+/* (hakios, beyond1lte) the S10's BT_EN is CMGP's gpm8-0, a SoC pin: an output (function 1) whose
+ * DAT bit is the chip's power. No expander, no I2C of our own.
+ */
+static vm_offset_t cmgp;
+
+static bool
+bt_en_set(bool on)
+{
+	uint32_t con, dat;
+
+	if (cmgp == 0) {
+		return false;
+	}
+	con = rd(cmgp, EXYNOS_BT_EN_BANK);
+	wr(cmgp, EXYNOS_BT_EN_BANK, (con & ~0xfu) | 1u);
+	dat = rd(cmgp, EXYNOS_BT_EN_BANK + 4);
+	wr(cmgp, EXYNOS_BT_EN_BANK + 4, on ? (dat | 1u) : (dat & ~1u));
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return true;
+}
+
+#define BT_EN_OUTPUT_LOW()      bt_en_set(false)
+#define BT_EN_OUTPUT_HIGH()     bt_en_set(true)
+
+static bool
+look_expander(const char *when)
+{
+	if (cmgp == 0) {
+		return false;
+	}
+	say("bt: %s: BT_EN (CMGP gpm8-0): function %u, level %u\n", when, rd(cmgp, EXYNOS_BT_EN_BANK) & 0xfu,
+	    rd(cmgp, EXYNOS_BT_EN_BANK + 4) & 1u);
+	return true;
+}
+
+static bool
+expander_up(void)
+{
+	/* nothing to raise: BT_EN is a SoC pin and BT_WAKE gpg2-0 is set at power_on */
+	return true;
+}
+
+#endif
+
 static void
 power_off(const char *why)
 {
 	if (powered) {
 		say("bt: the chip off (%s): BT_EN low, BT_WAKE low\n", why);
-		if (!pcal_bt_en_bit(PCAL_DAT_OUT, false)) {
+		if (!BT_EN_OUTPUT_LOW()) {
 			say("bt: BT_EN could not be brought low: the chip may still be powered until the phone restarts\n");
 		}
 		powered = false;
@@ -576,14 +639,14 @@ power_on(void)
 {
 	say("bt: 4: BT_WAKE (gpg2-0) an output, high\n");
 	pin_output(peric0, BANK_GPG2, PIN_BT_WAKE, true);
-	say("bt: 4: BT_EN (expander P0_7) an output, low, as Android's probe leaves it; 10 ms\n");
-	if (!pcal_bt_en_bit(PCAL_DAT_OUT, false) || !pcal_bt_en_bit(PCAL_CONFIG, false)) {
+	say("bt: 4: BT_EN an output, low, as Android's probe leaves it; 10 ms\n");
+	if (!BT_EN_OUTPUT_LOW()) {
 		return false;
 	}
 	sleep_ms(10);
 	say("bt: 4: BT_EN high: the chip powered; %u ms\n", BT_POWER_MS);
 	powered = true;
-	if (!pcal_bt_en_bit(PCAL_DAT_OUT, true)) {
+	if (!BT_EN_OUTPUT_HIGH()) {
 		return false;
 	}
 	sleep_ms(BT_POWER_MS);
@@ -865,6 +928,67 @@ module_patch(char *file, size_t room, uint64_t *size)
 	PE_parse_boot_argn("bt_vendor", &enabled, sizeof(enabled));
 	PE_parse_boot_arg_str("bt_vendor_part", partition, sizeof(partition));
 	guessed = !PE_parse_boot_arg_str("bt_module", module, sizeof(module)) || module[0] == 0;
+	/* (hakios, beyond1lte) the S10's chip is a BCM4375B1 and its patch comes in a Murata/SEMCO pair
+	 * of its own (LineageOS's proprietary-files.txt for beyond1lte: bcm4375B1_murata.hcd,
+	 * bcm4375B1_semco.hcd, bcm4375B1_semco_sem.hcd, and the B0 pair). The module is not known
+	 * before Wi-Fi reads it, so each name is tried in fw/ and then in the phone's VENDOR --
+	 * bt_hcd=<name> narrows it to one.
+	 */
+	{
+		static const char *const names[] = {
+			"bcm4375B1_murata.hcd", "bcm4375B1_semco.hcd", "bcm4375B1_semco_sem.hcd",
+			"bcm4375B0_murata.hcd", "bcm4375B0_semco.hcd",
+		};
+
+#ifdef EXYNOS_GPIO_CMGP_PA
+		char custom[64] = "";
+
+		(void) PE_parse_boot_arg_str("bt_hcd", custom, sizeof(custom));
+		for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+			if (custom[0] != 0 && strcmp(custom, names[n]) != 0) {
+				continue;
+			}
+			if ((data = hakios_image_file("fw", names[n], size, NULL)) != NULL) {
+				snprintf(file, room, "fw/%s", names[n]);
+				say("bt: 6: the patch is fw/%s of the small image\n", names[n]);
+				return data;
+			}
+			for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]) && enabled != 0; d++) {
+				snprintf(path, sizeof(path), "%s%s", dirs[d], names[n]);
+				if (hakios_partition_file(partition, "/vendor", path, 1u << 20, &data, size) == 0) {
+					snprintf(file, room, "%s:%s", partition, path);
+					say("bt: 6: the patch is the phone's %s\n", path);
+					return data;
+				}
+				data = NULL;
+			}
+		}
+		say("bt: 6: no BCM4375 patch: none of the bcm4375B*.hcd names in fw/ nor in the phone's VENDOR%s\n",
+		    custom[0] != 0 ? " (bt_hcd= named one)" : "");
+		return NULL;
+#else
+		char custom[64] = "";
+
+		if (PE_parse_boot_arg_str("bt_hcd", custom, sizeof(custom)) && custom[0] != 0) {
+			if ((data = hakios_image_file("fw", custom, size, NULL)) != NULL) {
+				snprintf(file, room, "fw/%s", custom);
+				say("bt: 6: the patch is fw/%s of the small image (bt_hcd=)\n", custom);
+				return data;
+			}
+			for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]) && enabled != 0; d++) {
+				snprintf(path, sizeof(path), "%s%s", dirs[d], custom);
+				if (hakios_partition_file(partition, "/vendor", path, 1u << 20, &data, size) == 0) {
+					snprintf(file, room, "%s:%s", partition, path);
+					say("bt: 6: the patch is the phone's %s\n", path);
+					return data;
+				}
+				data = NULL;
+			}
+			say("bt: 6: bt_hcd=%s: not in fw/ nor in the phone's VENDOR\n", custom);
+			return NULL;
+		}
+#endif
+	}
 	if (guessed) {
 		uint32_t wifi_steps = 0;
 		const char *read = hakios_bcm4361_module();
@@ -1337,6 +1461,8 @@ hakios_bt_console(const char *arg)
  */
 static struct tty *bt_tty;
 static volatile bool pump_running;
+static volatile bool reinit_request, reinit_done = true;
+static bool chip_reinit(void);
 static volatile SInt32 kctl_owns;       /* 1 while a com.apple.uart.bluetooth client has the UART (below) */
 static void kctl_pump(int *in);
 
@@ -1367,6 +1493,24 @@ bt_tty_pump(__unused void *arg, __unused wait_result_t w)
 	for (;;) {
 		struct tty *tp = bt_tty;
 		int out = 0, in = 0, c;
+
+		if (reinit_request) {
+			uint64_t until;
+
+			reinit_request = false;
+			(void)chip_reinit();
+			/* (hakios, metal 444) the chip's own events right after a restart: read and drop them, so they
+			 * cannot stand in front of the client's first command (metal 443: 22 bytes did). */
+			until = deadline_ms(100);
+			while (mach_absolute_time() < until) {
+				if (bt_getc() < 0) {
+					sleep_ms(1);
+				}
+			}
+			fifo_reset();
+			reinit_done = true;
+			continue;
+		}
 
 		tty_lock(tp);
 		if (ISSET(tp->t_state, TS_ISOPEN)) {
@@ -1682,6 +1826,58 @@ static uint8_t kctl_rx[512];            /* read from the chip, not yet taken by 
 static size_t kctl_rx_len;
 static uint32_t kctl_bytes_in, kctl_bytes_out;
 static uint32_t kctl_full;               /* times the socket had no room (bt_trace) */
+static uint32_t kctl_packets;           /* packets forwarded to the current client (metal 448: the first three are logged) */
+
+/*
+ * (hakios, metal 436) The wake byte, and its answer dropped. Metal 435 showed that the BT_WAKE edge alone does
+ * not wake the chip (8 bytes out, 0 back); metal 430's 0xFF did (889 out, 6068 back) but left its answer in the
+ * stream, and bluetoothd stopped at "state On" (947 out, exit 1). Here the edge and the byte are both sent, the
+ * pump drops whatever comes back while link_waking is set, and the FIFO is cleared before the client's command.
+ */
+static volatile bool link_asleep;
+static volatile bool link_waking;
+static bool first_client = true;
+
+/*
+ * (hakios, metal 442) The chip asleep after bluetoothd's run: off and on again, patched again, raised again --
+ * the bt=7 sequence, on the pump thread (the one that owns the UART), not in kctl_connect (metal 428 hung
+ * there). kctl_send waits for reinit_done before the client's first command.
+ */
+static bool
+chip_reinit(void)
+{
+	struct hci_local_version v;
+
+	say("bt: a client after the first: the chip asleep, off and on again\n");
+	power_off("a new client found the chip asleep");
+	sleep_ms(500);
+	(void)uart_set_baud(BAUD);
+	link_baud = BAUD;
+	fifo_reset();
+	/* (hakios, metal 451) patch again, after a longer power-off: metal 450's ROM-only chip could scan LE but not
+	 * the headphones (classic), metal 449's second patch left it in a state bluetoothd would not initialise. */
+	if (!power_on() || !identify("7", &v) || !patch() || !identify("7", &v)) {
+		say("bt: the chip did not come back\n");
+		return false;
+	}
+	running = v;
+	if (BAUD != 4000000 && !raise_baud(4000000)) {
+		say("bt: the rate did not take on the second start\n");
+		return false;
+	}
+	say("bt: the chip back up for the new client\n");
+	/*
+	 * (hakios, metal 445) One more HCI Reset, answered here: after the restart the chip sends events of its own
+	 * (metal 444: 22 bytes), and they stood in front of bluetoothd's Reset (8 bytes out, 22 back, exit 1).
+	 * hci() reads the Reset's answer and passes over the rest, so the FIFO is quiet when the client starts.
+	 */
+	(void)hci(HCI_RESET, NULL, 0, NULL, NULL, CMD_TIMEOUT_MS, true);
+	fifo_reset();
+	kctl_rx_len = 0;
+	return true;
+}
+
+static void vsc_xnote(void);
 
 static errno_t
 kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
@@ -1701,9 +1897,26 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 	kctl_rx_len = 0;
 	vsc_reset();
 	kctl_bytes_in = kctl_bytes_out = 0;
+	kctl_packets = 0;
 	trace_out.type = trace_in.type = 0;
 	trace_out.junk = trace_in.junk = 0;
 	fifo_reset();
+	/*
+	 * (hakios, metal 439) Only a client after the first one finds the chip asleep, and BlueTool's own connection
+	 * does not count as that first one: it opens the port only to ask the chip's version, before bluetoothd does.
+	 */
+	{
+		char pname[64] = "";
+
+		(void)proc_name(proc_pid(current_proc()), pname, sizeof(pname));
+		if (strcmp(pname, "BlueTool") != 0) {
+			if (!first_client) {
+				reinit_done = false;
+				reinit_request = true;
+			}
+			first_client = false;
+		}
+	}
 	OSCompareAndSwap(0, 1, &kctl_owns);
 	say("bt: com.apple.uart.bluetooth: connected (unit %u) by pid %d, the chip at %u baud\n", sac->sc_unit,
 	    proc_pid(current_proc()), link_baud);
@@ -1714,7 +1927,6 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 static errno_t
 kctl_connect_strict(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
 {
-	*unitinfo = NULL;
 	if (hakios_dev_open_check("the kernel control com.apple.uart.bluetooth", bt_cu_open_programs) != 0) {
 		return EPERM;
 	}
@@ -1733,8 +1945,6 @@ kctl_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitin
 	return 0;
 }
 
-static void vsc_xnote(void);
-
 static errno_t
 kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
 {
@@ -1744,6 +1954,15 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 
 	if (!kctl_owns || unit != kctl_unit) {
 		error = ENXIO;
+	} else if (!reinit_done) {
+		uint64_t until = deadline_ms(8000);
+
+		while (!reinit_done && mach_absolute_time() < until) {
+			sleep_ms(10);
+		}
+		if (!reinit_done) {
+			error = EIO;
+		}
 	}
 	while (error == 0 && off < len) {
 		size_t n = len - off < sizeof(buf) ? len - off : sizeof(buf);
@@ -1751,6 +1970,19 @@ kctl_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mb
 		if (mbuf_copydata(m, off, n, buf) != 0) {
 			error = EINVAL;
 			continue;
+		}
+		/*
+		 * (hakios, metal 452) BCM's Write_Sleep_Mode (0xFC27): sleep_mode 1 (UART) puts the chip to sleep at
+		 * once -- even with BT_WAKE high (Linux hci_bcm has the same note; Infineon's June 2024 patch sends 0
+		 * instead) -- and it then answers nothing until a wake sequence bluetoothd does not send. sleep_mode 0
+		 * (disabled) keeps it awake, so a reconnecting bluetoothd finds a chip that answers, and the switch no
+		 * longer has to power-cycle and patch it.
+		 */
+		if (n >= 5 && buf[0] == 0x01 && buf[1] == 0x27 && buf[2] == 0xfc && buf[3] >= 1) {
+			if (buf[4] != 0) {
+				say("bt: Write_Sleep_Mode (fc27): sleep_mode %u -> 0, the chip stays awake\n", buf[4]);
+			}
+			buf[4] = 0;
 		}
 		/* bt_vsc: a command is held until it is whole, and may go as another (hakios.bt_vsc.h) */
 		for (size_t k = 0; vsc_on && k < n && error == 0; k++) {
@@ -1885,6 +2117,9 @@ kctl_pump(int *in)
 
 	while (kctl_owns && *in < 1024) {
 		while (kctl_rx_len + BT_VSC_OUT_MAX <= sizeof(kctl_rx) && (c = bt_getc()) >= 0) {
+			if (link_waking) {
+				continue;		/* the wake byte's answer: not the client's stream */
+			}
 			if (vsc_on) {
 				kctl_rx_len += bt_vsc_chip_byte(&vsc, (uint8_t)c, kctl_rx + kctl_rx_len);
 				vsc_note();
@@ -1894,6 +2129,18 @@ kctl_pump(int *in)
 		}
 		if (kctl_rx_len == 0) {
 			return;
+		}
+		/* (hakios, metal 448) the client's first three packets, as bytes: the 22 that follow bluetoothd's Reset */
+		if (kctl_packets < 3) {
+			char line[240];
+			int n = snprintf(line, sizeof(line), "bt: the client's packet %u (%zu):", kctl_packets + 1, kctl_rx_len);
+
+			for (size_t i = 0; i < kctl_rx_len && i < 32; i++) {
+				n += snprintf(line + n, sizeof(line) - (size_t)n, " %02x", kctl_rx[i]);
+			}
+			snprintf(line + n, sizeof(line) - (size_t)n, "\n");
+			say("%s", line);
+			kctl_packets++;
 		}
 		if (ctl_enqueuedata(kctl_ref, unit, kctl_rx, kctl_rx_len, 0) != 0) {
 			if (trace_per_s != 0 && kctl_full++ % 1000 == 0) {
@@ -2144,11 +2391,22 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 	peric1 = ml_io_map(GPIO_PERIC1_PA, 0x1000);
+#ifdef EXYNOS_GPIO_CMGP_PA
+	cmgp = ml_io_map(EXYNOS_GPIO_CMGP_PA, 0x1000);
+#endif
+#ifndef EXYNOS_GPIO_CMGP_PA
 	if (!uart || !cmu || !alive || !peric0 || !peric1 || !hakios_hsi2c_map(&bus, say)) {
+#else
+	if (!uart || !cmu || !alive || !peric0 || !peric1 || !cmgp) {
+#endif
 		say("bt: a block could not be mapped: off\n");
 		goto out;
 	}
+#ifdef EXYNOS_GPIO_CMGP_PA
+	say("bt: bt=%u: the BCM4375's Bluetooth on UART_BT (0x10840000), BT_EN on CMGP gpm8-0\n",
+#else
 	say("bt: bt=%u: the BCM4361's Bluetooth on UART_BT (0x10840000), BT_EN on the PCAL6524 at 0x22 of hsi2c@10930000\n",
+#endif
 	    steps);
 	say("bt: 1: a look, reading only\n");
 	look_clocks();

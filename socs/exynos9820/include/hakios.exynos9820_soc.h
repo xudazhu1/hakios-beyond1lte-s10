@@ -93,6 +93,27 @@
 #define EXYNOS_CMGP_ADC_GATES                 { 0x2004u, 0x2008u }           /* B: ADC_CMGP PCLK S0, S1 */
 #define EXYNOS_CMGP_ADC_QCH                   { 0x3008u, 0x300Cu }
 #define EXYNOS_CMGP_APM_BUS_GATE              0x200Cu                        /* B: in CMU_APM */
+
+/*
+ * Bluetooth: the S10's BT is the same Samsung bcm43xx shape as the S9's, but on its own lines --
+ * UART_BT at the same address, BT_EN on a SoC pin (CMGP gpm8-0) rather than the S9's PCAL6524
+ * expander, and not one clock gate but three (cmucal-sfr.c: PCLK +0x209C, RSTNSYNC +0x2020,
+ * IPCLK +0x2098, QCH +0x3038; DIV +0x1814 and the user MUX +0x1C0 as on the S9).
+ * The bluetooth node of exynos9820-beyond1lte_eur_open_26.dts: gpios = <&gpm8 0>, <&gpg2 0>,
+ * <&gpa2 3>; pinctrl@15C30000 is CMGP, pinctrl@10430000 PERIC0, pinctrl@15850000 ALIVE.
+ */
+#define EXYNOS_UART_BT_PA                     0x10840000UL   /* B: serial_1, USI_PERIC1_UART_BT */
+#define EXYNOS_CMU_PERIC1_PA                  0x10800000UL   /* B: cmucal-sfr.c SFR_BLOCK(CMU_PERIC1, 0x10800000, 0x8000) */
+#define EXYNOS_GPIO_PERIC1_PA                 0x10830000UL   /* B: pinctrl@10830000 */
+#define EXYNOS_GPIO_CMGP_PA                   0x15C30000UL   /* B: pinctrl@15C30000, BT_EN is gpm8-0 here */
+#define EXYNOS_BT_EN_BANK                     0x100          /* B: exynos9820_pin_banks2, gpm8 at 0x100 */
+#define EXYNOS_BT_EN_PIN                      0
+#define EXYNOS_PERIC1_UART_BT_PCLK            0x209Cu        /* B: CLK_CON_GAT_GOUT_..._UART_BT_IPCLKPORT_PCLK */
+#define EXYNOS_PERIC1_UART_BT_RSTNSYNC        0x2020u        /* B: ...RSTNSYNC_CLK_PERIC1_UART_BT... */
+#define EXYNOS_PERIC1_UART_BT_IPCLK           0x2098u        /* B: ...UART_BT_IPCLKPORT_IPCLK */
+#define EXYNOS_PERIC1_UART_BT_QCH             0x3038u        /* B: QCH_CON_UART_BT_QCH */
+#define EXYNOS_PERIC1_UART_BT_DIV             0x1814u        /* B: CLK_CON_DIV_DIV_CLK_PERIC1_UART_BT */
+#define EXYNOS_PERIC1_UART_BT_MUX             0x1C0u         /* B: PLL_CON0_MUX_CLKCMU_PERIC1_UART_BT_USER */
 #define EXYNOS_PWM_PA                         0x10510000UL   /* B: pwm@10510000 (the haptic motor) */
 /* the touch screen supplies in the S2MPS19: tsp_io (LDO19, 1.8 V) and tsp_avdd (LDO27, 3.0 V) */
 #define EXYNOS_TOUCH_LDO_DVDD                 0x58u         /* B: S2MPS19_PMIC_REG_L19CTRL */

@@ -16,14 +16,35 @@
  * nowhere else, openpty's central end is always made non-blocking: a write the PTY has no room for fails (EAGAIN) and
  * is dropped instead of stopping the stack. iAP itself goes nowhere (there is no accessory server); A2DP, AVRCP and
  * HFP do not use the PTY.
+ *
+ * metal 424: the 424 log has the same 20 s watchdog abort even with the central end non-blocking (eight times in a
+ * row; "Watchdog_Timer - Stack Mutex try lock failed and watchdog has struck twice -- abort" is in bluetoothd's
+ * strings, and every other thread waits on one mutex, so the one that holds it is stuck somewhere else), but the
+ * kernel's "ustacks:" lines are raw addresses -- bluetoothd is PIE and each run's slide differs. So on SIGABRT this
+ * now prints, for every thread, its pc, lr and fp as an image and an offset (dladdr, which resolves the shared
+ * cache too), and the aborting thread's backtrace: the addresses can then be read in the binaries from the IPSW.
+ * It changes nothing else.
  */
+#include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <termios.h>
 #include <unistd.h>
 #include <util.h>
+#include <mach/mach.h>
+#include <mach/thread_act.h>
+#include <mach/arm/thread_status.h>
+#include <mach-o/dyld.h>
+
+typedef struct _xpc_connection_s *xpc_connection_t;
+typedef struct dispatch_queue_s *dispatch_queue_t;
+
+extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags);
 
 static void
 say(const char *format, ...)
@@ -40,31 +61,115 @@ say(const char *format, ...)
 	}
 }
 
+static const char *
+short_name(const char *path)
+{
+	const char *slash = path != NULL ? strrchr(path, '/') : NULL;
+
+	return slash != NULL ? slash + 1 : (path != NULL ? path : "?");
+}
+
+/* one address as "image+offset (symbol+offset)" */
+static void
+say_addr(uint64_t addr)
+{
+	Dl_info info;
+
+	if (dladdr((void *)(uintptr_t)addr, &info) && info.dli_fname != NULL) {
+		say("0x%llx %s+0x%llx", (unsigned long long)addr, short_name(info.dli_fname),
+		    (unsigned long long)(addr - (uint64_t)(uintptr_t)info.dli_fbase));
+		if (info.dli_sname != NULL && info.dli_saddr != NULL) {
+			say(" (%s+0x%llx)", info.dli_sname,
+			    (unsigned long long)(addr - (uint64_t)(uintptr_t)info.dli_saddr));
+		}
+	} else {
+		say("0x%llx ?", (unsigned long long)addr);
+	}
+}
+
+/*
+ * SIGABRT: bluetoothd's own watchdog calls abort() when the stack's mutex has been taken for 20 s. Say where every
+ * thread is, by name and offset, then leave (the default action -- and the crash report -- would only give numbers).
+ */
+static void
+crash_trace(int sig)
+{
+	void *frames[32];
+	int n, i;
+	thread_act_array_t threads = NULL;
+	mach_msg_type_number_t count = 0;
+
+	say("\nlibhakios.bluetoothd: signal %d, pid %d: every thread, by image and offset\n", sig, getpid());
+	n = backtrace(frames, 32);
+	for (i = 0; i < n; i++) {
+		say("libhakios.bluetoothd: abort frame %d ", i);
+		say_addr((uint64_t)(uintptr_t)frames[i]);
+		say("\n");
+	}
+	if (task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS) {
+		for (i = 0; i < (int)count; i++) {
+			arm_thread_state64_t st;
+			mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+
+			if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
+				say("libhakios.bluetoothd: thread %d pc ", i);
+				say_addr(arm_thread_state64_get_pc(st));
+				say(" lr ");
+				say_addr(arm_thread_state64_get_lr(st));
+				say(" fp ");
+				say_addr(arm_thread_state64_get_fp(st));
+				say("\n");
+			}
+			mach_port_deallocate(mach_task_self(), threads[i]);
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+	}
+	_exit(1);
+}
+
 __attribute__((constructor)) static void
 hello(void)
 {
+	struct sigaction sa;
+
 	say("libhakios.bluetoothd: in bluetoothd (pid %d): openpty's central end non-blocking\n", getpid());
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = crash_trace;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	sigaction(SIGABRT, &sa, NULL);
 }
 
 static int
 my_openpty(int *central, int *peripheral, char *name, struct termios *termp, struct winsize *winp)
 {
-	int r = openpty(central, peripheral, name, termp, winp);
-	int saved = errno;
+	(void)central;
+	(void)peripheral;
+	(void)name;
+	(void)termp;
+	(void)winp;
+	say("libhakios.bluetoothd: openpty refused: no Wireless IAP here (an accessory's iAP stops the stack)\n");
+	errno = ENODEV;
+	return -1;
+}
 
-	if (r == 0 && central != NULL) {
-		int flags = fcntl(*central, F_GETFL);
-
-		if (flags >= 0 && fcntl(*central, F_SETFL, flags | O_NONBLOCK) == 0) {
-			say("libhakios.bluetoothd: PTY %s: central end %d non-blocking (nothing reads the other end here)\n",
-			    name != NULL ? name : "?", *central);
-		}
+/*
+ * (hakios, metal 455) The accessory server (com.apple.accessories.transport-server) does not exist on this phone,
+ * and bluetoothd's iAP path waits 20 s for its XPC reply with the stack's mutex held (metal 454: its watchdog
+ * aborted at bluetoothd+0x5d7e1c). Returning no connection makes that path fail at once instead.
+ */
+static xpc_connection_t
+my_xpc_connection_create_mach_service(const char *name, dispatch_queue_t targetq, uint64_t flags)
+{
+	if (name != NULL && strcmp(name, "com.apple.accessories.transport-server") == 0) {
+		say("libhakios.bluetoothd: %s: no accessory server here (no connection)\n", name);
+		return NULL;
 	}
-	errno = saved;
-	return r;
+	return xpc_connection_create_mach_service(name, targetq, flags);
 }
 
 __attribute__((used)) static const struct { const void *replacement, *replacee; } interposers[]
     __attribute__((section("__DATA,__interpose"))) = {
 	{ (const void *)my_openpty, (const void *)openpty },
+	{ (const void *)my_xpc_connection_create_mach_service, (const void *)xpc_connection_create_mach_service },
 };

@@ -959,6 +959,69 @@ lock_long_press(id self, SEL selector, id recognizer)
 	original_lock_long_press(self, selector, recognizer);
 }
 
+/*
+ * (hakios, metal 399) The frame rate on the panel follows the display. The kernel draws it straight into
+ * the buffer the display controller scans, so it outlives the lock screen and stays readable on a
+ * darkened display. SBBacklightController's state says when the display is dark (3 = Off: the number
+ * the side button's backlight work found, metal 395), and the kernel's kern.hakios.fps_visible hides
+ * the overlay and erases the three digits the moment it is 0.
+ */
+static void (*original_backlight_set)(id, SEL, long, long, BOOL, id);
+
+static void
+fps_overlay_visible(int on)
+{
+	int v = on ? 1 : 0;
+
+	if (sysctlbyname("kern.hakios.fps_visible", NULL, NULL, &v, sizeof(v)) != 0) {
+		say("hakios: fps: kern.hakios.fps_visible = %d refused (%s)\n", v, strerror(errno));
+	}
+}
+
+static void
+backlight_state_followed(id self, SEL selector, long state, long source, BOOL animated, id completion)
+{
+	original_backlight_set(self, selector, state, source, animated, completion);
+	fps_overlay_visible(state == 3 ? 0 : 1);
+}
+
+static void
+fps_overlay_follow_once(void)
+{
+	Class cls = objc_getClass("SBBacklightController");
+	Method method = cls != NULL ?
+	    class_getInstanceMethod(cls, sel_registerName("setBacklightState:source:animated:completion:")) : NULL;
+
+	if (method == NULL) {
+		return;
+	}
+	original_backlight_set = (void (*)(id, SEL, long, long, BOOL, id))method_getImplementation(method);
+	method_setImplementation(method, (IMP)backlight_state_followed);
+	say("hakios: fps: the overlay follows the display's backlight state\n");
+}
+
+/* SpringBoard's own classes may not all be there when this library comes up: five tries, two seconds
+ * apart, then the overlay stays as it is.
+ */
+static void
+fps_overlay_follow(unsigned tries)
+{
+	if (original_backlight_set != NULL) {
+		return;
+	}
+	fps_overlay_follow_once();
+	if (original_backlight_set != NULL) {
+		return;
+	}
+	if (tries == 0) {
+		say("hakios: fps: SBBacklightController's backlight state never appeared; the overlay stays on\n");
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		fps_overlay_follow(tries - 1);
+	});
+}
+
 /* ---- the side button: lock and wake ------------------------------------------------------------- */
 
 /*
@@ -4054,6 +4117,7 @@ hakios_springboard_init(void)
 		unlock();
 	});
 	/* (hakios, metal 383) the side button: held (2) locks or wakes, let go (1) is left alone */
+	fps_overlay_follow(4);
 	notify_register_dispatch("com.hakios.button.wake", &token, dispatch_get_main_queue(), ^(int t) {
 		uint64_t state = 0;
 
