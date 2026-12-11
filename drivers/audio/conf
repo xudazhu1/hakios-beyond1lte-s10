@@ -55,3 +55,16 @@ driver CS47L93
 	help    the Galaxy S9's audio codec, a Cirrus CS47L93 on PERIC0's SPI (cs47l93=N of 6 steps: 1 a look, 2 powered and
 	help    its ID read, 3 the jack, 4 its clocks, 5 the main microphone, 6 AIF1 to ABOX's UAIF0, recorded by "abox rec");
 	help    the headphones (OUT2, the jack watched) only with cs47l93_hp=1
+
+driver CS35L40
+	file    bsd/dev/hakios.cs35l40.c
+	requires EXYNOS_HSI2C
+	default n
+	help    the Galaxy S10's two speaker amplifiers, Cirrus CS35L40s on PERIC1's HSI2C (cs35l40=N: 1 releases the
+	help    reset lines and reads both DEVIDs; 2 the ASP and its PLL; 3 the boost and the playback state)
+
+driver CS35L40_ABOX
+	file    bsd/dev/hakios.cs35l40_abox.c
+	default n
+	help    the 9820's ABOX: UAIF1 (DSP_A, master) to the CS35L40s, RDMA0 out of a ring in the lower bank and
+	help    /dev/hakios-audio behind it (cs35l40_abox=1 the 2 s tone, =2 iOS's sound)
