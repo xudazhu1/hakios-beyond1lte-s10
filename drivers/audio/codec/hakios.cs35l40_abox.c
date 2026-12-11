@@ -24,6 +24,8 @@
  *                at 0x0200 (RDMA0 in, SIFS1 out), ROUTE_CTRL0 [7:4] = 2 (UAIF1 from SIFS1).
  *
  * cs35l40_abox=N: 1 the 2 s tone (-30 dBFS) then silence; 2 iOS's sound (/dev/hakios-audio) through the same ring.
+ * abox_mic=1: /dev/hakios-mic, the codec's DMIC1 (IN3L) through UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 (with cs47l93=6:
+ * MICVDD, MICBIAS1A, IN3L and AIF1 made by the codec's driver).
  */
 #include <kern/clock.h>
 #include <kern/startup.h>
@@ -231,6 +233,175 @@ sink_run(vm_offset_t ring, vm_offset_t abox)
 	}
 }
 
+/* ---- (576) the microphone: CS47L93's DMIC1 (IN3L) -> AIF1 -> UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 -> /dev/hakios-mic ---- */
+#define GPIO_GPB0               0x0000
+#define UAIF0_CTRL0             0x0500
+#define UAIF0_CTRL1             0x0504
+#define UAIF0_STATUS            0x050C
+#define UAIF_MIC_ENABLE         (1u << 1)
+#define UAIF_IRQ_MODE           (1u << 3)
+#define UAIF_DATA_MODE          (1u << 4)
+#define ROUTE_NSRC_UAIF0        8u
+#define ABOX_ROUTE_CTRL1        0x0044
+#define ABOX_SPUM_CTRL0         0x0300
+#define ABOX_SPUM_CTRL3         0x030C
+#define ABOX_SPUM_SBANK_NSRC0   0x0328
+#define ABOX_WDMA1              0x3100          /* ABOX 2.0.1 (the S10): WDMA at 0x3000 + 0x100 n (abox_soc.h) */
+#define REC_RING_PA             0xC1100000UL
+#define REC_RING_BYTES          0x10000u
+#define REC_PERIOD_BYTES        0x1000u
+#define SBANK_SIZE_SHIFT        20
+#define SBANK_SIZE_MASK         (0x3FFu << SBANK_SIZE_SHIFT)
+
+static bool mic_live, mic_refused;
+static uint32_t mic_last, mic_opens;
+static uint64_t mic_frames;
+static int16_t mic_mono[REC_PERIOD_BYTES / 4];
+
+/* UAIF0 (the codec's AIF1 is the slave, DTS sound/uaif0 format i2s) and the route to WDMA1 */
+static bool
+mic_prepare(vm_offset_t cmu, vm_offset_t gpio, vm_offset_t abox)
+{
+	uint32_t v;
+
+	wr(cmu, 0x182C, 63);                    /* DIV_CLK_AUD_UAIF0: 98.304 / 64 = 1.536 MHz */
+	wr(cmu, 0x100C, 0);                     /* MUX_CLK_AUD_UAIF0: the divider */
+	wr(cmu, 0x2020, rd(cmu, 0x2020) | (3u << 20));   /* GATE_BCLK_UAIF0 */
+	wr(cmu, 0x20A4, rd(cmu, 0x20A4) | (3u << 20));   /* RSTNSYNC_CLK_AUD_UAIF0 */
+	wr(cmu, 0x3024, (rd(cmu, 0x3024) & ~3u) | 2u);   /* QCH BCLK0: the clock on */
+	v = rd(gpio, GPIO_GPB0);
+	wr(gpio, GPIO_GPB0, (v & ~0x000FFFF0u) | 0x00022220u);       /* gpb0-1..4: function 2 */
+	wr(gpio, GPIO_GPB0 + 8, (rd(gpio, GPIO_GPB0 + 8) & ~0x000FFFF0u) | 0x00011110u);   /* pull up */
+	wr(abox, UAIF0_CTRL1, (0x9u << 24) | (1u << 23) | (1u << 18) | (15u << 12));       /* I2S, 2 x 16 bits */
+	wr(abox, UAIF0_CTRL0, UAIF_MODE_MASTER | UAIF_DATA_MODE);    /* master, the microphone's side, IRQ_MODE 0 */
+	wr(abox, ABOX_ROUTE_CTRL1, (rd(abox, ABOX_ROUTE_CTRL1) & ~0xFu) | ROUTE_NSRC_UAIF0);
+	wr(abox, ABOX_SPUM_CTRL0, rd(abox, ABOX_SPUM_CTRL0) & ~((1u << 4) | (1u << 7)));   /* NSRC0: no ASRC, to WDMA */
+	wr(abox, ABOX_SPUM_CTRL3, 1);                                                   /* SIFM0 flushed */
+	if ((rd(abox, ABOX_SPUM_SBANK_NSRC0) & SBANK_SIZE_MASK) == 0) {
+		wr(abox, ABOX_SPUM_SBANK_NSRC0, (rd(abox, ABOX_SPUM_SBANK_NSRC0) & ~SBANK_SIZE_MASK) |
+		    ((512u / 16) << SBANK_SIZE_SHIFT));                                     /* 512 bytes */
+	}
+	/* WDMA1: volume, FUNC 0 and off, the buffer, the period, then CTRL0's format and burst */
+	wr(abox, ABOX_WDMA1 + 0x18, 0x800000);
+	wr(abox, ABOX_WDMA1 + 0x00, rd(abox, ABOX_WDMA1 + 0x00) & ~(7u << 16) & ~1u);
+	wr(abox, ABOX_WDMA1 + 0x08, (uint32_t)REC_RING_PA);
+	wr(abox, ABOX_WDMA1 + 0x0C, (uint32_t)REC_RING_PA + REC_RING_BYTES);
+	wr(abox, ABOX_WDMA1 + 0x14, (uint32_t)REC_RING_PA);
+	wr(abox, ABOX_WDMA1 + 0x10, REC_PERIOD_BYTES);
+	v = rd(abox, ABOX_WDMA1 + 0x00) & ~((0xFu << 19) | (0x1Fu << 8) | (1u << 4) | (1u << 13) | 1u);
+	wr(abox, ABOX_WDMA1 + 0x00, v | (8u << 19) | (0x9u << 8) | (1u << 5));
+	return true;
+}
+
+static bool
+mic_start(vm_offset_t abox)
+{
+	uint32_t i;
+
+	wr(abox, ABOX_WDMA1 + 0x00, rd(abox, ABOX_WDMA1 + 0x00) | 1u);
+	wr(abox, UAIF0_CTRL0, rd(abox, UAIF0_CTRL0) | UAIF_MIC_ENABLE);
+	for (i = 0; i < 200; i++) {
+		if (rd(abox, ABOX_WDMA1 + 0x30) & 0x80000000u) {
+			break;
+		}
+		delay(1000);
+	}
+	if (!(rd(abox, ABOX_WDMA1 + 0x30) & 0x80000000u)) {
+		say("cs35l40_abox: mic: WDMA1 has not started (STATUS %08x, CTRL0 %08x; UAIF0 CTRL0 %08x CTRL1 %08x STATUS %08x; "
+		    "ROUTE_CTRL1 %08x SPUM_CTRL0 %08x SBANK %08x)\n", rd(abox, ABOX_WDMA1 + 0x30), rd(abox, ABOX_WDMA1 + 0x00),
+		    rd(abox, UAIF0_CTRL0), rd(abox, UAIF0_CTRL1), rd(abox, UAIF0_STATUS), rd(abox, ABOX_ROUTE_CTRL1),
+		    rd(abox, ABOX_SPUM_CTRL0), rd(abox, ABOX_SPUM_SBANK_NSRC0));
+		return false;
+	}
+	mic_last = 0;
+	mic_frames = 0;
+	hakios_audio_input_begin();
+	return true;
+}
+
+static void
+mic_stop(vm_offset_t abox)
+{
+	wr(abox, UAIF0_CTRL0, rd(abox, UAIF0_CTRL0) & ~UAIF_MIC_ENABLE);
+	wr(abox, ABOX_WDMA1 + 0x00, rd(abox, ABOX_WDMA1 + 0x00) & ~1u);
+}
+
+/* what WDMA1 has written since the last look, its left slot (AIF1TX1: IN3L on both) into /dev/hakios-mic */
+static void
+mic_follow(vm_offset_t abox, vm_offset_t ring)
+{
+	uint32_t status = rd(abox, ABOX_WDMA1 + 0x30);
+	/* ABOX 2.0.1 (abox_soc.h): RBUF_OFFSET [27:12] in 16-byte units, RBUF_CNT [11:0] in bytes */
+	uint32_t pos = ((((status >> 12) & 0xFFFFu) << 4) + (status & 0xFFFu)) & ~3u;
+
+	if (pos >= REC_RING_BYTES) {
+		say("cs35l40_abox: mic: WDMA1's position %#x is outside the ring (STATUS %08x)\n", pos, status);
+		mic_stop(abox);
+		mic_live = false;
+		mic_refused = true;
+		return;
+	}
+	while (mic_last != pos) {
+		uint32_t bytes = pos > mic_last ? pos - mic_last : REC_RING_BYTES - mic_last;
+		uint32_t frames = bytes / 4;
+		const volatile int16_t *stereo = (const volatile int16_t *)(ring + mic_last);
+
+		if (frames > sizeof(mic_mono) / 2) {
+			frames = sizeof(mic_mono) / 2;
+		}
+		for (uint32_t i = 0; i < frames; i++) {
+			mic_mono[i] = stereo[2 * i];
+		}
+		hakios_audio_input_put(mic_mono, frames);
+		mic_frames += frames;
+		mic_last = (mic_last + frames * 4) % REC_RING_BYTES;
+	}
+}
+
+/* the microphone for iOS: WDMA1 runs while /dev/hakios-mic is open, silence costs nothing while it is not */
+static void
+mic_thread(__unused void *arg, __unused wait_result_t result)
+{
+	vm_offset_t cmu, gpio, abox, ring;
+
+	delay(3000000);                 /* after the codec's 2 s (cs47l93=6: MICVDD, IN3L, AIF1) */
+	cmu = ml_io_map(CMU_AUD_PA, 0x8000);
+	gpio = ml_io_map(GPIO_AUD_PA, 0x1000);
+	abox = ml_io_map(ABOX_SFR_PA, 0x10000);
+	ring = hakios_physmap_wc(REC_RING_PA, REC_RING_BYTES);
+	if (!cmu || !gpio || !abox || !ring) {
+		say("cs35l40_abox: mic: a block could not be mapped\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	mic_prepare(cmu, gpio, abox);
+	hakios_audio_input_create("the CS47L93's main microphone (DMIC1 on IN3L) through UAIF0 and WDMA1");
+	say("cs35l40_abox: mic: /dev/hakios-mic ready (DMIC1 on IN3L, UAIF0 -> NSRC0 -> SIFM0 -> WDMA1)\n");
+	for (;;) {
+		bool wanted = hakios_audio_input_wanted();
+
+		if (wanted && !mic_live && !mic_refused) {
+			mic_opens++;
+			if (mic_start(abox)) {
+				mic_live = true;
+				say("cs35l40_abox: mic: listening (%u)\n", mic_opens);
+			} else {
+				mic_refused = true;
+			}
+		} else if (!wanted && mic_live) {
+			mic_live = false;
+			say("cs35l40_abox: mic: closed after %llu frames\n", mic_frames);
+			mic_stop(abox);
+		} else if (!wanted) {
+			mic_refused = false;            /* (a new open tries again) */
+		}
+		if (mic_live) {
+			mic_follow(abox, ring);
+		}
+		delay(2000);
+	}
+}
+
 static void
 run(void)
 {
@@ -279,7 +450,7 @@ run(void)
 		    (uint32_t)answer == 0xffffffffu ? "SMCCC's NOT_SUPPORTED" : "a refusal");
 		return;
 	}
-	say("cs35l40_abox: ABOX IP_INDEX %08x\n", rd(abox, 0));
+	say("cs35l40_abox: ABOX IP_INDEX %08x VERSION %08x\n", rd(abox, 0), rd(abox, 4));
 
 	/* 3. SYSREG_AUD: L2_CACHE_CON (0x0) then MISC_CON (abox_soc.h; 9820's offsets) */
 	wr(sysreg, 0x0000, 1);
@@ -440,12 +611,17 @@ cs35l40_abox_init(void)
 #endif
 {
 	thread_t thread;
+	uint32_t mic = 0;
 
 	if (!PE_parse_boot_argn("cs35l40_abox", &steps, sizeof(steps)) || steps == 0) {
 		steps = 0;
 		return;
 	}
+	PE_parse_boot_argn("abox_mic", &mic, sizeof(mic));
 	if (kernel_thread_start(cs35l40_abox_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+	if (mic != 0 && kernel_thread_start(mic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }

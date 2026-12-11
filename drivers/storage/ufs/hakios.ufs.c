@@ -81,6 +81,7 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include <sys/hakios.log.h>
 #include <sys/hakios.input.h>
 #include <libkern/crc.h>
 #include <stdarg.h>
@@ -296,6 +297,14 @@ static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused
 #define UFS_DATA_MINOR     BLOCK_MAX_PARTS
 static uint32_t ufs_data_bsize = 4096;
 static bool ufs_data_used;                      /* opened for writing this run: the packed store is not */
+
+/*
+ * ufs_split_mb=N: the write partition's first N MiB hold the system image, a read-only block device of its own
+ * (/dev/ufs_NAME_system, APFS); the data volume (HFS Plus, /dev/ufs_NAME_data) is what follows. The S10's SYSTEM
+ * partition is too small for the whole Darwin volume, its USERDATA is not.
+ */
+#define UFS_SYSTEM_MINOR   (BLOCK_MAX_PARTS + 1)
+static uint64_t ufs_split_blocks;               /* 0: no split */
 static LCK_MTX_DECLARE(ufs_data_mtx, &ufs_lck_grp);     /* one write of the data volume at a time */
 
 SYSCTL_DECL(_kern_hakios);
@@ -858,6 +867,45 @@ ufs_is_data(dev_t dev)
 	return ufs_ready && ufs_write_part >= 0 && (uint32_t)minor(dev) == UFS_DATA_MINOR;
 }
 
+static bool
+ufs_is_system(dev_t dev)
+{
+	return ufs_ready && ufs_write_part >= 0 && ufs_split_blocks != 0 &&
+	    (uint32_t)minor(dev) == UFS_SYSTEM_MINOR;
+}
+
+static uint64_t
+ufs_system_bytes(void)
+{
+	return ufs_split_blocks * 4096;
+}
+
+/* the split, when the boot arg asks for one: the system device made and ufs_write_first moved past it */
+static uint64_t
+ufs_apply_split(uint32_t part, const char *name)
+{
+	uint32_t mb = 0;
+	uint64_t blocks;
+
+	if (!PE_parse_boot_argn("ufs_split_mb", &mb, sizeof(mb)) || mb == 0) {
+		return 0;
+	}
+	blocks = (uint64_t)mb * 1024 * 1024 / 4096;
+	if (ufs_write_first != 0 || blocks >= ufs_page->part[part].blocks) {
+		printf("ufs: ufs_split_mb=%u: the write partition does not start at 0 or is smaller; no split\n", mb);
+		return 0;
+	}
+	ufs_split_blocks = blocks;
+	ufs_write_first = blocks;
+	if (devfs_make_node(makedev(ufs_bmajor, UFS_SYSTEM_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
+	    "ufs_%s_system", name) == NULL) {
+		printf("ufs: no /dev/ufs_%s_system for the system image\n", name);
+	} else {
+		printf("ufs: /dev/ufs_%s_system: %u MB read only at the start; the data volume after it\n", name, mb);
+	}
+	return blocks;
+}
+
 static uint64_t
 ufs_data_bytes(void)
 {
@@ -957,6 +1005,21 @@ ufs_data_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 	return error;
 }
 
+/* Bytes [offset, offset + len) of the system range, read into p; never written. */
+static int
+ufs_system_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
+{
+	uint64_t size = ufs_system_bytes();
+
+	if (write) {
+		return EROFS;
+	}
+	if (offset > size || len > size - offset) {
+		return EINVAL;
+	}
+	return ufs_read((uint32_t)ufs_write_part, offset, p, len);
+}
+
 static void
 ufs_data_strategy(buf_t bp)
 {
@@ -974,6 +1037,31 @@ ufs_data_strategy(buf_t bp)
 	/* HFS Plus's cluster I/O hands over pages with no kernel address yet: buf_map() gives them one */
 	if ((error = buf_map(bp, &mapped)) == 0) {
 		error = ufs_data_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
+		buf_unmap(bp);
+	}
+	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
+	if (error) {
+		buf_seterror(bp, error);
+	}
+	buf_biodone(bp);
+}
+
+static void
+ufs_system_strategy(buf_t bp)
+{
+	uint64_t offset = (uint64_t)buf_blkno(bp) * ufs_data_bsize, len = buf_count(bp), size = ufs_system_bytes();
+	caddr_t mapped;
+	int error;
+
+	if (offset >= size) {
+		buf_seterror(bp, offset == size ? 0 : EINVAL);
+		buf_setresid(bp, buf_count(bp));
+		buf_biodone(bp);
+		return;
+	}
+	len = MIN(len, size - offset);
+	if ((error = buf_map(bp, &mapped)) == 0) {
+		error = ufs_system_io(false, offset, (uint8_t *)mapped, len);
 		buf_unmap(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
@@ -1018,11 +1106,45 @@ ufs_data_ioctl(u_long cmd, caddr_t data)
 	}
 }
 
+static int
+ufs_system_ioctl(u_long cmd, caddr_t data)
+{
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = ufs_data_bsize;
+		return 0;
+	case DKIOCSETBLOCKSIZE:
+		if (*(uint32_t *)data < 512 || *(uint32_t *)data > 4096 ||
+		    (*(uint32_t *)data & (*(uint32_t *)data - 1)) != 0) {
+			return EINVAL;
+		}
+		ufs_data_bsize = *(uint32_t *)data;
+		return 0;
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = 4096;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = ufs_system_bytes() / ufs_data_bsize;
+		return 0;
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = ufs_buffer_size / ufs_data_bsize;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
 /* ---- the devices ---- */
 
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
+	if (ufs_is_system(dev)) {
+		return (flags & FWRITE) ? EROFS : 0;
+	}
 	if (ufs_is_data(dev)) {
 		if (flags & FWRITE) {
 			lck_mtx_lock(&ufs_write_mtx);
@@ -1098,6 +1220,10 @@ ufs_strategy(buf_t bp)
 		ufs_data_strategy(bp);
 		return;
 	}
+	if (ufs_is_system(buf_device(bp))) {
+		ufs_system_strategy(bp);
+		return;
+	}
 	if (!ufs_ready || part >= ufs_parts) {
 		static int said;
 
@@ -1161,6 +1287,9 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	if (ufs_is_data(dev)) {
 		return ufs_data_ioctl(cmd, data);
 	}
+	if (ufs_is_system(dev)) {
+		return ufs_system_ioctl(cmd, data);
+	}
 	if (!ufs_ready || part >= ufs_parts) {
 		return ENXIO;
 	}
@@ -1203,7 +1332,7 @@ ufs_psize(dev_t dev)
 {
 	uint32_t part = (uint32_t)minor(dev);
 
-	if (ufs_is_data(dev)) {
+	if (ufs_is_data(dev) || ufs_is_system(dev)) {
 		return (int)ufs_data_bsize;
 	}
 	return ufs_ready && part < ufs_parts ? (int)ufs_bsize[part] : -1;
@@ -2464,6 +2593,7 @@ ufs_own_init(uint32_t mode)
 			 */
 			ufs_write_part = (int)part;
 			ufs_write_first = 0;
+			(void)ufs_apply_split((uint32_t)part, wname);
 			{
 				char node[64];
 
@@ -3712,6 +3842,9 @@ hakios_ufs_init(void)
 		if (ufs_write_part >= 0) {
 			const char *name = (const char *)ufs_page->part[ufs_write_part].name;
 
+			if (strncmp(name, UFS_DATA_PART, sizeof(UFS_DATA_PART)) == 0) {
+				(void)ufs_apply_split((uint32_t)ufs_write_part, name);
+			}
 			printf("ufs: /dev/rufs_%s takes writes, whole blocks from %llu on (%llu MB of it); "
 			    "everything else of the storage is read only\n", name, ufs_write_first,
 			    (ufs_page->part[ufs_write_part].blocks - ufs_write_first) * 4096 >> 20);

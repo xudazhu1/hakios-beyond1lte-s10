@@ -198,7 +198,8 @@ BIG_KEEP = ('usr/libexec/locationd',)
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
          'System/Library/Audio/UISounds/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
+             'zh-Hans', 'zh-Hant', 'zh_CN', 'zh_TW', 'zh_SG', 'zh_MO', 'zh_HK')
 
 
 def entries(listing):
@@ -237,7 +238,28 @@ def mode_bits(text):
     return mode
 
 
+FULL = __import__('os').environ.get('FULL') == '1'
+# EVERYTHING=1: no skips at all (the whole 7.9 GB root volume, private/var aside): the S10's USERDATA has the room
+EVERYTHING = __import__('os').environ.get('EVERYTHING') == '1'
+
+
 def wanted_file(path, size):
+    if EVERYTHING:
+        return not path.startswith('private/var/')
+    if FULL:
+        # Every file the volume holds, by the same skips of things this phone cannot use or hold
+        # (LinguisticData, the watch's faces, the audio banks, models, films), and no size limit:
+        # the languages, fonts, asset catalogs, string tables and application resources are all
+        # there. The root volume is 7.9 GB whole; these skips are what make it fit.
+        if path.startswith('private/var/'):
+            return False
+        if path in KEEP_METALLIB or path.startswith(KEEP_SKIPPED) or path.startswith(KEEP_MODELS) or path in KEEP_DAEMONS:
+            return True
+        if path.startswith(SKIP_PREFIX) or path.startswith(SKIP_AUDIO):
+            return False
+        if path.lower().endswith(SKIP_EXT) or '.mlmodelc/' in path or '.espresso.' in path:
+            return False
+        return True
     lproj = re.search(r'/([^/]+)\.lproj/', path)
     if lproj and lproj.group(1) not in KEEP_LANG:
         return False
@@ -297,17 +319,18 @@ def main():
             keep = wanted_file(path, size)
         elif stat.S_ISLNK(mode):
             # a symlink costs nothing: keep every one that lives where we take anything at all
-            keep = '/' not in path or path.startswith(WHOLE) and (not path.startswith(SKIP_PREFIX) or
-                                                               path.startswith(KEEP_SKIPPED))
+            keep = path if (EVERYTHING or FULL) else ('/' not in path or path.startswith(WHOLE) and (not path.startswith(SKIP_PREFIX) or
+                                                               path.startswith(KEEP_SKIPPED)))
         else:
             # (the sound plug-ins' too: Library/Audio is skipped but for AUDIO, and without its en.lproj the
             # virtual audio device's port names came out NULL -- mediaserverd died naming the microphone)
             lproj = re.search(r'/([^/]+)\.lproj$', path)
-            keep = '/' not in path or path in ('private/var', 'private/tmp', 'private/etc', 'private/preboot',
-                                               'private/xarts', 'private') or \
-                bool(lproj) and lproj.group(1) in KEEP_LANG and \
-                (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
-                 path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
+            keep = (not path.startswith('private/var/')) if (EVERYTHING or FULL) else \
+                ('/' not in path or path in ('private/var', 'private/tmp', 'private/etc', 'private/preboot',
+                                               'private/xarts', 'private') or
+                 bool(lproj) and lproj.group(1) in KEEP_LANG and
+                 (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
+                  path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO)))
         if keep:
             chosen.add(path)
     # every directory on the way to something chosen
