@@ -6172,7 +6172,7 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    if (clone->info.stage == MESA_SHADER_VERTEX && device->screen->caps.viewport_transform_lowered) {
       bool lowered = nir_lower_viewport_transform(clone);
 
-      fprintf(stderr, "air viewport: lowered %d for %s\n", (int) lowered,
+      if (rwa_trace_on) fprintf(stderr, "air viewport: lowered %d for %s\n", (int) lowered,
               clone->info.name ? clone->info.name : "(unnamed)");
    }
    rwa_trace("stage %s: finalize", stage_name);
@@ -8016,7 +8016,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * of the pipeline that samples it. A transparent texture means the layer was never filled; content
     * means the sample or the blend is what loses it. Read before the framebuffer is bound, so the
     * readback cannot flush a batch this draw belongs to. */
-   if (w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
+   if (rwa_trace_on && w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
       static time_t last_probe;
       static unsigned told_probe;
       time_t now_probe = time(NULL);
@@ -8147,7 +8147,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    /* (hakios, air drill) a textured display draw's vertex inputs, once a second: every buffer argument
     * with its first eight floats and each stream's first twelve words. What the fragment stage samples is
     * `m.xy * texcoord + m.zw` from one of those arguments, so this says what the UV really is. */
-   if (w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
+   if (rwa_trace_on && w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
       static time_t last_uv;
       time_t now_uv = time(NULL);
       bool has_texture = false;
@@ -8199,7 +8199,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    /* (hakios, air drill) the vertex formats and the first vertex's raw words, once a second: the rest frame and
     * the animating frame are compared by reading this beside the quad box. */
-   if (w >= 1000 && h >= 1000 && vst->count > 0 && draw->vertex_streams != NULL) {
+   if (rwa_trace_on && w >= 1000 && h >= 1000 && vst->count > 0 && draw->vertex_streams != NULL) {
       static time_t last_elem;
       time_t now_elem = time(NULL);
 
@@ -8385,7 +8385,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       goto unbind;
    rwa_trace("draw: fragment stage bound");
    /* (hakios, air drill) the quads of display-sized draws: the bounding box of their first position vertices */
-   if (!render->generated_vertex && vst->count > 0 && w >= 1000 && draw->vertex_streams != NULL) {
+   if (rwa_trace_on && !render->generated_vertex && vst->count > 0 && w >= 1000 && draw->vertex_streams != NULL) {
       static unsigned told_q;
       static time_t last_q;
       time_t now_q = time(NULL);

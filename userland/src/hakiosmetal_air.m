@@ -95,6 +95,7 @@
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <pthread.h>
 
 #include "hakios.drawable.h"
 #include <stdarg.h>
@@ -466,7 +467,35 @@ rw_print(const char *fmt, ...)
 {
 	static char who[96];
 	va_list ap;
+	static int trace = -1;
+	static int quiet_run;
 
+	/* (Scion) the per-draw and per-pass lines (hundreds a second while CoreAnimation draws)
+	 * are quiet unless HAKIOS_AIR_TRACE is set: on the console they cost more than they say.
+	 * Every other line, the failures included, is printed as before. */
+	if (trace < 0) {
+		trace = getenv("HAKIOS_AIR_TRACE") != NULL;
+	}
+	/* one line, printed in pieces: the first piece says whether the line is wanted, and
+	 * the rest follow it, newline or not */
+	if (quiet_run) {
+		if (strchr(fmt, '\n') != NULL) {
+			quiet_run = 0;
+		}
+		return;
+	}
+	if (!trace && (strncmp(fmt, "draws:", 6) == 0 || strncmp(fmt, "draw: ", 6) == 0 ||
+	               strncmp(fmt, "drawpipe:", 9) == 0 ||
+	               strncmp(fmt, "a viewport rectangle", 20) == 0 ||
+	               strncmp(fmt, "this pipeline's vertex descriptor", 33) == 0 ||
+	               strncmp(fmt, "layers: ", 8) == 0 ||
+	               strncmp(fmt, "pass:", 5) == 0 || strncmp(fmt, "bn submit", 9) == 0 ||
+	               strncmp(fmt, "commit finish", 13) == 0)) {
+		if (strchr(fmt, '\n') == NULL) {
+			quiet_run = 1;
+		}
+		return;
+	}
 	if (who[0] == '\0') {
 		snprintf(who, sizeof(who), "hakiosmetal[%s %d]", getprogname(), getpid());
 	}
@@ -583,6 +612,13 @@ mesa_available(void)
 		return mesa.handle != NULL;
 	}
 	tried = true;
+	/* (526) MESA'S SHADER DISK CACHE, on the one file system of this port that survives a
+	 * reboot: /private/var (the HFS+ volume, var_hfs=ufs_userdata_data). Panfrost writes
+	 * the binary it made of each shader there and reads it back on the next boot, so a cold
+	 * start compiles only what it has never seen. The library falls back to no cache when
+	 * the directory cannot be made, which is the state before this line. */
+	setenv("MESA_SHADER_CACHE_DIR", "/private/var/mesa-cache", 1);
+	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
@@ -1934,6 +1970,82 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	return [self newFunctionWithName:name];
 }
 
+/*
+ * (525) THE RENDER PIPELINE CACHE. CoreAnimation builds the same pipeline over and over --
+ * "the 32'th pipeline asking for exactly that", label primitive_color, in one second on the
+ * Today view -- and every build reads the AIR, compiles it and makes a Gallium CSO. What a
+ * first visit to a page costs is mostly this; a second visit within a few seconds is cheap
+ * because the page's views, and with them the pipelines, are still alive.
+ *
+ * The key holds every input of the build: both functions' names, the descriptor's label,
+ * the sample count, the eight colour attachments with their blend state and write masks,
+ * the depth attachment's format, and the vertex descriptor (attributes and layouts). Two
+ * descriptors with the same key make the same pipeline; nothing else is compared, so a
+ * field added here that reaches the library must be added there too.
+ */
+static NSMutableArray *rw_pipeline_cache;       /* of @[key, pipeline] */
+static pthread_mutex_t rw_pipeline_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool
+rw_pipeline_cache_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *v = getenv("RWA_PIPE_CACHE");
+
+		on = v == NULL || v[0] != '0';
+	}
+	return on != 0;
+}
+
+static NSString *
+rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
+{
+	NSMutableString *k = [NSMutableString stringWithCapacity:512];
+
+	/* (527) the device is part of the key: a pipeline is a Mesa context's object, and this
+	 * cache is static, so two devices in one process would otherwise share one. */
+	[k appendFormat:@"d=%p|v=%@|f=%@|l=%@|s=%lu", device,
+	 vertex != nil ? [vertex name] : @"-", [fragment name],
+	 [descriptor label] != nil ? [descriptor label] : @"-",
+	 (unsigned long)[descriptor sampleCount]];
+	for (unsigned i = 0; i < 8; i++) {
+		id a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+
+		[k appendFormat:@"|c%u=%lu,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu", i,
+		 (unsigned long)[a pixelFormat], (int)[a isBlendingEnabled],
+		 (unsigned long)[a sourceRGBBlendFactor], (unsigned long)[a destinationRGBBlendFactor],
+		 (unsigned long)[a rgbBlendOperation], (unsigned long)[a sourceAlphaBlendFactor],
+		 (unsigned long)[a destinationAlphaBlendFactor], (unsigned long)[a alphaBlendOperation],
+		 (unsigned long)[a writeMask]];
+	}
+	[k appendFormat:@"|d=%lu", (unsigned long)[descriptor depthAttachmentPixelFormat]];
+	{
+		id vd = [descriptor vertexDescriptor];
+
+		if (vd != nil) {
+			for (unsigned i = 0; i < 31; i++) {
+				id a = [[vd attributes] objectAtIndexedSubscript:i];
+
+				if (a == nil || (unsigned long)[a format] == 0)
+					continue;
+				[k appendFormat:@"|a%u=%lu,%lu,%lu", i, (unsigned long)[a format],
+				 (unsigned long)[a offset], (unsigned long)[a bufferIndex]];
+			}
+			for (unsigned i = 0; i < 31; i++) {
+				id l = [[vd layouts] objectAtIndexedSubscript:i];
+
+				if (l == nil || (unsigned long)[l stride] == 0)
+					continue;
+				[k appendFormat:@"|y%u=%lu,%lu,%lu", i, (unsigned long)[l stride],
+				 (unsigned long)[l stepFunction], (unsigned long)[l stepRate]];
+			}
+		}
+	}
+	return k;
+}
+
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
@@ -1971,6 +2083,24 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	    (vertex != nil && ![vertex respondsToSelector:bitcode])) {
 		return [self fail:error with:@"a function in this descriptor does not answer "
 					     @"bitcodeData, so its AIR cannot be read"];
+	}
+	/* (525) built already? the same key means the same pipeline */
+	NSString *pipe_key = rw_pipeline_cache_on() ?
+	    rw_pipeline_key(self, descriptor, vertex, fragment) : nil;
+
+	if (pipe_key != nil) {
+		pthread_mutex_lock(&rw_pipeline_lock);
+		for (NSUInteger i = 0; i < [rw_pipeline_cache count]; i++) {
+			NSArray *e = [rw_pipeline_cache objectAtIndex:i];
+
+			if ([e objectAtIndex:0] == pipe_key || [[e objectAtIndex:0] isEqual:pipe_key]) {
+				id pipe = [e objectAtIndex:1];
+
+				pthread_mutex_unlock(&rw_pipeline_lock);
+				return pipe;
+			}
+		}
+		pthread_mutex_unlock(&rw_pipeline_lock);
 	}
 	NSData *fragment_air = ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode);
 	NSData *vertex_air = vertex != nil ?
@@ -2331,10 +2461,22 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	if (shape.color_count > 0) {
 		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
 	}
-	return [[HakiosMetalRenderPipeline alloc] initWithHakiosDevice:self
-								 render:render
-								   info:&info
-							     descriptor:descriptor];
+	{
+		HakiosMetalRenderPipeline *pipe =
+		    [[HakiosMetalRenderPipeline alloc] initWithHakiosDevice:self
+								     render:render
+								       info:&info
+								 descriptor:descriptor];
+
+		if (pipe != nil && pipe_key != nil) {
+			pthread_mutex_lock(&rw_pipeline_lock);
+			if (rw_pipeline_cache == nil)
+				rw_pipeline_cache = [[NSMutableArray alloc] init];
+			[rw_pipeline_cache addObject:@[pipe_key, pipe]];
+			pthread_mutex_unlock(&rw_pipeline_lock);
+		}
+		return pipe;
+	}
 }
 
 - (id)newRenderPipelineStateWithDescriptor:(id)descriptor
