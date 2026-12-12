@@ -246,6 +246,10 @@ mic_start(void)
 	wr(g_cmu, 0x2020, rd(g_cmu, 0x2020) | (1u << 20) | (1u << 21));   /* GATE_ABOX_BCLK0: manual, on */
 	wr(g_cmu, 0x20A4, rd(g_cmu, 0x20A4) | (1u << 20) | (1u << 21));   /* RSTNSYNC_CLK_AUD_UAIF0: manual, on */
 	wr(g_cmu, CMU_QCH_BCLK0, rd(g_cmu, CMU_QCH_BCLK0) | 3);
+	/* ABOX's DMIC clock: DIV_CLK_AUD_DMIC (CMU_AUD + 0x181c) from the AUDIF's 98.304 MHz, /32 = 3.072 MHz, and
+	 * the DMIC gate (CMU_AUD + 0x2008): the S10's digital microphones take their clock from ABOX. */
+	wr(g_cmu, 0x181C, 31);
+	wr(g_cmu, 0x2008, rd(g_cmu, 0x2008) | (1u << 20) | (1u << 21));
 	v = rd(g_gpio, GPB0);
 	wr(g_gpio, GPB0, (v & ~UAIF0_PINS_MASK) | UAIF0_PINS_FUNC);
 	wr(g_gpio, GPB0 + 8, (rd(g_gpio, GPB0 + 8) & ~UAIF0_PINS_MASK) | UAIF0_PINS_PUD);
@@ -288,9 +292,9 @@ mic_start(void)
 	}
 	say("cs35l40_abox: mic: WDMA1 runs (STATUS %08x after %llu us): the ring at %08x, UAIF0 STATUS %08x\n", status,
 	    now_us() - start, (uint32_t)MIC_RING_PA, rd(g_abox, UAIF0_STATUS));
-	say("cs35l40_abox: mic: CMU DIV UAIF0 %08x MUX %08x BCLK gate %08x RSTN %08x QCH %08x\n",
+	say("cs35l40_abox: mic: CMU DIV UAIF0 %08x MUX %08x BCLK gate %08x RSTN %08x QCH %08x; DMIC DIV %08x gate %08x\n",
 	    rd(g_cmu, CMU_DIV_UAIF0), rd(g_cmu, CMU_MUX_UAIF0), rd(g_cmu, 0x2020), rd(g_cmu, 0x20A4),
-	    rd(g_cmu, CMU_QCH_BCLK0));
+	    rd(g_cmu, CMU_QCH_BCLK0), rd(g_cmu, 0x181C), rd(g_cmu, 0x2008));
 	say("cs35l40_abox: mic: UAIF0 CTRL0 %08x CTRL1 %08x; SPUM_CTRL0 %08x CTRL3 %08x; NSRC0 SBANK %08x; WDMA1 CTRL0 "
 	    "%08x STATUS %08x\n", rd(g_abox, UAIF0_CTRL0), rd(g_abox, UAIF0_CTRL1), rd(g_abox, ABOX_SPUM_CTRL0),
 	    rd(g_abox, ABOX_SPUM_CTRL3), rd(g_abox, ABOX_SPUM_SBANK_NSRC0), rd(g_abox, W1(WDMA_CTRL0)),

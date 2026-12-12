@@ -783,7 +783,7 @@ static bool aif_on;
 #define  IN3L_MUTE              0x0100
 
 static uint32_t mic_vol = 0x80;                 /* cs47l93_mic_vol */
-static uint32_t tone_test = 1;                  /* codec_tone: the codec's 12 kHz tone through ASRC1 */
+static uint32_t tone_test;                      /* codec_tone: the codec's 12 kHz tone through ASRC1 */
 static uint32_t dmicclk_test = 1;               /* dmicclk_test: the spare GPIOs as the DMIC clock */
 static bool mic_on;
 static uint16_t in3l_seen, dmic3l_seen;
