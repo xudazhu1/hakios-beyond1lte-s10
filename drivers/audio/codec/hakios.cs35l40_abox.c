@@ -85,6 +85,7 @@
 #define UAIF_WS_DSP_A           (1u << 22)
 
 static uint32_t steps;
+static vm_offset_t g_cmu, g_gpio, g_abox;      /* the blocks the capture uses too */
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -110,6 +111,253 @@ smc(uint64_t function, uint64_t first, uint64_t second, uint64_t third)
 	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
 	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 	return x0;
+}
+
+/* ---- the microphone: UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, to /dev/hakios-mic (abox_mic=1) --------------------------- */
+
+/*
+ * The S10's capture path, from the 9820 kernel's own ABOX (abox_soc.h, ABOX IP 2.0.1):
+ *   UAIF0 at 0x18c50500, the codec's link (the S10's sound node: uaif0 "i2s", codec <&cs47l93 0>). Its BCLK comes
+ *   from DIV_CLK_AUD_UAIF0, CMU_AUD + 0x182c (not the S9's 0x1824), and is the same 98.304 MHz / 64 = 1.536 MHz as
+ *   UAIF1's; its pins are gpb0-1..4 (function 2, pull down; the 9820's aud-i2s0-bus); CTRL0 is the master and takes
+ *   the microphone's side (DATA_MODE 1, IRQ_MODE 0).
+ *   ROUTE_CTRL1's NSRC0 field (bits 3:0) says 8 = UAIF0 (abox_cmpnt_v20.c's route table); SPUM_CTRL0's chain 0 has
+ *   no ASRC and goes out to the WDMA (bits 4 and 7 clear); SIFM0 is flushed through SPUM_CTRL3 bit 0; NSRC0's sample
+ *   bank (0x328, the same offset on 9820) gets 512 bytes when it reads 0, as RDMA0's does.
+ *   WDMA1 is at 0x3100: ABOX 2.0 moved the WDMAs from 1.0's 0x2000 to 0x3000 (abox_soc.h), and with 2.0.1 the
+ *   STATUS register is at +0x30 with the ring position in [27:16] (16 bytes a step) and the count in [11:0].
+ * The ring is 64 KB in the lower bank at ABOX_BUF_PA + 0x20000, after RDMA0's 64 KB, mapped write-combined; ABOX's
+ * SysMMU is off (run() did it), so WDMA1 writes that physical address itself.
+ *
+ * Made while Darwin's audio server has /dev/hakios-mic open and taken down when it closes, followed from the sink's
+ * loop (one thread owns ABOX). The codec's side is cs47l93.c's steps 5 and 6 at boot.
+ */
+#define MIC_RING_PA             (ABOX_BUF_PA + 0x20000UL)
+#define MIC_RING_BYTES          0x10000u
+#define MIC_PERIOD_BYTES        0x1000u
+#define MIC_FRAME_BYTES         4u      /* 16-bit, two slots */
+
+#define CMU_DIV_UAIF0           0x182C  /* CMU_AUD: DIV_CLK_AUD_UAIF0 (9820) */
+#define CMU_MUX_UAIF0           0x100C  /* CMU_AUD: MUX_CLK_AUD_UAIF0 (9820) */
+#define CMU_QCH_BCLK0           0x3024  /* CMU_AUD: QCH_CON_ABOX_QCH_BCLK0 (9820; BCLK1 is 0x3028) */
+#define GPB0                    0x0000  /* GPIO_AUD: the bank of UAIF0's pins */
+#define UAIF0_CTRL0             (0x0500 + 0x00)
+#define UAIF0_CTRL1             (0x0500 + 0x04)
+#define UAIF0_STATUS            (0x0500 + 0x0C)
+#define UAIF_MIC_ENABLE         (1u << 1)
+#define UAIF_DATA_MODE          (1u << 4)
+#define UAIF0_PINS_MASK         0xFFFF0u        /* gpb0-1..4 */
+#define UAIF0_PINS_FUNC         0x22220u
+#define UAIF0_PINS_PUD          0x11110u
+#define ABOX_ROUTE_CTRL1        0x0044
+#define ABOX_SPUM_CTRL0         0x0300
+#define ABOX_SPUM_CTRL3         0x030C
+#define ABOX_SPUM_SBANK_NSRC0   0x0328
+#define ABOX_WDMA(n)            (0x3000 + 0x100 * (n))
+#define W1(reg)                 (ABOX_WDMA(1) + (reg))
+#define WDMA_CTRL0              0x00
+#define WDMA_BUF_STR            0x08
+#define WDMA_BUF_END            0x0C
+#define WDMA_BUF_OFFSET         0x10
+#define WDMA_STR_POINT          0x14
+#define WDMA_VOL_FACTOR         0x18
+#define WDMA_STATUS             0x30
+#define WDMA_PROGRESS           (1u << 31)
+#define SBANK_SIZE_MASK         (0xFFFu << 20)
+#define SBANK_SIZE_SHIFT        20
+
+static uint64_t now_us(void);                  /* below, in the sink's section */
+static bool mic_wanted;                         /* abox_mic=1 */
+static bool mic_live, mic_refused;              /* WDMA1 runs; it did not start: not again until iOS reopens */
+static uint32_t mic_count;
+static vm_offset_t mic_ring;
+static uint32_t mic_last;                       /* how far into the ring the samples have been taken */
+static uint64_t mic_frames, mic_squares, mic_began_us, mic_said_us;
+static uint32_t mic_peak, mic_zeroes;
+static int16_t mic_mono[MIC_PERIOD_BYTES / MIC_FRAME_BYTES];
+
+static uint32_t
+mic_isqrt(uint64_t v)
+{
+	uint64_t r = 0, bit = 1ull << 62;
+
+	while (bit > v) {
+		bit >>= 2;
+	}
+	while (bit != 0) {
+		if (v >= r + bit) {
+			v -= r + bit;
+			r = (r >> 1) + bit;
+		} else {
+			r >>= 1;
+		}
+		bit >>= 2;
+	}
+	return (uint32_t)r;
+}
+
+static void
+mic_stop(const char *why)
+{
+	uint32_t i;
+
+	if (!mic_live) {
+		return;
+	}
+	mic_live = false;
+	wr(g_abox, UAIF0_CTRL0, rd(g_abox, UAIF0_CTRL0) & ~UAIF_MIC_ENABLE);
+	wr(g_abox, W1(WDMA_CTRL0), rd(g_abox, W1(WDMA_CTRL0)) & ~1u);
+	for (i = 0; i < 100 && (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS); i++) {
+		delay(1000);
+	}
+	say("cs35l40_abox: mic: %s: %llu.%02llu s heard (RMS %u, peak %u of 32768, %u samples exactly 0); WDMA1 %s "
+	    "(STATUS %08x), UAIF0 STATUS %08x\n", why, mic_frames / HAKIOS_AUDIO_RATE,
+	    mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
+	    mic_frames ? mic_isqrt(mic_squares / mic_frames) : 0, mic_peak, mic_zeroes,
+	    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
+	    rd(g_abox, UAIF0_STATUS));
+}
+
+static bool
+mic_start(void)
+{
+	uint32_t i, status = 0;
+	uint64_t start = now_us();
+	uint32_t v;
+
+	mic_count++;
+	say("cs35l40_abox: mic: iOS listens (%u): UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, into /dev/hakios-mic\n", mic_count);
+	if (mic_ring == 0) {
+		mic_ring = hakios_physmap_wc(MIC_RING_PA, MIC_RING_BYTES);
+	}
+	if (mic_ring == 0) {
+		say("cs35l40_abox: mic: %08x could not be mapped for the ring\n", (uint32_t)MIC_RING_PA);
+		return false;
+	}
+	for (i = 0; i < MIC_RING_BYTES / 8; i++) {
+		((volatile uint64_t *)mic_ring)[i] = 0x5A5A5A5A5A5A5A5Aull;      /* what WDMA1 has not written reads so */
+	}
+
+	/* UAIF0's BCLK (the PLL and the AUDIF divider are the sink's, from 98.304 MHz), its pins, as the master of an
+	 * I2S of 2 x 16 bits taking the microphone's side */
+	wr(g_cmu, CMU_DIV_UAIF0, 63);
+	wr(g_cmu, CMU_MUX_UAIF0, 0);
+	wr(g_cmu, CMU_QCH_BCLK0, rd(g_cmu, CMU_QCH_BCLK0) | 3);
+	v = rd(g_gpio, GPB0);
+	wr(g_gpio, GPB0, (v & ~UAIF0_PINS_MASK) | UAIF0_PINS_FUNC);
+	wr(g_gpio, GPB0 + 8, (rd(g_gpio, GPB0 + 8) & ~UAIF0_PINS_MASK) | UAIF0_PINS_PUD);
+	wr(g_abox, UAIF0_CTRL1, (0x9u << 24) | (1u << 23) | (1u << 18) | (15u << 12));   /* I2S, 16-bit, 2 slots */
+	wr(g_abox, UAIF0_CTRL0, (rd(g_abox, UAIF0_CTRL0) & ~0x1Fu) | (1u << 2) | UAIF_DATA_MODE);
+
+	/* the route: UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 */
+	wr(g_abox, ABOX_ROUTE_CTRL1, (rd(g_abox, ABOX_ROUTE_CTRL1) & ~0xFu) | 8u);
+	wr(g_abox, ABOX_SPUM_CTRL0, rd(g_abox, ABOX_SPUM_CTRL0) & ~((1u << 4) | (1u << 7)));
+	wr(g_abox, ABOX_SPUM_CTRL3, 1u);
+	if ((rd(g_abox, ABOX_SPUM_SBANK_NSRC0) & SBANK_SIZE_MASK) == 0) {
+		wr(g_abox, ABOX_SPUM_SBANK_NSRC0, (512u / 16) << SBANK_SIZE_SHIFT);
+	}
+
+	/* WDMA1 into the ring: volume, FUNC 0, the buffer, the period, then CTRL0's fields */
+	wr(g_abox, W1(WDMA_VOL_FACTOR), 0x800000);
+	wr(g_abox, W1(WDMA_CTRL0), 0);
+	wr(g_abox, W1(WDMA_BUF_STR), (uint32_t)MIC_RING_PA);
+	wr(g_abox, W1(WDMA_BUF_END), (uint32_t)MIC_RING_PA + MIC_RING_BYTES);
+	wr(g_abox, W1(WDMA_BUF_OFFSET), MIC_PERIOD_BYTES);
+	wr(g_abox, W1(WDMA_STR_POINT), (uint32_t)MIC_RING_PA);
+	wr(g_abox, W1(WDMA_CTRL0), (8u << 19) | (0x9u << 8) | (1u << 5));
+	wr(g_abox, W1(WDMA_CTRL0), rd(g_abox, W1(WDMA_CTRL0)) | 1u);
+	wr(g_abox, UAIF0_CTRL0, rd(g_abox, UAIF0_CTRL0) | UAIF_MIC_ENABLE);
+
+	for (i = 0; i < 20; i++) {
+		status = rd(g_abox, W1(WDMA_STATUS));
+		if (status & WDMA_PROGRESS) {
+			break;
+		}
+		delay(1000);
+	}
+	if (!(status & WDMA_PROGRESS)) {
+		say("cs35l40_abox: mic: WDMA1 has not started after %llu us (STATUS %08x, CTRL0 %08x, UAIF0 STATUS %08x, "
+		    "NSRC0 SBANK %08x): no microphone until iOS opens it again\n", now_us() - start, status,
+		    rd(g_abox, W1(WDMA_CTRL0)), rd(g_abox, UAIF0_STATUS), rd(g_abox, ABOX_SPUM_SBANK_NSRC0));
+		wr(g_abox, UAIF0_CTRL0, rd(g_abox, UAIF0_CTRL0) & ~UAIF_MIC_ENABLE);
+		wr(g_abox, W1(WDMA_CTRL0), rd(g_abox, W1(WDMA_CTRL0)) & ~1u);
+		return false;
+	}
+	say("cs35l40_abox: mic: WDMA1 runs (STATUS %08x after %llu us): the ring at %08x, UAIF0 STATUS %08x\n", status,
+	    now_us() - start, (uint32_t)MIC_RING_PA, rd(g_abox, UAIF0_STATUS));
+	mic_last = 0;
+	mic_frames = mic_squares = 0;
+	mic_peak = mic_zeroes = 0;
+	mic_began_us = mic_said_us = now_us();
+	hakios_audio_input_begin();
+	mic_live = true;
+	return true;
+}
+
+/* what WDMA1 has written since the last look, its left slot (both carry IN3L) into /dev/hakios-mic */
+static void
+mic_follow(void)
+{
+	uint32_t status = rd(g_abox, W1(WDMA_STATUS));
+	uint32_t pos = (((status >> 12) & 0xFFFFu) << 4) + (status & 0xFFFu);
+
+	if (pos >= MIC_RING_BYTES) {
+		say("cs35l40_abox: mic: WDMA1's position %#x is outside the ring (STATUS %08x)\n", pos, status);
+		mic_stop("the ring overrun");
+		mic_refused = true;
+		return;
+	}
+	while (mic_last != pos) {
+		uint32_t bytes = (pos > mic_last ? pos - mic_last : MIC_RING_BYTES - mic_last) & ~3u;
+		const volatile int16_t *stereo = (const volatile int16_t *)(mic_ring + mic_last);
+		uint32_t frames;
+
+		if (bytes == 0) {
+			break;
+		}
+		bytes = bytes > sizeof(mic_mono) * 2 ? (uint32_t)sizeof(mic_mono) * 2 : bytes;
+		frames = bytes / MIC_FRAME_BYTES;
+		for (uint32_t i = 0; i < frames; i++) {
+			int32_t s = stereo[2 * i];
+			uint32_t a = (uint32_t)(s < 0 ? -s : s);
+
+			mic_mono[i] = (int16_t)s;
+			mic_squares += (uint64_t)((int64_t)s * s);
+			mic_peak = a > mic_peak ? a : mic_peak;
+			mic_zeroes += s == 0;
+		}
+		hakios_audio_input_put(mic_mono, frames);
+		mic_frames += frames;
+		mic_last = (mic_last + frames * MIC_FRAME_BYTES) % MIC_RING_BYTES;
+	}
+	if (mic_count == 1 && mic_said_us != 0 && now_us() - mic_said_us >= 1000000) {
+		say("cs35l40_abox: mic: its first second: RMS %u, peak %u (of 32768), %u samples exactly 0\n",
+		    mic_frames ? mic_isqrt(mic_squares / mic_frames) : 0, mic_peak, mic_zeroes);
+		mic_said_us = 0;
+	}
+}
+
+/* from the sink's loop: starts and stops the capture as Darwin opens and closes /dev/hakios-mic */
+static void
+follow_mic(void)
+{
+	bool wanted;
+
+	if (!mic_wanted) {
+		return;
+	}
+	wanted = hakios_audio_input_wanted();
+	if (wanted && !mic_live && !mic_refused) {
+		mic_refused = !mic_start();
+	} else if (!wanted && mic_live) {
+		mic_stop("iOS stops listening");
+	}
+	if (!wanted) {
+		mic_refused = false;
+	}
+	if (mic_live) {
+		mic_follow();
+	}
 }
 
 /* ---- (574) iOS's sound: /dev/hakios-audio's frames into the ring, the S9's step 8 without its guard ---- */
@@ -205,6 +453,9 @@ sink_run(vm_offset_t ring, vm_offset_t abox)
 	hakios_audio_set_sink("ABOX: RDMA0 -> UAIF1 -> the CS35L40s", abox_sink);
 	say("cs35l40_abox: iOS's sound: the sink is in, %u periods of %u frames in the ring at %08x\n", PERIODS,
 	    PERIOD_FRAMES, (uint32_t)ABOX_BUF_PA);
+	if (mic_wanted && hakios_audio_input_create("ABOX: UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 -> the CS47L93's DMIC1")) {
+		say("cs35l40_abox: the microphone is there (abox_mic=1): /dev/hakios-mic starts when iOS listens\n");
+	}
 	for (;;) {
 		uint64_t now = now_us();
 		uint64_t want = (now - start) * HAKIOS_AUDIO_RATE / ((uint64_t)PERIOD_FRAMES * 1000000u) + 2;
@@ -229,6 +480,7 @@ sink_run(vm_offset_t ring, vm_offset_t abox)
 				}
 			}
 		}
+		follow_mic();
 		delay(5000);
 	}
 }
@@ -247,10 +499,10 @@ run(void)
 	say("cs35l40_abox: the ABOX UAIF1, %u step%s\n", steps, steps == 1 ? "" : "s");
 
 	pmu = ml_io_map(PMU_PA, 0x3000);
-	cmu = ml_io_map(CMU_AUD_PA, 0x8000);
+	cmu = g_cmu = ml_io_map(CMU_AUD_PA, 0x8000);
 	sysreg = ml_io_map(SYSREG_AUD_PA, 0x1000);
-	gpio = ml_io_map(GPIO_AUD_PA, 0x1000);
-	abox = ml_io_map(ABOX_SFR_PA, 0x10000);
+	gpio = g_gpio = ml_io_map(GPIO_AUD_PA, 0x1000);
+	abox = g_abox = ml_io_map(ABOX_SFR_PA, 0x10000);
 	if (!pmu || !cmu || !sysreg || !gpio || !abox) {
 		say("cs35l40_abox: a block could not be mapped\n");
 		return;
@@ -446,6 +698,13 @@ cs35l40_abox_init(void)
 	if (!PE_parse_boot_argn("cs35l40_abox", &steps, sizeof(steps)) || steps == 0) {
 		steps = 0;
 		return;
+	}
+	{
+		uint32_t mic = 0;
+
+		if (PE_parse_boot_argn("abox_mic", &mic, sizeof(mic))) {
+			mic_wanted = mic != 0;
+		}
 	}
 	if (kernel_thread_start(cs35l40_abox_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

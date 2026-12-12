@@ -110,15 +110,33 @@
 #include <sys/hakios.xnu.h>
 
 #define STARLTE_SOC_BASE        EXYNOS_SOC_BASE_PA
-#define STEPS                   4
+#define STEPS                   6
 
-/* the S2MPS18's PMIC block (HAKIOS_ACPM_PMIC_PMIC) */
-#define L33CTRL                 0x6A    /* vdd_pmic_codec_1p8: AVDD, DBVDD1, CPVDD1 */
-#define L34CTRL                 0x6B    /* vdd_codec_1p2: DCVDD, CPVDD2 */
+/*
+ * The same codec, on the S10's Exynos 9820: same SPI number (spi_2 at 0x10470000, USI01 of PERIC0) and the same
+ * reset pin (gpg1-0), but the USI's mode word moved to 0x1042100c (the S9's was 0x1041100c) and CMU_PERIC0's gates,
+ * Q-channel and mux to other offsets (cmucal-sfr.c of the 9820: IPCLK 0x207c, PCLK 0x2080, RSTNSYNC 0x2030, QCH
+ * 0x302c, DIV 0x1808 under PLL_CON0_MUX..._USI01_USI_USER 0x1a0). The codec's supplies are the S2MPS19's LDO17M
+ * (0x56, 1.8 V, always on) and LDO18M (0x57, 1.2 V, off until asked), on ACPM channel 0 with the PMIC's own type 1
+ * (s2mps19_core.c: channel 0, i2c->addr).
+ */
+#if defined(EXYNOS_PRODUCT_ID) && (EXYNOS_PRODUCT_ID == 0xE9820000u)
+#define CODEC_9820              1
+#define CODEC_ACPM_CH           0
+#define LDO_1V8_REG             0x56    /* LDO17M, vdd_pmic_codec_1p8: AVDD, DBVDD1, CPVDD1 -- read only */
+#define LDO_1V2_REG             0x57    /* LDO18M, vdd_codec_1p2: DCVDD, CPVDD2 -- the one this driver switches on */
+#else
+#define CODEC_9820              0
+#define CODEC_ACPM_CH           HAKIOS_ACPM_CH_PMIC
+#define LDO_1V8_REG             0x6A    /* LDO33, vdd_pmic_codec_1p8 */
+#define LDO_1V2_REG             0x6B    /* LDO34, vdd_codec_1p2 */
+#endif
+#define LDO_MAIN                LDO_1V8_REG     /* the always-on 1.8 V rail */
+#define LDO_VCORE               LDO_1V2_REG     /* the switched 1.2 V rail */
 #define LDO_ON                  0xC0    /* [7:6] 3 */
 #define LDO_VSEL                0x3F
-#define L34_1V2                 40      /* (1200000 - 700000) / 12500 */
-#define L34_RAMP_US             5000    /* regulator-enable-ramp-delay */
+#define LDO_VCORE_1V2           40      /* (1200000 - 700000) / 12500 */
+#define LDO_RAMP_US             5000    /* regulator-enable-ramp-delay */
 
 /* PERIC0's GPIO: bank gpg1 (the reset, pin 0) */
 #define GPIO_PERIC0_PA          EXYNOS_GPIO_PERIC0_PA
@@ -132,6 +150,21 @@
 #define IRQ1_RAW_STATUS_1       0x1880
 #define  BOOT_DONE              0x0080
 
+#if CODEC_9820
+static struct hakios_exynos_spi bus = {
+	.name = "cs47l93",
+	.regs_pa = 0x10470000UL,                /* spi_2: USI01 of PERIC0 */
+	.usi_mode_pa = 0x1042100cUL,            /* usi_1: its mode word */
+	.cmu_pa = EXYNOS_CMU_PERIC0_PA, .cmu_size = 0x4000,
+	.gates = { 0x2080, 0x207C, 0x2030 }, .ngates = 3,        /* PCLK, IPCLK, RSTNSYNC (cmucal-sfr.c) */
+	.qch = 0x302C, .div = 0x1808, .mux = 0x01A0,
+	.div_ratio = 15, .ipclk_mhz = 400,      /* 400 MHz / 16 = 25 MHz, SCLK 6.25 MHz (the codec takes up to 25) */
+	.pins_pa = GPIO_PERIC0_PA,              /* bank gpp0: CLK, MISO, MOSI pins 4-6, nSS pin 7 */
+	.pins_mask = 0xffffu << 16, .pins_want = 0x2222u << 16,
+	.pud_mask = 0xffffu << 16, .pud_want = 0x0000u << 16,   /* spi2-cs-func: no pull */
+	.fifo_bytes = 64, .mode = 0, .fb_delay = 1,
+};
+#else
 static struct hakios_exynos_spi bus = {
 	.name = "cs47l93",
 	.regs_pa = EXYNOS_PERIC0_USI01_SPI_PA,                  /* spi@10470000: USI01 of PERIC0 */
@@ -145,6 +178,7 @@ static struct hakios_exynos_spi bus = {
 	.pud_mask = 0xffffu << 16, .pud_want = 0x3000u << 16,   /* nSS pulled up, the others not */
 	.fifo_bytes = 64, .mode = 0, .fb_delay = 1,
 };
+#endif
 
 static uint32_t steps, step;
 static volatile uint32_t busy;
@@ -244,41 +278,41 @@ reset_pin(bool high)
 static bool
 ldo_read(uint8_t reg, uint8_t *v)
 {
-	if (hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_PMIC, reg, v) != 0) {
-		say("cs47l93: the PMIC's register %02x could not be read\n", reg);
+	if (hakios_acpm_pmic_read_ch(CODEC_ACPM_CH, HAKIOS_ACPM_PMIC_PMIC, reg, v) != 0) {
+		say("cs47l93: the PMIC's register %02x could not be read (ACPM channel %u)\n", reg, CODEC_ACPM_CH);
 		return false;
 	}
 	return true;
 }
 
-/* LDO34, DCVDD, to 1.2 V and on: nothing else of the PMIC is ever written here, and every write is read back */
+/* LDO34/LDO18M, DCVDD, to 1.2 V and on: nothing else of the PMIC is ever written here, and every write is read back */
 static bool
 dcvdd_on(void)
 {
 	uint8_t v = 0;
 
-	if (!ldo_read(L34CTRL, &v)) {
+	if (!ldo_read(LDO_VCORE, &v)) {
 		return false;
 	}
-	if ((v & LDO_VSEL) != L34_1V2) {
+	if ((v & LDO_VSEL) != LDO_VCORE_1V2) {
 		if (v & LDO_ON) {
-			say("cs47l93: LDO34 reads %02x: on at another voltage than 1.2 V; left alone\n", v);
+			say("cs47l93: the 1.2 V rail reads %02x: on at another voltage than 1.2 V; left alone\n", v);
 			return false;
 		}
-		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, L34CTRL, L34_1V2, LDO_VSEL) != 0 || !ldo_read(L34CTRL, &v) ||
-		    (v & LDO_VSEL) != L34_1V2) {
-			say("cs47l93: LDO34's voltage could not be set to 1.2 V (reads %02x)\n", v);
+		if (hakios_acpm_pmic_update_ch(CODEC_ACPM_CH, HAKIOS_ACPM_PMIC_PMIC, LDO_VCORE, LDO_VCORE_1V2, LDO_VSEL) != 0 ||
+		    !ldo_read(LDO_VCORE, &v) || (v & LDO_VSEL) != LDO_VCORE_1V2) {
+			say("cs47l93: the 1.2 V rail's voltage could not be set to 1.2 V (reads %02x)\n", v);
 			return false;
 		}
 	}
 	if ((v & LDO_ON) != LDO_ON) {
-		if (hakios_acpm_pmic_update(HAKIOS_ACPM_PMIC_PMIC, L34CTRL, LDO_ON, LDO_ON) != 0 || !ldo_read(L34CTRL, &v) ||
-		    (v & LDO_ON) != LDO_ON) {
-			say("cs47l93: LDO34 could not be switched on (reads %02x)\n", v);
+		if (hakios_acpm_pmic_update_ch(CODEC_ACPM_CH, HAKIOS_ACPM_PMIC_PMIC, LDO_VCORE, LDO_ON, LDO_ON) != 0 ||
+		    !ldo_read(LDO_VCORE, &v) || (v & LDO_ON) != LDO_ON) {
+			say("cs47l93: the 1.2 V rail could not be switched on (reads %02x)\n", v);
 			return false;
 		}
 	}
-	say("cs47l93: LDO34 (DCVDD, 1.2 V) reads %02x: on\n", v);
+	say("cs47l93: the 1.2 V rail (DCVDD, CPVDD2; register %02x) reads %02x: on\n", LDO_VCORE, v);
 	return true;
 }
 
@@ -305,14 +339,15 @@ step_look(void)
 		return false;
 	}
 #endif
-	if (!ldo_read(L33CTRL, &l33) || !ldo_read(L34CTRL, &l34)) {
+	if (!ldo_read(LDO_MAIN, &l33) || !ldo_read(LDO_VCORE, &l34)) {
 		return false;
 	}
-	say("cs47l93: LDO33 (1.8 V: AVDD, DBVDD1, CPVDD1) reads %02x (%s); LDO34 (1.2 V: DCVDD, CPVDD2) reads %02x (%s, "
-	    "voltage field %u: %u mV)\n", l33, (l33 & LDO_ON) == LDO_ON ? "on" : "NOT on", l34,
-	    (l34 & LDO_ON) == LDO_ON ? "on" : "off", l34 & LDO_VSEL, 700 + (l34 & LDO_VSEL) * 25 / 2);
+	say("cs47l93: the 1.8 V rail (AVDD, DBVDD1, CPVDD1; register %02x) reads %02x (%s); the 1.2 V rail (DCVDD, "
+	    "CPVDD2; register %02x) reads %02x (%s, voltage field %u: %u mV)\n", LDO_MAIN, l33,
+	    (l33 & LDO_ON) == LDO_ON ? "on" : "NOT on", LDO_VCORE, l34, (l34 & LDO_ON) == LDO_ON ? "on" : "off",
+	    l34 & LDO_VSEL, 700 + (l34 & LDO_VSEL) * 25 / 2);
 	if ((l33 & LDO_ON) != LDO_ON) {
-		say("cs47l93: LDO33 is not on (the device tree has it always on): stopping\n");
+		say("cs47l93: the 1.8 V rail is not on (the device tree has it always on): stopping\n");
 		return false;
 	}
 	return true;
@@ -385,7 +420,7 @@ step_power(void)
 	if (!dcvdd_on()) {
 		return false;
 	}
-	delay(L34_RAMP_US);
+	delay(LDO_RAMP_US);
 	reset_pin(true);
 	delay(2000);
 	if (reg_read(SOFTWARE_RESET, &id) != 0 || reg_read(HARDWARE_REVISION, &revision) != 0) {
@@ -655,7 +690,9 @@ step_clocks(void)
 #define OUT2LMIX_INPUT_1_SOURCE 0x0690
 #define OUT2RMIX_INPUT_1_SOURCE 0x0698
 #define AIF1TX1MIX_INPUT_1_SOURCE 0x0700
+#define AIF1TX1MIX_INPUT_1_VOLUME 0x0701
 #define AIF1TX2MIX_INPUT_1_SOURCE 0x0708
+#define AIF1TX2MIX_INPUT_1_VOLUME 0x0709
 #define SRC_IN3L                0x14
 #define SRC_AIF1RX1             0x20
 #define SRC_AIF1RX2             0x21
@@ -663,6 +700,123 @@ step_clocks(void)
 
 static bool aif_on;
 
+/* ---- step 5: the main microphone, IN3L (DMIC1 on MICBIAS1A) ---------------------------------------------------------- */
+/*
+ * The S10's mouthpiece is the digital DMIC1, wired to IN3L with MICBIAS1A as its reference (the device tree's
+ * samsung,routing: "DMIC1", "MICBIAS1A", "IN3L", "DMIC1"; cirrus,dmic-ref <0 0 1 1> gives IN3 the SUP field 1 =
+ * MICBIAS1; cirrus,inmode's last two 1s make IN3/IN4 digital). IN3 is one of the chip's digital-only inputs, so its
+ * control register carries only the reference (DMIC_SUP [12:11]), not the analogue/digital MODE bit that IN1/IN2 have
+ * (madera_configure_input_mode() writes the MODE bit only for the first two inputs).
+ *
+ * The order: MICVDD (the chip's own charge pump, 3.0 V in the device tree) on; MICBIAS1 at 1.8 V, its external
+ * capacitor and ENA (madera_configure_micbias(): level = (1.8 V - 1.5 V) / 100 mV = 3, at [8:5]); MICBIAS1A's switch
+ * (MIC_BIAS_CTRL_5 bit 0); then IN3L's reference, its DMIC oversampling (3.072 MHz, the other microphones' rate in
+ * Samsung's mixer paths) and its digital volume; and the input enable (INPUT_ENABLES bit 5 = IN3L_ENA, the "IN3L PGA"
+ * of cs47l92.c).
+ */
+#define MIC_CHARGE_PUMP_1       0x0200  /* CPMIC_ENA 0 */
+#define  CPMIC_ENA              0x0001
+#define MIC_BIAS_CTRL_1         0x0218  /* MICB1_EXT_CAP 15, LVL [8:5], ENA 0 */
+#define  MICB1_EXT_CAP          0x8000
+#define  MICB1_LVL_SHIFT        5
+#define  MICB1_ENA              0x0001
+#define MIC_BIAS_CTRL_5         0x021C  /* MICB1A_ENA 0 */
+#define  MICB1A_ENA             0x0001
+#define IN3L_CONTROL            0x0320  /* IN3_DMIC_SUP [12:11] */
+#define  IN3_DMIC_SUP_SHIFT     11
+#define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 2..6 are 384 kHz..6.144 MHz (madera_in_dmic_osr) */
+#define  IN3_OSR_SHIFT          8
+#define  IN3_OSR_3M072          5
+#define INPUT_ENABLES           0x0300  /* IN3L_ENA 5 */
+#define  IN3L_ENA               0x0020
+#define ADC_DIGITAL_VOLUME_3L   0x0321  /* IN3L_MUTE 8, IN3L_DIG_VOL [7:0] (0x80 is 0 dB) */
+#define  IN3L_MUTE              0x0100
+
+static uint32_t mic_vol = 0x80;                 /* cs47l93_mic_vol */
+static bool mic_on;
+static uint16_t in3l_seen, dmic3l_seen;
+
+static bool
+step_mic(void)
+{
+	uint16_t back = 0;
+
+	if (!set("MIC_CHARGE_PUMP_1 (MICVDD on)", MIC_CHARGE_PUMP_1, CPMIC_ENA, CPMIC_ENA) ||
+	    !set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external capacitor, on)", MIC_BIAS_CTRL_1,
+	    (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA), (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA)) ||
+	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on)", MIC_BIAS_CTRL_5, MICB1A_ENA, MICB1A_ENA) ||
+	    !set("IN3L_CONTROL (reference MICBIAS1, digital input)", IN3L_CONTROL, 0x1800, 1u << IN3_DMIC_SUP_SHIFT) ||
+	    !set("DMIC3L_CONTROL (3.072 MHz oversampling)", DMIC3L_CONTROL, 0x0700, IN3_OSR_3M072 << IN3_OSR_SHIFT) ||
+	    !set("ADC_DIGITAL_VOLUME_3L (unmuted, the volume)", ADC_DIGITAL_VOLUME_3L, 0x01FF, mic_vol & 0xFF) ||
+	    !set("INPUT_ENABLES (IN3L_ENA)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
+		return false;
+	}
+	delay(2000);            /* the digital microphone's clock and its bias settle */
+	in3l_seen = dmic3l_seen = 0;
+	(void)reg_read(IN3L_CONTROL, &in3l_seen);
+	(void)reg_read(DMIC3L_CONTROL, &dmic3l_seen);
+	(void)reg_read(ADC_DIGITAL_VOLUME_3L, &back);
+	say("cs47l93: 5: the microphone: IN3L_CONTROL %04x (reference %u), DMIC3L_CONTROL %04x (OSR %u), digital volume %04x\n",
+	    in3l_seen, (in3l_seen >> IN3_DMIC_SUP_SHIFT) & 3, dmic3l_seen, (dmic3l_seen >> IN3_OSR_SHIFT) & 7, back);
+	mic_on = true;
+	return true;
+}
+
+/* ---- step 6: AIF1, ABOX's UAIF0 -------------------------------------------------------------------------------------- */
+/*
+ * AIF1's four pins are the codec's GPIO5-8 (pinctrl-cs47l92.c: the "aif1" group, pins 5-8, at GPIO1_CTRL_1 + 2 * (n-1));
+ * after a reset they are GPIOs (FN 1, pulled down) until given their alternate function (FN 0), which the device tree's
+ * cs47l93-gpio-defaults does too. Without that ABOX records zeroes.
+ * AIF1 is the codec's side of UAIF0: I2S, the codec a slave of both clocks, 48 kHz, 2 x 16 bits (madera_hw_params():
+ * FMT 2 is I2S, the rate from SAMPLE_RATE_1 (AIF1_RATE 0), RX_BCPF the BCLKs a frame = 32, FRAME_CTRL_1/2 WL [13:8] and
+ * SLOT_LEN [7:0] = 16). What it sends (Samsung's route-main-mic): AIF1TX1 and AIF1TX2 from IN3L (source 0x14,
+ * madera_mixer_values), each at 0 dB (volume [7:1] 0x40). What it takes (RX) stays off here: the headphones are not
+ * switched on.
+ */
+#define GPIO1_CTRL_1            0x1700  /* GPIOn at + 2 (n - 1): FN [9:0] (0 the pin's alternate function, 1 a GPIO), PD 13,
+					 * PU 14, DIR 15 */
+#define AIF1_BCLK_CTRL          0x0500  /* AIF1_BCLK_MSTR 5, AIF1_BCLK_FREQ [4:0] */
+#define AIF1_RATE_CTRL          0x0503  /* AIF1_RATE [15:11] */
+#define AIF1_FORMAT             0x0504  /* AIF1_FMT [2:0] */
+#define AIF1_RX_BCLK_RATE       0x0506  /* AIF1RX_BCPF [12:0] */
+#define AIF1_FRAME_CTRL_1       0x0507  /* TX: WL [13:8], SLOT_LEN [7:0] */
+#define AIF1_FRAME_CTRL_2       0x0508  /* RX */
+#define AIF1_TX_ENABLES         0x0519
+#define AIF1_RX_ENABLES         0x051A
+#define  AIF1_BCLK_1M536        11      /* madera_48k_bclk_rates[11]: 1.536 MHz = 16 x 2 x 48 kHz */
+#define  AIF1_FMT_I2S           2
+#define  AIF1_WL_SLOT_16        (16u << 8 | 16u)
+
+static bool
+step_aif(void)
+{
+	uint16_t bclk = 0, fmt = 0, frame = 0;
+
+	for (uint32_t n = 5; n <= 8; n++) {
+		(void)update(GPIO1_CTRL_1 + 2 * (n - 1), 0x03FF, 0);    /* FN 0: AIF1; not a GPIO */
+	}
+	if (!set("AIF1_BCLK_CTRL (slave, 1.536 MHz)", AIF1_BCLK_CTRL, 0x003F, AIF1_BCLK_1M536) ||
+	    !set("AIF1_RATE_CTRL (SYNCCLK 48 kHz)", AIF1_RATE_CTRL, 0xF800, 0) ||
+	    !set("AIF1_FORMAT (I2S)", AIF1_FORMAT, 0x0007, AIF1_FMT_I2S) ||
+	    !set("AIF1_RX_BCLK_RATE (32 BCLKs a frame)", AIF1_RX_BCLK_RATE, 0x1FFF, 32) ||
+	    !set("AIF1_FRAME_CTRL_1 (16-bit, slot 16)", AIF1_FRAME_CTRL_1, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
+	    !set("AIF1_FRAME_CTRL_2 (16-bit, slot 16)", AIF1_FRAME_CTRL_2, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
+	    !set("AIF1TX1MIX (IN3L)", AIF1TX1MIX_INPUT_1_SOURCE, 0x3F, SRC_IN3L) ||
+	    !set("AIF1TX1MIX (0 dB)", AIF1TX1MIX_INPUT_1_VOLUME, 0x00FE, MIX_0DB) ||
+	    !set("AIF1TX2MIX (IN3L)", AIF1TX2MIX_INPUT_1_SOURCE, 0x3F, SRC_IN3L) ||
+	    !set("AIF1TX2MIX (0 dB)", AIF1TX2MIX_INPUT_1_VOLUME, 0x00FE, MIX_0DB) ||
+	    !set("AIF1_TX_ENABLES (TX1, TX2)", AIF1_TX_ENABLES, 0x0003, 0x0003) ||
+	    !set("AIF1_RX_ENABLES (off)", AIF1_RX_ENABLES, 0x0003, 0)) {
+		return false;
+	}
+	(void)reg_read(AIF1_BCLK_CTRL, &bclk);
+	(void)reg_read(AIF1_FORMAT, &fmt);
+	(void)reg_read(AIF1_FRAME_CTRL_1, &frame);
+	say("cs47l93: 6: AIF1 ready: BCLK_CTRL %04x, FORMAT %04x, FRAME_CTRL_1 %04x (16-bit, 2 slots, 48 kHz; TX1/TX2 from IN3L)\n",
+	    bclk, fmt, frame);
+	aif_on = true;
+	return true;
+}
 
 /* ---- the headphones (cs47l93_hp=1; THE HEADPHONES in the header) ------------------------------------------------------ */
 
@@ -774,7 +928,7 @@ hp_thread(__unused void *arg, __unused wait_result_t result)
 static void
 run(void)
 {
-	bool (*const fn[STEPS])(void) = { step_look, step_power, step_jack, step_clocks };
+	bool (*const fn[STEPS])(void) = { step_look, step_power, step_jack, step_clocks, step_mic, step_aif };
 
 	say("cs47l93: the audio codec, %u step%s of %u\n", steps, steps == 1 ? "" : "s", STEPS);
 	for (step = 1; step <= steps && step <= STEPS; step++) {
@@ -812,6 +966,13 @@ hakios_cs47l93_quiesce(void)
 {
 	hp_stop = true;
 	if (gpio && powered) {
+		if (mic_on) {           /* the microphone's supplies off before the chip goes: no click in the bias */
+			(void)update(INPUT_ENABLES, IN3L_ENA, 0);
+			(void)update(MIC_BIAS_CTRL_5, MICB1A_ENA, 0);
+			(void)update(MIC_BIAS_CTRL_1, MICB1_ENA, 0);
+			(void)update(MIC_CHARGE_PUMP_1, CPMIC_ENA, 0);
+			mic_on = false;
+		}
 		reset_pin(false);       /* the codec held in reset on the way back to the loader: OUT2 off with it */
 		powered = clocked = aif_on = false;
 	}
@@ -962,6 +1123,9 @@ cs47l93_init(void)
 	}
 	if (PE_parse_boot_argn("cs47l93_div", &div, sizeof(div)) && (div <= 15 || div == 255)) {
 		bus.div_ratio = div;
+	}
+	if (PE_parse_boot_argn("cs47l93_mic_vol", &div, sizeof(div)) && div <= 0xBF) {
+		mic_vol = div;          /* IN3L digital volume: 0x80 is 0 dB, 0.5 dB a step */
 	}
 	PE_parse_boot_argn("cs47l93_hp", &hp_enabled, sizeof(hp_enabled));
 	if (PE_parse_boot_argn("cs47l93_hp_vol", &div, sizeof(div)) && div <= 0x80) {

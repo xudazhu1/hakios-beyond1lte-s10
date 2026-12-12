@@ -515,10 +515,10 @@ hakios_acpm_request(uint32_t id, uint32_t cmd[4])
 }
 
 int
-hakios_acpm_pmic_read(uint32_t type, uint32_t reg, uint8_t *value)
+hakios_acpm_pmic_read_ch(uint32_t channel, uint32_t type, uint32_t reg, uint8_t *value)
 {
 	uint32_t cmd[4] = { (type & 0xf) << 8 | (reg & 0xff), 0, 0, 0 };
-	int error = hakios_acpm_request(HAKIOS_ACPM_CH_PMIC, cmd);
+	int error = hakios_acpm_request(channel, cmd);
 
 	if (error == 0 && (cmd[1] >> 24) != 0) {
 		error = EIO;
@@ -530,10 +530,31 @@ hakios_acpm_pmic_read(uint32_t type, uint32_t reg, uint8_t *value)
 }
 
 int
-hakios_acpm_pmic_write(uint32_t type, uint32_t reg, uint8_t value)
+hakios_acpm_pmic_read(uint32_t type, uint32_t reg, uint8_t *value)
+{
+	return hakios_acpm_pmic_read_ch(HAKIOS_ACPM_CH_PMIC, type, reg, value);
+}
+
+int
+hakios_acpm_pmic_write_ch(uint32_t channel, uint32_t type, uint32_t reg, uint8_t value)
 {
 	uint32_t cmd[4] = { (type & 0xf) << 8 | (reg & 0xff), 1u | (uint32_t)value << 8, 0, 0 };
-	int error = hakios_acpm_request(HAKIOS_ACPM_CH_PMIC, cmd);
+	int error = hakios_acpm_request(channel, cmd);
+
+	return error == 0 && (cmd[1] >> 24) != 0 ? EIO : error;
+}
+
+int
+hakios_acpm_pmic_write(uint32_t type, uint32_t reg, uint8_t value)
+{
+	return hakios_acpm_pmic_write_ch(HAKIOS_ACPM_CH_PMIC, type, reg, value);
+}
+
+int
+hakios_acpm_pmic_update_ch(uint32_t channel, uint32_t type, uint32_t reg, uint8_t value, uint8_t mask)
+{
+	uint32_t cmd[4] = { (type & 0xf) << 8 | (reg & 0xff), 2u | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
+	int error = hakios_acpm_request(channel, cmd);
 
 	return error == 0 && (cmd[1] >> 24) != 0 ? EIO : error;
 }
@@ -541,10 +562,7 @@ hakios_acpm_pmic_write(uint32_t type, uint32_t reg, uint8_t value)
 int
 hakios_acpm_pmic_update(uint32_t type, uint32_t reg, uint8_t value, uint8_t mask)
 {
-	uint32_t cmd[4] = { (type & 0xf) << 8 | (reg & 0xff), 2u | (uint32_t)value << 8 | (uint32_t)mask << 16, 0, 0 };
-	int error = hakios_acpm_request(HAKIOS_ACPM_CH_PMIC, cmd);
-
-	return error == 0 && (cmd[1] >> 24) != 0 ? EIO : error;
+	return hakios_acpm_pmic_update_ch(HAKIOS_ACPM_CH_PMIC, type, reg, value, mask);
 }
 
 /*
