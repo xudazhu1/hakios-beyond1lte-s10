@@ -1,0 +1,222 @@
+/*
+ * The Samsung Exynos 9820 (S5E9820): its blocks, each number with the source named in soc.conf. Compile-tested at most; never booted.
+ * Only numbers the sources give; a driver whose numbers are not all here is not built for this SoC (tools/soc-check.py).
+ *
+ * B  LineageOS/android_kernel_samsung_exynos9820@a412cfaf86b9 arch/arm64/boot/dts/exynos/exynos9820.dts
+ * M  same tree, exynos9820-mali_common.dtsi and exynos9820-mfc.dtsi
+ * D  same tree, drivers/video/fbdev/exynos/dpu20/cal_9820/regs-decon.h
+ */
+#ifndef _SYS_HAKIOS_EXYNOS9820_SOC_H_
+#define _SYS_HAKIOS_EXYNOS9820_SOC_H_
+
+/* The SoC */
+#define EXYNOS_SOC_BASE_PA                    0x10000000UL   /* B */
+#define EXYNOS_CHIPID_PA                      0x10000000UL   /* B */
+#define EXYNOS_PRODUCT_ID                     0xE9820000u    /* B: include/linux/soc/samsung/exynos-soc.h */
+#define EXYNOS_PMU_PA                         0x15860000UL   /* B */
+
+/* Interrupts, timer, watchdog */
+#define EXYNOS_GIC_DIST_PA                    0x10101000UL   /* B: GIC-400 */
+#define EXYNOS_GIC_CPU_PA                     0x10102000UL   /* B */
+#define EXYNOS_MCT_PA                         0x10040000UL   /* B */
+#define EXYNOS_WDT_CL0_PA                     0x10050000UL   /* B */
+#define EXYNOS_WDT_CL1_PA                     0x10060000UL   /* B */
+
+/* The power processor */
+#define EXYNOS_APM_MBOX_PA                    0x15900000UL   /* B */
+#define EXYNOS_APM_SRAM_PA                    0x02039000UL   /* B */
+#define EXYNOS_ACPM_SRAM_SIZE                 0x30000        /* B */
+#define EXYNOS_ACPM_SRAM_FIRST                0x3000         /* guess: the 9810's */
+#define EXYNOS_ACPM_INITDATA                  0x7000         /* B */
+#define EXYNOS_ACPM_FVMAP_OFFSET              0xA400         /* B */
+
+/* UFS */
+#define EXYNOS_UFS_HCI_PA                     0x13D60000UL   /* B */
+#define EXYNOS_UFS_VS_PA                      0x13D61100UL   /* B */
+#define EXYNOS_UFS_UNIPRO_PA                  0x13D50000UL   /* B */
+#define EXYNOS_UFS_PMA_PA                     0x13D64000UL   /* B */
+#define EXYNOS_UFS_PMU_PHY_PA                 0x15860724UL   /* B: PMU UFS_PHY_CONTROL (PMU + 0x724) */
+#define EXYNOS_UFS_SYSREG_COH_PA              0x13C10700UL   /* B */
+#define EXYNOS_UFS_EXY_SYSREG_COH_BITS        0xC00000u      /* B */
+
+/* USB */
+#define EXYNOS_USB_DWC3_PA                    0x10C00000UL   /* B */
+#define EXYNOS_USB_CON_PA                     0x10B00000UL   /* B: USB 3.1/2.0 PHY (USBCON) */
+#define EXYNOS_USB_PMU_USB_PHY                0x072Cu        /* B: PMU + 0x72C, bit 0 out of isolation */
+#define EXYNOS_USB_PMU_USB_DP_PHY             0x0704u        /* B: DP/SuperSpeed PHY, left alone */
+#define EXYNOS_CMU_TOP_PA                     0x1A240000UL   /* B: CMU_CMU, where PLL_G3D is (+0x140) */
+#define EXYNOS_CMU_FSYS0_PA                   0x10A00000UL   /* B: CMU_FSYS0A */
+#define EXYNOS_USB_TOP_MUX_USB30DRD           0x1054u        /* B: CLKCMU_FSYS0A_USB31DRD */
+#define EXYNOS_USB_TOP_DIV_USB30DRD           0x1848u
+#define EXYNOS_USB_TOP_GATE_USB30DRD          0x2064u
+#define EXYNOS_USB_FSYS0_USER_MUX             0x0120u        /* B: FSYS0A PLL_CON0 user mux */
+#define EXYNOS_USB_FSYS0_REFCLK_GATE          0x2028u        /* B: USBDPPHY REF_SOC_PLL gate */
+#define EXYNOS_USB_FSYS0_QCH_CTRL             0x302Cu        /* B: USB31DRD QCH SLV_CTRL */
+#define EXYNOS_USB_FSYS0_QCH_LINK             0x3030u        /* B: USB31DRD QCH SLV_LINK */
+#define EXYNOS_USB_FSYS0_QCH_DPPHY            0x3020u        /* B: USB31DRD QCH APB (DP/SS unused) */
+#define EXYNOS_USB_FSYS0_QCH_PCS              0x3028u        /* B: USB31DRD QCH PCS */
+#define EXYNOS_USB_ANDROID_TOP_MUX            1u              /* B: PLL_SHARED0_DIV4 */
+#define EXYNOS_USB_ANDROID_TOP_DIV            7u              /* B: as Android leaves USB31DRD */
+
+/* PERIC0: the touch screen's HSI2C (USI03) and its pins */
+#define EXYNOS_GPIO_PERIC0_PA                 0x10430000UL   /* B */
+#define EXYNOS_GPIO_ALIVE_PA                  0x15850000UL   /* B */
+/* (hakios, metal 379) the ALIVE block's banks for the keys, from Samsung's own pinctrl for this SoC
+ * (pinctrl-exynos-arm64.c, exynos9820_pin_banks0): gpa0 +0x000, gpa1 +0x020, gpa2 +0x040, gpa3 +0x060.
+ * The S9's values were +0x020 and +0x060, which on the S10 are gpa1 and gpa3 -- the driver read the
+ * wrong banks, which is why no key ever responded. CON +0, DAT +4, PUD +8.
+ */
+#define EXYNOS_KEYS_BANK_GPA0                 0x000
+#define EXYNOS_KEYS_BANK_GPA2                 0x040
+#define EXYNOS_CMU_PERIC0_PA                  0x10400000UL   /* B */
+/* USI01, the SPI the Madera codec sits on (spi@10470000, spi2 in this device tree: gpp0-4..7, function 2).
+ * The 9810's numbers are NOT this SoC's: on the 9820 CMU_PERIC0's USI01 registers are at other offsets, and
+ * reading the 9810's there is the SError that took 532 down. The values below are the 9820's, from Samsung's
+ * own clock tables (drivers/soc/samsung/cal-if/exynos9820/cmucal-sfr.c: SFR(CLK_CON_GAT_GOUT_BLK_PERIC0_UID_
+ * RSTNSYNC_CLK_PERIC0_USI01_USI_IPCLKPORT_CLK, 0x2030), _USI01_USI_IPCLKPORT_IPCLK 0x207c, _PCLK 0x2080,
+ * QCH_CON_USI01_USI_QCH 0x302c, DIV_CLK_PERIC0_USI01_USI 0x1808, PLL_CON0_MUX_CLKCMU_PERIC0_USI01_USI_USER
+ * 0x1a0; CMU_PERIC0 is a 0x8000 block at 0x10400000). The mode word: the 9820 keeps the USI mode registers
+ * in their own block at 0x10421000 (the touch screen's USI03 is 0x1042101C and works), so USI01 is
+ * 0x1042100C -- the same +0x100C the 9810 has, on the 9820's block. */
+#define EXYNOS_PERIC0_USI01_MODE_PA           0x1042100CUL   /* B */
+#define EXYNOS_PERIC0_USI01_SPI_PA            0x10470000UL   /* B */
+#define EXYNOS_PERIC0_USI01_GATE0             0x2030u        /* B: RSTNSYNC_CLK_PERIC0_USI01_USI */
+#define EXYNOS_PERIC0_USI01_GATE1             0x207Cu        /* B: USI01_USI IPCLK */
+#define EXYNOS_PERIC0_USI01_GATE2             0x2080u        /* B: USI01_USI PCLK */
+#define EXYNOS_PERIC0_USI01_GATE3             0x2074u        /* B: USI01_I2C IPCLK (unused; kept in the initializer) */
+#define EXYNOS_PERIC0_USI01_NGATES            3
+#define EXYNOS_PERIC0_USI01_QCH               0x302Cu        /* B: QCH_CON_USI01_USI_QCH */
+#define EXYNOS_PERIC0_USI01_DIV               0x1808u        /* B: DIV_CLK_PERIC0_USI01_USI [3:0], busy bit 16 */
+#define EXYNOS_PERIC0_USI01_MUX               0x01A0u        /* B: PLL_CON0_MUX_CLKCMU_PERIC0_USI01_USI_USER */
+#define EXYNOS_PERIC0_USI03_MODE_PA           0x1042101CUL   /* B: usi_3's mode word */
+#define EXYNOS_PERIC0_USI03_HSI2C_PA          0x104B0000UL   /* B: hsi2c_10 */
+#define EXYNOS_PERIC0_USI03_GATE0             0x2038u        /* B: RSTNSYNC_CLK_PERIC0_USI03_USI */
+#define EXYNOS_PERIC0_USI03_GATE1             0x209Cu        /* B: USI03_USI IPCLK */
+#define EXYNOS_PERIC0_USI03_GATE2             0x20A0u        /* B: USI03_USI PCLK */
+#define EXYNOS_PERIC0_USI03_GATE3             0x2094u        /* B: USI03_I2C IPCLK (unused; kept in the initializer) */
+#define EXYNOS_PERIC0_USI03_NGATES            3
+#define EXYNOS_PERIC0_USI03_QCH               0x303Cu        /* B: QCH_CON_USI03_USI_QCH */
+#define EXYNOS_PERIC0_USI03_DIV               0x1810u
+#define EXYNOS_PERIC0_USI03_MUX               0x01E0u
+
+/* PERIC1: the speaker amplifiers' HSI2C (USI17, hsi2c@109A0000) and their pins (the S10's device tree:
+ * hsi2c@109A0000, cs35l40@40/@41; the clock IDs are include/dt-bindings/clock/exynos9820.h's GATE_USI17_I2C
+ * (530+40) and DOUT_CLK_PERIC1_USI_I2C (530+43), and the offsets are Samsung's cmucal-sfr.c for this SoC). */
+#define EXYNOS_GPIO_PERIC1_PA                 0x10830000UL
+#define EXYNOS_CMU_PERIC1_PA                  0x10800000UL
+#define EXYNOS_PERIC1_USI17_MODE_PA           0x1082102CUL   /* usi@1082102c, "i2c" */
+#define EXYNOS_PERIC1_USI17_HSI2C_PA          0x109A0000UL   /* hsi2c@109A0000 (hsi2c38) */
+#define EXYNOS_PERIC1_USI17_GATE0             0x2084u        /* RSTNSYNC_CLK_PERIC1_USI17_USI */
+#define EXYNOS_PERIC1_USI17_GATE1             0x2110u        /* USI17_I2C IPCLK */
+#define EXYNOS_PERIC1_USI17_GATE2             0x2114u        /* USI17_I2C PCLK */
+#define EXYNOS_PERIC1_USI17_GATE3             0x2118u        /* USI17_USI IPCLK (unused) */
+#define EXYNOS_PERIC1_USI17_NGATES            3
+#define EXYNOS_PERIC1_USI17_QCH               0x3074u        /* QCH_CON_USI17_I2C_QCH */
+#define EXYNOS_PERIC1_USI17_DIV               0x1834u        /* DIV_CLK_PERIC1_USI17_USI [3:0] */
+#define EXYNOS_PERIC1_USI17_MUX               0x02C0u        /* PLL_CON0_MUX_CLKCMU_PERIC1_USI17_USI_USER */
+#define EXYNOS_GPIO_PERIC1_GPH0               0x0E0u         /* the bank of SCL (pin 6) and SDA (pin 7) */
+#define EXYNOS_GPIO_PERIC1_GPH1               0x100u         /* the bank of the two reset lines (pins 1, 2) */
+/* CMGP: the battery's MAX77705 (USI_CMGP03's I2C at hsi2c bus 45) and the battery's thermistor (the CMGP ADC) */
+#define EXYNOS_CMU_CMGP_PA                    0x15C00000UL   /* (to be confirmed on this SoC) */
+#define EXYNOS_CMGP_USI03_MODE_PA             0x15C22030UL   /* B: usi_03_cmgp, "i2c" */
+#define EXYNOS_CMGP_USI03_HSI2C_PA            0x15D60000UL   /* B: the controller Mu's UsiLib pairs with 0x15C22030 */
+#define EXYNOS_ADC_PA                         0x15C40000UL   /* B: adc@15C40000, the battery's thermistor on channel 4 */        /* B: PLL_CON0_MUX_CLKCMU_PERIC0_USI03_USI_USER */
+#define EXYNOS_CMU_APM_PA                     0x15800000UL   /* B: CMU_APM, the CMGP bus's own gate */
+#define EXYNOS_CMGP_USI03_GATES               { 0x2088u, 0x208Cu, 0x205Cu }   /* B: IPCLK, PCLK, RSTNSYNC (SYSREG: secure) */
+#define EXYNOS_CMGP_USI03_NGATES              3
+#define EXYNOS_CMGP_USI03_QCH                 0x304Cu
+#define EXYNOS_CMGP_USI03_DIV                 0x1824u
+#define EXYNOS_CMGP_USI03_MUX                 0x1020u
+#define EXYNOS_CMGP_ADC_GATES                 { 0x2004u, 0x2008u }           /* B: ADC_CMGP PCLK S0, S1 */
+#define EXYNOS_CMGP_ADC_QCH                   { 0x3008u, 0x300Cu }
+#define EXYNOS_CMGP_APM_BUS_GATE              0x200Cu                        /* B: in CMU_APM */
+
+/*
+ * Bluetooth: the S10's BT is the same Samsung bcm43xx shape as the S9's, but on its own lines --
+ * UART_BT at the same address, BT_EN on a SoC pin (CMGP gpm8-0) rather than the S9's PCAL6524
+ * expander, and not one clock gate but three (cmucal-sfr.c: PCLK +0x209C, RSTNSYNC +0x2020,
+ * IPCLK +0x2098, QCH +0x3038; DIV +0x1814 and the user MUX +0x1C0 as on the S9).
+ * The bluetooth node of exynos9820-beyond1lte_eur_open_26.dts: gpios = <&gpm8 0>, <&gpg2 0>,
+ * <&gpa2 3>; pinctrl@15C30000 is CMGP, pinctrl@10430000 PERIC0, pinctrl@15850000 ALIVE.
+ */
+#define EXYNOS_UART_BT_PA                     0x10840000UL   /* B: serial_1, USI_PERIC1_UART_BT */
+#define EXYNOS_CMU_PERIC1_PA                  0x10800000UL   /* B: cmucal-sfr.c SFR_BLOCK(CMU_PERIC1, 0x10800000, 0x8000) */
+#define EXYNOS_GPIO_PERIC1_PA                 0x10830000UL   /* B: pinctrl@10830000 */
+#define EXYNOS_GPIO_CMGP_PA                   0x15C30000UL   /* B: pinctrl@15C30000, BT_EN is gpm8-0 here */
+#define EXYNOS_BT_EN_BANK                     0x100          /* B: exynos9820_pin_banks2, gpm8 at 0x100 */
+#define EXYNOS_BT_EN_PIN                      0
+#define EXYNOS_PERIC1_UART_BT_PCLK            0x209Cu        /* B: CLK_CON_GAT_GOUT_..._UART_BT_IPCLKPORT_PCLK */
+#define EXYNOS_PERIC1_UART_BT_RSTNSYNC        0x2020u        /* B: ...RSTNSYNC_CLK_PERIC1_UART_BT... */
+#define EXYNOS_PERIC1_UART_BT_IPCLK           0x2098u        /* B: ...UART_BT_IPCLKPORT_IPCLK */
+#define EXYNOS_PERIC1_UART_BT_QCH             0x3038u        /* B: QCH_CON_UART_BT_QCH */
+#define EXYNOS_PERIC1_UART_BT_DIV             0x1814u        /* B: CLK_CON_DIV_DIV_CLK_PERIC1_UART_BT */
+#define EXYNOS_PERIC1_UART_BT_MUX             0x1C0u         /* B: PLL_CON0_MUX_CLKCMU_PERIC1_UART_BT_USER */
+#define EXYNOS_PWM_PA                         0x10510000UL   /* B: pwm@10510000 (the haptic motor) */
+
+/*
+ * PCIe (Wi-Fi): the Exynos 9820's controller, channel 0, and the BCM4375 behind it (exynos9820.dts
+ * pcie_0@13ED0000). Its compatible is "samsung,exynos-pcie", which is pcie-exynos-host-v0.c, so the
+ * register layout is the S9's v0 one: LTSSM at ELBI+0x02C, the link state at +0x074, the PM state at
+ * +0x088, QCH at +0x2C8, the resets at +0x1D0/+0x288/+0x28C/+0x290. The "v1" driver is pcie_1, the modem.
+ */
+#define EXYNOS_CMU_FSYS1_PA                   0x13C00000UL   /* B */
+#define EXYNOS_SYSREG_FSYS1_PA                0x13C11000UL   /* B: pcie_0's sysreg 0x13C11044 */
+#define EXYNOS_PCIE_ELBI_PA                   0x13ED0000UL   /* B */
+#define EXYNOS_PCIE_PHY_PA                    0x13EF0000UL   /* B */
+#define EXYNOS_PCIE_PCS_PA                    0x13EE0000UL   /* B */
+#define EXYNOS_PCIE_DBI_PA                    0x13F00000UL   /* B */
+#define EXYNOS_PCIE_CFG_PA                    0x14FFE000UL   /* B */
+#define EXYNOS_PCIE_MEM_PA                    0x14000000UL   /* B: ranges, 0xFF0000 */
+#define EXYNOS_PCIE_IA_PA                     0x13EC0000UL   /* B */
+#define EXYNOS_PCIE_PMU_PCIE_PHY_CONTROL      0x71C          /* B: PMU + 0x71C, bit 0 = the PHY out of isolation */
+#define EXYNOS_PCIE_PMU_WAKEUP_MASK           0x610          /* B */
+#define EXYNOS_PCIE_GATE_SYSMMU               0x2098         /* B: SYSMMU_PCIE's gate in CMU_FSYS1 */
+/* the touch screen supplies in the S2MPS19: tsp_io (LDO19, 1.8 V) and tsp_avdd (LDO27, 3.0 V) */
+#define EXYNOS_TOUCH_LDO_DVDD                 0x58u         /* B: S2MPS19_PMIC_REG_L19CTRL */
+#define EXYNOS_TOUCH_LDO_AVDD                 0x60u         /* B: S2MPS19_PMIC_REG_L27CTRL */
+
+/* Display */
+#define EXYNOS_DECON_PA                       0x19030000UL   /* B */
+#define EXYNOS_DPP_PA                         0x19020000UL   /* B */
+#define EXYNOS_DPU_DMA_PA                     0x19070000UL   /* B */
+#define EXYNOS_DSIM0_PA                       0x19080000UL   /* B */
+
+/* The G3D, a Mali-G76 MP12: its power domain, its PLL and its clock, from Samsung's flexpmu_cal_local_exynos9820.h and
+   cmucal-sfr.c (SFR_BLOCK(CMU_G3D, 0x18400000), PLL_G3D in CMU_CMU at +0x140, lock time at +0x8). The pd node's reg
+   0x15862100 is the EMBEDDED_G3D_CONFIGURATION/STATUS pair at PMU +0x2100/+0x2104. */
+#define EXYNOS_CMU_G3D_PA                     0x18400000UL     /* B */
+#define EXYNOS_MALI_PLL_PA                     0x1A240000UL     /* B: CMU_CMU (EXYNOS_CMU_TOP_PA) */
+#define EXYNOS_MALI_PLL_LOCKTIME               0x008u
+#define EXYNOS_MALI_PMU_G3D_CONFIGURATION      0x2100u          /* PMU + 0x2100: EMBEDDED_G3D_CONFIGURATION, bit 0 on */
+#define EXYNOS_MALI_PMU_G3D_STATUS             0x2104u
+#define EXYNOS_MALI_PMU_G3D_ON                 0x1u
+#define EXYNOS_MALI_PMU_BLK_CONFIGURATION      0x2380u          /* PMU + 0x2380: G3D_CONFIGURATION (the blkpwr's switch) */
+#define EXYNOS_MALI_PMU_BLK_STATUS             0x2384u
+#define EXYNOS_MALI_PMU_G3D_OUT                0x2120u          /* PMU + 0x2120: EMBEDDED_G3D_OUT, set at +0xC000 */
+#define EXYNOS_MALI_PMU_SIZE                   0x10000u         /* through the atomic alias at +0xE120 */
+#define EXYNOS_MALI_DTZPC_G3D                  0x18410204u      /* the pd node's need_smc */
+#define EXYNOS_MALI_DTZPC_GROUP                2u               /* RUNTIME_PM_TZPC_GROUP (exynos-el3_mon.h) */
+#define EXYNOS_MALI_GPU_ID                     0x7211u          /* GPU_ID >> 16: a Mali-G76 */
+#define EXYNOS_MALI_NAME                       "Mali-G76"
+#define EXYNOS_MALI_DVFS_INDEX                 10u              /* acpm_dvfs_exynos9820.h: dvfs_g3d */
+
+/* GPU */
+#define EXYNOS_MALI_PA                          0x18500000UL     /* M */
+
+/* Video */
+#define EXYNOS_MFC_PA                         0x188D0000UL   /* M */
+
+/*
+ * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates
+ * all exist in this SoC's tables): conservative, and only used with gov_policy=3, under cpufreq_gov=1.
+ */
+#define EXYNOS_SCION_GOV { \
+	.big_limit = { { 2, 2314000 }, { 4, 1794000 } }, \
+	.big_floor = 650000, .big_touch = 1469000, .big_frame = 1261000, .big_safe = 1261000, \
+	.lit_floor = 1053000, .lit_touch = 1248000, .lit_safe = 1248000, \
+	.heavy_pct = 62, .idle_pct = 11, .lit_heavy_pct = 20, \
+	.change_ms = 100, \
+	.park_under_mc = 70000, .unpark_at_mc = 78000, \
+}
+
+#endif /* _SYS_HAKIOS_EXYNOS9820_SOC_H_ */

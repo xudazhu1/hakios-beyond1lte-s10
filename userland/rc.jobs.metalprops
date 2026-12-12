@@ -1,0 +1,3 @@
+# (hakios) the Metal gateways; libhakiosair's panfrost now prints the scissor it derives for the first six draws.
+/redwood/bin/metal_props show
+/redwood/bin/metal_props on

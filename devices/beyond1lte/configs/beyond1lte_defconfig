@@ -1,0 +1,8 @@
+# HakiOS defconfig for the Samsung Galaxy S10 (beyond1lte, Exynos 9820).
+# Start with the configuration of a machine that has nothing of a phone: the open profile, no vendor firmware, no
+# Qualcomm/Exynos 9810 drivers. The Exynos 9820's own fragment names the SoC and has every 9820-specific driver off
+# until it has been brought up on this board.
+#include common_defconfig
+#include open.config
+#include exynos9820.config
+#include beyond1lte.config
