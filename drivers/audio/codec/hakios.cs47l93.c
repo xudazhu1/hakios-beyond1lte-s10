@@ -722,6 +722,18 @@ step_clocks(void)
 #define AIF1_RX_ENABLES         0x051A
 #define OUT2LMIX_INPUT_1_SOURCE 0x0690
 #define OUT2RMIX_INPUT_1_SOURCE 0x0698
+#define ASRC1_1LMIX_INPUT_1_SOURCE 0x0A80
+#define ASRC1_ENABLE            0x0EE0  /* ASRC1_IN1L_ENA 1 */
+#define  ASRC1_IN1L_ENA         0x0002
+#define ASRC1_RATE1             0x0EE2  /* [15:11]: 1 is SYNCCLK rate 2 */
+#define ASRC1_RATE2             0x0EE3  /* [15:11]: 9 is ASYNCCLK rate 2 */
+#define ISRC1INT1MIX_INPUT_1_SOURCE 0x0B20
+#define ISRC_1_CTRL_1           0x0EF0  /* ISRC1_FSH [15:11]: 8 is ASYNCCLK rate 1 */
+#define ISRC_1_CTRL_2           0x0EF1  /* ISRC1_FSL [15:11]: 9 is ASYNCCLK rate 2 */
+#define ISRC_1_CTRL_3           0x0EF2  /* ISRC1_INT1_ENA 15 */
+#define  ISRC1_INT1_ENA         0x8000
+#define SRC_ASRC1IN1L           0x90    /* madera_mixer_values */
+#define SRC_ISRC1INT1           0xA0
 #define TONE_GENERATOR_1        0x0020  /* TONE1_ENA 0, RATE [15:11], OFFSET [9:8] */
 #define TONE_GENERATOR_2        0x0021  /* TONE1_LVL_0 [15:0]: the frequency */
 #define TONE_GENERATOR_3        0x0022  /* TONE1_LVL [7:0]: the level */
@@ -837,15 +849,23 @@ step_aif(void)
 	for (uint32_t n = 5; n <= 8; n++) {
 		(void)update(GPIO1_CTRL_1 + 2 * (n - 1), 0x03FF, 0);    /* FN 0: AIF1; not a GPIO */
 	}
-	if (!set("AIF1_BCLK_CTRL (slave, 1.536 MHz)", AIF1_BCLK_CTRL, 0x003F, AIF1_BCLK_1M536) ||
-	    !set("AIF1_RATE_CTRL (SYNCCLK rate 2: 48 kHz, IN3L's own domain)", AIF1_RATE_CTRL, 0xF800, 1u << 11) ||
+	if (!set("ASRC1_1LMIX (IN3L)", ASRC1_1LMIX_INPUT_1_SOURCE, 0x3F, SRC_IN3L) ||
+	    !set("ASRC1_RATE1 (SYNCCLK rate 2, IN3L)", ASRC1_RATE1, 0xF800, 1u << 11) ||
+	    !set("ASRC1_RATE2 (ASYNCCLK rate 2)", ASRC1_RATE2, 0xF800, 9u << 11) ||
+	    !set("ASRC1_ENABLE (IN1L)", ASRC1_ENABLE, ASRC1_IN1L_ENA, ASRC1_IN1L_ENA) ||
+	    !set("ISRC1INT1MIX (ASRC1IN1L)", ISRC1INT1MIX_INPUT_1_SOURCE, 0x3F, SRC_ASRC1IN1L) ||
+	    !set("ISRC_1_CTRL_1 (FSH ASYNCCLK rate 1)", ISRC_1_CTRL_1, 0xF800, 8u << 11) ||
+	    !set("ISRC_1_CTRL_2 (FSL ASYNCCLK rate 2)", ISRC_1_CTRL_2, 0xF800, 9u << 11) ||
+	    !set("ISRC_1_CTRL_3 (INT1_ENA)", ISRC_1_CTRL_3, ISRC1_INT1_ENA, ISRC1_INT1_ENA) ||
+	    !set("AIF1_BCLK_CTRL (slave, 1.536 MHz)", AIF1_BCLK_CTRL, 0x003F, AIF1_BCLK_1M536) ||
+	    !set("AIF1_RATE_CTRL (ASYNCCLK rate 1: 48 kHz)", AIF1_RATE_CTRL, 0xF800, 8u << 11) ||
 	    !set("AIF1_FORMAT (I2S)", AIF1_FORMAT, 0x0007, AIF1_FMT_I2S) ||
 	    !set("AIF1_RX_BCLK_RATE (32 BCLKs a frame)", AIF1_RX_BCLK_RATE, 0x1FFF, 32) ||
 	    !set("AIF1_FRAME_CTRL_1 (16-bit, slot 16)", AIF1_FRAME_CTRL_1, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
 	    !set("AIF1_FRAME_CTRL_2 (16-bit, slot 16)", AIF1_FRAME_CTRL_2, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
-	    !set("AIF1TX1MIX (IN3L)", AIF1TX1MIX_INPUT_1_SOURCE, 0x3F, SRC_IN3L) ||
+	    !set("AIF1TX1MIX (ISRC1INT1)", AIF1TX1MIX_INPUT_1_SOURCE, 0x3F, SRC_ISRC1INT1) ||
 	    !set("AIF1TX1MIX (0 dB)", AIF1TX1MIX_INPUT_1_VOLUME, 0x00FE, MIX_0DB) ||
-	    !set("AIF1TX2MIX (IN3L)", AIF1TX2MIX_INPUT_1_SOURCE, 0x3F, SRC_IN3L) ||
+	    !set("AIF1TX2MIX (ISRC1INT1)", AIF1TX2MIX_INPUT_1_SOURCE, 0x3F, SRC_ISRC1INT1) ||
 	    !set("AIF1TX2MIX (0 dB)", AIF1TX2MIX_INPUT_1_VOLUME, 0x00FE, MIX_0DB) ||
 	    !set("AIF1_TX_ENABLES (TX1, TX2)", AIF1_TX_ENABLES, 0x0003, 0x0003) ||
 	    !set("AIF1_RX_ENABLES (off)", AIF1_RX_ENABLES, 0x0003, 0)) {
