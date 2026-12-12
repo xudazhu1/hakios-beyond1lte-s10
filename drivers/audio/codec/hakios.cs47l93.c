@@ -122,7 +122,10 @@
  */
 #if defined(EXYNOS_PRODUCT_ID) && (EXYNOS_PRODUCT_ID == 0xE9820000u)
 #define CODEC_9820              1
-#define CODEC_ACPM_CH           0
+/* The S10's device tree says the S2MPS19's ACPM channel is 2 (acpm-ipc-channel = <2>), the same as the S9's
+ * S2MPS18; the 9820 kernel's s2mps19_core.c has a stray "channel = 0", and channel 0 on this firmware is the AP's
+ * DVFS channel: a PMIC request there leaves its DVFS requests unanswered (gl647's log). */
+#define CODEC_ACPM_CH           2
 #define LDO_1V8_REG             0x56    /* LDO17M, vdd_pmic_codec_1p8: AVDD, DBVDD1, CPVDD1 -- read only */
 #define LDO_1V2_REG             0x57    /* LDO18M, vdd_codec_1p2: DCVDD, CPVDD2 -- the one this driver switches on */
 #else
@@ -340,7 +343,13 @@ step_look(void)
 	}
 #endif
 	if (!ldo_read(LDO_MAIN, &l33) || !ldo_read(LDO_VCORE, &l34)) {
+#if CODEC_9820
+		say("cs47l93: the supplies could not be read over ACPM channel %u: the steps go on (the SPI and the "
+		    "codec's ID are checked next)\n", CODEC_ACPM_CH);
+		return true;
+#else
 		return false;
+#endif
 	}
 	say("cs47l93: the 1.8 V rail (AVDD, DBVDD1, CPVDD1; register %02x) reads %02x (%s); the 1.2 V rail (DCVDD, "
 	    "CPVDD2; register %02x) reads %02x (%s, voltage field %u: %u mV)\n", LDO_MAIN, l33,
@@ -418,7 +427,11 @@ step_power(void)
 	say("cs47l93: the reset held (gpg1-0 low: CON %08x DAT %08x); 20 ms\n", gpio_rd(GPG1), gpio_rd(GPG1 + 4));
 	delay(20000);
 	if (!dcvdd_on()) {
+#if CODEC_9820
+		say("cs47l93: the 1.2 V rail could not be switched on; the codec's ID is tried anyway\n");
+#else
 		return false;
+#endif
 	}
 	delay(LDO_RAMP_US);
 	reset_pin(true);
