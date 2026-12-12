@@ -38,7 +38,17 @@ logs/                             串口日志
 archive/                          截图、历史命令等
 ```
 
-`xnu-src/xnu-8796.121.2` 是**独立的 git 仓库**（XNU 源码 + HakiOS 的内核补丁）。构建需要它，但不在主仓库里；获取方式见 [`docs/`](docs/)。
+`xnu-src/xnu-8796.121.2` 是**独立的 git 仓库**（XNU 源码与 HakiOS 的内核补丁），以 **git submodule** 引用：
+
+```bash
+git clone --recurse-submodules https://github.com/xudazhu1/hakios-beyond1lte-s10.git
+```
+
+已经 clone 过主仓库的话：
+
+```bash
+git submodule update --init --recursive
+```
 
 ## 构建
 
