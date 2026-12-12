@@ -879,16 +879,17 @@ step_aif(void)
 	say("cs47l93: 6: the codec's AIF1 pins (GPIO5-8): %04x %04x %04x %04x (FN 0 is AIF1)\n",
 	    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 2), rd_reg(GPIO1_CTRL_1 + 4), rd_reg(GPIO1_CTRL_1 + 6));
 	if (dmicclk_test) {
-		/* function 0: the DMIC clock. CS47L90's dmic3 is pins 34/35 (GPIO35/36); CS47L92's AIF moved down
-		 * from pins 14-17 to 4-7, but its DMIC pins are expected in the same 34/35 place. GPIO1/GPIO4 too,
-		 * as the low-numbered candidates. */
-		(void)update(GPIO1_CTRL_1 + 0, 0x03FF, 0);      /* GPIO1 */
-		(void)update(GPIO1_CTRL_1 + 6, 0x03FF, 0);      /* GPIO4 */
-		(void)update(GPIO1_CTRL_1 + 68, 0x03FF, 0);     /* GPIO35 = pin 34 */
-		(void)update(GPIO1_CTRL_1 + 70, 0x03FF, 0);     /* GPIO36 = pin 35 */
-		say("cs47l93: 6: dmicclk_test=1: GPIO1 %04x GPIO4 %04x GPIO35 %04x GPIO36 %04x (function 0)\n",
-		    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 6), rd_reg(GPIO1_CTRL_1 + 68),
-		    rd_reg(GPIO1_CTRL_1 + 70));
+		/* function 0 and output (DIR 15 clear): the DMIC clock. CS47L92's AIF moved down to pins 4-7; its
+		 * DMIC clock pins are the low ones (1-4), with CS47L90's 34/35 still tried. */
+		(void)update(GPIO1_CTRL_1 + 0, 0x83FF, 0);      /* GPIO1 */
+		(void)update(GPIO1_CTRL_1 + 2, 0x83FF, 0);      /* GPIO2 */
+		(void)update(GPIO1_CTRL_1 + 4, 0x83FF, 0);      /* GPIO3 */
+		(void)update(GPIO1_CTRL_1 + 6, 0x83FF, 0);      /* GPIO4 */
+		(void)update(GPIO1_CTRL_1 + 68, 0x83FF, 0);     /* GPIO35 */
+		(void)update(GPIO1_CTRL_1 + 70, 0x83FF, 0);     /* GPIO36 */
+		say("cs47l93: 6: dmicclk_test=1: GPIO1 %04x GPIO2 %04x GPIO3 %04x GPIO4 %04x\n",
+		    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 2), rd_reg(GPIO1_CTRL_1 + 4),
+		    rd_reg(GPIO1_CTRL_1 + 6));
 	}
 	if (tone_test) {
 		/* 98.304 MHz / (2 * 0x1000) = 12 kHz, 0 dB: a signal no microphone can make */
