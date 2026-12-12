@@ -38,6 +38,7 @@
 !/xnuloader/
 !/qemu/
 !/tools/
+!/xnu-src/
 !/scripts/
 !/userland/
 !/sysimage/

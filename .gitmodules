@@ -1,0 +1,3 @@
+[submodule "xnu-src/xnu-8796.121.2"]
+	path = xnu-src/xnu-8796.121.2
+	url = https://github.com/xudazhu1/hakios-beyond1lte-s10-xnu.git
