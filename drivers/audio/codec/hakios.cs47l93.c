@@ -775,6 +775,11 @@ static bool aif_on;
 #define IN3L_RATE_CONTROL       0x0323  /* IN3L_RATE [15:11]: 0 is SYNCCLK rate 1, 1 rate 2 */
 #define IN3R_CONTROL            0x0324  /* DMICCLK_SRC [12:11]: which DMIC clock IN3 uses */
 #define  IN3_DMICCLK_SRC_SHIFT  11
+#define IN2L_CONTROL            0x0318  /* MODE 10, DMIC_SUP [12:11], HPF 15 */
+#define ADC_DIGITAL_VOLUME_2L   0x0319  /* IN2L_SRC 14 (1 = Mux B), IN2L_MUTE 8, volume [7:0] */
+#define DMIC2L_CONTROL          0x031A  /* IN2_OSR [10:8] */
+#define  IN2L_SRC               0x4000
+#define SRC_IN2L                0x12
 #define  IN3_DMIC_SUP_SHIFT     11
 #define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 2..6 are 384 kHz..6.144 MHz (madera_in_dmic_osr) */
 #define  IN3_OSR_SHIFT          8
@@ -852,7 +857,12 @@ step_aif(void)
 	for (uint32_t n = 5; n <= 8; n++) {
 		(void)update(GPIO1_CTRL_1 + 2 * (n - 1), 0x03FF, 0);    /* FN 0: AIF1; not a GPIO */
 	}
-	if (!set("ASRC1_1LMIX (IN3L)", ASRC1_1LMIX_INPUT_1_SOURCE, 0xFF, SRC_IN3L) ||
+	if (!set("IN2L_CONTROL (MODE digital, reference MICVDD, HPF)", IN2L_CONTROL, 0x9C00,
+	    (1u << 15) | (1u << 10)) ||
+	    !set("DMIC2L_CONTROL (3.072 MHz oversampling)", DMIC2L_CONTROL, 0x0700, 5u << 8) ||
+	    !set("ADC_DIGITAL_VOLUME_2L (Mux B, unmuted, 0 dB)", ADC_DIGITAL_VOLUME_2L, 0x41FF, IN2L_SRC | 0x80) ||
+	    !set("INPUT_ENABLES (IN2L_ENA)", INPUT_ENABLES, 0x0004, 0x0004) ||
+	    !set("ASRC1_1LMIX (IN2L)", ASRC1_1LMIX_INPUT_1_SOURCE, 0xFF, SRC_IN2L) ||
 	    !set("ASRC1_RATE1 (SYNCCLK rate 2, IN3L)", ASRC1_RATE1, 0xF800, 1u << 11) ||
 	    !set("ASRC1_RATE2 (ASYNCCLK rate 2)", ASRC1_RATE2, 0xF800, 9u << 11) ||
 	    !set("ASRC1_ENABLE (IN1L)", ASRC1_ENABLE, ASRC1_IN1L_ENA, ASRC1_IN1L_ENA) ||
