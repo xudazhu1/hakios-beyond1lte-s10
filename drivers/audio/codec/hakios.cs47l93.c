@@ -191,6 +191,17 @@ static vm_offset_t gpio;
 
 /* ---- the codec's registers over SPI ------------------------------------------------------------------------------- */
 
+static int reg_read(uint32_t reg, uint16_t *value);
+
+static uint16_t
+rd_reg(uint32_t reg)
+{
+	uint16_t v = 0;
+
+	(void)reg_read(reg, &v);
+	return v;
+}
+
 /* one transfer at a time: the boot's run, the USB console and the headphones' thread all use the bus */
 static LCK_GRP_DECLARE(codec_lock_group, "hakios-cs47l93");
 static LCK_MTX_DECLARE(spi_lock, &codec_lock_group);
@@ -707,6 +718,10 @@ step_clocks(void)
 #define AIF1_RX_ENABLES         0x051A
 #define OUT2LMIX_INPUT_1_SOURCE 0x0690
 #define OUT2RMIX_INPUT_1_SOURCE 0x0698
+#define TONE_GENERATOR_1        0x0020  /* TONE1_ENA 0, RATE [15:11], OFFSET [9:8] */
+#define TONE_GENERATOR_2        0x0021  /* TONE1_LVL_0 [15:0]: the frequency */
+#define TONE_GENERATOR_3        0x0022  /* TONE1_LVL [7:0]: the level */
+#define SRC_TONE1               0x04    /* madera_mixer_values: Tone Generator 1 */
 #define AIF1TX1MIX_INPUT_1_SOURCE 0x0700
 #define AIF1TX1MIX_INPUT_1_VOLUME 0x0701
 #define AIF1TX2MIX_INPUT_1_SOURCE 0x0708
@@ -751,6 +766,7 @@ static bool aif_on;
 #define  IN3L_MUTE              0x0100
 
 static uint32_t mic_vol = 0x80;                 /* cs47l93_mic_vol */
+static uint32_t tone_test = 1;                  /* codec_tone: AIF1TX <- the codec's 12 kHz tone */
 static bool mic_on;
 static uint16_t in3l_seen, dmic3l_seen;
 
@@ -832,6 +848,17 @@ step_aif(void)
 	(void)reg_read(AIF1_FRAME_CTRL_1, &frame);
 	say("cs47l93: 6: AIF1 ready: BCLK_CTRL %04x, FORMAT %04x, FRAME_CTRL_1 %04x (16-bit, 2 slots, 48 kHz; TX1/TX2 from IN3L)\n",
 	    bclk, fmt, frame);
+	say("cs47l93: 6: the codec's AIF1 pins (GPIO5-8): %04x %04x %04x %04x (FN 0 is AIF1)\n",
+	    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 2), rd_reg(GPIO1_CTRL_1 + 4), rd_reg(GPIO1_CTRL_1 + 6));
+	if (tone_test) {
+		/* 98.304 MHz / (2 * 0x1000) = 12 kHz, 0 dB: a signal no microphone can make */
+		(void)set("TONE_GENERATOR_1 (tone 1 on, 48 kHz)", TONE_GENERATOR_1, 0xF831, 0x0001);
+		(void)set("TONE_GENERATOR_2 (tone 1 frequency)", TONE_GENERATOR_2, 0xFFFF, 0x1000);
+		(void)set("TONE_GENERATOR_3 (tone 1 level)", TONE_GENERATOR_3, 0x00FF, 0x80);
+		(void)set("AIF1TX1MIX (tone 1)", AIF1TX1MIX_INPUT_1_SOURCE, 0x3F, SRC_TONE1);
+		(void)set("AIF1TX2MIX (tone 1)", AIF1TX2MIX_INPUT_1_SOURCE, 0x3F, SRC_TONE1);
+		say("cs47l93: 6: codec_tone=1: AIF1TX carries the codec's own 12 kHz tone, not IN3L\n");
+	}
 	aif_on = true;
 	return true;
 }
@@ -1141,6 +1168,9 @@ cs47l93_init(void)
 	}
 	if (PE_parse_boot_argn("cs47l93_div", &div, sizeof(div)) && (div <= 15 || div == 255)) {
 		bus.div_ratio = div;
+	}
+	if (PE_parse_boot_argn("codec_tone", &div, sizeof(div))) {
+		tone_test = div;
 	}
 	if (PE_parse_boot_argn("cs47l93_mic_vol", &div, sizeof(div)) && div <= 0xBF) {
 		mic_vol = div;          /* IN3L digital volume: 0x80 is 0 dB, 0.5 dB a step */
