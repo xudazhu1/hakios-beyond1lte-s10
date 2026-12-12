@@ -773,6 +773,8 @@ static bool aif_on;
 #define  MICB1A_ENA             0x0001
 #define IN3L_CONTROL            0x0320  /* HPF 15, IN3_DMIC_SUP [12:11] */
 #define IN3L_RATE_CONTROL       0x0323  /* IN3L_RATE [15:11]: 0 is SYNCCLK rate 1, 1 rate 2 */
+#define IN3R_CONTROL            0x0324  /* DMICCLK_SRC [12:11]: which DMIC clock IN3 uses */
+#define  IN3_DMICCLK_SRC_SHIFT  11
 #define  IN3_DMIC_SUP_SHIFT     11
 #define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 2..6 are 384 kHz..6.144 MHz (madera_in_dmic_osr) */
 #define  IN3_OSR_SHIFT          8
@@ -800,6 +802,7 @@ step_mic(void)
 	    !set("IN3L_CONTROL (reference MICBIAS1, digital input, HPF)", IN3L_CONTROL, 0x9800,
 	    (1u << 15) | 1u << IN3_DMIC_SUP_SHIFT) ||
 	    !set("IN3L_RATE_CONTROL (SYNCCLK rate 2, as mixer_paths.xml)", IN3L_RATE_CONTROL, 0xF800, 1u << 11) ||
+	    !set("IN3R_CONTROL (DMICCLK source 1)", IN3R_CONTROL, 0x1800, 1u << IN3_DMICCLK_SRC_SHIFT) ||
 	    !set("DMIC3L_CONTROL (3.072 MHz oversampling)", DMIC3L_CONTROL, 0x0700, IN3_OSR_3M072 << IN3_OSR_SHIFT) ||
 	    !set("ADC_DIGITAL_VOLUME_3L (unmuted, the volume)", ADC_DIGITAL_VOLUME_3L, 0x01FF, mic_vol & 0xFF) ||
 	    !set("INPUT_ENABLES (IN3L_ENA)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
