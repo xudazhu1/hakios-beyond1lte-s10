@@ -795,7 +795,7 @@ step_mic(void)
 {
 	uint16_t back = 0;
 
-	if (!set("MIC_CHARGE_PUMP_1 (MICVDD on)", MIC_CHARGE_PUMP_1, CPMIC_ENA, CPMIC_ENA) ||
+	if (!set("MIC_CHARGE_PUMP_1 (MICVDD 3.0 V, bypass and discharge off)", MIC_CHARGE_PUMP_1, 0x0007, CPMIC_ENA) ||
 	    !set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external capacitor, on)", MIC_BIAS_CTRL_1,
 	    (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA), (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA)) ||
 	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on)", MIC_BIAS_CTRL_5, MICB1A_ENA, MICB1A_ENA) ||
