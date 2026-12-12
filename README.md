@@ -15,9 +15,12 @@
 | 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40 |
 | 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic` |
 | Wi-Fi | ✅ | BCM4375（PCIe） |
-| 蓝牙 | ⚠️ 部分 | BCM4375，固件/配对仍在完善 |
-| 蜂窝 | ⚠️ 部分 | 无通话/SMS |
+| 蓝牙 | ❌ | BCM4375，固件/配对未完成 |
+| 蜂窝 | ❌ | 无通话/SMS |
 | 摄像头 | ❌ | 未开始 |
+| GPS | ❌ | 未开始 |
+| 背光 | ❌ | 未开始（面板驱动未做） |
+| 重力感应 | ❌ | 未开始（SSP 传感器未接） |
 
 详细的验证记录见 [`docs/`](docs/)，麦克风见 [`docs/AUDIO-S10.zh.md`](docs/AUDIO-S10.zh.md)。
 
@@ -69,9 +72,39 @@ wsl -d Ubuntu -- bash -lc "bash /mnt/d/project/hakios/scripts/build.sh boot-beyo
 
 ## 刷机
 
+**前置：解锁 Bootloader**（设置 → 开发者选项 → OEM 解锁，然后按三星的解锁流程走；会清空数据）。BL 未解锁时，Odin 会拒绝第三方 boot 和 vbmeta。
+
 1. 手机进 Download 模式（关机后按住 Bixby + 音量下 + 电源）；
 2. Odin 勾 **AP**，选 `dist/boot-*.tar`；
-3. 需要重建 USERDATA 时用 `userdata-split4.tar`。
+3. 勾 **USERDATA**，刷 `dist/vbmeta-disabled-v1.tar`（关掉 AVB 校验；没有它第三方 boot 过不了校验）；
+4. 需要重建 USERDATA 时，勾 **USERDATA**，刷 `dist/userdata-split4.tar`（iOS 的系统盘，生成方法见下）；
+5. 开始，重启进系统。
+
+### USERDATA（iOS 系统镜像）怎么生成
+
+`userdata-split4.tar` 不是内核，是 **iOS 的系统盘**；需要你自己的 IPSW：
+
+1. 准备 IPSW（iPhone10,3 / iOS 16.5 / 20F66），解开系统卷：
+
+   ```bash
+   make unpack IPSW=/path/to/iPhone10,3_16.5_20F66.ipsw
+   ```
+
+   得到 `sysimage/rootfs`（完整的 Darwin 根文件系统）。
+2. 用它构建 Darwin 系统镜像：
+
+   ```bash
+   make images
+   ```
+
+   生成 `userland/system.apfs`（APFS 容器，`tools/apfs/mkapfs.py`）。
+3. 打包成 Odin 的 USERDATA：
+
+   ```bash
+   scripts/make-userdata.sh
+   ```
+
+   它把 `system.apfs` 放在 split 的前 8 GiB，后面建 journaled HFS+ 的 `/private/var`，拼成 Samsung sparse 镜像并 lz4 压缩，输出 `dist/userdata-split4.tar`。
 
 ## 串口日志
 
