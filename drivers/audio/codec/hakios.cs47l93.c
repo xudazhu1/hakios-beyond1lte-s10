@@ -799,10 +799,10 @@ step_mic(void)
 	    !set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external capacitor, on)", MIC_BIAS_CTRL_1,
 	    (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA), (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA)) ||
 	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on)", MIC_BIAS_CTRL_5, MICB1A_ENA, MICB1A_ENA) ||
-	    !set("IN3L_CONTROL (reference MICBIAS1, digital input, HPF)", IN3L_CONTROL, 0x9800,
-	    (1u << 15) | 1u << IN3_DMIC_SUP_SHIFT) ||
+	    !set("IN3L_CONTROL (HPF, reference MICBIAS1, MODE digital)", IN3L_CONTROL, 0x9C00,
+	    (1u << 15) | 1u << IN3_DMIC_SUP_SHIFT | (1u << 10)) ||
 	    !set("IN3L_RATE_CONTROL (SYNCCLK rate 2, as mixer_paths.xml)", IN3L_RATE_CONTROL, 0xF800, 1u << 11) ||
-	    !set("IN3R_CONTROL (DMICCLK source 1)", IN3R_CONTROL, 0x1800, 1u << IN3_DMICCLK_SRC_SHIFT) ||
+	    !set("IN3R_CONTROL (DMICCLK source 0)", IN3R_CONTROL, 0x1800, 0) ||
 	    !set("DMIC3L_CONTROL (3.072 MHz oversampling)", DMIC3L_CONTROL, 0x0700, IN3_OSR_3M072 << IN3_OSR_SHIFT) ||
 	    !set("ADC_DIGITAL_VOLUME_3L (unmuted, the volume)", ADC_DIGITAL_VOLUME_3L, 0x01FF, mic_vol & 0xFF) ||
 	    !set("INPUT_ENABLES (IN3L_ENA)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
