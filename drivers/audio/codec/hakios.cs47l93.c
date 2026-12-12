@@ -783,7 +783,7 @@ static bool aif_on;
 #define  IN3L_MUTE              0x0100
 
 static uint32_t mic_vol = 0x80;                 /* cs47l93_mic_vol */
-static uint32_t tone_test;                      /* codec_tone: AIF1TX <- the codec's 12 kHz tone */
+static uint32_t tone_test = 1;                  /* codec_tone: the codec's 12 kHz tone through ASRC1 */
 static uint32_t dmicclk_test = 1;               /* dmicclk_test: the spare GPIOs as the DMIC clock */
 static bool mic_on;
 static uint16_t in3l_seen, dmic3l_seen;
@@ -895,9 +895,8 @@ step_aif(void)
 		(void)set("TONE_GENERATOR_1 (tone 1 on, 48 kHz)", TONE_GENERATOR_1, 0xF831, 0x0001);
 		(void)set("TONE_GENERATOR_2 (tone 1 frequency)", TONE_GENERATOR_2, 0xFFFF, 0x1000);
 		(void)set("TONE_GENERATOR_3 (tone 1 level)", TONE_GENERATOR_3, 0x00FF, 0x80);
-		(void)set("AIF1TX1MIX (tone 1)", AIF1TX1MIX_INPUT_1_SOURCE, 0xFF, SRC_TONE1);
-		(void)set("AIF1TX2MIX (tone 1)", AIF1TX2MIX_INPUT_1_SOURCE, 0xFF, SRC_TONE1);
-		say("cs47l93: 6: codec_tone=1: AIF1TX carries the codec's own 12 kHz tone, not IN3L\n");
+		(void)set("ASRC1_1LMIX (tone 1, through ASRC1/ISRC1)", ASRC1_1LMIX_INPUT_1_SOURCE, 0xFF, SRC_TONE1);
+		say("cs47l93: 6: codec_tone=1: ASRC1's input is the codec's own 12 kHz tone, not IN3L\n");
 	}
 	aif_on = true;
 	return true;
