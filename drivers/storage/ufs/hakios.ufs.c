@@ -3746,8 +3746,18 @@ hakios_ufs_init(void)
 	ufs_nufs_ro = PE_parse_boot_argn("ufs_native_ro", &check, sizeof(check)) && check != 0;
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		if (ufs_nufs) {
+			const char *cl = PE_boot_args();
+			size_t n = strlen(cl);
+
 			nufs_say("ufs: nufs: ufs=3, but the loader published no page (a loader older than ufs=3?): no storage\n");
+			nufs_say("ufs: nufs: boot-args are %zu bytes (BOOT_LINE_LENGTH 608); tail: [%s]\n",
+			    n, n > 160 ? cl + n - 160 : cl);
 			nufs_why("the loader published no page (ufs_shared_pa): no storage");
+			/* The loader published no page: do not give up when this kernel has its own driver. */
+			if (native == 4 || native == 5) {
+				nufs_say("ufs: nufs: ufs_native=%u takes the controller without the loader's page\n", native);
+				ufs_own_init(native);
+			}
 			return;
 		}
 		/* the loader was not asked for ufs=2: nothing to read through, unless this kernel has the controller */
