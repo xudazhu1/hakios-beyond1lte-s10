@@ -838,7 +838,7 @@ step_aif(void)
 		(void)update(GPIO1_CTRL_1 + 2 * (n - 1), 0x03FF, 0);    /* FN 0: AIF1; not a GPIO */
 	}
 	if (!set("AIF1_BCLK_CTRL (slave, 1.536 MHz)", AIF1_BCLK_CTRL, 0x003F, AIF1_BCLK_1M536) ||
-	    !set("AIF1_RATE_CTRL (ASYNCCLK rate 1: 48 kHz)", AIF1_RATE_CTRL, 0xF800, 8u << 11) ||
+	    !set("AIF1_RATE_CTRL (SYNCCLK rate 2: 48 kHz, IN3L's own domain)", AIF1_RATE_CTRL, 0xF800, 1u << 11) ||
 	    !set("AIF1_FORMAT (I2S)", AIF1_FORMAT, 0x0007, AIF1_FMT_I2S) ||
 	    !set("AIF1_RX_BCLK_RATE (32 BCLKs a frame)", AIF1_RX_BCLK_RATE, 0x1FFF, 32) ||
 	    !set("AIF1_FRAME_CTRL_1 (16-bit, slot 16)", AIF1_FRAME_CTRL_1, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
