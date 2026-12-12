@@ -66,7 +66,6 @@ audio    bsd/dev/hakios.adsp.c
 audio    bsd/dev/hakios.audio.c
 audio    bsd/dev/hakios.sound.c
 audio    bsd/dev/hakios.speaker.c
-audio    bsd/dev/hakios.mic.c
 virtio   bsd/dev/hakios.virtio_sound.c
 audio    bsd/dev/hakios.guard.c
 audio/abox bsd/dev/hakios.exynos_abox.c

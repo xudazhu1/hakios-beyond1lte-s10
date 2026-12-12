@@ -1469,10 +1469,6 @@ step_sink(void)
 	}
 	hakios_audio_set_sink("ABOX: RDMA0 -> UAIF1 -> the speakers", abox_sink);
 	say("abox: 8: /dev/hakios-audio plays through ABOX; the amplifiers start when iOS plays\n");
-	if (mic_for_ios && hakios_audio_input_create("the Galaxy S9's main microphone (the codec's IN3L) through ABOX's UAIF0 and "
-	    "WDMA1, while iOS listens (abox_mic=1)")) {
-		say("abox: 8: /dev/hakios-mic: the codec's microphone, recorded through WDMA1 whenever iOS listens\n");
-	}
 	(void)stream_run(0, 0);
 	/* (only on a failure of RDMA0's: what iOS writes is then dropped) */
 	hakios_audio_set_sink("nothing (ABOX's stream stopped)", NULL);
@@ -2125,7 +2121,6 @@ hakios_exynos_abox_init(void)
 	PE_parse_boot_argn("abox_syspower", &syspower, sizeof(syspower));
 	PE_parse_boot_argn("abox_rdma_fmt", &rdma_fmt, sizeof(rdma_fmt));
 	PE_parse_boot_argn("abox_ring_pa", &ring_pa, sizeof(ring_pa));
-	PE_parse_boot_argn("abox_mic", &mic_for_ios, sizeof(mic_for_ios));
 	PE_parse_boot_argn("abox_tone", &boot_tone, sizeof(boot_tone));
 #if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: abox_rmem boot-arg; early ring alloc (below-4-GB RAM is scarce) */
 	PE_parse_boot_argn("abox_rmem", &use_rmem, sizeof(use_rmem));

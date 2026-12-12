@@ -26,11 +26,6 @@ driver SOUND
 	help    the speakers playing (sound=N): what the DSP's services are told, and the feeder, through the speakers' guard
 	help    that limits what the amplifiers get
 
-driver MIC
-	file    bsd/dev/hakios.mic.c
-	requires ADSP SOUND
-	help    the microphones, through the audio DSP (mic=N)
-
 driver MAX98512
 	file    bsd/dev/hakios.max98512.c
 	requires EXYNOS_HSI2C

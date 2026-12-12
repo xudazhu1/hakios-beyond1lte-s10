@@ -110,7 +110,7 @@
 #include <sys/hakios.xnu.h>
 
 #define STARLTE_SOC_BASE        EXYNOS_SOC_BASE_PA
-#define STEPS                   6
+#define STEPS                   4
 
 /* the S2MPS18's PMIC block (HAKIOS_ACPM_PMIC_PMIC) */
 #define L33CTRL                 0x6A    /* vdd_pmic_codec_1p8: AVDD, DBVDD1, CPVDD1 */
@@ -628,59 +628,6 @@ step_clocks(void)
 	return true;
 }
 
-/* ---- step 5: the main microphone ----------------------------------------------------------------------------------- */
-
-/*
- * The main microphone is a digital one on IN3L (the device tree's routing: "DMIC1" <- "MICBIAS1A", "IN3L" <- "DMIC1";
- * mixer_paths.xml's dev-main-mic: IN3L, "DMIC1 Switch"; "IN3 OSR" 3.072 MHz, "IN3L HPF Switch" 1). Its supply: MICVDD
- * (the node's micvdd, 3.0 V: LDO2_VSEL 0x24 in madera's ranges, 0.9 V + 25 mV to 0x14 then 1.5 V + 100 mV; the charge
- * pump CPMIC_ENA; 3 ms), MICBIAS1 (1.8 V: LVL (1.8 - 1.5) / 0.1 = 3, cirrus,ext-cap), MICBIAS1A (its switch, active
- * discharge). IN3 on the CS47L92/93 is digital only; its DMIC clock's supply is cirrus,dmic-ref's third cell, 1
- * (MICBIAS1): IN3_DMIC_SUP [12:11]. IN3L's digital volume: 0.5 dB a step, 0x80 0 dB (Android's main-mic paths use
- * 129 to 154, 0.5 to 13 dB up); here cs47l93_mic_vol, 0x90 (+8 dB) by default.
- */
-#define MIC_CHARGE_PUMP_1       0x0200  /* CPMIC_ENA 0, CPMIC_BYPASS 1, CPMIC_DISCH 2 */
-#define LDO2_CONTROL_1          0x0213  /* LDO2_VSEL [10:5] */
-#define MIC_BIAS_CTRL_1         0x0218  /* MICB1_ENA 0, BYPASS 1, DISCH 2, RATE 3, LVL [8:5], EXT_CAP 15 */
-#define MIC_BIAS_CTRL_5         0x021C  /* MICB1A_ENA 0, MICB1A_DISCH 1, MICB1B 4-5, MICB1C 8-9 */
-#define INPUT_ENABLES           0x0300  /* IN3L_ENA 5 */
-#define INPUT_ENABLES_STATUS    0x0301
-#define IN3L_CONTROL            0x0320  /* IN3L_HPF 15, IN3_DMIC_SUP [12:11] */
-#define ADC_DIGITAL_VOLUME_3L   0x0321  /* IN_VU 9, IN3L_MUTE 8, IN3L_DIG_VOL [7:0] */
-#define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 5 is 3.072 MHz */
-
-static uint32_t mic_vol = 0x90;
-static bool mic_on;
-
-static bool
-step_mic(void)
-{
-	uint16_t status = 0;
-
-	if (!set("LDO2_CONTROL_1 (MICVDD 3.0 V)", LDO2_CONTROL_1, 0x07E0, 0x24 << 5) ||
-	    !set("MIC_CHARGE_PUMP_1 (CPMIC_ENA, no bypass)", MIC_CHARGE_PUMP_1, 0x0003, 0x0001)) {
-		return false;
-	}
-	delay(3000);
-	if (!set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external cap, on)", MIC_BIAS_CTRL_1, 0x8000 | 0x01E0 | 0x000B,
-	    0x8000 | 3u << 5 | 0x0001) ||
-	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on, active discharge)", MIC_BIAS_CTRL_5, 0x0003, 0x0003)) {
-		return false;
-	}
-	delay(5000);
-	if (!set("IN3L_CONTROL (HPF, DMIC clock from MICBIAS1)", IN3L_CONTROL, 0x8000 | 0x1800, 0x8000 | 1u << 11) ||
-	    !set("DMIC3L_CONTROL (OSR 3.072 MHz)", DMIC3L_CONTROL, 0x0700, 5u << 8) ||
-	    update(ADC_DIGITAL_VOLUME_3L, 0x03FF, (uint16_t)(0x0200 | (mic_vol & 0xFF))) != 0 ||      /* IN_VU reads 0 */
-	    !set("ADC_DIGITAL_VOLUME_3L (unmuted; IN_VU taken)", ADC_DIGITAL_VOLUME_3L, 0x01FF, (uint16_t)(mic_vol & 0xFF)) ||
-	    !set("INPUT_ENABLES (IN3L)", INPUT_ENABLES, 0x0020, 0x0020)) {
-		return false;
-	}
-	delay(20000);
-	(void)reg_read(INPUT_ENABLES_STATUS, &status);
-	say("cs47l93: 5: INPUT_ENABLES_STATUS %04x (IN3L's bit 5 %s)\n", status, (status & 0x20) ? "on" : "NOT on");
-	mic_on = true;
-	return true;
-}
 
 /* ---- step 6: AIF1, ABOX's UAIF0 -------------------------------------------------------------------------------------- */
 
@@ -716,37 +663,6 @@ step_mic(void)
 
 static bool aif_on;
 
-static bool
-step_aif(void)
-{
-	for (uint32_t pin = 4; pin <= 7; pin++) {
-		/* GPIO5-8 to AIF1 (function 0), bus hold (pull-up and pull-down both); the reset leaves them GPIOs (0x2001) */
-		if (!set("GPIOn_CTRL_1 (AIF1's pin)", GPIO1_CTRL_1 + 2 * pin, 0x63FF, 0x6000)) {
-			return false;
-		}
-	}
-	if (!set("AIF1_BCLK_CTRL (a slave)", AIF1_BCLK_CTRL, 0x0020, 0) ||
-	    !set("AIF1_RATE_CTRL (SAMPLE_RATE_1)", AIF1_RATE_CTRL, 0xF800, 0) ||
-	    !set("AIF1_FORMAT (I2S)", AIF1_FORMAT, 0x0007, 2) ||
-	    !set("AIF1_RX_BCLK_RATE (32 BCLKs a frame)", AIF1_RX_BCLK_RATE, 0x1FFF, 32) ||
-	    !set("AIF1_FRAME_CTRL_1 (TX 16 bits in 16)", AIF1_FRAME_CTRL_1, 0x3FFF, 16u << 8 | 16) ||
-	    !set("AIF1_FRAME_CTRL_2 (RX 16 bits in 16)", AIF1_FRAME_CTRL_2, 0x3FFF, 16u << 8 | 16) ||
-	    !set("AIF1TX1MIX source 1 (IN3L)", AIF1TX1MIX_INPUT_1_SOURCE, 0x00FF, SRC_IN3L) ||
-	    !set("AIF1TX1MIX volume 1 (0 dB)", AIF1TX1MIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
-	    !set("AIF1TX2MIX source 1 (IN3L)", AIF1TX2MIX_INPUT_1_SOURCE, 0x00FF, SRC_IN3L) ||
-	    !set("AIF1TX2MIX volume 1 (0 dB)", AIF1TX2MIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
-	    !set("OUT2LMIX source 1 (AIF1RX1)", OUT2LMIX_INPUT_1_SOURCE, 0x00FF, SRC_AIF1RX1) ||
-	    !set("OUT2LMIX volume 1 (0 dB)", OUT2LMIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
-	    !set("OUT2RMIX source 1 (AIF1RX2)", OUT2RMIX_INPUT_1_SOURCE, 0x00FF, SRC_AIF1RX2) ||
-	    !set("OUT2RMIX volume 1 (0 dB)", OUT2RMIX_INPUT_1_SOURCE + 1, 0x00FE, MIX_0DB) ||
-	    !set("AIF1_TX_ENABLES (TX1, TX2)", AIF1_TX_ENABLES, 0x0003, 0x0003) ||
-	    !set("AIF1_RX_ENABLES (RX1, RX2)", AIF1_RX_ENABLES, 0x0003, 0x0003)) {
-		return false;
-	}
-	aif_on = true;
-	say("cs47l93: 6: AIF1 sends IN3L (the main microphone) on both slots once UAIF0 clocks it: \"abox rec S\" records it\n");
-	return true;
-}
 
 /* ---- the headphones (cs47l93_hp=1; THE HEADPHONES in the header) ------------------------------------------------------ */
 
@@ -858,7 +774,7 @@ hp_thread(__unused void *arg, __unused wait_result_t result)
 static void
 run(void)
 {
-	bool (*const fn[STEPS])(void) = { step_look, step_power, step_jack, step_clocks, step_mic, step_aif };
+	bool (*const fn[STEPS])(void) = { step_look, step_power, step_jack, step_clocks };
 
 	say("cs47l93: the audio codec, %u step%s of %u\n", steps, steps == 1 ? "" : "s", STEPS);
 	for (step = 1; step <= steps && step <= STEPS; step++) {
@@ -897,7 +813,7 @@ hakios_cs47l93_quiesce(void)
 	hp_stop = true;
 	if (gpio && powered) {
 		reset_pin(false);       /* the codec held in reset on the way back to the loader: OUT2 off with it */
-		powered = clocked = mic_on = aif_on = false;
+		powered = clocked = aif_on = false;
 	}
 	if (pmu) {
 		*(volatile uint32_t *)(pmu + PMU_CLKOUT0) |= 1u;        /* MCLK1 off again */
@@ -954,26 +870,25 @@ hakios_cs47l93_console(const char *arg)
 		return;
 	}
 	if (*verb == 0) {
-		uint16_t raw = 0, ins = 0, sysclk = 0, fll = 0;
+		uint16_t raw = 0, sysclk = 0, fll = 0;
 
 		if (powered && !busy) {
 			(void)reg_read(IRQ1_RAW_STATUS_7, &raw);
-			(void)reg_read(INPUT_ENABLES_STATUS, &ins);
 			(void)reg_read(SYSTEM_CLOCK_1, &sysclk);
 			(void)reg_read(IRQ1_RAW_STATUS_2, &fll);
 		}
 		say("codec> step %u of %u; %s; ID %04x revision %04x; the jack %s (IRQ1_RAW_STATUS_7 %04x); SYSTEM_CLOCK_1 %04x, "
-		    "FLL1 %s; inputs %04x; the microphone %s, AIF1 %s\n", step > steps ? steps : step, steps,
+		    "FLL1 %s; AIF1 %s\n", step > steps ? steps : step, steps,
 		    powered ? "powered" : "not powered", id, revision, !(raw & CLAMP_RISE) ? "in" : "out", raw, sysclk,
-		    (fll & FLL1_LOCK) ? "locked" : "not locked", ins, mic_on ? "on" : "off", aif_on ? "on" : "off");
+		    (fll & FLL1_LOCK) ? "locked" : "not locked", aif_on ? "on" : "off");
 		hakios_exynos_spi_report(&bus, say);
-	} else if (strcmp(verb, "power") == 0 || strcmp(verb, "mic") == 0) {
+	} else if (strcmp(verb, "power") == 0) {
 		if (!OSCompareAndSwap(0, 1, &busy)) {
 			say("codec> a run is going on\n");
 			return;
 		}
-		steps = strcmp(verb, "mic") == 0 ? STEPS : steps < 2 ? 2 : steps;
-		clocked = mic_on = aif_on = false;
+		steps = steps < 2 ? 2 : steps;
+		clocked = aif_on = false;
 		powered = hp_out = false;
 		if (kernel_thread_start(codec_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
@@ -1047,9 +962,6 @@ cs47l93_init(void)
 	}
 	if (PE_parse_boot_argn("cs47l93_div", &div, sizeof(div)) && (div <= 15 || div == 255)) {
 		bus.div_ratio = div;
-	}
-	if (PE_parse_boot_argn("cs47l93_mic_vol", &div, sizeof(div)) && div <= 0xBF) {
-		mic_vol = div;          /* IN3L's digital volume: 0x80 is 0 dB, 0.5 dB a step; at most +31.5 dB */
 	}
 	PE_parse_boot_argn("cs47l93_hp", &hp_enabled, sizeof(hp_enabled));
 	if (PE_parse_boot_argn("cs47l93_hp_vol", &div, sizeof(div)) && div <= 0x80) {
