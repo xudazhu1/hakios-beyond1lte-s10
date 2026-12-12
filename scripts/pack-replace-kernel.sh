@@ -60,6 +60,17 @@ if len(new) > size:
     sys.exit('新内核 %d 字节，比基底 kernel 条目（%d 字节）大，偏移会移动，拒绝打包' % (len(new), size))
 blob[off:off + len(new)] = new
 blob[off + len(new):off + size] = b'\0' * (size - len(new))
+
+# 去掉手动限频，让 governor 自动决定（cpufreq_gov=1 保留：它就是自动调频）
+limit = b'cpufreq_gov=1 cpufreq_gov_big_max=2400000 cpufreq_gov_big_unlock=1'
+keep = b'cpufreq_gov=1'
+if limit in blob:
+    i = blob.index(limit)
+    blob[i:i + len(limit)] = keep + b' ' * (len(limit) - len(keep))
+    print('cmdline: 去掉手动限频，保留 cpufreq_gov=1')
+else:
+    print('cmdline: 没有找到手动限频参数（基底可能不同）')
+
 open(out, 'wb').write(blob)
 print('基底 kernel 条目：%d 字节；新内核：%d 字节，补零 %d 字节' % (size, len(new), size - len(new)))
 PY
