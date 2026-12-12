@@ -17,6 +17,8 @@ IMAGE=${1:?需要镜像版本名，例如 boot-beyond1lte-batt-c8-gpu-gl669}
 [ -d "$SRC/.git" ] || { echo "找不到源码：$SRC" >&2; exit 1; }
 
 mkdir -p /root/hakios-build
+# xnu 现在是 submodule：它的 .git 是指针文件，构建副本里若是旧目录要先删掉
+rm -rf "$BUILD/xnu-src/xnu-8796.121.2/.git"
 # 源码（不含 .git 和 BUILD）同步到 WSL 的构建副本；BUILD 保留，增量编译
 # 只同步源码；BUILD、xnu-deps、out、hakios-kernel 都是构建产物，不能删（删了就要全量重建）
 # .git 也同步：hakios-config.py 的 boot-args 扫描依赖 git ls-files（否则 HAKIOS_BUILTIN_ARGS 为空，
