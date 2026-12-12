@@ -766,7 +766,8 @@ static bool aif_on;
 #define  IN3L_MUTE              0x0100
 
 static uint32_t mic_vol = 0x80;                 /* cs47l93_mic_vol */
-static uint32_t tone_test = 1;                  /* codec_tone: AIF1TX <- the codec's 12 kHz tone */
+static uint32_t tone_test;                      /* codec_tone: AIF1TX <- the codec's 12 kHz tone */
+static uint32_t dmicclk_test = 1;               /* dmicclk_test: the spare GPIOs as the DMIC clock */
 static bool mic_on;
 static uint16_t in3l_seen, dmic3l_seen;
 
@@ -850,6 +851,13 @@ step_aif(void)
 	    bclk, fmt, frame);
 	say("cs47l93: 6: the codec's AIF1 pins (GPIO5-8): %04x %04x %04x %04x (FN 0 is AIF1)\n",
 	    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 2), rd_reg(GPIO1_CTRL_1 + 4), rd_reg(GPIO1_CTRL_1 + 6));
+	if (dmicclk_test) {
+		/* the spare pins, function 0: the DMIC clock on the larger Madera parts */
+		(void)update(GPIO1_CTRL_1 + 0, 0x03FF, 0);      /* GPIO1 */
+		(void)update(GPIO1_CTRL_1 + 6, 0x03FF, 0);      /* GPIO4 */
+		say("cs47l93: 6: dmicclk_test=1: GPIO1 %04x GPIO4 %04x (function 0)\n",
+		    rd_reg(GPIO1_CTRL_1 + 0), rd_reg(GPIO1_CTRL_1 + 6));
+	}
 	if (tone_test) {
 		/* 98.304 MHz / (2 * 0x1000) = 12 kHz, 0 dB: a signal no microphone can make */
 		(void)set("TONE_GENERATOR_1 (tone 1 on, 48 kHz)", TONE_GENERATOR_1, 0xF831, 0x0001);
@@ -1171,6 +1179,9 @@ cs47l93_init(void)
 	}
 	if (PE_parse_boot_argn("codec_tone", &div, sizeof(div))) {
 		tone_test = div;
+	}
+	if (PE_parse_boot_argn("dmicclk_test", &div, sizeof(div))) {
+		dmicclk_test = div;
 	}
 	if (PE_parse_boot_argn("cs47l93_mic_vol", &div, sizeof(div)) && div <= 0xBF) {
 		mic_vol = div;          /* IN3L digital volume: 0x80 is 0 dB, 0.5 dB a step */
