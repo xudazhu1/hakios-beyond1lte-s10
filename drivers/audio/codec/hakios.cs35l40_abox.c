@@ -238,10 +238,13 @@ mic_start(void)
 		((volatile uint64_t *)mic_ring)[i] = 0x5A5A5A5A5A5A5A5Aull;      /* what WDMA1 has not written reads so */
 	}
 
-	/* UAIF0's BCLK (the PLL and the AUDIF divider are the sink's, from 98.304 MHz), its pins, as the master of an
-	 * I2S of 2 x 16 bits taking the microphone's side */
+	/* UAIF0's BCLK (the PLL and the AUDIF divider are the sink's, from 98.304 MHz), its gate and its reset (CMU_AUD
+	 * 0x2020 and 0x20a4; UAIF1's are 0x2024 and 0x20a8, which the sink opens), its pins, as the master of an I2S of
+	 * 2 x 16 bits taking the microphone's side */
 	wr(g_cmu, CMU_DIV_UAIF0, 63);
 	wr(g_cmu, CMU_MUX_UAIF0, 0);
+	wr(g_cmu, 0x2020, rd(g_cmu, 0x2020) | (1u << 20) | (1u << 21));   /* GATE_ABOX_BCLK0: manual, on */
+	wr(g_cmu, 0x20A4, rd(g_cmu, 0x20A4) | (1u << 20) | (1u << 21));   /* RSTNSYNC_CLK_AUD_UAIF0: manual, on */
 	wr(g_cmu, CMU_QCH_BCLK0, rd(g_cmu, CMU_QCH_BCLK0) | 3);
 	v = rd(g_gpio, GPB0);
 	wr(g_gpio, GPB0, (v & ~UAIF0_PINS_MASK) | UAIF0_PINS_FUNC);
@@ -285,6 +288,13 @@ mic_start(void)
 	}
 	say("cs35l40_abox: mic: WDMA1 runs (STATUS %08x after %llu us): the ring at %08x, UAIF0 STATUS %08x\n", status,
 	    now_us() - start, (uint32_t)MIC_RING_PA, rd(g_abox, UAIF0_STATUS));
+	say("cs35l40_abox: mic: CMU DIV UAIF0 %08x MUX %08x BCLK gate %08x RSTN %08x QCH %08x\n",
+	    rd(g_cmu, CMU_DIV_UAIF0), rd(g_cmu, CMU_MUX_UAIF0), rd(g_cmu, 0x2020), rd(g_cmu, 0x20A4),
+	    rd(g_cmu, CMU_QCH_BCLK0));
+	say("cs35l40_abox: mic: UAIF0 CTRL0 %08x CTRL1 %08x; SPUM_CTRL0 %08x CTRL3 %08x; NSRC0 SBANK %08x; WDMA1 CTRL0 "
+	    "%08x STATUS %08x\n", rd(g_abox, UAIF0_CTRL0), rd(g_abox, UAIF0_CTRL1), rd(g_abox, ABOX_SPUM_CTRL0),
+	    rd(g_abox, ABOX_SPUM_CTRL3), rd(g_abox, ABOX_SPUM_SBANK_NSRC0), rd(g_abox, W1(WDMA_CTRL0)),
+	    rd(g_abox, W1(WDMA_STATUS)));
 	mic_last = 0;
 	mic_frames = mic_squares = 0;
 	mic_peak = mic_zeroes = 0;
