@@ -549,6 +549,8 @@ step_jack(void)
 #define PMU_CLKOUT0             0x0A00
 #define SYSTEM_CLOCK_1          0x0101
 #define SAMPLE_RATE_1           0x0102
+#define ASYNC_CLOCK_1           0x0112  /* AIF1's clock domain: SRC [3:0], FREQ [10:8], ENA 6 */
+#define ASYNC_SAMPLE_RATE_1     0x0113  /* 3 is 48 kHz */
 #define FLL1                    0x0170  /* CONTROL_n at +n (1-6), the gains +8, CONTROL_10 +0xA, _11 +0xB, DIGITAL_TEST_1 +0xD */
 #define IRQ1_RAW_STATUS_2       0x1881
 #define  FLL1_LOCK              0x0100
@@ -669,7 +671,10 @@ step_clocks(void)
 	}
 	if (!set("SAMPLE_RATE_1 (48 kHz)", SAMPLE_RATE_1, 0x001F, 0x03) ||
 	    !set("SYSTEM_CLOCK_1 (FLL1, 98.304 MHz)", SYSTEM_CLOCK_1, 0x870F, 4u << 8 | 4u) ||
-	    !set("SYSTEM_CLOCK_1 (SYSCLK_ENA)", SYSTEM_CLOCK_1, 0x0040, 0x0040)) {
+	    !set("SYSTEM_CLOCK_1 (SYSCLK_ENA)", SYSTEM_CLOCK_1, 0x0040, 0x0040) ||
+	    !set("ASYNC_CLOCK_1 (FLL1, 98.304 MHz: AIF1's domain)", ASYNC_CLOCK_1, 0x074F, 4u << 8 | 4u) ||
+	    !set("ASYNC_CLOCK_1 (ASYNCCLK_ENA)", ASYNC_CLOCK_1, 0x0040, 0x0040) ||
+	    !set("ASYNC_SAMPLE_RATE_1 (48 kHz)", ASYNC_SAMPLE_RATE_1, 0x001F, 0x03)) {
 		return false;
 	}
 	clocked = true;
@@ -809,7 +814,7 @@ step_aif(void)
 		(void)update(GPIO1_CTRL_1 + 2 * (n - 1), 0x03FF, 0);    /* FN 0: AIF1; not a GPIO */
 	}
 	if (!set("AIF1_BCLK_CTRL (slave, 1.536 MHz)", AIF1_BCLK_CTRL, 0x003F, AIF1_BCLK_1M536) ||
-	    !set("AIF1_RATE_CTRL (SYNCCLK 48 kHz)", AIF1_RATE_CTRL, 0xF800, 0) ||
+	    !set("AIF1_RATE_CTRL (ASYNCCLK rate 1: 48 kHz)", AIF1_RATE_CTRL, 0xF800, 8u << 11) ||
 	    !set("AIF1_FORMAT (I2S)", AIF1_FORMAT, 0x0007, AIF1_FMT_I2S) ||
 	    !set("AIF1_RX_BCLK_RATE (32 BCLKs a frame)", AIF1_RX_BCLK_RATE, 0x1FFF, 32) ||
 	    !set("AIF1_FRAME_CTRL_1 (16-bit, slot 16)", AIF1_FRAME_CTRL_1, 0x3F00 | 0x00FF, AIF1_WL_SLOT_16) ||
