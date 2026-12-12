@@ -562,6 +562,8 @@ step_jack(void)
 #define SAMPLE_RATE_1           0x0102
 #define ASYNC_CLOCK_1           0x0112  /* AIF1's clock domain: SRC [3:0], FREQ [10:8], ENA 6 */
 #define ASYNC_SAMPLE_RATE_1     0x0113  /* 3 is 48 kHz */
+#define SAMPLE_RATE_2           0x0103  /* SYNCCLK rate 2's sample rate: the domain IN3L is in (mixer_paths.xml) */
+#define ASYNC_SAMPLE_RATE_2     0x0114
 #define FLL1                    0x0170  /* CONTROL_n at +n (1-6), the gains +8, CONTROL_10 +0xA, _11 +0xB, DIGITAL_TEST_1 +0xD */
 #define IRQ1_RAW_STATUS_2       0x1881
 #define  FLL1_LOCK              0x0100
@@ -685,7 +687,9 @@ step_clocks(void)
 	    !set("SYSTEM_CLOCK_1 (SYSCLK_ENA)", SYSTEM_CLOCK_1, 0x0040, 0x0040) ||
 	    !set("ASYNC_CLOCK_1 (FLL1, 98.304 MHz: AIF1's domain)", ASYNC_CLOCK_1, 0x074F, 4u << 8 | 4u) ||
 	    !set("ASYNC_CLOCK_1 (ASYNCCLK_ENA)", ASYNC_CLOCK_1, 0x0040, 0x0040) ||
-	    !set("ASYNC_SAMPLE_RATE_1 (48 kHz)", ASYNC_SAMPLE_RATE_1, 0x001F, 0x03)) {
+	    !set("ASYNC_SAMPLE_RATE_1 (48 kHz)", ASYNC_SAMPLE_RATE_1, 0x001F, 0x03) ||
+	    !set("SAMPLE_RATE_2 (48 kHz: IN3L's domain)", SAMPLE_RATE_2, 0x001F, 0x03) ||
+	    !set("ASYNC_SAMPLE_RATE_2 (48 kHz)", ASYNC_SAMPLE_RATE_2, 0x001F, 0x03)) {
 		return false;
 	}
 	clocked = true;
@@ -755,7 +759,8 @@ static bool aif_on;
 #define  MICB1_ENA              0x0001
 #define MIC_BIAS_CTRL_5         0x021C  /* MICB1A_ENA 0 */
 #define  MICB1A_ENA             0x0001
-#define IN3L_CONTROL            0x0320  /* IN3_DMIC_SUP [12:11] */
+#define IN3L_CONTROL            0x0320  /* HPF 15, IN3_DMIC_SUP [12:11] */
+#define IN3L_RATE_CONTROL       0x0323  /* IN3L_RATE [15:11]: 0 is SYNCCLK rate 1, 1 rate 2 */
 #define  IN3_DMIC_SUP_SHIFT     11
 #define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 2..6 are 384 kHz..6.144 MHz (madera_in_dmic_osr) */
 #define  IN3_OSR_SHIFT          8
@@ -780,7 +785,9 @@ step_mic(void)
 	    !set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external capacitor, on)", MIC_BIAS_CTRL_1,
 	    (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA), (uint16_t)(MICB1_EXT_CAP | 3u << MICB1_LVL_SHIFT | MICB1_ENA)) ||
 	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on)", MIC_BIAS_CTRL_5, MICB1A_ENA, MICB1A_ENA) ||
-	    !set("IN3L_CONTROL (reference MICBIAS1, digital input)", IN3L_CONTROL, 0x1800, 1u << IN3_DMIC_SUP_SHIFT) ||
+	    !set("IN3L_CONTROL (reference MICBIAS1, digital input, HPF)", IN3L_CONTROL, 0x9800,
+	    (1u << 15) | 1u << IN3_DMIC_SUP_SHIFT) ||
+	    !set("IN3L_RATE_CONTROL (SYNCCLK rate 2, as mixer_paths.xml)", IN3L_RATE_CONTROL, 0xF800, 1u << 11) ||
 	    !set("DMIC3L_CONTROL (3.072 MHz oversampling)", DMIC3L_CONTROL, 0x0700, IN3_OSR_3M072 << IN3_OSR_SHIFT) ||
 	    !set("ADC_DIGITAL_VOLUME_3L (unmuted, the volume)", ADC_DIGITAL_VOLUME_3L, 0x01FF, mic_vol & 0xFF) ||
 	    !set("INPUT_ENABLES (IN3L_ENA)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
