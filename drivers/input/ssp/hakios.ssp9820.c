@@ -348,13 +348,15 @@ power_on(void)
 	bus.div_ratio = div_ratio;
 	{
 		/* USI00's IP clock parent is PLL_SHARED3 (enabled by the bootloader). Wait for its STABLE
-		 * bit before writing the USI mode: without a clock, that write is an external abort. */
+		 * bit before writing the USI mode: without a clock, that write is an external abort.
+		 * LOCKTIME is 20 bits (up to ~40 ms at 26 MHz), so allow 100 ms. */
 		if (cmu_cmu) {
-			uint64_t deadline = deadline_ms(10);
+			uint64_t deadline = deadline_ms(100);
 
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
-			say("shub: 2: PLL_SHARED3 %08x (stable %u)\n", rd(cmu_cmu, 0x1C0), (rd(cmu_cmu, 0x1C0) >> 29) & 1);
+			say("shub: 2: PLL_SHARED3 %08x (stable %u), LOCKTIME %08x\n", rd(cmu_cmu, 0x1C0),
+			    (rd(cmu_cmu, 0x1C0) >> 29) & 1, rd(cmu_cmu, 0x18));
 		}
 	}
 	hakios_exynos_spi_power(&bus);
