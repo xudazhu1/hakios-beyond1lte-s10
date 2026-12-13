@@ -347,12 +347,17 @@ power_on(void)
 {
 	bus.div_ratio = div_ratio;
 	{
-		/* USI00's IP clock parent is PLL_SHARED3 (enabled by the bootloader). Wait for its STABLE
-		 * bit before writing the USI mode: without a clock, that write is an external abort.
-		 * LOCKTIME is 20 bits (up to ~40 ms at 26 MHz), so allow 100 ms. */
+		/* USI00's IP clock parent is PLL_SHARED3. Its CON0 ENABLE is set but STABLE is 0: make
+		 * sure PLL_CON1's PLL_ENABLE (bit 0) is set too, then wait for STABLE. */
 		if (cmu_cmu) {
-			uint64_t deadline = deadline_ms(100);
+			uint32_t c1 = rd(cmu_cmu, 0x1C4);
+			uint64_t deadline;
 
+			say("shub: 2: PLL_SHARED3 CON1 %08x\n", c1);
+			if ((c1 & 1u) == 0) {
+				wr(cmu_cmu, 0x1C4, c1 | 1u);
+			}
+			deadline = deadline_ms(100);
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
 			say("shub: 2: PLL_SHARED3 %08x (stable %u), LOCKTIME %08x\n", rd(cmu_cmu, 0x1C0),
