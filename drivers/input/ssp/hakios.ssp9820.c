@@ -2562,6 +2562,18 @@ hakios_ssp_init(void)
 	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+	{
+		/* Diagnosis only (shub=1): is USI00's IP clock parent (PLL_SHARED0/3) enabled and stable,
+		 * and which parent does its MUX select? No register is written and USI_CON is not touched. */
+		vm_offset_t cmu_cmu = ml_io_map(0x1A240000UL, 0x8000);
+		uint32_t p0 = cmu_cmu ? rd(cmu_cmu, 0x160) : 0;
+		uint32_t p3 = cmu_cmu ? rd(cmu_cmu, 0x1C0) : 0;
+		uint32_t mx = cmu_pc ? rd(cmu_pc, 0x180) : 0;
+
+		say("shub: diag: PLL_SHARED0 %08x (enable %u stable %u), PLL_SHARED3 %08x (enable %u stable %u), "
+		    "USI00 MUX %08x (sel %u busy %u)\n", p0, (p0 >> 31) & 1, (p0 >> 29) & 1, p3, (p3 >> 31) & 1,
+		    (p3 >> 29) & 1, mx, (mx >> 4) & 1, (mx >> 7) & 1);
+	}
 	if (!cmu_pc || !alive || !peric0 || !hakios_exynos_spi_map(&bus, say)) {
 		say("shub: init: a block could not be mapped\n");
 	}
