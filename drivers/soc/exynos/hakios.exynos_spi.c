@@ -22,9 +22,11 @@
 #include <mach/vm_prot.h>
 #include <sys/hakios.xnu.h>
 
-/* pmap_map_bd(): map device registers into the kernel's own page tables, avoiding the VM's dynamic ranges
- * (ml_io_map and IOKit both hand back 0x100... addresses on the S10, which no table maps). */
-extern vm_map_address_t pmap_map_bd(vm_map_address_t virt, vm_offset_t start, vm_offset_t end, vm_prot_t prot);
+/* pmap_map(): map device registers into the kernel's own page tables, allocating their translation tables.
+ * ml_io_map and IOKit both hand back 0x100... addresses on the S10, which no table maps; this way does not
+ * depend on those ranges. */
+extern vm_map_address_t pmap_map(vm_map_address_t virt, vm_offset_t start, vm_offset_t end, vm_prot_t prot,
+    unsigned int flags);
 
 
 #define CH_CFG                  0x00
@@ -78,7 +80,7 @@ deadline_us(uint64_t us)
 	return mach_absolute_time() + interval;
 }
 
-#define HAKIOS_IO_VA_BASE       0xfffffffb00000000ULL
+#define HAKIOS_IO_VA_BASE       0xfffffff7c67f0000ULL  /* the tail of XNU's io_submap (0xfffffff7c6000000-0xfffffff7c6800000), whose page tables exist */
 static vm_offset_t hakios_io_va = HAKIOS_IO_VA_BASE;
 
 /* pa..pa+size at a page-aligned VA of our own; returns the VA of pa (offset included), or 0. */
@@ -89,9 +91,8 @@ map_io(uint64_t pa, uint64_t size)
 	vm_offset_t end = (vm_offset_t)((pa + size + 0xfff) & ~0xfffULL);
 	vm_offset_t va = hakios_io_va;
 
-	if (pmap_map_bd(va, start, end, VM_PROT_READ | VM_PROT_WRITE) == 0) {
-		return 0;
-	}
+	/* 0x7 is VM_WIMG_IO: device registers, not cacheable. */
+	(void)pmap_map(va, start, end, VM_PROT_READ | VM_PROT_WRITE, 0x7u);
 	hakios_io_va = va + (end - start);
 	return va + (vm_offset_t)(pa & 0xfff);
 }
