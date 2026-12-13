@@ -156,6 +156,8 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 		}
 		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3u);
 	}
+	printf("shub: power: BUS %08x USI00 %08x QCH %08x\n", rd(bus->cmu, 0x100), rd(bus->cmu, bus->mux),
+	    rd(bus->cmu, bus->qch));
 	/* Samsung's usi_v2 driver writes only the mode word. */
 	delay(100);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
