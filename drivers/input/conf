@@ -34,3 +34,12 @@ driver SSP
 	help    magnetometer, barometer, light and proximity sensors read into /dev/hakios-sensors (shub=N, 6 steps: 1 a look,
 	help    2 powered, 3 the ROM's version, 4 the firmware, 5 SSP, 6 the sensors on). Needs fw/bcm_sensorhub_a1.bin
 	help    (devices/starlte/firmware/sensorhub/) for step 4
+
+driver SSP9820
+	file    bsd/dev/hakios.ssp9820.c
+	requires EXYNOS_SPI EXYNOS_ACPM
+	default n
+	help    the Galaxy S10's sensor hub: the same BCM4775 B0 as the S9, but on PERIC0's SPI1 (spi@10450000, gpp0) instead
+	help    of the CHUB's SPI, with MCU_REQ/RESP on gpg4 and no CHUB power domain (shub=N, same 6 steps). Its firmware is
+	help    fw/bcm_sensorhub_a1.bin (devices/beyond1lte/firmware/sensorhub/, Android R's bbd_patch_file_beyond.h);
+	help    /dev/hakios-gnss and gnsstool are shared with the S9's GNSS work (docs/gnss.md)

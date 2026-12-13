@@ -172,7 +172,7 @@ void hakios_bt_console(__unused const char *arg) { loader_log_line("usb: bt: thi
 extern void loader_log_line(const char *line);
 void hakios_warm_console(const char *arg);
 void hakios_warm_console(__unused const char *arg) { loader_log_line("usb: warm: this kernel has no warm restart\n"); }
-#ifndef HAKIOS_SSP
+#if !defined(HAKIOS_SSP) && !defined(HAKIOS_SSP9820)
 void hakios_ssp_init(void) {}
 void hakios_ssp_console(__unused const char *arg) {}  /* the USB console's "sensors": no hub driver */
 #endif
