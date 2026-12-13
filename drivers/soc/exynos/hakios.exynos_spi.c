@@ -150,6 +150,14 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 		while ((rd(bus->cmu, bus->div) & CMU_DIV_BUSY) && mach_absolute_time() < deadline) {
 		}
 	}
+	if (bus->cmu && bus->mux && bus->ngates >= 3) {
+		/* Switch the USI's IP clock parent to the oscillator, but stop the clock first: switching a
+		 * running IP clock is an external abort on the S10 (bil earlier: SError at DAIFClr). */
+		wr(bus->cmu, bus->gates[2], rd(bus->cmu, bus->gates[2]) & ~CMU_GATE_ON);
+		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~0x10u);
+		delay(10);
+		wr(bus->cmu, bus->gates[2], rd(bus->cmu, bus->gates[2]) | CMU_GATE_MANUAL | CMU_GATE_ON);
+	}
 	/* Let the clock settle, then take the USI out of reset before setting its mode: on the S10 USI00
 	 * comes out of the boot with USI_RESET still set, and writing the mode word then is an external abort. */
 	delay(100);
