@@ -360,6 +360,8 @@ power_on(void)
 	sleep_ms(NSTDBY_LOW_MS);
 	pin_set(peric0, BANK_GPG0, PIN_NSTDBY, true);
 	sleep_ms(AFTER_POWER_MS);
+	/* The clocks are on now: read back what power() wrote (2 = USI is an SPI; gpp0 CON 2222 = four pins). */
+	say("shub: 2: USI mode %x (2 is SPI), gpp0 CON %x\n", *(volatile uint32_t *)bus.usi, rd(peric0, BANK_GPP0));
 	look_pins("2");
 	return true;
 }
