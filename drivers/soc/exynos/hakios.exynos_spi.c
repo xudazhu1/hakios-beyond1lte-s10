@@ -19,8 +19,12 @@
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <sys/hakios.exynos_spi.h>
-#include <sys/hakios.physmap.h>
+#include <mach/vm_prot.h>
 #include <sys/hakios.xnu.h>
+
+/* pmap_map_bd(): map device registers into the kernel's own page tables, avoiding the VM's dynamic ranges
+ * (ml_io_map and IOKit both hand back 0x100... addresses on the S10, which no table maps). */
+extern vm_map_address_t pmap_map_bd(vm_map_address_t virt, vm_offset_t start, vm_offset_t end, vm_prot_t prot);
 
 
 #define CH_CFG                  0x00
@@ -74,12 +78,28 @@ deadline_us(uint64_t us)
 	return mach_absolute_time() + interval;
 }
 
+#define HAKIOS_IO_VA_BASE       0xfffffffb00000000ULL
+static vm_offset_t hakios_io_va = HAKIOS_IO_VA_BASE;
+
+/* pa..pa+size at a page-aligned VA of our own; returns the VA of pa (offset included), or 0. */
+static vm_offset_t
+map_io(uint64_t pa, uint64_t size)
+{
+	vm_offset_t start = (vm_offset_t)(pa & ~0xfffULL);
+	vm_offset_t end = (vm_offset_t)((pa + size + 0xfff) & ~0xfffULL);
+	vm_offset_t va = hakios_io_va;
+
+	if (pmap_map_bd(va, start, end, VM_PROT_READ | VM_PROT_WRITE) == 0) {
+		return 0;
+	}
+	hakios_io_va = va + (end - start);
+	return va + (vm_offset_t)(pa & 0xfff);
+}
+
 static vm_offset_t
 map_word(uint64_t pa)
 {
-	vm_offset_t page = hakios_physmap_io(pa & ~0xfffULL, 0x1000);
-
-	return page ? page + (pa & 0xfff) : 0;
+	return map_io(pa, 0x1000);
 }
 
 static uint32_t
@@ -107,9 +127,9 @@ hakios_exynos_spi_map(struct hakios_exynos_spi *bus, int (*say)(const char *, ..
 		say("%s: no FIFO size\n", bus->name);
 		return false;
 	}
-	bus->regs = hakios_physmap_io(bus->regs_pa, 0x1000);
+	bus->regs = map_io(bus->regs_pa, 0x1000);
 	bus->usi = map_word(bus->usi_mode_pa);
-	bus->cmu = bus->cmu_pa ? hakios_physmap_io(bus->cmu_pa, bus->cmu_size) : 0;
+	bus->cmu = bus->cmu_pa ? map_io(bus->cmu_pa, bus->cmu_size) : 0;
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
 	if (!bus->regs || !bus->usi || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);
