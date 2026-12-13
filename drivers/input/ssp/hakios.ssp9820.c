@@ -2560,20 +2560,7 @@ hakios_ssp_init(void)
 	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	{
-		/* One-shot diagnosis only: map, but read no register (this build must not fault). */
-		vm_offset_t u = ml_io_map(0x10421000UL, 0x1000);
-		vm_offset_t r = ml_io_map(0x10450000UL, 0x1000);
-
-		say("shub: diag: PAGE_SIZE %u usi %lx -> %llx; regs %lx -> %llx; cmu %lx -> %llx; alive %lx -> %llx; peric0 %lx -> %llx\n",
-		    (unsigned)PAGE_SIZE,
-		    (unsigned long)u, (unsigned long long)(u ? kvtophys(u) : 0),
-		    (unsigned long)r, (unsigned long long)(r ? kvtophys(r) : 0),
-		    (unsigned long)cmu_pc, (unsigned long long)(cmu_pc ? kvtophys(cmu_pc) : 0),
-		    (unsigned long)alive, (unsigned long long)(alive ? kvtophys(alive) : 0),
-		    (unsigned long)peric0, (unsigned long long)(peric0 ? kvtophys(peric0) : 0));
-	}
-	if (!cmu_pc || !alive || !peric0) {
+	if (!cmu_pc || !alive || !peric0 || !hakios_exynos_spi_map(&bus, say)) {
 		say("shub: init: a block could not be mapped\n");
 	}
 	if (kernel_thread_start(shub_thread, (void *)(uintptr_t)n, &thread) == KERN_SUCCESS) {

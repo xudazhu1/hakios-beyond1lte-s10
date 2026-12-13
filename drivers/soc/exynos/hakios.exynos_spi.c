@@ -120,8 +120,8 @@ hakios_exynos_spi_map(struct hakios_exynos_spi *bus, int (*say)(const char *, ..
 	if (bus->cmu) {
 		uint32_t div = bus->div ? rd(bus->cmu, bus->div) : 0;
 
-		say("%s: USI mode %x (2 is SPI), CMU mux %x, divider %x (%u MHz / %u = %u MHz, SCLK a quarter of it), gates %x %x "
-		    "%x %x, Q-channel %x\n", bus->name, *(volatile uint32_t *)bus->usi, bus->mux ? rd(bus->cmu, bus->mux) : 0, div,
+		say("%s: USI mode word at %p (2 is SPI), CMU mux %x, divider %x (%u MHz / %u = %u MHz, SCLK a quarter of it), gates %x %x "
+		    "%x %x, Q-channel %x\n", bus->name, (void *)bus->usi, bus->mux ? rd(bus->cmu, bus->mux) : 0, div,
 		    bus->ipclk_mhz, (div & 0xf) + 1, bus->ipclk_mhz / ((div & 0xf) + 1),
 		    bus->ngates > 0 ? rd(bus->cmu, bus->gates[0]) : 0, bus->ngates > 1 ? rd(bus->cmu, bus->gates[1]) : 0,
 		    bus->ngates > 2 ? rd(bus->cmu, bus->gates[2]) : 0, bus->ngates > 3 ? rd(bus->cmu, bus->gates[3]) : 0,
