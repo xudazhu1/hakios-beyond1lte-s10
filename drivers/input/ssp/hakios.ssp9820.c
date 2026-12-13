@@ -2560,16 +2560,20 @@ hakios_ssp_init(void)
 	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	(void)hakios_exynos_spi_map(&bus, say);
 	{
-		/* One-shot diagnosis: does the page table actually translate these MMIO mappings? */
-		say("shub: diag: PAGE_SIZE %u usi %lx -> phys %llx; regs %lx -> %llx; cmu %lx -> %llx; pins %lx -> %llx\n",
-		    (unsigned)PAGE_SIZE, (unsigned long)bus.usi, (unsigned long long)kvtophys((vm_offset_t)bus.usi),
-		    (unsigned long)bus.regs, (unsigned long long)kvtophys((vm_offset_t)bus.regs),
-		    (unsigned long)bus.cmu, (unsigned long long)(bus.cmu ? kvtophys((vm_offset_t)bus.cmu) : 0),
-		    (unsigned long)bus.pins, (unsigned long long)(bus.pins ? kvtophys((vm_offset_t)bus.pins) : 0));
+		/* One-shot diagnosis only: map, but read no register (this build must not fault). */
+		vm_offset_t u = ml_io_map(0x10421000UL, 0x1000);
+		vm_offset_t r = ml_io_map(0x10450000UL, 0x1000);
+
+		say("shub: diag: PAGE_SIZE %u usi %lx -> %llx; regs %lx -> %llx; cmu %lx -> %llx; alive %lx -> %llx; peric0 %lx -> %llx\n",
+		    (unsigned)PAGE_SIZE,
+		    (unsigned long)u, (unsigned long long)(u ? kvtophys(u) : 0),
+		    (unsigned long)r, (unsigned long long)(r ? kvtophys(r) : 0),
+		    (unsigned long)cmu_pc, (unsigned long long)(cmu_pc ? kvtophys(cmu_pc) : 0),
+		    (unsigned long)alive, (unsigned long long)(alive ? kvtophys(alive) : 0),
+		    (unsigned long)peric0, (unsigned long long)(peric0 ? kvtophys(peric0) : 0));
 	}
-	if (!cmu_pc || !alive || !peric0 || !bus.regs) {
+	if (!cmu_pc || !alive || !peric0) {
 		say("shub: init: a block could not be mapped\n");
 	}
 	if (kernel_thread_start(shub_thread, (void *)(uintptr_t)n, &thread) == KERN_SUCCESS) {
