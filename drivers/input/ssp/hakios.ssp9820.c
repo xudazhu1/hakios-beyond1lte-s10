@@ -356,13 +356,13 @@ power_on(void)
 			uint64_t deadline;
 
 			say("shub: 2: PLL_SHARED3 before CON0 %08x CON1 %08x\n", rd(cmu_cmu, 0x1C0), c1);
-			wr(cmu_cmu, 0x1C0, 0x001F0103u);           /* off, DIV_P=1 DIV_M=31 DIV_S=3 */
+			wr(cmu_cmu, 0x1C0, 0x003E0104u);           /* off, DIV_P=1 DIV_M=62 DIV_S=4 */
 			delay(10);
 			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u & ~0xff00u) | 1u);
 			if ((rd(cmu_cmu, 0x1C8) & 1u) == 0) {
 				wr(cmu_cmu, 0x1C8, rd(cmu_cmu, 0x1C8) | 1u);   /* PLL_DAC_EN */
 			}
-			wr(cmu_cmu, 0x1C0, 0x801F0103u);           /* on */
+			wr(cmu_cmu, 0x1C0, 0x803E0104u);           /* on */
 			deadline = deadline_ms(100);
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
