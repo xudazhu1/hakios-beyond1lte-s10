@@ -21,6 +21,9 @@
 #include <sys/hakios.exynos_spi.h>
 #include <sys/hakios.xnu.h>
 
+/* VM_WIMG_IO (osfmk/arm/memory_types.h): coherent, not cacheable, guarded -- device registers. */
+#define HAKIOS_VM_WIMG_IO       0x7u
+
 
 #define CH_CFG                  0x00
 #define  CH_TXCH_ON             (1u << 0)
@@ -76,7 +79,7 @@ deadline_us(uint64_t us)
 static vm_offset_t
 map_word(uint64_t pa)
 {
-	vm_offset_t page = ml_io_map(pa & ~0xfffULL, 0x1000);
+	vm_offset_t page = ml_io_map_unmappable(pa & ~0xfffULL, 0x1000, HAKIOS_VM_WIMG_IO);
 
 	return page ? page + (pa & 0xfff) : 0;
 }
@@ -106,9 +109,9 @@ hakios_exynos_spi_map(struct hakios_exynos_spi *bus, int (*say)(const char *, ..
 		say("%s: no FIFO size\n", bus->name);
 		return false;
 	}
-	bus->regs = ml_io_map(bus->regs_pa, 0x1000);
+	bus->regs = ml_io_map_unmappable(bus->regs_pa, 0x1000, HAKIOS_VM_WIMG_IO);
 	bus->usi = map_word(bus->usi_mode_pa);
-	bus->cmu = bus->cmu_pa ? ml_io_map(bus->cmu_pa, bus->cmu_size) : 0;
+	bus->cmu = bus->cmu_pa ? ml_io_map_unmappable(bus->cmu_pa, bus->cmu_size, HAKIOS_VM_WIMG_IO) : 0;
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
 	if (!bus->regs || !bus->usi || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);
