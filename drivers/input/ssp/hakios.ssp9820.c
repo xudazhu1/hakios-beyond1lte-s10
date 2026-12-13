@@ -198,7 +198,7 @@ static struct hakios_exynos_spi bus = {
 	.mode = 3,                              /* CPOL 1, CPHA 1 */
 };
 
-static vm_offset_t cmu_pc, alive, peric0;
+static vm_offset_t cmu_pc, cmu_cmu, alive, peric0;
 static uint32_t steps, keep = 1, log_frames, div_ratio = 15;
 static uint32_t ap_awake;                       /* shub_ap_awake: WAKEUP and RESUME after the setup (hakios_ssp_init(): 1 on the S9+) */
 static uint32_t mag_board;                      /* shub_mag: 1 G965F, 2 G965N: which PDC matrix */
@@ -346,6 +346,17 @@ static bool
 power_on(void)
 {
 	bus.div_ratio = div_ratio;
+	{
+		/* USI00's IP clock parent is PLL_SHARED3 (enabled by the bootloader). Wait for its STABLE
+		 * bit before writing the USI mode: without a clock, that write is an external abort. */
+		if (cmu_cmu) {
+			uint64_t deadline = deadline_ms(10);
+
+			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
+			}
+			say("shub: 2: PLL_SHARED3 %08x (stable %u)\n", rd(cmu_cmu, 0x1C0), (rd(cmu_cmu, 0x1C0) >> 29) & 1);
+		}
+	}
 	hakios_exynos_spi_power(&bus);
 	hakios_exynos_spi_reset(&bus);
 	say("shub: 2: SPI set up: USI00 divider %08x (ratio %u)\n", rd(cmu_pc, 0x1804),
@@ -2565,7 +2576,7 @@ hakios_ssp_init(void)
 	{
 		/* Diagnosis only (shub=1): is USI00's IP clock parent (PLL_SHARED0/3) enabled and stable,
 		 * and which parent does its MUX select? No register is written and USI_CON is not touched. */
-		vm_offset_t cmu_cmu = ml_io_map(0x1A240000UL, 0x8000);
+		cmu_cmu = ml_io_map(0x1A240000UL, 0x8000);
 		uint32_t p0 = cmu_cmu ? rd(cmu_cmu, 0x160) : 0;
 		uint32_t p3 = cmu_cmu ? rd(cmu_cmu, 0x1C0) : 0;
 		uint32_t mx = cmu_pc ? rd(cmu_pc, 0x180) : 0;

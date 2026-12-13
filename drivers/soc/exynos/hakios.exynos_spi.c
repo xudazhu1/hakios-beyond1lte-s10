@@ -138,27 +138,9 @@ void
 hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 {
 	/*
-	 * The S10's bootloader clocks USI00, but its IP clock parent is the PERIC0 PLL, which has no
-	 * output under XNU. Switch the parent to the oscillator first, the way cmucal's set_parent does:
-	 * drop QCH's CLOCK_REQ (the IP clock stops), move the mux, then request the clock again.
+	 * The S10's USI00 MUX selects PLL_SHARED3 (enable 1); hakios_ssp9820.c waits for its STABLE
+	 * bit before this, so only the mode word is needed, as in Samsung's usi_v2 driver.
 	 */
-	if (bus->cmu && bus->mux && bus->qch) {
-		uint64_t deadline = deadline_us(1000);
-
-		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) & ~2u);
-		/* PCLK's parent mux (BUS, 0x100) and IPCLK's (USI00, 0x180) both select PLL_SHARED3,
-		 * which is enabled but not locked; move both to the oscillator and wait for each BUSY. */
-		wr(bus->cmu, 0x100, rd(bus->cmu, 0x100) & ~0x10u);
-		while ((rd(bus->cmu, 0x100) & 0x80u) && mach_absolute_time() < deadline) {
-		}
-		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~0x10u);
-		while ((rd(bus->cmu, bus->mux) & 0x80u) && mach_absolute_time() < deadline) {
-		}
-		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3u);
-	}
-	printf("shub: power: BUS %08x USI00 %08x QCH %08x\n", rd(bus->cmu, 0x100), rd(bus->cmu, bus->mux),
-	    rd(bus->cmu, bus->qch));
-	/* Samsung's usi_v2 driver writes only the mode word. */
 	delay(100);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
 	if (bus->pins) {
