@@ -138,10 +138,17 @@ void
 hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 {
 	/*
-	 * The S10's bootloader already clocks USI00 (spi1 is enabled in its dtbo: PCLK/IPCLK on, 200 MHz,
-	 * divider 0). Samsung's usi_v2 driver only writes the mode word; re-writing the gates, divider and
-	 * mux here stopped the clock and made this write an external abort.
+	 * The S10's bootloader clocks USI00, but its IP clock parent is the PERIC0 PLL, which has no
+	 * output under XNU. Switch the parent to the oscillator first, the way cmucal's set_parent does:
+	 * drop QCH's CLOCK_REQ (the IP clock stops), move the mux, then request the clock again.
 	 */
+	if (bus->cmu && bus->mux && bus->qch) {
+		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) & ~2u);
+		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~0x10u);
+		delay(10);
+		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3u);
+	}
+	/* Samsung's usi_v2 driver writes only the mode word. */
 	delay(100);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
 	if (bus->pins) {
