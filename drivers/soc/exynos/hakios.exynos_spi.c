@@ -143,9 +143,13 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 	 * drop QCH's CLOCK_REQ (the IP clock stops), move the mux, then request the clock again.
 	 */
 	if (bus->cmu && bus->mux && bus->qch) {
+		uint64_t deadline = deadline_us(1000);
+
 		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) & ~2u);
 		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~0x10u);
-		delay(10);
+		/* cmucal's set_parent waits for the mux's BUSY bit (7) before restarting the clock. */
+		while ((rd(bus->cmu, bus->mux) & 0x80u) && mach_absolute_time() < deadline) {
+		}
 		wr(bus->cmu, bus->qch, rd(bus->cmu, bus->qch) | 3u);
 	}
 	/* Samsung's usi_v2 driver writes only the mode word. */
