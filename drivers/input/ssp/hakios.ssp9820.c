@@ -347,27 +347,27 @@ power_on(void)
 {
 	bus.div_ratio = div_ratio;
 	{
-		/* USI00's IP clock parent is PLL_SHARED3. Its CON0 ENABLE is set but STABLE is 0: with
-		 * DIV_S=0 the VCO is 26/4*98 = 637 MHz, below this PLL's range. Disable it, set DIV_S=1
-		 * (VCO 1.27 GHz, same output), clear CON1's MANUAL, enable, then wait for STABLE. */
+		/* USI00's IP clock parent is PLL_SHARED3. Samsung's spi driver sets ipclk to 100 MHz
+		 * (spi-s3c64xx.c: max_speed_hz 25 MHz * 4; lhd.conf LheClockMHz=100). 26 MHz / 1 * 31 / 2^3
+		 * = 100.75 MHz, VCO 806 MHz, inside the PLL's range. The bootloader left a 637 MHz VCO
+		 * setting that never locks (spi1 is disabled in its dts). */
 		if (cmu_cmu) {
-			uint32_t c0 = rd(cmu_cmu, 0x1C0);
 			uint32_t c1 = rd(cmu_cmu, 0x1C4);
 			uint64_t deadline;
 
-			say("shub: 2: PLL_SHARED3 CON0 %08x CON1 %08x CON2 %08x\n", c0, c1, rd(cmu_cmu, 0x1C8));
-			wr(cmu_cmu, 0x1C0, c0 & ~0x80000000u & ~0xfu);
+			say("shub: 2: PLL_SHARED3 before CON0 %08x CON1 %08x\n", rd(cmu_cmu, 0x1C0), c1);
+			wr(cmu_cmu, 0x1C0, 0x001F0103u);           /* off, DIV_P=1 DIV_M=31 DIV_S=3 */
 			delay(10);
-			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u) | 1u);
+			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u & ~0xff00u) | 1u);
 			if ((rd(cmu_cmu, 0x1C8) & 1u) == 0) {
 				wr(cmu_cmu, 0x1C8, rd(cmu_cmu, 0x1C8) | 1u);   /* PLL_DAC_EN */
 			}
-			wr(cmu_cmu, 0x1C0, (c0 & ~0xfu) | 1u);
+			wr(cmu_cmu, 0x1C0, 0x801F0103u);           /* on */
 			deadline = deadline_ms(100);
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
-			say("shub: 2: PLL_SHARED3 %08x (stable %u), LOCKTIME %08x\n", rd(cmu_cmu, 0x1C0),
-			    (rd(cmu_cmu, 0x1C0) >> 29) & 1, rd(cmu_cmu, 0x18));
+			say("shub: 2: PLL_SHARED3 %08x (stable %u)\n", rd(cmu_cmu, 0x1C0),
+			    (rd(cmu_cmu, 0x1C0) >> 29) & 1);
 		}
 	}
 	hakios_exynos_spi_power(&bus);
