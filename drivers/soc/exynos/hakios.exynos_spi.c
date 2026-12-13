@@ -76,7 +76,7 @@ deadline_us(uint64_t us)
 static vm_offset_t
 map_word(uint64_t pa)
 {
-	vm_offset_t page = ml_io_map_unmappable(pa & ~0xfffULL, 0x1000, 0x7u);
+	vm_offset_t page = ml_io_map(pa & ~0xfffULL, 0x1000);
 
 	return page ? page + (pa & 0xfff) : 0;
 }
@@ -109,9 +109,9 @@ hakios_exynos_spi_map(struct hakios_exynos_spi *bus, int (*say)(const char *, ..
 	if (bus->regs) {
 		return true;            /* mapped once, in the startup phase (hakios_ssp_init) */
 	}
-	bus->regs = ml_io_map_unmappable(bus->regs_pa, 0x1000, 0x7u);
+	bus->regs = ml_io_map(bus->regs_pa, 0x1000);
 	bus->usi = map_word(bus->usi_mode_pa);
-	bus->cmu = bus->cmu_pa ? ml_io_map_unmappable(bus->cmu_pa, bus->cmu_size, 0x7u) : 0;
+	bus->cmu = bus->cmu_pa ? ml_io_map(bus->cmu_pa, bus->cmu_size) : 0;
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
 	if (!bus->regs || !bus->usi || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);

@@ -2555,13 +2555,11 @@ hakios_ssp_init(void)
 		make_gnss_device();
 	}
 	/*
-	 * Map here, in XNU's startup phase, not in the thread. ml_io_map_unmappable() uses kernel_map (not the
-	 * 8 MiB io_submap, whose second 2 MiB block the S10's 16 KiB page tables do not link): the same path UFS
-	 * uses. A thread started afterwards gets only the early 0x100... addresses.
+	 * Map here, in XNU's startup phase, not in the thread. ml_io_map() gives a 16 KiB-aligned start (io_map.c): the S10's 16 KiB page tables write a whole group of four PTEs. A thread started afterwards gets only the early 0x100... addresses.
 	 */
-	cmu_pc = ml_io_map_unmappable(0x10400000UL, 0x4000, 0x7u);
-	alive = ml_io_map_unmappable(GPIO_ALIVE_PA, 0x1000, 0x7u);
-	peric0 = ml_io_map_unmappable(GPIO_PERIC0_PA, 0x1000, 0x7u);
+	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
+	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
+	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 	if (!cmu_pc || !alive || !peric0 || !hakios_exynos_spi_map(&bus, say)) {
 		say("shub: init: a block could not be mapped\n");
 	}
