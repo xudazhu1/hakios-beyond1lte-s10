@@ -358,7 +358,9 @@ power_on(void)
 			say("shub: 2: PLL_SHARED3 before CON0 %08x CON1 %08x\n", rd(cmu_cmu, 0x1C0), c1);
 			wr(cmu_cmu, 0x1C0, 0x003E0104u);           /* off, DIV_P=1 DIV_M=62 DIV_S=4 */
 			delay(10);
-			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u & ~0xff00u) | 1u);
+			/* Clear PLL_MANUAL (bit 6) and the fractional DIV_K (bits 8-15); set PLL_ENABLE (bit 0)
+			 * and PLL_POWER (bit 1): both are needed for the PLL to lock. */
+			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u & ~0xff00u) | 3u);
 			if ((rd(cmu_cmu, 0x1C8) & 1u) == 0) {
 				wr(cmu_cmu, 0x1C8, rd(cmu_cmu, 0x1C8) | 1u);   /* PLL_DAC_EN */
 			}
