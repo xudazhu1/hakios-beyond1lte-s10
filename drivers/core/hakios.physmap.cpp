@@ -10,6 +10,7 @@
 /* (declared for C in sys/hakios.physmap.h, which the IOKit side of the build does not see) */
 extern "C" vm_offset_t hakios_physmap_wc(uint64_t pa, uint64_t bytes);
 extern "C" vm_offset_t hakios_physmap_cached(uint64_t pa, uint64_t bytes);
+extern "C" vm_offset_t hakios_physmap_io(uint64_t pa, uint64_t bytes);
 
 static vm_offset_t
 physmap(uint64_t pa, uint64_t bytes, IOOptionBits cache)
@@ -40,4 +41,11 @@ extern "C" vm_offset_t
 hakios_physmap_cached(uint64_t pa, uint64_t bytes)
 {
 	return physmap(pa, bytes, kIOMapCopybackCache);
+}
+
+/* Device registers: uncached, so a read or a write reaches the block at once (kIOMapInhibitCache). */
+extern "C" vm_offset_t
+hakios_physmap_io(uint64_t pa, uint64_t bytes)
+{
+	return physmap(pa, bytes, kIOMapInhibitCache);
 }
