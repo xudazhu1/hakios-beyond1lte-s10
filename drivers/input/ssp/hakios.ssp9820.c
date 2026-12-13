@@ -2299,11 +2299,8 @@ shub_thread(void *param, __unused wait_result_t wr)
 {
 	steps = (uint32_t)(uintptr_t)param;
 	say("shub: the S10's sensor hub, %u steps\n", steps);
-	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
-	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
-	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
-	if (!cmu_pc || !alive || !peric0) {
-		say("shub: a block could not be mapped\n");
+	if (!bus.regs || !cmu_pc || !alive || !peric0) {
+		say("shub: a block was not mapped during startup\n");
 		goto out;
 	}
 	if (!look()) {
@@ -2556,6 +2553,17 @@ hakios_ssp_init(void)
 			thread_deallocate(thread);
 		}
 		make_gnss_device();
+	}
+	/*
+	 * Map here, in XNU's startup phase, not in the thread: ml_io_map's io_submap branch is right now (the bt
+	 * driver maps its UART the same way), while a thread started afterwards is given the early 0x100... addresses
+	 * that no page table maps.
+	 */
+	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
+	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
+	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
+	if (!cmu_pc || !alive || !peric0 || !hakios_exynos_spi_map(&bus, say)) {
+		say("shub: init: a block could not be mapped\n");
 	}
 	if (kernel_thread_start(shub_thread, (void *)(uintptr_t)n, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

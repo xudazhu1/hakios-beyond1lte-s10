@@ -19,14 +19,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <sys/hakios.exynos_spi.h>
-#include <mach/vm_prot.h>
 #include <sys/hakios.xnu.h>
-
-/* pmap_map(): map device registers into the kernel's own page tables, allocating their translation tables.
- * ml_io_map and IOKit both hand back 0x100... addresses on the S10, which no table maps; this way does not
- * depend on those ranges. */
-extern vm_map_address_t pmap_map(vm_map_address_t virt, vm_offset_t start, vm_offset_t end, vm_prot_t prot,
-    unsigned int flags);
 
 
 #define CH_CFG                  0x00
@@ -80,27 +73,12 @@ deadline_us(uint64_t us)
 	return mach_absolute_time() + interval;
 }
 
-#define HAKIOS_IO_VA_BASE       0xfffffff7c67f0000ULL  /* the tail of XNU's io_submap (0xfffffff7c6000000-0xfffffff7c6800000), whose page tables exist */
-static vm_offset_t hakios_io_va = HAKIOS_IO_VA_BASE;
-
-/* pa..pa+size at a page-aligned VA of our own; returns the VA of pa (offset included), or 0. */
-static vm_offset_t
-map_io(uint64_t pa, uint64_t size)
-{
-	vm_offset_t start = (vm_offset_t)(pa & ~0xfffULL);
-	vm_offset_t end = (vm_offset_t)((pa + size + 0xfff) & ~0xfffULL);
-	vm_offset_t va = hakios_io_va;
-
-	/* 0x7 is VM_WIMG_IO: device registers, not cacheable. */
-	(void)pmap_map(va, start, end, VM_PROT_READ | VM_PROT_WRITE, 0x7u);
-	hakios_io_va = va + (end - start);
-	return va + (vm_offset_t)(pa & 0xfff);
-}
-
 static vm_offset_t
 map_word(uint64_t pa)
 {
-	return map_io(pa, 0x1000);
+	vm_offset_t page = ml_io_map(pa & ~0xfffULL, 0x1000);
+
+	return page ? page + (pa & 0xfff) : 0;
 }
 
 static uint32_t
@@ -128,9 +106,12 @@ hakios_exynos_spi_map(struct hakios_exynos_spi *bus, int (*say)(const char *, ..
 		say("%s: no FIFO size\n", bus->name);
 		return false;
 	}
-	bus->regs = map_io(bus->regs_pa, 0x1000);
+	if (bus->regs) {
+		return true;            /* mapped once, in the startup phase (hakios_ssp_init) */
+	}
+	bus->regs = ml_io_map(bus->regs_pa, 0x1000);
 	bus->usi = map_word(bus->usi_mode_pa);
-	bus->cmu = bus->cmu_pa ? map_io(bus->cmu_pa, bus->cmu_size) : 0;
+	bus->cmu = bus->cmu_pa ? ml_io_map(bus->cmu_pa, bus->cmu_size) : 0;
 	bus->pins = bus->pins_pa ? map_word(bus->pins_pa) : 0;
 	if (!bus->regs || !bus->usi || (bus->cmu_pa && !bus->cmu) || (bus->pins_pa && !bus->pins)) {
 		say("%s: a block of the bus could not be mapped\n", bus->name);
