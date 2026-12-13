@@ -141,6 +141,10 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 	 * The S10's USI00 MUX selects PLL_SHARED3 (enable 1); hakios_ssp9820.c waits for its STABLE
 	 * bit before this, so only the mode word is needed, as in Samsung's usi_v2 driver.
 	 */
+	/* PLL_SHARED3 runs at 637 MHz; divide it down for the SPI (div_ratio 15 -> ~40 MHz IP clock). */
+	if (bus->cmu && bus->div && bus->div_ratio <= 0xf) {
+		wr(bus->cmu, bus->div, (rd(bus->cmu, bus->div) & ~0xfu) | bus->div_ratio);
+	}
 	delay(100);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
 	if (bus->pins) {

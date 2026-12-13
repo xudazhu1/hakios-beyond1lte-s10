@@ -347,15 +347,19 @@ power_on(void)
 {
 	bus.div_ratio = div_ratio;
 	{
-		/* USI00's IP clock parent is PLL_SHARED3. Its CON0 ENABLE is set but STABLE is 0: make
-		 * sure PLL_CON1's PLL_ENABLE (bit 0) is set too, then wait for STABLE. */
+		/* USI00's IP clock parent is PLL_SHARED3. Its CON0 ENABLE is set but STABLE is 0: with
+		 * DIV_S=0 the VCO is 26/4*98 = 637 MHz, below this PLL's range. Disable it, set DIV_S=1
+		 * (VCO 1.27 GHz, same output), clear CON1's MANUAL, enable, then wait for STABLE. */
 		if (cmu_cmu) {
+			uint32_t c0 = rd(cmu_cmu, 0x1C0);
 			uint32_t c1 = rd(cmu_cmu, 0x1C4);
 			uint64_t deadline;
 
-			say("shub: 2: PLL_SHARED3 CON1 %08x\n", c1);
-			/* bit 6 is PLL_MANUAL: while set, the PLL does not lock even with ENABLE (bit 0). */
+			say("shub: 2: PLL_SHARED3 CON0 %08x CON1 %08x\n", c0, c1);
+			wr(cmu_cmu, 0x1C0, c0 & ~0x80000000u & ~0xfu);
+			delay(10);
 			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u) | 1u);
+			wr(cmu_cmu, 0x1C0, (c0 & ~0xfu) | 1u);
 			deadline = deadline_ms(100);
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
