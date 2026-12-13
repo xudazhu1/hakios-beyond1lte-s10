@@ -150,6 +150,9 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 		while ((rd(bus->cmu, bus->div) & CMU_DIV_BUSY) && mach_absolute_time() < deadline) {
 		}
 	}
+	/* The clocks were just forced on: let the USI's IP clock settle before writing its mode word.
+	 * Writing it while the clock is still starting is an external abort on the S10 (SError). */
+	delay(100);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
 	if (bus->pins) {
 		uint32_t con = *(volatile uint32_t *)bus->pins;
