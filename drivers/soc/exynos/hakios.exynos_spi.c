@@ -155,8 +155,11 @@ hakios_exynos_spi_power(struct hakios_exynos_spi *bus)
 		 * output here yet: writing USI_CON then is an external abort. Use the oscillator instead. */
 		wr(bus->cmu, bus->mux, rd(bus->cmu, bus->mux) & ~0x10u);
 	}
-	/* Let the clock settle before touching the USI's mode word. */
+	/* Let the clock settle, then take the USI out of reset before setting its mode: on the S10 USI00
+	 * comes out of the boot with USI_RESET still set, and writing the mode word then is an external abort. */
 	delay(100);
+	*(volatile uint32_t *)bus->usi = 0;
+	delay(10);
 	*(volatile uint32_t *)bus->usi = USI_MODE_SPI;
 	if (bus->pins) {
 		uint32_t con = *(volatile uint32_t *)bus->pins;
