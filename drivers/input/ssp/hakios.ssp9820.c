@@ -354,9 +354,8 @@ power_on(void)
 			uint64_t deadline;
 
 			say("shub: 2: PLL_SHARED3 CON1 %08x\n", c1);
-			if ((c1 & 1u) == 0) {
-				wr(cmu_cmu, 0x1C4, c1 | 1u);
-			}
+			/* bit 6 is PLL_MANUAL: while set, the PLL does not lock even with ENABLE (bit 0). */
+			wr(cmu_cmu, 0x1C4, (c1 & ~0x40u) | 1u);
 			deadline = deadline_ms(100);
 			while (!(rd(cmu_cmu, 0x1C0) & (1u << 29)) && mach_absolute_time() < deadline) {
 			}
