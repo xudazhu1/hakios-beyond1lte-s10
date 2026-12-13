@@ -185,15 +185,15 @@
 
 static struct hakios_exynos_spi bus = {
 	.name = "shub-spi",
-	.regs_pa = 0x10450000UL,                              /* spi@10450000: SPI1 / USI00 */
-	.usi_mode_pa = 0x10421004UL,                           /* usi@10421004, usi_00 */
-	.cmu_pa = 0x10400000UL, .cmu_size = 0x4000,             /* CMU_PERIC0 */
-	.gates = { 0x2070, 0x202C, 0x206C }, .ngates = 3,      /* PCLK, RSTNSYNC, IPCLK */
-	.qch = 0x3024, .div = 0x1804, .mux = 0x0180,
+	.regs_pa = 0x10970000UL,                              /* spi@10970000: SPI17 / USI17 (BCM4773@0) */
+	.usi_mode_pa = 0x1082102CUL,                           /* usi@1082102C, usi_17 */
+	.cmu_pa = 0x10800000UL, .cmu_size = 0x4000,             /* CMU_PERIC1 */
+	.gates = { 0x211C, 0x2084, 0x2118 }, .ngates = 3,      /* PCLK, RSTNSYNC, IPCLK */
+	.qch = 0x3078, .div = 0x1834, .mux = 0x02C0,
 	.div_ratio = 15, .ipclk_mhz = 200,
-	.pins_pa = GPIO_PERIC0_PA + BANK_GPP0,  /* gpp0-0..3: MISO/MOSI/SCLK/nSS, function 2; MISO pull-down */
+	.pins_pa = 0x10830100UL,                /* gph0-0..3 (pinctrl@10830000): MISO/MOSI/SCLK/nSS, function 2 */
 	.pins_mask = 0xffffu, .pins_want = 0x2222u,
-	.pud_mask = 0xffffu, .pud_want = 0x0001u,
+	.pud_mask = 0xffffu, .pud_want = 0x0000u,
 	.fifo_bytes = 64,
 	.mode = 3,                              /* CPOL 1, CPHA 1 */
 };
@@ -2585,7 +2585,7 @@ hakios_ssp_init(void)
 	/*
 	 * Map here, in XNU's startup phase, not in the thread. ml_io_map() gives a 16 KiB-aligned start (io_map.c): the S10's 16 KiB page tables write a whole group of four PTEs. A thread started afterwards gets only the early 0x100... addresses.
 	 */
-	cmu_pc = ml_io_map(0x10400000UL, 0x4000);
+	cmu_pc = ml_io_map(0x10800000UL, 0x4000);
 	alive = ml_io_map(GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(GPIO_PERIC0_PA, 0x1000);
 	{
@@ -2594,10 +2594,10 @@ hakios_ssp_init(void)
 		cmu_cmu = ml_io_map(0x1A240000UL, 0x8000);
 		uint32_t p0 = cmu_cmu ? rd(cmu_cmu, 0x160) : 0;
 		uint32_t p3 = cmu_cmu ? rd(cmu_cmu, 0x1C0) : 0;
-		uint32_t mx = cmu_pc ? rd(cmu_pc, 0x180) : 0;
+		uint32_t mx = cmu_pc ? rd(cmu_pc, 0x2C0) : 0;
 
 		say("shub: diag: PLL_SHARED0 %08x (enable %u stable %u), PLL_SHARED3 %08x (enable %u stable %u), "
-		    "USI00 MUX %08x (sel %u busy %u)\n", p0, (p0 >> 31) & 1, (p0 >> 29) & 1, p3, (p3 >> 31) & 1,
+		    "USI17 MUX %08x (sel %u busy %u)\n", p0, (p0 >> 31) & 1, (p0 >> 29) & 1, p3, (p3 >> 31) & 1,
 		    (p3 >> 29) & 1, mx, (mx >> 4) & 1, (mx >> 7) & 1);
 	}
 	if (!cmu_pc || !alive || !peric0 || !hakios_exynos_spi_map(&bus, say)) {
