@@ -397,7 +397,38 @@ gps: ROM: the application's RPCs above: 0 packets, 0 RPCs logged
 - `rom_start` 后仍然发 36×0x80 的 autobaud，再读应用数据；
 - `ssi_stream_read_cmd` 以**第一次读到的长度**为准；第二次长度为 0 时不再丢弃，只有它更小且非 0 时才缩短。
 
-## 36. 事实来源
+## 36. gl691 的日志（`logs/usb-console-gps691b.txt`）——应用的数据被解码
+
+```
+gps: app: RPC 21, 505 bytes: f7 01 02 00 f3 01 03 f0 01 "PD: UT 3\nCPUART Send MSG++..."
+gps: app: RPC 21, 31 bytes:  1d 00 02 00 19 00 03 16 00 "MCU Init is done ~ !!\0"
+gps: app: RPC 21, 228 bytes: e2 00 02 00 de 00 03 db 00 "Add_First 1 1\nadd_AD_AR ...SSP_Gyro..."
+gps: app: RPC 21, 365 bytes: 6b 01 02 00 67 01 03 64 01 "Sensor_Algo => ..."
+```
+
+- 这些是 **BBD 的 sensor 消息**，格式 `[u16 len][u16 0x0002][u16 len][u8 0x03][u16 len][text]`；
+- `MCU Init is done` 说明应用初始化完成；其后是传感器算法与 CPUART 的日志；
+- RPC 0x21 与 Scion 在 S9 上读到的 `IRpcSensorResponse_Data`（0x21）一致，S10 的 BBD RPC 编号与 S9 相同。
+
+## 37. 下一步：GNSS 的 RPC
+
+Scion 的 S9 逆向（`docs/gnss.md`）读出了 lhd 的 GNSS RPC 与 MEIF 协议，S10 用同一颗 BCM4775、同一套 lhd/gpsd：
+
+| RPC | 方向 | lhd 的名字 | 编码 |
+|---|---|---|---|
+| 0x1C | AP→芯片 | `Start(bool)` | `[u8 on]`，可靠 |
+| 0x1E | AP→芯片 | `TxNavigation::Data` | `[u16 n][n bytes]`，gpsd 的 MEIF 流 |
+| 0x1F | 芯片→AP | `RxNavigation` | `[u16 n][n bytes]` |
+| 0x38 | 芯片→AP | `GnssControl` | `[u16 n][text][u8]`，`$pglirm,...` |
+| 0x34 | AP→芯片 | `SetPinMuxing` | `[u8 pin][u8 mode]`，`[17][1]` 外部 LNA |
+
+- MEIF 帧：`[u16 id][u16 len][u16 serial][payload][u16 sum]`，外层 `A5 93` + 帧 + `A5 68`（帧内 0xA5 双写）。
+- gpsd 是 AP 侧的定位引擎，芯片是测量引擎；`CONTROL(RESET)`（MEIF id 3, state 0）会启动 ME，但 Scion 见过它
+  触发 `rpc_engine.cpp:222` 断言，必须精确构造。
+- gl692 先做保守探测：应用启动后发 **RPC 0x1C `[1]`**（lhd 在 gpsd 打开时发的第一件事），读 2 秒，
+  0x1C/0x1E/0x1F/0x38 的 RPC 不受日志上限限制、总是打印。
+
+## 38. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

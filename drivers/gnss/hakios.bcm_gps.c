@@ -540,9 +540,12 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			say("gps: ROM: version: ASIC %08x, ROM %08x, patch %08x\n", hubver.asic, hubver.rom, hubver.patch);
 			continue;
 		}
-		if (rpc_logged++ >= 40) {
+		/* The GNSS side's RPCs (lhd's names: 0x1C Start, 0x1E TxNavigation, 0x1F RxNavigation, 0x38 GnssControl)
+		 * are always shown; the rest is limited, because the app streams its logs. */
+		if (id != 0x1c && id != 0x1e && id != 0x1f && id != 0x38 && rpc_logged >= 40) {
 			continue;
 		}
+		rpc_logged++;
 		tl_hex(hex, sizeof(hex), d, len < 40 ? len : 40);
 		tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
 		say("gps: app: RPC %x, %u bytes:%s |%s|\n", id, len, len ? hex : " (none)", text);
@@ -768,6 +771,25 @@ rom_download(void)
 	return true;
 }
 
+/* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then read whatever the app answers. The app's own
+ * RPCs for the GNSS side are 0x1C/0x1E/0x1F/0x38 (lhd's names, read by Scion's S9 work). */
+static void
+rom_gnss_start(void)
+{
+	uint8_t pay[16], on = 1;
+	size_t n;
+	int packets;
+
+	n = shub_rpc_put(pay, 0x1c, &on, 1);
+	if (tl_send_reliable(pay, (uint16_t)n)) {
+		say("gps: GNSS: RPC 0x1C Start(1) acknowledged\n");
+	} else {
+		say("gps: GNSS: RPC 0x1C Start(1) not acknowledged\n");
+	}
+	packets = ssi_tl_read("gnss", 2000);
+	say("gps: GNSS: %d packets read after Start (0x1F/0x38 would show above)\n", packets);
+}
+
 /* RPC 0x2E [u32 entry]: start the application, then read the frames it streams. */
 static void
 rom_start(void)
@@ -775,6 +797,7 @@ rom_start(void)
 	uint8_t pkt[64], pay[16], entry[4], burst[36];
 	struct shub_pkt p = { 0 };
 	size_t n;
+	uint8_t next_seq;
 
 	shub_put32(entry, 0x00800161u);
 	p.seq = tlstate.tx_seq;
@@ -787,10 +810,12 @@ rom_start(void)
 		return;
 	}
 	tlstate.tx_seq++;
+	next_seq = tlstate.tx_seq;
 	delay(40000);
 
 	memset(&tlrx, 0, sizeof(tlrx));
 	memset(&tlstate, 0, sizeof(tlstate));
+	tlstate.tx_seq = next_seq;      /* the app saw the 0x2E packet; keep counting from its seq */
 	memset(&hubver, 0, sizeof(hubver));
 	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its own frames. Its SSI still
 	 * wants the autobaud burst first: gl689 read them right after one, gl690 without one read nothing. */
@@ -800,6 +825,7 @@ rom_start(void)
 	say("gps: ROM: the application is running; reading its frames\n");
 	(void)ssi_tl_read("application", 3000);
 	say("gps: ROM: the application's RPCs above: %u packets, %u RPCs logged\n", tlstate.packets, rpc_logged);
+	rom_gnss_start();
 }
 
 static void
