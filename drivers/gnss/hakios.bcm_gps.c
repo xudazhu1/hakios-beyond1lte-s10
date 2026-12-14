@@ -1415,8 +1415,21 @@ rom_gnss_start(void)
 				 * gl721-724 got to IDLE that way (STATE_REPORT 4), but ON was always NACKed. Scion's
 				 * gnssd (d8957eb run) has the working order: RESET (serial outside the count), then
 				 * serials 1-5 - esw_ctrl:1,1,0, gpsd's full CONFIG_SET (no EXT_OSC), EXT_LNA, IDLE,
-				 * ON, each confirmed by a STATE_REPORT. Follow that. */
-				delay(2000);
+				 * ON, each confirmed by a STATE_REPORT. Follow that.
+				 * gl725 (3 packets after e0) reset fine, gl726 (e0 alone) wedged MCU_RESP: the RESET
+				 * needs the baseband to have finished coming up. Read until the stream is quiet. */
+				{
+					int total = packets, quiet = 0;
+
+					while (quiet < 100 && total < 40) {
+						int got = ssi_tl_read("bri", 10);
+
+						total += got;
+						quiet = got == 0 ? quiet + 1 : 0;
+					}
+					say("gps: GNSS: %d packets while the baseband came up (%d ms quiet)\n", total,
+					    quiet * 10);
+				}
 				{
 					bool reset_ok = false;
 

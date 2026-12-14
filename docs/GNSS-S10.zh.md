@@ -1092,7 +1092,21 @@ MEIF CONTROL(ON) sent (serial 5)    → 19 packets
   ONCHIP_NMEA 就从这里出来；
 - ON 之后读 30 秒 MEIF。
 
-## 112. 事实来源
+## 112. gl726 的日志：RESET #2 失败（概率问题），序列全落空
+
+- GetOutOfLegacy 后**只有 e0 一个包**，`delay(2000)` 后 RESET #2：2 个包、MCU_RESP 一直低，
+  三次重试都没回来，后续 SW_UPLOAD/CONFIG_SET/EXT_LNA/IDLE 全部超时；
+- 对比 gl725（RESET 成功）：GetOutOfLegacy 后 **3 个包**；
+- 结论：**第二次 RESET 只有在 baseband 完成启动后才有效**；固定 2 秒等待靠运气。
+
+## 113. gl727
+
+- GetOutOfLegacy 后不再固定 `delay(2000)`，而是持续读 SSI，直到**流安静 100×10 ms = 1 秒**
+  （或累计 40 包/最多 10 秒），确认 baseband 启动完成；
+- 打印 `%d packets while the baseband came up (%d ms quiet)` 便于下次判断；
+- 之后照旧 RESET #2（重试 3 轮）→ serial 1-5 的完整序列。
+
+## 114. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
