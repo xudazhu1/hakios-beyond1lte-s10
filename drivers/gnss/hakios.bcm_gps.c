@@ -411,12 +411,11 @@ ssi_stream_write(const uint8_t *p, size_t n)
 
 /* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. The read
  * frame's command byte is 0x10 in full duplex (SSI_WRITE_TRANS) or 0x30 in half duplex (SSI_READ_TRANS), both with
- * the 2-byte length; gl685 read nothing back although HOST_REQ rose, so both are tried. */
+ * the 2-byte length. The first look tells the length; `status`/`len_out` report it when there was nothing. */
 static size_t
-ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max)
+ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint32_t *len_out)
 {
 	uint32_t len;
-	uint8_t status;
 
 	memset(ssi_txbuf, 0, 3);
 	ssi_txbuf[0] = cmd;
@@ -424,10 +423,10 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max)
 	if (ssi_frame(ssi_txbuf, ssi_rxbuf, 3) != 0) {
 		return 0;
 	}
-	status = ssi_rxbuf[0];
+	*status = ssi_rxbuf[0];
 	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
+	*len_out = len;
 	if (len == 0 || len + 3 > sizeof(ssi_rxbuf) || len > max) {
-		say("gps: SSI read cmd %02x: status %02x, length %u (nothing to take)\n", cmd, status, len);
 		return 0;
 	}
 	memset(ssi_txbuf, 0, len + 3);
@@ -444,56 +443,71 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max)
 	return len;
 }
 
-/* Take what the chip has: with HOST_REQ up, poll both read commands for `ms`. */
-static size_t
-ssi_read_poll(uint8_t *out, size_t max, int ms)
-{
-	int i;
-	size_t n;
+/* The chip's TL stream, kept across frames: gl686's sync answer was 17 bytes ending at the CRC, its EOP (b0 01) only
+ * arriving as the next SSI frame. Feeding every frame's bytes to this receiver lets the EOP complete the packet. */
+static struct shub_tl_rx tlrx;
 
-	for (i = 0; i < ms / 10; i++) {
-		if (pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN)) {
-			if ((n = ssi_stream_read_cmd(0x10, out, max)) != 0) {
-				return n;
-			}
-			if ((n = ssi_stream_read_cmd(0x30, out, max)) != 0) {
-				return n;
-			}
+static int
+tl_feed(const char *what, const uint8_t *d, size_t n)
+{
+	int packets = 0;
+
+	for (size_t i = 0; i < n; i++) {
+		struct shub_pkt p;
+		char line[160];
+		size_t k = 0;
+		int r;
+
+		if (shub_tl_byte(&tlrx, d[i]) != SHUB_TL_PACKET) {
+			continue;
+		}
+		r = shub_tl_parse(tlrx.buf, tlrx.len, &p);
+		if (r != SHUB_TL_OK) {
+			say("gps: ROM: %s: a %zu-byte packet, refused (%d)\n", what, tlrx.len, r);
+			continue;
+		}
+		packets++;
+		for (uint16_t j = 0; j < p.size && j < 20 && k + 4 < sizeof(line); j++) {
+			k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", p.payload[j]);
+		}
+		say("gps: ROM: %s: packet seq %u flags %x size %u:%s\n", what, p.seq, p.flags, p.size,
+		    p.size ? line : " (none)");
+	}
+	return packets;
+}
+
+/* Read SSI stream frames for `ms`, both read commands, and hand every byte to the TL receiver. */
+static int
+ssi_tl_read(const char *what, int ms)
+{
+	static uint8_t d[600];
+	uint8_t status = 0;
+	uint32_t len = 0;
+	size_t n;
+	int packets = 0;
+
+	for (int i = 0; i < ms / 10; i++) {
+		n = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+		if (n == 0) {
+			n = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+		}
+		if (n != 0) {
+			packets += tl_feed(what, d, n);
+			continue;       /* a packet may continue in the next frame */
 		}
 		delay(10000);
 	}
-	return 0;
-}
-
-static void
-tl_dump(const char *what, const uint8_t *data, size_t n)
-{
-	struct shub_tl_rx rx;
-	char line[200];
-	size_t k = 0;
-
-	memset(&rx, 0, sizeof(rx));
-	for (size_t i = 0; i < n; i++) {
-		if (shub_tl_byte(&rx, data[i]) == SHUB_TL_PACKET) {
-			struct shub_pkt p;
-
-			if (shub_tl_parse(rx.buf, rx.len, &p) == SHUB_TL_OK) {
-				say("gps: ROM: %s packet: seq %u flags %x size %u: %02x %02x %02x %02x\n", what, p.seq,
-				    p.flags, p.size, p.size > 0 ? p.payload[0] : 0, p.size > 1 ? p.payload[1] : 0,
-				    p.size > 2 ? p.payload[2] : 0, p.size > 3 ? p.payload[3] : 0);
-			}
-		}
+	if (packets == 0) {
+		say("gps: ROM: %s: nothing (last status %02x, length %u, HOST_REQ %u, MCU_RESP %u)\n", what, status, len,
+		    pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN), pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN));
 	}
-	for (size_t i = 0; i < n && k + 4 < sizeof(line); i++) {
-		k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", data[i]);
-	}
-	say("gps: ROM: %s %zu bytes:%s\n", what, n, n ? line : " (none)");
+	return packets;
 }
 
 static void
 rom_sync(void)
 {
-	uint8_t burst[36], pkt[64], payload[8], data[600];
+	uint8_t burst[36], pkt[64], payload[8];
 	struct shub_pkt p = { 0 };
 	uint8_t req[2] = { SHUB_TLI_SEQ_REQUEST, 1 };
 	size_t n, got;
@@ -514,18 +528,23 @@ rom_sync(void)
 		say("gps: ROM: the sync request not sent\n");
 		return;
 	}
-	delay(100000);
-	got = ssi_read_poll(data, sizeof(data), 500);
-	tl_dump("sync answer", data, got);
+	got = (size_t)ssi_tl_read("sync answer", 1000);
+	if (got == 0) {
+		say("gps: ROM: no sync answer\n");
+		return;
+	}
 
+	/* The version is a reliable RPC 0x00 (the S9 driver's ask_version()); the hub answers a RELIABLE_ACK and then
+	 * RPC 0x03 [u32 asic][u32 rom][u32 patch]. */
+	memset(&p, 0, sizeof(p));
 	p.seq = 2;
-	p.flags = 0;
+	p.flags = SHUB_F_RELIABLE;
+	p.detail[1] = 0;                /* the first reliable sequence number */
 	p.size = (uint16_t)shub_rpc_put(payload, SHUB_RPC_VERSION_REQ, NULL, 0);
 	p.payload = payload;
 	n = shub_tl_build(pkt, sizeof(pkt), &p);
 	if (n != 0 && ssi_stream_write(pkt, n)) {
-		got = ssi_read_poll(data, sizeof(data), 500);
-		tl_dump("version answer", data, got);
+		(void)ssi_tl_read("version answer", 1000);
 	}
 }
 

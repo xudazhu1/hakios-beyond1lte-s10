@@ -286,7 +286,35 @@ gl682 起改为写 `0x10821048`。
 - 读操作改为**按 `HOST_REQ` 轮询**（500 ms），全双工读命令 `0x10` 与半双工 `0x30` 都试；
 - 打印读头的 `status`/`length`，以判断是“没数据”还是“帧格式不对”。
 
-## 27. 事实来源
+## 27. gl686 的日志（`logs/usb-console-gps686.txt`）——sync 其实成功了
+
+原始 17 字节：
+
+```
+b0 00 | 00 08 a0 2a 01 00 01 01 01 00 ff 00 00 ff | 2c
+```
+
+- `b0 00` 是 SOP；`seq=0x00, size=0x08, flags=0xa0`（`SHUB_F_GARBAGE | SHUB_F_EXTENDED`）；
+- detail：GARBAGE=0x2a（42 字节垃圾，即 autobaud 的 36 个 0x80 加 6 字节），EXTENDED=0x01（高字节 flags
+  的 bit8 = `SHUB_F_INTERNAL`），INTERNAL detail=0x00；
+- payload 8 字节 `01 01 01 00 ff 00 00 ff` = `SHUB_TLI_SEQ_RESPONSE[1][n][last seq][last ack][last reliable]...`
+  ——**这正是 S9 驱动 `handle_internal()` 认定为 sync 成功的响应**；
+- CRC：用 `hakios.bcm_shub.h` 的 `shub_crc8`（0x4D + 最后半字节交换）计算得 `0x2c`，**完全匹配**。
+
+**结论：ROM 的 TL sync 在 gl686 已经成功。** 之前没有打印成“包”，只是因为 17 字节的 SSI 流帧停在 CRC，
+EOP（`b0 01`）落在下一个 SSI 流帧里（日志里 `version answer 2 bytes: b0 01` 就是那个 EOP）。
+
+另：S10 的 `bbd_rpc_lh.c` 的 CRC 同样是 0x4D + 最后半字节交换，与 S9 的 `shub_crc8` 一致，此前
+“S10 不交换”的判断是错的。
+
+## 28. gl687
+
+- 删掉 gl687 半途加的重复 TL 实现（`gps_crc8/gps_tl_build/gps_tl_parse`），回到 `hakios.bcm_shub.h`；
+- 读帧改为**跨帧累加**：一个静态 `struct shub_tl_rx`，把每个 SSI 流帧的字节都喂进去，EOP 到达才出包；
+- `ssi_tl_read()` 在时间窗内连续读（`0x10` 全双工，失败再 `0x30` 半双工），读到包为止；
+- 版本请求改用 S9 的可靠包（`SHUB_F_RELIABLE`，reliable seq 0），期望 `RELIABLE_ACK` + RPC 0x03。
+
+## 29. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
