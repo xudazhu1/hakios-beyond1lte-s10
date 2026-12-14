@@ -1257,6 +1257,10 @@ rom_gnss_start(void)
 					if (meif_send(3, st, sizeof(st), 0)) {
 						say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
 					}
+					/* Leave the bus alone while the ME brings the baseband back up: every failed
+					 * handover (gl709/711/713/714) read SPI right through this window, and the chip
+					 * never came back; the two that worked (gl710/712) saw its sensor log after. */
+					delay(3000);
 					packets = ssi_tl_read("meif", 2000);
 					say("gps: GNSS: %d packets after the second RESET\n", packets);
 					if (mcu_ready(8000)) {

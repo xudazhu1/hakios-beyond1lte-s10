@@ -852,7 +852,21 @@ MEIF CONTROL(IDLE) sent (serial 2)
 - RESET #2 变成最多 3 轮：发 RESET、读 2 秒、`mcu_ready(8000)` 等 MCU_RESP，不回来就再 RESET；
 - SW_UPLOAD（serial 1）、logging（serial 2）、IDLE（serial 3）不变。
 
-## 84. 事实来源
+## 84. gl714 的日志：RESET #2 三次，MCU_RESP 一直低
+
+- ESW 四段写入成功，GetOutOfLegacy 后 1 个包；
+- RESET #2 收到 ACK + STATE_REPORT（RESET → SETUP），之后 `0 packets`、`HOST_REQ 0, MCU_RESP 0`；
+- 重发 RESET 两次也没有任何回应；
+- 规律：**RESET 后读到 4 个包（芯片继续发 RPC 0x21）的 gl710/712 成功；只读到 2 个包的
+  gl709/711/713/714 全卡死**。失败案例都在 RESET 后立刻持续读 SPI，可能打断了 ME 对 baseband 的
+  重新初始化。
+
+## 85. gl715
+
+- RESET #2 发出后**安静等 3 秒**（不读 SPI），再读 2 秒应答、`mcu_ready(8000)` 检查 MCU_RESP；
+- 不回来才重发 RESET（最多 3 轮）。
+
+## 86. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
