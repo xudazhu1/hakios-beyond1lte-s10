@@ -820,6 +820,13 @@ meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 	body[1] = (uint8_t)(at >> 8);
 	memcpy(body + 2, frame, at);
 	k = shub_rpc_put(pay, 0x1e, body, (uint16_t)(2 + at));
+	if (k > SHUB_TL_MAX) {
+		/* gl706: the 1020-byte ESW blocks framed to more than the transport's largest packet, and
+		 * shub_tl_build() only said 0, so seg 1 never went out. Say the sizes when it happens. */
+		say("gps: GNSS: MEIF 0x%x: %u payload -> %zu escaped -> %zu TL, over the %u maximum\n", id, n, at, k,
+		    SHUB_TL_MAX);
+		return false;
+	}
 	return tl_send_reliable(pay, (uint16_t)k);
 }
 
@@ -848,7 +855,7 @@ meif_sw_upload(const char *text, uint32_t arg, uint8_t serial)
 static bool
 meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
 {
-	uint8_t body[1100];
+	static uint8_t body[1100];
 	size_t padded = (n + 1) & ~(size_t)1;
 
 	if (2 + padded > sizeof(body)) {
@@ -954,8 +961,10 @@ bri_crc8(const uint8_t *p, size_t n)
 	return c;
 }
 
-/* Load the ESW through bri: blocks of 1020 bytes (`fe <words-1> fd 4c <addr> <data> fc`), each verified by
- * `fe 00 fd 4a <addr> <u16 size> fc` -> `fe 00 fd xa <addr> <u24 sum> <crc8> fc`. */
+/* Load the ESW through bri: blocks of 768 bytes (`fe <words-1> fd 4c <addr> <data> fc`), each verified by
+ * `fe 00 fd 4a <addr> <u16 size> fc` -> `fe 00 fd xa <addr> <u24 sum> <crc8> fc`. The blocks were 1020 bytes in
+ * gl705/706, but the MEIF/A5 escaping then takes the RPC past SHUB_TL_MAX (1100) on any block with a few A5s:
+ * gl706's seg 1 +0 was refused by shub_tl_build() before it even reached the bus. */
 static bool
 bri_esw_load(void)
 {
@@ -964,19 +973,23 @@ bri_esw_load(void)
 	static const uint32_t addr[] = { 0x5fdf0, 0x78000, 0x40000, 0x60000 };
 	static const uint32_t size[] = { BCM4775_ESW_SEG0_SIZE, BCM4775_ESW_SEG1_SIZE, BCM4775_ESW_SEG2_SIZE,
 	    BCM4775_ESW_SEG3_SIZE };
+	static uint8_t req[1024];
 
 	for (unsigned s = 0; s < 4; s++) {
 		uint32_t off = 0;
 
 		while (off < size[s]) {
-			uint8_t req[1200], crc[16];
+			uint8_t crc[16];
 			uint32_t n = size[s] - off, sum = 0, got;
 			uint8_t c;
 
-			if (n > 1020) {
-				n = 1020;
+			if (n > 768) {
+				n = 768;
 			}
 			n &= ~3u;
+			/* Let the engine's log stream (RPC 0x21) drain before writing: its traffic is what makes the
+			 * SSI link busy right after a block goes in. */
+			(void)ssi_tl_read("esw", 30);
 			req[0] = 0xfe;
 			req[1] = (uint8_t)(n / 4 - 1);
 			req[2] = 0xfd;
@@ -1014,6 +1027,9 @@ bri_esw_load(void)
 				return false;
 			}
 			off += n;
+			if ((off / 768) % 32 == 0) {
+				say("gps: GNSS: ESW seg %u: %u of %u bytes\n", s, off, size[s]);
+			}
 		}
 		say("gps: GNSS: ESW seg %u (%u bytes) written\n", s, size[s]);
 	}

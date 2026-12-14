@@ -708,7 +708,27 @@ bri debug register: 00000000 (debugger clear)
 - `meif_send()` 的 `msg/frame/body/pay` 改为 **static** 的 1200/2600/2700/2800 字节（能容纳 1038 字节消息及
   最坏两倍的 A5 转义），不再用 160/400 的栈缓冲。
 
-## 68. 事实来源
+## 68. gl706 的日志（`logs/usb-console-gps706.txt`）——1020 字节块越过 TL 上限
+
+```
+gps: GNSS: ESW seg 0 (528 bytes) written
+gps: GNSS: ESW seg 1 +0: the write frame not sent
+```
+
+- seg 0（528 字节）的写入与 CRC 都成功，seg 1 第一块（1020 字节）根本没发出去；
+- 原因：`meif_send()` 的 RPC 0x1E payload = RPC 头 3 + `[u16 n]` 2 + A5 转义后的 MEIF 帧（1020 块时约
+  1040 + A5 个数）；`shub_tl_build()` 在 `size > SHUB_TL_MAX (1100)` 时直接返回 0，`tl_send_reliable()`
+  立即 false。528 字节块约 550 字节，所以过关；1020 块在 seg 1 开头 A5 稍多就越界。
+- 注意这不是总线错误：`shub_tl_build()` 连帧都没做，SSI 上没有任何流量。
+
+## 69. gl707
+
+- ESW 块 1020 → **768 字节**（转义后约 790 字节，余量 300 以上）；
+- `meif_send()` 发送前检查 `k > SHUB_TL_MAX`，越界时打印 payload/转义/TL 三个长度再失败；
+- 每块写前 `ssi_tl_read("esw", 30)` 排空引擎的 RPC 0x21 日志流（写后芯片忙着发日志会让 SSI 忙）；
+- `meif_passthru()` 的 body 和 `bri_esw_load()` 的 req 改 static，每 32 块打一次进度。
+
+## 70. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
