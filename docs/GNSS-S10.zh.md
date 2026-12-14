@@ -380,7 +380,24 @@ gps: 2: after the SPI try: MCU_RESP 1 HOST_REQ 1 SHUB_INT 1
 **结论：BCM4775 的 GNSS/传感器应用固件（bcm_sensorhub_a1，`<PatchAddress=0x00800161>`）已经加载并运行。**
 下一步是 AP ↔ 应用的 SSP 通信（RPC 0x20/0x21 内的 9 字节 SSP 帧）与 GNSS 引擎的启动。
 
-## 34. 事实来源
+## 34. gl690 的日志（`logs/usb-console-gps690.txt`）——读帧被第二次长度字段丢弃
+
+```
+gps: ROM: the application is running; reading its frames
+gps: ROM: application: nothing (last status 15, length 128, HOST_REQ 1, MCU_RESP 1)
+gps: ROM: the application's RPCs above: 0 packets, 0 RPCs logged
+```
+
+- 芯片报告它**有 128 字节**（`length 128`），但我们一字节也没取到：读函数在第二次传输后又解析了一次
+  长度字段，读到 0 就把整帧丢了。
+- gl690 也省掉了 autobaud；gl689 是 autobaud（36×0x80）之后才读到应用数据的。
+
+## 35. gl691
+
+- `rom_start` 后仍然发 36×0x80 的 autobaud，再读应用数据；
+- `ssi_stream_read_cmd` 以**第一次读到的长度**为准；第二次长度为 0 时不再丢弃，只有它更小且非 0 时才缩短。
+
+## 36. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -445,11 +445,12 @@ ssi_stream_write(const uint8_t *p, size_t n)
 
 /* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. The read
  * frame's command byte is 0x10 in full duplex (SSI_WRITE_TRANS) or 0x30 in half duplex (SSI_READ_TRANS), both with
- * the 2-byte length. The first look tells the length; `status`/`len_out` report it when there was nothing. */
+ * the 2-byte length. The first look's length is what is read; the second frame's own length field is 0 on this hub
+ * (gl690: "status 15, length 128" but nothing came out), so it only shortens the read when it is smaller and non-zero. */
 static size_t
 ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint32_t *len_out)
 {
-	uint32_t len;
+	uint32_t len, len2;
 
 	memset(ssi_txbuf, 0, 3);
 	ssi_txbuf[0] = cmd;
@@ -469,9 +470,9 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint
 	if (ssi_frame(ssi_txbuf, ssi_rxbuf, len + 3) != 0) {
 		return 0;
 	}
-	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
-	if (len > max) {
-		len = (uint32_t)max;
+	len2 = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
+	if (len2 != 0 && len2 < len) {
+		len = len2;
 	}
 	memcpy(out, ssi_rxbuf + 3, len);
 	return len;
@@ -767,11 +768,11 @@ rom_download(void)
 	return true;
 }
 
-/* RPC 0x2E [u32 entry]: start the application, then let it answer autobaud and sync as the ROM did. */
+/* RPC 0x2E [u32 entry]: start the application, then read the frames it streams. */
 static void
 rom_start(void)
 {
-	uint8_t pkt[64], pay[16], entry[4];
+	uint8_t pkt[64], pay[16], entry[4], burst[36];
 	struct shub_pkt p = { 0 };
 	size_t n;
 
@@ -791,7 +792,11 @@ rom_start(void)
 	memset(&tlrx, 0, sizeof(tlrx));
 	memset(&tlstate, 0, sizeof(tlstate));
 	memset(&hubver, 0, sizeof(hubver));
-	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its sensor frames. Read them. */
+	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its own frames. Its SSI still
+	 * wants the autobaud burst first: gl689 read them right after one, gl690 without one read nothing. */
+	memset(burst, 0x80, sizeof(burst));
+	(void)ssi_stream_write(burst, sizeof(burst));
+	delay(100000);
 	say("gps: ROM: the application is running; reading its frames\n");
 	(void)ssi_tl_read("application", 3000);
 	say("gps: ROM: the application's RPCs above: %u packets, %u RPCs logged\n", tlstate.packets, rpc_logged);
