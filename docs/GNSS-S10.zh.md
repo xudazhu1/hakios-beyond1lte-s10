@@ -678,7 +678,25 @@ app: RPC 1f ... a5 93 02 80 ... fe 00 fd 09 00 00 00 c0 0f 00 00 30 fc  ← HW v
 - flow control、HW version 改为真正的 bri 事务；
 - 加 **debug register 0xC0000A54** 读（bit 2 = debugger；clear 表示 ESW 加载通道可用）。
 
-## 64. 事实来源
+## 64. gl704 的日志（`logs/usb-console-gps704.txt`）
+
+```
+bri flow control echo: 01 33 0e 10
+bri HW version: 3000000f
+bri debug register: 00000000 (debugger clear)
+```
+
+- bri 事务层（`meif_rx` + `bri_xfer`）工作正常；
+- **debug register = 0，debugger clear**：ESW 加载通道开放。
+
+## 65. gl705
+
+- 把 4 段 ESW（212988 字节）编进内核：`hakios.bcm_gps_esw.h`（1.29 MB），`drivers/map` 里加上；
+- `bri_esw_load()`：每块 1020 字节（`fe <words-1> fd 4c <addr> <data> fc`），再用
+  `fe 00 fd 4a <addr> <u16 size> fc` 读回 24 位和与 CRC-8（0x4D、MSB first、初值 0）比对；
+- 全部段完成后发 **GetOutOfLegacy**（`ff 00 fd 05 55 aa 00 ff fc`），读 ESW 的 `e0 ...` 启动包。
+
+## 66. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

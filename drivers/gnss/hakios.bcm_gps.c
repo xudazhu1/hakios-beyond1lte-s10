@@ -57,6 +57,7 @@
 #include <sys/systm.h>
 #include "hakios.bcm_shub.h"
 #include "hakios.bcm_gps_patch.h"       /* bcm4775_patch[]: the <Blob> of Samsung's r_os/bbd_patch_file_beyond.h */
+#include "hakios.bcm_gps_esw.h"         /* the 4 ESW segments from gpsd's a4775_B0_ImageSegments */
 
 /* PERIC0: the chip's supply enable and its two MCU handshake lines */
 #define GPS_PWR_EN_BANK         EXYNOS_GPIO_PERIC0_GPG0
@@ -936,6 +937,87 @@ bri_xfer(const uint8_t *req, size_t n, size_t want, int ms)
 	return false;
 }
 
+/* bri CRC-8 for the block check: 0x4D, MSB first, initial 0, no final XOR (Scion's GlUtlCrc). */
+static uint8_t
+bri_crc8(const uint8_t *p, size_t n)
+{
+	uint8_t c = 0;
+
+	while (n-- > 0) {
+		c ^= *p++;
+		for (int b = 0; b < 8; b++) {
+			c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x4d) : (uint8_t)(c << 1);
+		}
+	}
+	return c;
+}
+
+/* Load the ESW through bri: blocks of 1020 bytes (`fe <words-1> fd 4c <addr> <data> fc`), each verified by
+ * `fe 00 fd 4a <addr> <u16 size> fc` -> `fe 00 fd xa <addr> <u24 sum> <crc8> fc`. */
+static bool
+bri_esw_load(void)
+{
+	static const uint8_t *const data[] = { bcm4775_esw_seg0, bcm4775_esw_seg1, bcm4775_esw_seg2,
+	    bcm4775_esw_seg3 };
+	static const uint32_t addr[] = { 0x5fdf0, 0x78000, 0x40000, 0x60000 };
+	static const uint32_t size[] = { BCM4775_ESW_SEG0_SIZE, BCM4775_ESW_SEG1_SIZE, BCM4775_ESW_SEG2_SIZE,
+	    BCM4775_ESW_SEG3_SIZE };
+
+	for (unsigned s = 0; s < 4; s++) {
+		uint32_t off = 0;
+
+		while (off < size[s]) {
+			uint8_t req[1200], crc[16];
+			uint32_t n = size[s] - off, sum = 0, got;
+			uint8_t c;
+
+			if (n > 1020) {
+				n = 1020;
+			}
+			n &= ~3u;
+			req[0] = 0xfe;
+			req[1] = (uint8_t)(n / 4 - 1);
+			req[2] = 0xfd;
+			req[3] = 0x4c;
+			shub_put32(req + 4, addr[s] + off);
+			memcpy(req + 8, data[s] + off, n);
+			req[8 + n] = 0xfc;
+			if (!meif_passthru(req, (uint16_t)(9 + n), bri_serial++)) {
+				say("gps: GNSS: ESW seg %u +%u: the write frame not sent\n", s, off);
+				return false;
+			}
+			for (uint32_t i = 0; i < n; i++) {
+				sum += data[s][off + i];
+			}
+			sum &= 0xffffff;
+			c = bri_crc8(data[s] + off, n);
+			crc[0] = 0xfe;
+			crc[1] = 0;
+			crc[2] = 0xfd;
+			crc[3] = 0x4a;
+			shub_put32(crc + 4, addr[s] + off);
+			crc[8] = (uint8_t)n;
+			crc[9] = (uint8_t)(n >> 8);
+			crc[10] = 0xfc;
+			if (!bri_xfer(crc, 11, 13, 1000)) {
+				say("gps: GNSS: ESW seg %u +%u: no CRC answer (%zu bytes)\n", s, off, bri_rx_len);
+				return false;
+			}
+			got = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16;
+			if (((uint32_t)bri_rx[4] | (uint32_t)bri_rx[5] << 8 | (uint32_t)bri_rx[6] << 16 |
+			    (uint32_t)bri_rx[7] << 24) != addr[s] + off || got != sum || bri_rx[11] != c) {
+				say("gps: GNSS: ESW seg %u +%u: answer %02x%02x%02x addr %02x%02x%02x%02x crc %02x, want %06x %02x\n",
+				    s, off, bri_rx[8], bri_rx[9], bri_rx[10], bri_rx[4], bri_rx[5], bri_rx[6], bri_rx[7],
+				    bri_rx[11], sum, c);
+				return false;
+			}
+			off += n;
+		}
+		say("gps: GNSS: ESW seg %u (%u bytes) written\n", s, size[s]);
+	}
+	return true;
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -1028,6 +1110,14 @@ rom_gnss_start(void)
 				say("gps: GNSS: bri debug register: %08x (debugger %s)\n", v, (v & 4) ? "SET" : "clear");
 			} else {
 				say("gps: GNSS: bri debug register: no answer (%zu bytes)\n", bri_rx_len);
+			}
+			if (bri_esw_load()) {
+				static const uint8_t go[] = { 0xff, 0x00, 0xfd, 0x05, 0x55, 0xaa, 0x00, 0xff, 0xfc };
+
+				say("gps: GNSS: ESW loaded; GetOutOfLegacy sent\n");
+				(void)meif_passthru(go, sizeof(go), bri_serial++);
+				packets = ssi_tl_read("bri", 2000);
+				say("gps: GNSS: %d packets after GetOutOfLegacy\n", packets);
 			}
 		}
 	}
