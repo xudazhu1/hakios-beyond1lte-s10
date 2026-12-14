@@ -530,7 +530,7 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 	const uint8_t *d;
 
 	while (shub_rpc_next(p, n, &at, &id, &d, &len) == 1) {
-		char hex[220], text[72];
+		char hex[400], text[72];
 
 		if (id == SHUB_RPC_VERSION && len >= 12) {
 			hubver.asic = shub_le32(d);
@@ -546,7 +546,7 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			continue;
 		}
 		rpc_logged++;
-		tl_hex(hex, sizeof(hex), d, len < 40 ? len : 40);
+		tl_hex(hex, sizeof(hex), d, len < 80 ? len : 80);
 		tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
 		say("gps: app: RPC %x, %u bytes:%s |%s|\n", id, len, len ? hex : " (none)", text);
 	}
@@ -815,6 +815,27 @@ meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 	return tl_send_reliable(pay, (uint16_t)k);
 }
 
+/* MEIF SW_UPLOAD (id 0x10): [u16 type][u32 arg][text][zero pad to 4]. Type 0x8000 carries the config strings, e.g.
+ * `lte_band_13:0;esw_ctrl:1,1,0;` (Scion's S9 sequence: Retain ESW, Load ESW, no dynamic power). */
+static bool
+meif_sw_upload(const char *text, uint32_t arg, uint8_t serial)
+{
+	uint8_t body[96];
+	size_t n = strlen(text);
+	size_t len = 6 + n;
+	size_t padded = (len + 3) & ~(size_t)3;
+
+	if (padded > sizeof(body)) {
+		return false;
+	}
+	memset(body, 0, padded);
+	body[0] = 0x00;
+	body[1] = 0x80;                         /* type 0x8000 */
+	shub_put32(body + 2, arg);
+	memcpy(body + 6, text, n);
+	return meif_send(0x10, body, (uint16_t)padded, serial);
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -868,15 +889,20 @@ rom_gnss_start(void)
 		}
 		packets = ssi_tl_read("meif", 2000);
 		say("gps: GNSS: %d packets after RESET\n", packets);
-		if (meif_send(7, cfg, sizeof(cfg), 1)) {
-			say("gps: GNSS: MEIF CONFIG_GET (serial 1) sent\n");
+		if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,1,0;", 0, 1)) {
+			say("gps: GNSS: MEIF SW_UPLOAD esw_ctrl:1,1,0 sent\n");
 		}
-		packets = ssi_tl_read("meif", 3000);
+		packets = ssi_tl_read("meif", 1000);
+		say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
+		if (meif_send(7, cfg, sizeof(cfg), 2)) {
+			say("gps: GNSS: MEIF CONFIG_GET (serial 2) sent\n");
+		}
+		packets = ssi_tl_read("meif", 2000);
 		say("gps: GNSS: %d packets after CONFIG_GET\n", packets);
-		if (meif_send(3, idle, sizeof(idle), 2)) {
+		if (meif_send(3, idle, sizeof(idle), 3)) {
 			say("gps: GNSS: MEIF CONTROL(IDLE) sent\n");
 		}
-		packets = ssi_tl_read("meif", 3000);
+		packets = ssi_tl_read("meif", 2000);
 		say("gps: GNSS: %d packets after IDLE\n", packets);
 	}
 	{
@@ -886,10 +912,10 @@ rom_gnss_start(void)
 		cfg[2] = 0x11;                          /* u32 flags = 17 */
 		req[0] = 1;                             /* request id 1 */
 		req[2] = 1;                             /* period 1 s */
-		if (meif_send(0x8183, cfg, sizeof(cfg), 3)) {
+		if (meif_send(0x8183, cfg, sizeof(cfg), 4)) {
 			say("gps: GNSS: MEIF 0x8183 (MicroNav config) sent\n");
 		}
-		if (meif_send(0x818e, req, sizeof(req), 4)) {
+		if (meif_send(0x818e, req, sizeof(req), 5)) {
 			say("gps: GNSS: MEIF 0x818E (batching, 1 s) sent\n");
 		}
 	}

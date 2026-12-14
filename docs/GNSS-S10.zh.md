@@ -548,7 +548,28 @@ app: RPC 1f, 16 bytes: 0e 00 a5 93 01 00 08 00 02 00 00 02 0d 00 a5 68  ← NACK
 - RESET 后把 MEIF serial 重置为 1：CONFIG_GET 用 serial 1，IDLE（state 4）用 serial 2；
 - 0x8183/0x818E 用 serial 3/4。
 
-## 50. 事实来源
+## 50. gl698 的日志（`logs/usb-console-gps698.txt`）——CONFIG_VALUES 收到
+
+```
+app: RPC 1f, 160 bytes: 9e 00 a5 93 08 00 98 00 02 01 07 00 01 00 40 00 01 00 02 00 ...
+GNSS: MEIF CONFIG_GET (serial 2) sent
+app: RPC 1f ... 0e 00 a5 93 01 00 08 00 03 01 00 03 10 00 a5 68   ← 0x8183 后 NACK
+app: RPC 1f ... 0e 00 a5 93 01 00 08 00 04 01 00 04 12 00 a5 68   ← 0x818E 后 NACK
+```
+
+- serial 重置生效，CONFIG_GET 被接受，芯片回 **CONFIG_VALUES（id 8，152 字节）**，说明 MEIF 的配置通道正常；
+- IDLE 有回应（1 个包），0x8183/0x818E 仍被 NACK。按 Scion 的 build 33 序列，缺的是
+  **SW_UPLOAD `esw_ctrl:1,1,0;`**——让 ME 加载 ESW。
+
+## 51. gl699
+
+- RESET 后加 **MEIF SW_UPLOAD**（id 0x10，`[u16 type 0x8000][u32 0][text][pad 4]`）：
+  `lte_band_13:0;esw_ctrl:1,1,0;`；
+- 顺序：RESET(serial 1) → SW_UPLOAD(serial 1) → CONFIG_GET(serial 2) → IDLE(serial 3) →
+  0x8183(serial 4) → 0x818E(serial 5)；
+- 0x1F 的 hex 打印扩到 80 字节，看完整的 CONFIG_VALUES。
+
+## 52. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
