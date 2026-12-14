@@ -1245,13 +1245,23 @@ rom_gnss_start(void)
 
 				/* Handover to the on-chip engine, Scion's S9 order: the second RESET puts the baseband
 				 * back in its boot ROM but the RAM keeps the overlay (esw_ctrl retain), so the engine
-				 * has its ESW. Serials restart at 1 after a RESET: SW_UPLOAD 1, then IDLE 2. */
-				if (meif_send(3, st, sizeof(st), 0)) {
-					say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
-				}
-				packets = ssi_tl_read("meif", 2000);
-				say("gps: GNSS: %d packets after the second RESET\n", packets);
-				if (!mcu_ready(5000)) {
+				 * has its ESW. Serials restart at 1 after a RESET: SW_UPLOAD 1, then IDLE 2.
+				 * gl709/711/713: the RESET sometimes caught the baseband before its ESW had finished
+				 * coming up (GetOutOfLegacy's `e0` packet is the start, not the end), and MCU_RESP then
+				 * stayed low for 20+ s. Wait longer, and re-issue the RESET if the pin does not come back. */
+				delay(2000);
+				for (int r = 0; r < 3; r++) {
+					if (r != 0) {
+						say("gps: GNSS: MCU_RESP did not come back; RESET #2 again (%d)\n", r + 1);
+					}
+					if (meif_send(3, st, sizeof(st), 0)) {
+						say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
+					}
+					packets = ssi_tl_read("meif", 2000);
+					say("gps: GNSS: %d packets after the second RESET\n", packets);
+					if (mcu_ready(8000)) {
+						break;
+					}
 					say("gps: GNSS: MCU_RESP still low after the second RESET\n");
 				}
 				delay(500);

@@ -838,7 +838,21 @@ MEIF CONTROL(IDLE) sent (serial 2)
 - IDLE 改用 serial 3（S9 的顺序：SW_UPLOAD 1、logging 2、IDLE 3）；
 - IDLE 后读 15 秒，让 ME 的日志和 STATE_REPORT 都出来。
 
-## 82. 事实来源
+## 82. gl713 的日志：RESET #2 又是 20 秒 MCU_RESP 低
+
+- ESW 四段写入成功，GetOutOfLegacy 后 1 个包；
+- 第二次 RESET 后 2 个包（ACK + STATE_REPORT），然后 `MCU_RESP still low`，SW_UPLOAD/CONFIG_SET/IDLE
+  全部失败；
+- gl710/712 成功、gl709/711/713 失败：**RESET #2 的时机决定后续**，约一半概率。GetOutOfLegacy 的 `e0`
+  只是 ESW 的第一包，baseband 完全起来还需要时间；RESET 撞在启动中间就把 ME 卡住。
+
+## 83. gl714
+
+- GetOutOfLegacy 后多等 2 秒；
+- RESET #2 变成最多 3 轮：发 RESET、读 2 秒、`mcu_ready(8000)` 等 MCU_RESP，不回来就再 RESET；
+- SW_UPLOAD（serial 1）、logging（serial 2）、IDLE（serial 3）不变。
+
+## 84. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
