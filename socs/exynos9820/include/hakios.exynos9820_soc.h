@@ -138,7 +138,9 @@
 #define EXYNOS_GPIO_ALIVE_GPA0                0x000u
 #define EXYNOS_GPIO_ALIVE_GPA1                0x020u
 #define EXYNOS_GPIO_ALIVE_GPA4                0x080u
-#define EXYNOS_PERIC1_USI16_MODE_PA           0x10821028UL   /* usi@10821028, "spi" */
+#define EXYNOS_PERIC1_USI16_MODE_PA           0x10821048UL   /* usi@10821048, the label usi_16 (the overlay's
+                                                               * fragment@61 target); NOT usi@10821028, which is the
+                                                               * alias usi16 but the SoC's hardware USI_8 */
 #define EXYNOS_PERIC1_USI16_SPI_PA            0x10970000UL   /* spi@10970000 (spi17) */
 #define EXYNOS_PERIC1_USI16_GATE0             0x2080u        /* RSTNSYNC_CLK_PERIC1_USI16_USI */
 #define EXYNOS_PERIC1_USI16_GATE1             0x2108u        /* USI16_USI IPCLK */

@@ -7,7 +7,7 @@
  *
  * WHERE IT IS (see EXYNOS_PERIC1_USI16_* in sys/hakios.exynos9820_soc.h for the addresses and where each fact comes
  * from):
- *   the bus      spi@10970000, USI16's mode word at usi@10821028 (2 = SPI), CMU_PERIC1 (0x10800000): RSTNSYNC
+ *   the bus      spi@10970000, USI16's mode word at usi@10821048 (2 = SPI), CMU_PERIC1 (0x10800000): RSTNSYNC
  *                +0x2080, USI16 IPCLK/PCLK +0x2108/+0x210c, QCH +0x3070, DIV +0x1830, MUX +0x2a0; CLK gph0-0,
  *                MISO gph0-1, MOSI gph0-2, nSS gph0-3 (function 2), PERIC1's GPIO 0x10830000, gph0 at +0x0e0
  *   the chip     GPS_PWR_EN gpg0-2 (the GPS half's supply enable, low at reset), MCU_REQ gpg4-1 (AP to chip: "I am
@@ -356,22 +356,35 @@ page_probe(void)
 	say("gps: page probe: usi16-spi write 0x12345678 to +0 reads %08x\n", rd(usi, 0x00));
 }
 
-/* USI16's IPCLK's mux bit 4: 0 is OSCCLK_PERIC1 (26 MHz), 1 CLKCMU_PERIC1_IP. Try the oscillator with div 0, in
- * case the IP side has no clock in practice, and put the mux back afterwards. */
+/* USI16's mode word selects which protocol's view appears at 0x10970000: 4 I2C (hsi2c_36), 1 UART (serial_18),
+ * 2 SPI. gl680: the page's 0x00-0x2C reads 0 and a raw write is lost while USI_CON (0xC4) is writable, and hsi2c38
+ * @109a0000 on the same PERIC1 block reads real values. Try each mode, then the next pages. */
 static void
-mux_test(void)
+usi_mode_probe(void)
 {
-	uint32_t orig = rd(bus.cmu, 0x2A0);
+	static const uint32_t modes[] = { 4, 1, 2 };
+	vm_offset_t r = bus.regs;
 
-	wr(bus.cmu, 0x2A0, orig & ~0x10u);
-	wr(bus.cmu, 0x1830, rd(bus.cmu, 0x1830) & ~0xFu);
-	delay(5000);
-	hakios_exynos_spi_reset(&bus);
-	say("gps: mux test: mux %08x div %08x; CH_CFG %08x SLAVE_SEL %08x USI_CON %08x USI_OPTION %08x\n",
-	    rd(bus.cmu, 0x2A0), rd(bus.cmu, 0x1830), rd(bus.regs, 0x00), rd(bus.regs, 0x0C), rd(bus.regs, 0xC4),
-	    rd(bus.regs, 0xC8));
-	wr(bus.cmu, 0x2A0, orig);
-	wr(bus.cmu, 0x1830, (rd(bus.cmu, 0x1830) & ~0xFu) | (div_ratio & 0xFu));
+	for (uint32_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+		*(volatile uint32_t *)bus.usi = modes[i];
+		delay(2000);
+		say("gps: USI mode %u (4 i2c, 1 uart, 2 spi): +00 %08x +04 %08x +08 %08x +0C %08x +20 %08x +C4 %08x +C8 %08x\n",
+		    modes[i], rd(r, 0x00), rd(r, 0x04), rd(r, 0x08), rd(r, 0x0C), rd(r, 0x20), rd(r, 0xC4), rd(r, 0xC8));
+	}
+	*(volatile uint32_t *)bus.usi = 2;
+	delay(2000);
+	/* And the pages around it, in case the SPI view sits at another offset. Each page is mapped on its own: bus.regs
+	 * covers only 0x10970000's page. */
+	{
+		vm_offset_t p1 = ml_io_map(0x10971000ULL, 0x1000);
+		vm_offset_t p2 = ml_io_map(0x10972000ULL, 0x1000);
+		vm_offset_t p3 = ml_io_map(0x10973000ULL, 0x1000);
+
+		say("gps: page scan: 10970000 %08x, 10971000 %08x, 10972000 %08x, 10973000 %08x\n",
+		    rd(r, 0), p1 ? rd(p1, 0) : 0xffffffff, p2 ? rd(p2, 0) : 0xffffffff, p3 ? rd(p3, 0) : 0xffffffff);
+	}
+	say("gps: compare: USI17 mux (0x2c0) %08x, USI17 gates %08x %08x %08x\n",
+	    rd(bus.cmu, 0x2C0), rd(bus.cmu, 0x2084), rd(bus.cmu, 0x2110), rd(bus.cmu, 0x2114));
 }
 
 static bool
@@ -418,7 +431,7 @@ power_on(void)
 	    bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 4));
 	page_probe();
 	spi_write_test();
-	mux_test();
+	usi_mode_probe();
 	hakios_exynos_spi_reset(&bus);
 
 	pin_dat(peric0, GPS_PWR_EN_BANK, GPS_PWR_EN_PIN, false);

@@ -193,7 +193,41 @@ CMU_PERIC1 的 0x2094。这些一直没开——之前只开了 USI16 自己的 
 - 把 USI16 的 IPCLK mux 切到 bit4=0（OSCCLK_PERIC1，26 MHz）、div=0，再测 SPI SFR——若这时能写，问题就是
   CLKCMU_PERIC1_IP 这一路没有实际时钟；随后恢复 mux/div。
 
-## 13. 事实来源
+## 14. gl680 的结论（`logs/usb-console-gps680.txt`）
+
+- `hsi2c38@109A0000` 读到真实寄存器值 `00000048 00040043 00ffffff 00000f80`：同域页可访问。
+- `0x10970000` 读全 0；写 `0x12345678` 到 +0 读回 0——**SPI 视图写不进**。
+- IPCLK 的 mux 切到 bit4=0（OSCCLK 26 MHz）、div=0 后仍全 0：不是 mux/时钟源选择的问题。
+- `USI_CON`（0xC4）仍可写（读回 1/0），`USI_OPTION` 读 1。
+
+结论：`0x10970000` 的 **SPI 子 IP 视图被单独挡住**（TZPC/secure 保护或子 IP 的电源），或者 USI 模式字没有真正切到 SPI。gl681
+在 I2C(4)/UART(1)/SPI(2) 三种模式下读同一组偏移（I2C 视图 = hsi2c_36，UART 视图 = serial_18），并扫描
+`0x10971000/2000/3000` 三个相邻页，另外读 USI17 的 mux/gates 作对照。
+
+## 15. 根因：USI16 模式字地址写错（`0x10821028` vs `0x10821048`）
+
+Samsung 的 dts 有两套 USI 编号，必须区分：
+
+| 名字 | 地址 | 含义 |
+|---|---|---|
+| aliases `usi16` | `usi@10821028` | 线性编号第 16 个（硬件 **USI_8**） |
+| 标签 `usi_16` | `usi@10821048` | 硬件 **USI16**；overlay `fragment@61` 的 target |
+
+`spi@10970000`（spi17，BCM4773 所在）的时钟是 `GATE_USI16_USI` / `DOUT_CLK_PERIC1_USI16_USI`，
+即硬件 USI16；它的模式字在 **`0x10821048`**。
+
+驱动之前把 `0x10821028` 当成 GPS 的 USI16 模式字（实际是 USI_8），把 USI_8 改成了 SPI，而 SPI17 的模式
+字一直是 0（未选中 SPI），所以 `0x10970000` 的 SPI 视图读全 0、写不进（USI 公共寄存器 0xC4/0xC8 仍可
+访问——它们在 UART 视图下也是可读写的）。这解释了 gl676-680 的全部现象。
+
+gl682 起改为写 `0x10821048`。
+
+## 16. gl681 的实验（旧地址，仅作记录）
+
+在 I2C(4)/UART(1)/SPI(2) 三种模式下读 `0x10970000` 的同一组偏移、扫描相邻页、对照 USI17 的 mux/gates。
+这一版仍写 `0x10821028`，结果只用于确认上面的结论。
+
+## 17. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
