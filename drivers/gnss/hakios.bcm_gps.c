@@ -876,6 +876,35 @@ meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 	return meif_send_ms(id, payload, n, serial, 300);
 }
 
+/* MEIF CONFIG_SET (id 6) with gpsd's logging sub-block 0x8001, the one that makes the ME's own log lines
+ * (GlMe/GlMeSrd) come back as MEIF DEBUG/LOGGING: [u16 count][u16 0x8001][u16 16][u16 priority][u16 0][u32 mask]
+ * [u32 0]. 24 bytes of MEIF length, as gpsd's ConfigureMeLogging sends. */
+static bool
+meif_logging_on(uint8_t serial)
+{
+	uint8_t body[18];
+
+	body[0] = 0x01;
+	body[1] = 0x00;                         /* one sub-block */
+	body[2] = 0x01;
+	body[3] = 0x80;                         /* 0x8001 LOGGINGS_CONFIG */
+	body[4] = 0x10;
+	body[5] = 0x00;                         /* 16 bytes */
+	body[6] = 0xff;
+	body[7] = 0x00;                         /* priority */
+	body[8] = 0x00;
+	body[9] = 0x00;
+	body[10] = 0xff;                        /* every facility */
+	body[11] = 0xff;
+	body[12] = 0xff;
+	body[13] = 0xff;
+	body[14] = 0x00;
+	body[15] = 0x00;
+	body[16] = 0x00;
+	body[17] = 0x00;
+	return meif_send_ms(6, body, sizeof(body), serial, 1200);
+}
+
 /* MEIF SW_UPLOAD (id 0x10): [u16 type][u32 arg][text][zero pad to 4]. Type 0x8000 carries the config strings, e.g.
  * `lte_band_13:0;esw_ctrl:1,1,0;` (Scion's S9 sequence: Retain ESW, Load ESW, no dynamic power). */
 static bool
@@ -1233,6 +1262,13 @@ rom_gnss_start(void)
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
+				if (meif_logging_on(2)) {
+					say("gps: GNSS: CONFIG_SET logging on sent (serial 2)\n");
+				} else {
+					say("gps: GNSS: CONFIG_SET logging not acknowledged (serial 2)\n");
+				}
+				packets = ssi_tl_read("meif", 1000);
+				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
 				/* esw_ctrl's Load bit makes the ME bring the baseband up (it goes through bri
 				 * again): MCU_RESP dips for seconds, so wait it out before IDLE, and retry IDLE. */
 				if (!mcu_ready(15000)) {
@@ -1247,15 +1283,15 @@ rom_gnss_start(void)
 							(void)mcu_ready(3000);
 							delay(500);
 						}
-						idle_sent = meif_send_ms(3, idle, sizeof(idle), 2, 1500);
+						idle_sent = meif_send_ms(3, idle, sizeof(idle), 3, 1500);
 					}
 					if (idle_sent) {
-						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 2)\n");
+						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 3)\n");
 					} else {
-						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 2)\n");
+						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 3)\n");
 					}
 				}
-				packets = ssi_tl_read("meif", 8000);
+				packets = ssi_tl_read("meif", 15000);
 				say("gps: GNSS: %d packets after IDLE\n", packets);
 			}
 		}

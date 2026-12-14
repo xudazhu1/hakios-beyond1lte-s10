@@ -816,7 +816,29 @@ ESW loaded; GetOutOfLegacy sent
 - `mcu_ready()` 等待时也读 SSI（`ssi_stream_read_cmd` + `tl_feed("mcu", ...)`），排空 RX 的同时等 MCU_RESP；
 - 其余沿用 gl711 的 SW_UPLOAD/IDLE 时序。
 
-## 80. 事实来源
+## 80. gl712 的日志（`logs/usb-console-gps712-b.txt`）——交接全走通，ME 报 "GPS BB not responding"
+
+```
+ESW seg 0/1/2/3 written
+ESW loaded; GetOutOfLegacy sent
+MEIF CONTROL(RESET) #2 sent
+SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)
+MEIF CONTROL(IDLE) sent (serial 2)
+```
+
+- **整个交接序列第一次全部被接受**：SW_UPLOAD（serial 1）和 IDLE（serial 2）都有传输层 ACK；
+- IDLE 之后 ME 发来 **ERROR（id 2）**：文本 `GPS BB not responding -- ERR`，随后 STATE_REPORT
+  **SETUP → ERROR（9）**；
+- 与 Scion 的 S9 在 ESW 不对时的现象相同：IDLE 被接受，但 baseband 没有响应 ME。
+
+## 81. gl713
+
+- 加 `meif_logging_on()`：CONFIG_SET（id 6）的 0x8001 logging 子块（`[count 1][0x8001][16][priority]
+  [0][0xffffffff][0]`，MEIF len 24），打开 ME 自己的日志（GlMe/GlMeSrd 行）；
+- IDLE 改用 serial 3（S9 的顺序：SW_UPLOAD 1、logging 2、IDLE 3）；
+- IDLE 后读 15 秒，让 ME 的日志和 STATE_REPORT 都出来。
+
+## 82. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
