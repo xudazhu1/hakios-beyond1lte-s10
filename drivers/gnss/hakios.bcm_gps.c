@@ -391,23 +391,56 @@ usi_mode_probe(void)
 }
 
 /* ---- the ROM's transport (Broadcom's, the same TL the S9's SSP driver runs; see hakios.bcm_shub.h) ---- */
-static uint8_t ssi_txbuf[600], ssi_rxbuf[600];
+static uint8_t ssi_txbuf[1200], ssi_rxbuf[1200];
 
-/* One SSI stream frame, the way bcm_gps_spi.c's bcm_ssi_tx sends it: cmd 0x10 (write, 2-byte length), the bytes,
- * then two flow-control bytes. */
+/* One SSI stream frame as bcm_gps_spi.c's bcm_ssi_tx sends it: cmd 0x10 (write, 2-byte length), the bytes, then
+ * two flow-control bytes. The chip answers in the receive half with how many bytes it took (the same two bytes
+ * after the data), and the rest goes again, a few times: gl688's 926-byte write of the first patch record was cut
+ * short (the hub counted 204 garbage bytes) and never acknowledged. */
 static bool
 ssi_stream_write(const uint8_t *p, size_t n)
 {
-	if (n + 5 > sizeof(ssi_txbuf)) {
-		return false;
+	size_t sent = 0;
+	int retries = 0;
+
+	while (sent < n) {
+		size_t left = n - sent;
+		uint32_t frame = left > 1024 ? 1024 : (uint32_t)left;
+		uint32_t total = 3 + frame + 2;
+		uint32_t wrote;
+
+		if (total > sizeof(ssi_txbuf) || retries > 100) {
+			return false;
+		}
+		ssi_txbuf[0] = 0x10;
+		ssi_txbuf[1] = (uint8_t)(frame & 0xff);
+		ssi_txbuf[2] = (uint8_t)(frame >> 8);
+		memcpy(ssi_txbuf + 3, p + sent, frame);
+		ssi_txbuf[3 + frame] = 0;
+		ssi_txbuf[4 + frame] = 0;
+		memset(ssi_rxbuf, 0, total);
+		if (ssi_frame(ssi_txbuf, ssi_rxbuf, total) != 0) {
+			return false;
+		}
+		wrote = (uint32_t)ssi_rxbuf[3 + frame] | (uint32_t)ssi_rxbuf[4 + frame] << 8;
+		if (wrote > frame) {
+			wrote = frame;
+		}
+		if (wrote == 0) {
+			/* Nothing reported: the autobaud burst and the smallest frames come before the chip counts; take
+			 * the frame as all taken (a write that is lost shows up as its missing acknowledgement). */
+			sent += frame;
+			continue;
+		}
+		sent += wrote;
+		if (wrote < frame) {
+			if (++retries > 100) {
+				say("gps: SSI write: the chip kept taking %u of %u bytes\n", wrote, frame);
+				return false;
+			}
+		}
 	}
-	ssi_txbuf[0] = 0x10;
-	ssi_txbuf[1] = (uint8_t)n;
-	ssi_txbuf[2] = (uint8_t)(n >> 8);
-	memcpy(ssi_txbuf + 3, p, n);
-	ssi_txbuf[3 + n] = 0;
-	ssi_txbuf[4 + n] = 0;
-	return ssi_frame(ssi_txbuf, NULL, (uint32_t)n + 5) == 0;
+	return true;
 }
 
 /* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. The read

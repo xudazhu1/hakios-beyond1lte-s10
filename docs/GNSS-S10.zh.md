@@ -335,7 +335,52 @@ gps: ROM: version answer: packet seq 2 flags 0 size 14: 03 0c b0 75 47 00 7c 52 
 - 每条记录按 RPC 0x05 `[u32 address][u16 n][data]` 可靠发送，等 `RELIABLE_ACK` 再发下一条；
 - 然后 RPC 0x2E `[u32 0x00800161]` 启动，40 ms 后重新 autobaud + sync，再读版本（这次应是应用的）。
 
-## 31. 事实来源
+## 31. gl688 的日志（`logs/usb-console-gps688.txt`）——写记录被截断
+
+```
+gps: ROM: sync answered: next seq 2, next reliable 0
+gps: ROM: reliable: the hub saw 204 garbage bytes
+gps: ROM: version: ASIC 004775b0, ROM 0004527c, patch 00000000
+gps: ROM: patch: 486 writes, 441692 bytes, 00800000-0086bd5c; sending
+gps: ROM: write 1 of 486 (00800000, 912 bytes) not acknowledged; stopping
+```
+
+- sync 与版本都正常（ASIC/ROM/patch 同 gl687）。
+- 第一条写记录 912 字节数据、926 字节 SSI 帧，芯片只收下了一部分，并把未成包的字节计入垃圾
+  （204 字节），所以没有 `RELIABLE_ACK`。
+
+## 32. gl689：写帧的流控
+
+- `bcm_gps_spi.c` 的 `bcm_ssi_tx` 发送后从接收半区读回芯片**实际写入的字节数**（数据之后的 2 字节，小端），
+  把剩余部分继续发送，最多重试 `ssi_fc` 次。
+- gl689 的 `ssi_stream_write` 按此实现：帧内最多 1024 字节，发送后读 `ssi_rxbuf[3 + frame]` 起的 2 字节，
+  从该处继续；返回 0 表示芯片还没计数（autobaud 与小帧），按整帧收下。
+
+## 33. gl689 的日志（`logs/usb-console-gps689b.txt`）——应用固件加载成功
+
+```
+gps: ROM: patch: 486 writes, 441692 bytes, 00800000-0086bd5c; sending
+gps: ROM: 50 of 486 written
+...
+gps: ROM: all 486 writes sent; starting it at 00800161
+gps: ROM: the application should be running; autobaud and sync again
+gps: ROM: sync answer: packet seq 0 flags 40 size 508: 21 81 f9 f7 01 02 00 f3 01 03 f0 01 50 44 3a 20 55 54 20 33
+gps: ROM: sync answer: packet seq 1 flags 0 size 9: 21 07 05 00 02 00 01 00 0a
+gps: ROM: sync answer: packet seq 2 flags 0 size 33: 21 1f 1d 00 02 00 19 00 03 16 00 4d 43 55 20 49 6e 69 74 20
+gps: ROM: no sync answer
+gps: 2: after the SPI try: MCU_RESP 1 HOST_REQ 1 SHUB_INT 1
+```
+
+- 486 条写记录全部被 `RELIABLE_ACK` 确认（流控重发解决了 gl688 的截断）。
+- 启动后收到三个 **RPC 0x21（SENSOR_RSP）**：payload 中 `50 44 3a 20 55 54 20 33` = `PD: UT 3`、
+  `4d 43 55 20 49 6e 69 74 20` = `MCU Init `，是 `bcm_sensorhub_a1` 的启动日志。
+- `MCU_RESP` 由 0 变 1、`HOST_REQ` 为 1：应用固件已接管芯片，处于工作状态。
+- 之后的 `no sync answer` 不是失败：应用不是 ROM，不再回应 ROM 的 TL `SEQ_REQUEST`。
+
+**结论：BCM4775 的 GNSS/传感器应用固件（bcm_sensorhub_a1，`<PatchAddress=0x00800161>`）已经加载并运行。**
+下一步是 AP ↔ 应用的 SSP 通信（RPC 0x20/0x21 内的 9 字节 SSP 帧）与 GNSS 引擎的启动。
+
+## 34. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

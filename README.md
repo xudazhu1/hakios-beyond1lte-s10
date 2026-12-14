@@ -15,7 +15,7 @@
 | 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40 |
 | 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic` |
 | Wi-Fi | ✅ | BCM4375（PCIe） |
-| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：ROM 已答 sync 与版本（ASIC `0x004775b0`、ROM `0x0004527c`），gl688 下载 `bcm_sensorhub_a1` 应用并启动，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
+| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：ROM 已通，`bcm_sensorhub_a1` 应用固件已下载并运行（gl689，`MCU_RESP` 变 1，RPC 0x21 有启动日志），下一步 SSP/GNSS，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
 | 蓝牙 | ❌ | BCM4375，固件/配对未完成 |
 | 蜂窝 | ❌ | 无通话/SMS |
 | 摄像头 | ❌ | 未开始 |
