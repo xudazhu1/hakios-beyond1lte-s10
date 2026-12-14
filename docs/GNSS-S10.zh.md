@@ -445,7 +445,25 @@ gps: GNSS: RPC 0x1C Start(1) not acknowledged
 - 应用启动后先等 500 ms，然后最多 5 轮「36×0x80 autobaud + 读 2 秒」，读到数据即停；
 - 再发 RPC 0x1C Start(1)，读 2 秒；读缓冲扩到 1100 字节（0x1F 的 MEIF 帧可能更大）。
 
-## 40. 事实来源
+## 40. gl693 的日志（`logs/usb-console-gps693.txt`）
+
+```
+gps: ROM: the application is running; reading its frames (round 1)
+gps: ROM: application: nothing (last status 15, length 128, ...)
+...
+gps: ROM: application: nothing (last status 15, length 128, ...)
+gps: ROM: the application is running; reading its frames (round 5)
+gps: ROM: application: nothing (last status 15, length 1632, ...)
+```
+
+- 芯片在第 5 轮报告**一次有 1632 字节**；read 缓冲只有 1100、SSI 帧缓冲 1200，`len > max` 把整帧丢了。
+- 前 4 轮的 128 字节小于一个完整 TL 包，解析不出东西。
+
+## 41. gl694
+
+- `ssi_txbuf`/`ssi_rxbuf` 与 `ssi_tl_read` 的读缓冲都扩到 **4096 字节**，1632 字节这样的一批数据能完整读入再解析。
+
+## 42. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -391,7 +391,7 @@ usi_mode_probe(void)
 }
 
 /* ---- the ROM's transport (Broadcom's, the same TL the S9's SSP driver runs; see hakios.bcm_shub.h) ---- */
-static uint8_t ssi_txbuf[1200], ssi_rxbuf[1200];
+static uint8_t ssi_txbuf[4096], ssi_rxbuf[4096];
 
 /* One SSI stream frame as bcm_gps_spi.c's bcm_ssi_tx sends it: cmd 0x10 (write, 2-byte length), the bytes, then
  * two flow-control bytes. The chip answers in the receive half with how many bytes it took (the same two bytes
@@ -605,7 +605,7 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 static int
 ssi_tl_read(const char *what, int ms)
 {
-	static uint8_t d[1100];
+	static uint8_t d[4096];
 	uint8_t status = 0;
 	uint32_t len = 0;
 	size_t n;
