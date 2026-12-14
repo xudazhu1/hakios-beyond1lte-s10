@@ -728,7 +728,27 @@ gps: GNSS: ESW seg 1 +0: the write frame not sent
 - 每块写前 `ssi_tl_read("esw", 30)` 排空引擎的 RPC 0x21 日志流（写后芯片忙着发日志会让 SSI 忙）；
 - `meif_passthru()` 的 body 和 `bri_esw_load()` 的 req 改 static，每 32 块打一次进度。
 
-## 70. 事实来源
+## 70. gl707 的日志（`logs/usb-console-gps707.txt`）——seg 0/1 全过，seg 2 +19200 超时
+
+```
+gps: GNSS: ESW seg 0 (528 bytes) written
+gps: GNSS: ESW seg 1 (25844 bytes) written
+gps: GNSS: ESW seg 2 +19200: the write frame not sent
+```
+
+- **768 字节块可行**：seg 0 和整个 seg 1（34 块）写入 + CRC 全通过；
+- seg 2 第 25 块（+19200 = 0x44b00）失败，日志里**没有** `over the ... maximum`，所以不是长度问题；
+- 失败是 `tl_send_reliable()` 在 6 × 300 ms 内没等到这个块的 RELIABLE_ACK：768 字节块的写入在
+  0x44b00 附近比小 RPC 慢（该区域可能是慢速内存/flash 相关窗口）。
+
+## 71. gl708
+
+- `tl_send_reliable()` 拆出 `tl_send_reliable_ms(payload, size, ack_ms)`，ESW 块用 **1200 ms**；
+- ESW 块写失败后**整块重试 2 次**（delay 20 ms + 排空 RX；block write 同地址同数据幂等）；
+- CRC 查询无应答也重试 2 次；
+- `bri_xfer()` 的请求发送也用 1200 ms 超时（CRC 查询紧跟在大块写之后，芯片可能还忙）。
+
+## 72. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -636,9 +636,10 @@ ssi_tl_read(const char *what, int ms)
 }
 
 /* One reliable packet, resent until the hub's RELIABLE_ACK names this reliable sequence number (the S9 driver's
- * send_reliable()). Everything read meanwhile goes through the TL receiver. */
+ * send_reliable()). Everything read meanwhile goes through the TL receiver. `ack_ms` is how long each try waits:
+ * 300 ms is right for the small RPCs, but the ESW block writes at 0x44b00 (gl707) took longer. */
 static bool
-tl_send_reliable(const uint8_t *payload, uint16_t size)
+tl_send_reliable_ms(const uint8_t *payload, uint16_t size, int ack_ms)
 {
 	uint8_t pkt[SHUB_TL_MAX + 32];
 	struct shub_pkt p = { 0 };
@@ -656,7 +657,7 @@ tl_send_reliable(const uint8_t *payload, uint16_t size)
 			return false;
 		}
 		tlstate.rel_acked = false;
-		for (int i = 0; i < 30; i++) {          /* 300 ms for the acknowledgement */
+		for (int i = 0; i < ack_ms / 10; i++) {          /* the acknowledgement */
 			uint8_t d[600];
 			uint8_t status = 0;
 			uint32_t len = 0;
@@ -678,6 +679,12 @@ tl_send_reliable(const uint8_t *payload, uint16_t size)
 		}
 	}
 	return false;
+}
+
+static bool
+tl_send_reliable(const uint8_t *payload, uint16_t size)
+{
+	return tl_send_reliable_ms(payload, size, 300);
 }
 
 /* autobaud, the transport's sync, and the version: false when the hub did not answer the sync or the version. */
@@ -781,7 +788,7 @@ rom_download(void)
  * [u16 sum], framed as A5 93 ... A5 68 with every A5 doubled; sent in RPC 0x1E [u16 n][bytes]. len covers
  * everything before the sum, and the sum adds those bytes. */
 static bool
-meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
+meif_send_ms(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial, int ack_ms)
 {
 	/* The ESW blocks are ~1030 bytes of payload: msg is 6 + n + 2, and the framed copy can double every A5, so
 	 * these are static (and not 160/400 as before, which gl705 overran and crashed the kernel on). */
@@ -827,7 +834,13 @@ meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 		    SHUB_TL_MAX);
 		return false;
 	}
-	return tl_send_reliable(pay, (uint16_t)k);
+	return tl_send_reliable_ms(pay, (uint16_t)k, ack_ms);
+}
+
+static bool
+meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
+{
+	return meif_send_ms(id, payload, n, serial, 300);
 }
 
 /* MEIF SW_UPLOAD (id 0x10): [u16 type][u32 arg][text][zero pad to 4]. Type 0x8000 carries the config strings, e.g.
@@ -853,7 +866,7 @@ meif_sw_upload(const char *text, uint32_t arg, uint8_t serial)
 
 /* MEIF PASS_THRU (id 0x8002): [u16 n][n bytes], an odd n padded; the raw bri bytes to the baseband. */
 static bool
-meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
+meif_passthru_ms(const uint8_t *p, uint16_t n, uint8_t serial, int ack_ms)
 {
 	static uint8_t body[1100];
 	size_t padded = (n + 1) & ~(size_t)1;
@@ -867,7 +880,13 @@ meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
 	if (padded > n) {
 		body[2 + n] = 0;
 	}
-	return meif_send(0x8002, body, (uint16_t)(2 + padded), serial);
+	return meif_send_ms(0x8002, body, (uint16_t)(2 + padded), serial, ack_ms);
+}
+
+static bool
+meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
+{
+	return meif_passthru_ms(p, n, serial, 300);
 }
 
 /* The baseband's answers, taken out of MEIF PASS_THRU (0x8002) frames: [u16 n][n bytes] inside
@@ -921,7 +940,7 @@ static bool
 bri_xfer(const uint8_t *req, size_t n, size_t want, int ms)
 {
 	bri_rx_len = 0;
-	if (!meif_passthru(req, (uint16_t)n, bri_serial++)) {
+	if (!meif_passthru_ms(req, (uint16_t)n, bri_serial++, 1200)) {
 		return false;
 	}
 	for (int i = 0; i < ms / 10; i++) {
@@ -997,9 +1016,23 @@ bri_esw_load(void)
 			shub_put32(req + 4, addr[s] + off);
 			memcpy(req + 8, data[s] + off, n);
 			req[8 + n] = 0xfc;
-			if (!meif_passthru(req, (uint16_t)(9 + n), bri_serial++)) {
-				say("gps: GNSS: ESW seg %u +%u: the write frame not sent\n", s, off);
-				return false;
+			{
+				/* gl707: seg 2 +19200's acknowledgement never came inside the 300 ms the small
+				 * RPCs use. Give a block 1200 ms, and repeat the block twice more: a block write is
+				 * idempotent (same address, same bytes). */
+				bool sent = false;
+
+				for (int t = 0; t < 3 && !sent; t++) {
+					if (t != 0) {
+						delay(20000);
+						(void)ssi_tl_read("esw retry", 20);
+					}
+					sent = meif_passthru_ms(req, (uint16_t)(9 + n), bri_serial++, 1200);
+				}
+				if (!sent) {
+					say("gps: GNSS: ESW seg %u +%u: the write frame not sent (3 tries)\n", s, off);
+					return false;
+				}
 			}
 			for (uint32_t i = 0; i < n; i++) {
 				sum += data[s][off + i];
@@ -1014,9 +1047,19 @@ bri_esw_load(void)
 			crc[8] = (uint8_t)n;
 			crc[9] = (uint8_t)(n >> 8);
 			crc[10] = 0xfc;
-			if (!bri_xfer(crc, 11, 13, 1000)) {
-				say("gps: GNSS: ESW seg %u +%u: no CRC answer (%zu bytes)\n", s, off, bri_rx_len);
-				return false;
+			{
+				bool asked = bri_xfer(crc, 11, 13, 1000);
+
+				for (int t = 0; t < 2 && !asked; t++) {
+					delay(20000);
+					(void)ssi_tl_read("esw crc", 20);
+					asked = bri_xfer(crc, 11, 13, 1000);
+				}
+				if (!asked) {
+					say("gps: GNSS: ESW seg %u +%u: no CRC answer (%zu bytes, 3 tries)\n", s, off,
+					    bri_rx_len);
+					return false;
+				}
 			}
 			got = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16;
 			if (((uint32_t)bri_rx[4] | (uint32_t)bri_rx[5] << 8 | (uint32_t)bri_rx[6] << 16 |
