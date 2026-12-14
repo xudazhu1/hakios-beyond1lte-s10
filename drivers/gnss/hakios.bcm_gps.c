@@ -605,7 +605,7 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 static int
 ssi_tl_read(const char *what, int ms)
 {
-	static uint8_t d[600];
+	static uint8_t d[1100];
 	uint8_t status = 0;
 	uint32_t len = 0;
 	size_t n;
@@ -817,13 +817,22 @@ rom_start(void)
 	memset(&tlstate, 0, sizeof(tlstate));
 	tlstate.tx_seq = next_seq;      /* the app saw the 0x2E packet; keep counting from its seq */
 	memset(&hubver, 0, sizeof(hubver));
-	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its own frames. Its SSI still
-	 * wants the autobaud burst first: gl689 read them right after one, gl690 without one read nothing. */
-	memset(burst, 0x80, sizeof(burst));
-	(void)ssi_stream_write(burst, sizeof(burst));
-	delay(100000);
-	say("gps: ROM: the application is running; reading its frames\n");
-	(void)ssi_tl_read("application", 3000);
+	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its own frames. It takes a moment
+	 * to finish its init, and its SSI may need the autobaud burst more than once (gl692 read nothing in 3 s, gl691
+	 * read a full batch at once): try up to five rounds. */
+	delay(500000);
+	for (int round = 0; round < 5; round++) {
+		int packets;
+
+		memset(burst, 0x80, sizeof(burst));
+		(void)ssi_stream_write(burst, sizeof(burst));
+		delay(100000);
+		say("gps: ROM: the application is running; reading its frames (round %d)\n", round + 1);
+		packets = ssi_tl_read("application", 2000);
+		if (packets != 0) {
+			break;
+		}
+	}
 	say("gps: ROM: the application's RPCs above: %u packets, %u RPCs logged\n", tlstate.packets, rpc_logged);
 	rom_gnss_start();
 }

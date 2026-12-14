@@ -428,7 +428,24 @@ Scion 的 S9 逆向（`docs/gnss.md`）读出了 lhd 的 GNSS RPC 与 MEIF 协�
 - gl692 先做保守探测：应用启动后发 **RPC 0x1C `[1]`**（lhd 在 gpsd 打开时发的第一件事），读 2 秒，
   0x1C/0x1E/0x1F/0x38 的 RPC 不受日志上限限制、总是打印。
 
-## 38. 事实来源
+## 38. gl692 的日志（`logs/usb-console-gps692.txt`）
+
+```
+gps: ROM: all 486 writes sent; starting it at 00800161
+gps: ROM: the application is running; reading its frames
+gps: ROM: application: nothing (last status 15, length 128, HOST_REQ 1, MCU_RESP 1)
+gps: GNSS: RPC 0x1C Start(1) not acknowledged
+```
+
+- 固件与启动都正常；应用在这次 3 秒的读取窗口里还没开始发数据（`last status 15, length 128` 但无完整包）。
+- RPC 0x1C 没被 ACK，与应用尚未完成初始化一致（gl691 时应用启动后立即就有日志）。
+
+## 39. gl693
+
+- 应用启动后先等 500 ms，然后最多 5 轮「36×0x80 autobaud + 读 2 秒」，读到数据即停；
+- 再发 RPC 0x1C Start(1)，读 2 秒；读缓冲扩到 1100 字节（0x1F 的 MEIF 帧可能更大）。
+
+## 40. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
