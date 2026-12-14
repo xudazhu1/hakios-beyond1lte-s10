@@ -10,6 +10,12 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/redwood/bin/gnssd</string>
+		<!-- The kernel's BCM4775 driver (drivers/gnss/hakios.bcm_gps.c) brings the on-chip engine up and
+		     writes its ONCHIP_NMEA sentences to /dev/hakios-nmea. gnssd reads them exactly as it reads a
+		     FIFO (-n) and serves the fixes to locationd as com.apple.gpsd: Samsung's lhd/gpsd split, with
+		     the transport in the kernel. -->
+		<string>-n</string>
+		<string>/dev/hakios-nmea</string>
 	</array>
 	<key>MachServices</key>
 	<dict>

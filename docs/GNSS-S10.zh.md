@@ -1308,7 +1308,18 @@ $PGLOR,0,SPD,0,000000,000000.00,s, -1.1,l,0.50,c,  2.0,D,  0, 0.0*3D
 结论：ASIC → MicroNav → ONCHIP_NMEA → RPC 0x19 的软件链路全部打通；室内无定位是正常结果，
 不需要室外验证。剩下的工作是把它接到系统（gnssd/locationd），照三星的结构收尾。
 
-## 130. 事实来源
+## 131. gl735：把 NMEA 交给 gnssd（三星 lhd/gpsd 的分工）
+
+- 内核 `bcm_gps.c` 新增 `/dev/hakios-nmea`：
+  - 从 hub log（RPC 0x19）里提取 `ONCHIP_NMEA[0][...]` 的句子，写入 16 KB 环形缓冲；
+  - 字符设备 open/read/close，`read` 用 `msleep` 阻塞等待；`gps_thread` 启动时注册；
+- `com.hakios.gnssd.plist` 改为 `gnssd -n /dev/hakios-nmea`；
+- 这样内核负责芯片与传输（相当于三星 lhd 的芯片部分），gnssd 负责 NMEA 解析和 gpsd 协议。
+  gl734 里 locationd 已经能正常连 gnssd（`locationd: START` / `STOP`），只差 NMEA 来源；
+- gnssd 原来的 `/dev/hakios-gnss` 芯片路径是 S9（starlte）的 CHUB SPI（`CONFIG_HAKIOS_SSP is not set`），
+  S10 上不存在，因此不再使用。
+
+## 132. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

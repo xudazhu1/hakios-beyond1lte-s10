@@ -42,19 +42,26 @@
  * Not yet run on the phone.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_spi.h>
 #include <sys/hakios.exynos9820_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
+#include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <miscfs/devfs/devfs.h>
 #include "hakios.bcm_shub.h"
 #include "hakios.bcm_gps_patch.h"       /* bcm4775_patch[]: the <Blob> of Samsung's r_os/bbd_patch_file_beyond.h */
 #include "hakios.bcm_gps_esw.h"         /* the 4 ESW segments from gpsd's a4775_B0_ImageSegments */
@@ -523,6 +530,164 @@ tl_ascii(char *out, size_t room, const uint8_t *p, uint16_t n)
 	out[k] = 0;
 }
 
+/* ---- the on-chip engine's NMEA, for user space --------------------------------- */
+/*
+ * ONCHIP_NMEA arrives inside the hub's log text (RPC 0x19): "ONCHIP_NMEA[0][$GPGGA,...]".
+ * gnssd reads the sentences from /dev/hakios-nmea exactly as it reads a FIFO (-n) and hands
+ * the fixes to locationd over Apple's gpsd protocol. This is the split Samsung's lhd/gpsd
+ * have: the transport in the kernel, the NMEA/gpsd state machine in user space.
+ */
+#define NMEA_DEV_NAME "hakios-nmea"
+#define NMEA_RING (16 * 1024)
+static uint8_t nmea_ring[NMEA_RING];
+static uint32_t nmea_head, nmea_tail;
+static int nmea_readers;
+static bool nmea_waiting;
+static LCK_GRP_DECLARE(nmea_lck_grp, "hakios_nmea");
+static LCK_MTX_DECLARE(nmea_lock, &nmea_lck_grp);
+
+static void
+nmea_post(const char *line, size_t n)
+{
+	lck_mtx_lock(&nmea_lock);
+	if (nmea_readers > 0 && NMEA_RING - (nmea_head - nmea_tail) > n) {
+		for (size_t i = 0; i < n; i++) {
+			nmea_ring[nmea_head++ % NMEA_RING] = (uint8_t)line[i];
+		}
+		nmea_ring[nmea_head++ % NMEA_RING] = '\n';
+		if (nmea_waiting) {
+			nmea_waiting = false;
+			wakeup(&nmea_head);
+		}
+	}
+	lck_mtx_unlock(&nmea_lock);
+}
+
+static int
+nmea_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	lck_mtx_lock(&nmea_lock);
+	nmea_readers++;
+	lck_mtx_unlock(&nmea_lock);
+	return 0;
+}
+
+static int
+nmea_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	lck_mtx_lock(&nmea_lock);
+	if (nmea_readers > 0 && --nmea_readers == 0) {
+		nmea_tail = nmea_head;
+	}
+	lck_mtx_unlock(&nmea_lock);
+	return 0;
+}
+
+static int
+nmea_read(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	uint8_t chunk[512];
+	int error = 0;
+
+	lck_mtx_lock(&nmea_lock);
+	while (nmea_head == nmea_tail) {
+		if (ioflag & IO_NDELAY) {
+			lck_mtx_unlock(&nmea_lock);
+			return EWOULDBLOCK;
+		}
+		nmea_waiting = true;
+		error = msleep(&nmea_head, &nmea_lock, PZERO | PCATCH, NMEA_DEV_NAME, NULL);
+		if (error != 0) {
+			lck_mtx_unlock(&nmea_lock);
+			return error;
+		}
+	}
+	while (nmea_head != nmea_tail && uio_resid(uio) > 0) {
+		uint32_t k = 0;
+
+		while (k < sizeof(chunk) && nmea_head != nmea_tail && (user_ssize_t)k < uio_resid(uio)) {
+			chunk[k++] = nmea_ring[nmea_tail++ % NMEA_RING];
+		}
+		lck_mtx_unlock(&nmea_lock);
+		error = uiomove((caddr_t)chunk, (int)k, uio);
+		lck_mtx_lock(&nmea_lock);
+		if (error != 0) {
+			break;
+		}
+	}
+	lck_mtx_unlock(&nmea_lock);
+	return error;
+}
+
+static int
+nmea_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
+{
+	return EINVAL;
+}
+
+static const struct cdevsw nmea_cdevsw = {
+	.d_open = nmea_open,
+	.d_close = nmea_close,
+	.d_read = nmea_read,
+	.d_write = nmea_write,
+	.d_ioctl = eno_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0,
+};
+
+static void
+nmea_device_init(void)
+{
+	int major = cdevsw_add(-1, &nmea_cdevsw);
+
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, NMEA_DEV_NAME) == NULL) {
+		say("gps: /dev/%s could not be made\n", NMEA_DEV_NAME);
+		return;
+	}
+	say("gps: /dev/%s made\n", NMEA_DEV_NAME);
+}
+
+static const char *
+tl_find(const char *text, const char *needle)
+{
+	for (size_t i = 0; text[i] != 0; i++) {
+		size_t j = 0;
+
+		while (needle[j] != 0 && text[i + j] == needle[j]) {
+			j++;
+		}
+		if (needle[j] == 0) {
+			return text + i;
+		}
+	}
+	return NULL;
+}
+
+/* "ONCHIP_NMEA[0][$GPGGA,...]" -> the sentence between the second '[' and the ']'. */
+static void
+nmea_take(const char *text)
+{
+	const char *s = tl_find(text, "ONCHIP_NMEA[");
+	const char *e;
+
+	if (s == NULL) {
+		return;
+	}
+	s = tl_find(s, "][");
+	if (s == NULL) {
+		return;
+	}
+	s += 2;
+	e = tl_find(s, "]");
+	if (e != NULL && e > s) {
+		nmea_post(s, (size_t)(e - s));
+	}
+}
+
 /* A plain substring test: the kernel's libkern has no strstr. */
 static bool
 tl_has(const char *text, const char *needle)
@@ -570,6 +735,7 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 				char ltext[200];
 
 				tl_ascii(ltext, sizeof(ltext), d + 2, tn);
+				nmea_take(ltext);
 				/* The engine's own sentences and measurement reports are the point of all this:
 				 * mark them so they stand out in a long boot, and keep the rest of the hub's text
 				 * as it comes. */
@@ -1891,6 +2057,7 @@ run(void)
 static void
 gps_thread(__unused void *arg, __unused wait_result_t result)
 {
+	nmea_device_init();     /* /dev/hakios-nmea, for gnssd's -n (the NMEA from the engine's logs) */
 	delay(3000000);         /* 3 s: the devices and ACPM are up by then */
 	run();
 	thread_terminate(current_thread());
