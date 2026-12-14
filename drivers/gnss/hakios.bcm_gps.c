@@ -14,10 +14,10 @@
  *                up"), MCU_RESP gpg4-2 (chip to AP: "I am up"), HOST_REQ gpa1-7 (the chip's interrupt to the AP),
  *                AP_SLEEP gpa0-5 (high while the AP is awake), SHUB_INT gpa4-0 (the sensor hub's interrupt)
  *   the supply   vdd_mcu_1p8 is the S2MPS19's LDO21M (register 0x5a, 1.8 V = 0x2c in the voltage field, 0xc0 the
- *                "on" bits), reached through ACPM's SPEEDY channel 0 with the PMIC's I2C address as the type (1:
- *                s2mps19_core.c's I2C_ADDR_PMIC), not the channel-2 types the other PMICs use. Samsung's device tree
- *                calls it always-on, but nothing in the loader turns it on; this driver writes 1.8 V and on when it
- *                reads otherwise. The GPS half's own enable is gpg0-2.
+ *                "on" bits), reached through ACPM channel 2 (the device tree's acpm-ipc-channel) with the PMIC's I2C
+ *                address as the type (1: s2mps19_core.c's I2C_ADDR_PMIC). Samsung's device tree calls it always-on,
+ *                but nothing in the loader turns it on; this driver writes 1.8 V and on when it reads otherwise. The
+ *                GPS half's own enable is gpg0-2 (lhd's GpioNStdbyPath, low then high).
  *   the hub      starts in ROM when powered; MCU_REQ high then MCU_RESP high is the hello Samsung's bcm_gps_spi.c
  *                waits up to 100 ms for. Bytes then move in SSI frames (Samsung's bcm_gps_spi.h): a command byte,
  *                then (debug mode only) a command offset, a count and the bytes. A register read is two frames, the
@@ -29,8 +29,8 @@
  *                the S2MPS19's LDO21M (0x5a through SPEEDY channel 0, type 1: 1.8 V is 0x2c in the voltage field, 0xc0
  *                the "on" bits)
  *   gps=2        LDO21M to 1.8 V and on, PERIC1's GPIO clock on, the bus's clocks on and the USI made an SPI (mode 3),
- *                the pins as its device tree says, GPS_PWR_EN low 20 ms then high 200 ms (a cold start), MCU_REQ high
- *                and MCU_RESP waited for twice 100 ms
+ *                the pins as its device tree says, GPS_PWR_EN low 100 ms then high 1000 ms (a cold start), MCU_REQ
+ *                high and MCU_RESP waited for four times 100 ms
  *   gps=3        the hello, then two register reads over SSI (HSI_CTRL 0x40104090, RNGDMA_RX_BASE 0x40104040); each
  *                answer's address echo is checked
  *   gps_div=<0-15>  USI16's IP clock divider (15: 200 MHz / 16, SCLK a quarter of that, about 3.1 MHz; the device tree
@@ -80,8 +80,8 @@
 #define PIN_PUD_UP              0x2
 #define PIN_DRV_3               0x3
 
-#define PWR_OFF_MS              20          /* GPS_PWR_EN low: the GPS half starts from cold */
-#define PWR_SETTLE_MS           200
+#define PWR_OFF_MS              100         /* GPS_PWR_EN low: the GPS half starts from cold (ztOS's 100 ms) */
+#define PWR_SETTLE_MS           1000
 #define HELLO_MS                100
 
 /* PERIC1's GPIO block needs its own PCLK and Q-channel on before its pins can be written (Samsung's cmucal:
@@ -97,10 +97,10 @@
 #define LDO_1V8                 0x2C
 #define LDO_ON                  0xC0
 
-/* The S2MPS19 on ACPM: SPEEDY channel 0, the PMIC's I2C address as the type (Samsung's s2mps19_core.c:
- * I2C_ADDR_PMIC 0x01; its device tree: acpm-speedy-channel = <0>). Not the channel-2 types 0..5 the other
- * PMICs' registers are reached through. */
-#define S2MPS19_SPEEDY_CH       0
+/* The S2MPS19 on ACPM: its IPC channel (the device tree's acpm-ipc-channel = <2>), and the PMIC's I2C
+ * address as the type (Samsung's s2mps19_core.c: I2C_ADDR_PMIC 0x01; acpm-speedy-channel = <0> is inside the
+ * ACPM message, not the channel argument of hakios_acpm_pmic_read_ch()). */
+#define S2MPS19_ACPM_CH         2
 #define S2MPS19_TYPE_PMIC       0x01
 
 /* SSI debug-mode register access (Samsung's bcm_gps_regs.c) */
@@ -123,7 +123,7 @@ static struct hakios_exynos_spi bus = {
 	.mode = 3,                                              /* CPOL 1, CPHA 1 */
 };
 
-static vm_offset_t alive, peric0;
+static vm_offset_t alive, peric0, peric1;
 static uint32_t steps, keep = 1, div_ratio = 15;
 
 static inline uint32_t
@@ -198,7 +198,7 @@ pmic_ldo21_read(void)
 {
 	uint8_t v = 0;
 
-	if (hakios_acpm_pmic_read_ch(S2MPS19_SPEEDY_CH, S2MPS19_TYPE_PMIC, LDO21, &v) != 0) {
+	if (hakios_acpm_pmic_read_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, &v) != 0) {
 		return 0;
 	}
 	return v;
@@ -209,8 +209,8 @@ ldo_show(void)
 {
 	uint8_t l17 = 0, l18 = 0, l21 = pmic_ldo21_read();
 
-	hakios_acpm_pmic_read_ch(S2MPS19_SPEEDY_CH, S2MPS19_TYPE_PMIC, LDO17, &l17);
-	hakios_acpm_pmic_read_ch(S2MPS19_SPEEDY_CH, S2MPS19_TYPE_PMIC, LDO18, &l18);
+	hakios_acpm_pmic_read_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO17, &l17);
+	hakios_acpm_pmic_read_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO18, &l18);
 	say("gps: S2MPS19 (SPEEDY 0, type 1): LDO17 %02x, LDO18 %02x (1.8/1.2 V: %02x/%02x), LDO21M %02x: %s, %s\n",
 	    l17, l18, LDO_1V8 | LDO_ON, 0x28 | LDO_ON, l21, (l21 & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V",
 	    (l21 & LDO_ON) == LDO_ON ? "on" : "NOT on");
@@ -314,6 +314,28 @@ bus_show(void)
 	hakios_exynos_spi_report(&bus, say);
 }
 
+/* Write-then-read on the SPI's own registers: the SFRs read 0 after a reset in gl676/gl677, which no other side of
+ * the bus explains (the USI mode word and every CMU gate read back set). Say what each write leaves behind. */
+static void
+spi_write_test(void)
+{
+	vm_offset_t r = bus.regs;
+	uint32_t i;
+
+	say("gps: SPI SFR: before CH_CFG %08x MODE_CFG %08x SLAVE_SEL %08x INT_EN %08x USI_CON %08x\n",
+	    rd(r, 0x00), rd(r, 0x08), rd(r, 0x0C), rd(r, 0x10), rd(r, 0xC4));
+	for (i = 0; i < 3; i++) {
+		wr(r, 0x0C, 1);
+		say("gps: SPI SFR %u: SLAVE_SEL <- 1 reads %08x; ", i, rd(r, 0x0C));
+		wr(r, 0x00, 0x0C);
+		say("CH_CFG <- 0x0c reads %08x; ", rd(r, 0x00));
+		wr(r, 0xC4, 1);
+		say("USI_CON <- 1 reads %08x; ", rd(r, 0xC4));
+		wr(r, 0xC4, 0);
+		say("USI_CON <- 0 reads %08x\n", rd(r, 0xC4));
+	}
+}
+
 static bool
 power_on(void)
 {
@@ -327,8 +349,8 @@ power_on(void)
 	say("gps: 2: vdd_mcu_1p8 (LDO21M) reads %02x: %s, %s\n", ldo,
 	    (ldo & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V", (ldo & LDO_ON) == LDO_ON ? "on" : "NOT on");
 	if ((ldo & LDO_VSEL) != LDO_1V8 || (ldo & LDO_ON) != LDO_ON) {
-		(void)hakios_acpm_pmic_update_ch(S2MPS19_SPEEDY_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_1V8, LDO_VSEL);
-		(void)hakios_acpm_pmic_update_ch(S2MPS19_SPEEDY_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_ON, LDO_ON);
+		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_1V8, LDO_VSEL);
+		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_ON, LDO_ON);
 		delay(5000);
 		ldo = pmic_ldo21_read();
 		say("gps: 2: LDO21M written 1.8 V and on; now reads %02x: %s, %s\n", ldo,
@@ -343,6 +365,11 @@ power_on(void)
 	hakios_exynos_spi_power(&bus);
 	hakios_exynos_spi_reset(&bus);
 	bus_show();
+	say("gps: gph0 CON %08x PUD %08x DAT %08x (pins 0..3 should be function 2: CON low nibbles 0x2222)\n",
+	    bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 0), bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 8),
+	    bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 4));
+	spi_write_test();
+	hakios_exynos_spi_reset(&bus);
 
 	pin_dat(peric0, GPS_PWR_EN_BANK, GPS_PWR_EN_PIN, false);
 	pin_conf(peric0, GPS_PWR_EN_BANK, GPS_PWR_EN_PIN, PIN_FUNC_OUT, PIN_PUD_DOWN, PIN_DRV_3);
@@ -361,13 +388,17 @@ power_on(void)
 	pin_dat(peric0, GPS_PWR_EN_BANK, GPS_PWR_EN_PIN, true);
 	delay(PWR_SETTLE_MS * 1000);
 
-	answer = mcu_hello(HELLO_MS);
-	if (!answer) {
-		say("gps: 2: no answer in %u ms; again after 100 ms\n", HELLO_MS);
-		delay(100000);
+	answer = false;
+	for (uint32_t i = 0; !answer && i < 4; i++) {
+		if (i) {
+			delay(200000);
+		}
 		answer = mcu_hello(HELLO_MS);
+		say("gps: 2: hello %u: %s; MCU_RESP %u HOST_REQ %u SHUB_INT %u\n", i + 1,
+		    answer ? "answered" : "no answer", pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN),
+		    pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN), pin_get(alive, SHUB_INT_BANK, SHUB_INT_PIN));
 	}
-	say("gps: 2: MCU_REQ high, MCU_RESP %s after %u ms at most; HOST_REQ %u, SHUB_INT %u\n",
+	say("gps: 2: MCU_RESP %s (4 x %u ms at most); HOST_REQ %u, SHUB_INT %u\n",
 	    answer ? "answered" : "did NOT answer", HELLO_MS, pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN),
 	    pin_get(alive, SHUB_INT_BANK, SHUB_INT_PIN));
 	pins_show();
@@ -391,7 +422,8 @@ run(void)
 
 	alive = ml_io_map(EXYNOS_GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(EXYNOS_GPIO_PERIC0_PA, 0x1000);
-	if (!alive || !peric0) {
+	peric1 = ml_io_map(EXYNOS_GPIO_PERIC1_PA, 0x1000);
+	if (!alive || !peric0 || !peric1) {
 		say("gps: the GPIO blocks could not be mapped\n");
 		return;
 	}
