@@ -748,7 +748,31 @@ gps: GNSS: ESW seg 2 +19200: the write frame not sent
 - CRC 查询无应答也重试 2 次；
 - `bri_xfer()` 的请求发送也用 1200 ms 超时（CRC 查询紧跟在大块写之后，芯片可能还忙）。
 
-## 72. 事实来源
+## 72. gl708 的日志（`logs/usb-console-gps708.txt`）——ESW 全部写入成功
+
+```
+ESW seg 0 (528 bytes) written
+ESW seg 1 (25844 bytes) written
+ESW seg 2 (117480 bytes) written
+ESW seg 3 (69136 bytes) written
+ESW loaded; GetOutOfLegacy sent
+1 packets after GetOutOfLegacy
+```
+
+- 213 KB ESW 四段全部写入且每块 24 位和 + CRC-8 校验通过；
+- GetOutOfLegacy 之后 baseband 回了 **17 字节 ESW 启动包**（与 Scion 的 S9 逐字节一致）：
+  `e0 00 00 00 07 10 02 01 84 03 30 00 00 0f a9 e0 01`；
+- 之后 `gnss: nothing` 是正常的：baseband 已离开 legacy，在等 ME 的控制。
+
+## 73. gl709
+
+- ESW 成功后追加交接序列（Scion 的 S9 顺序，文档 "Handover to the on-chip engine works"）：
+  1. `CONTROL(RESET)`：baseband 回 boot ROM，但 RAM 保留 overlay（retain）；
+  2. `SW_UPLOAD` `lte_band_13:0;esw_ctrl:1,1,0;`（retain, load, 无动态电源），serial **1**；
+  3. `CONTROL(IDLE)`，serial **2**（RESET 后 serial 从 1 重新连续计数）；
+- 预期：STATE_REPORT **SETUP → IDLE**，之后才能 ON。
+
+## 74. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

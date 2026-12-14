@@ -1174,11 +1174,31 @@ rom_gnss_start(void)
 			}
 			if (bri_esw_load()) {
 				static const uint8_t go[] = { 0xff, 0x00, 0xfd, 0x05, 0x55, 0xaa, 0x00, 0xff, 0xfc };
+				static const uint8_t idle[2] = { 4, 0 };        /* state 4 = IDLE */
 
 				say("gps: GNSS: ESW loaded; GetOutOfLegacy sent\n");
 				(void)meif_passthru(go, sizeof(go), bri_serial++);
 				packets = ssi_tl_read("bri", 2000);
 				say("gps: GNSS: %d packets after GetOutOfLegacy\n", packets);
+
+				/* Handover to the on-chip engine, Scion's S9 order: the second RESET puts the baseband
+				 * back in its boot ROM but the RAM keeps the overlay (esw_ctrl retain), so the engine
+				 * has its ESW. Serials restart at 1 after a RESET: SW_UPLOAD 1, then IDLE 2. */
+				if (meif_send(3, st, sizeof(st), 0)) {
+					say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
+				}
+				packets = ssi_tl_read("meif", 2000);
+				say("gps: GNSS: %d packets after the second RESET\n", packets);
+				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,1,0;", 0, 1)) {
+					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)\n");
+				}
+				packets = ssi_tl_read("meif", 1000);
+				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
+				if (meif_send(3, idle, sizeof(idle), 2)) {
+					say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 2)\n");
+				}
+				packets = ssi_tl_read("meif", 5000);
+				say("gps: GNSS: %d packets after IDLE\n", packets);
 			}
 		}
 	}
