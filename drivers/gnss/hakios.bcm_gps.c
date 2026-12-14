@@ -495,7 +495,32 @@ static struct {
 	uint32_t asic, rom, patch;
 } hubver;
 
-/* The RPCs of a packet's payload: of interest here, RPC 0x03 [u32 asic][u32 rom][u32 patch level]. */
+/* A few of the application's RPCs, in hex and text, then quiet (it streams data). */
+static uint32_t rpc_logged;
+
+static void
+tl_hex(char *out, size_t room, const uint8_t *p, uint16_t n)
+{
+	size_t k = 0;
+
+	for (uint16_t i = 0; i < n && k + 4 < room; i++) {
+		k += (size_t)snprintf(out + k, room - k, " %02x", p[i]);
+	}
+}
+
+static void
+tl_ascii(char *out, size_t room, const uint8_t *p, uint16_t n)
+{
+	size_t k = 0;
+
+	for (uint16_t i = 0; i < n && k + 1 < room; i++) {
+		out[k++] = (p[i] >= 0x20 && p[i] < 0x7f) ? (char)p[i] : '.';
+	}
+	out[k] = 0;
+}
+
+/* The RPCs of a packet's payload: RPC 0x03 is the version [u32 asic][u32 rom][u32 patch level]; the app's
+ * SENSOR_RSP (0x21) and SENSOR_REQ (0x20) carry its sensor frames, and everything else is logged for the record. */
 static void
 tl_rpcs(const uint8_t *p, uint16_t n)
 {
@@ -504,14 +529,22 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 	const uint8_t *d;
 
 	while (shub_rpc_next(p, n, &at, &id, &d, &len) == 1) {
-		if (id != SHUB_RPC_VERSION || len < 12) {
+		char hex[220], text[72];
+
+		if (id == SHUB_RPC_VERSION && len >= 12) {
+			hubver.asic = shub_le32(d);
+			hubver.rom = shub_le32(d + 4);
+			hubver.patch = shub_le32(d + 8);
+			hubver.seen = true;
+			say("gps: ROM: version: ASIC %08x, ROM %08x, patch %08x\n", hubver.asic, hubver.rom, hubver.patch);
 			continue;
 		}
-		hubver.asic = shub_le32(d);
-		hubver.rom = shub_le32(d + 4);
-		hubver.patch = shub_le32(d + 8);
-		hubver.seen = true;
-		say("gps: ROM: version: ASIC %08x, ROM %08x, patch %08x\n", hubver.asic, hubver.rom, hubver.patch);
+		if (rpc_logged++ >= 40) {
+			continue;
+		}
+		tl_hex(hex, sizeof(hex), d, len < 40 ? len : 40);
+		tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
+		say("gps: app: RPC %x, %u bytes:%s |%s|\n", id, len, len ? hex : " (none)", text);
 	}
 }
 
@@ -758,12 +791,10 @@ rom_start(void)
 	memset(&tlrx, 0, sizeof(tlrx));
 	memset(&tlstate, 0, sizeof(tlstate));
 	memset(&hubver, 0, sizeof(hubver));
-	say("gps: ROM: the application should be running; autobaud and sync again\n");
-	if (rom_sync()) {
-		say("gps: ROM: the application is up\n");
-	} else {
-		say("gps: ROM: the application did not answer\n");
-	}
+	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its sensor frames. Read them. */
+	say("gps: ROM: the application is running; reading its frames\n");
+	(void)ssi_tl_read("application", 3000);
+	say("gps: ROM: the application's RPCs above: %u packets, %u RPCs logged\n", tlstate.packets, rpc_logged);
 }
 
 static void
