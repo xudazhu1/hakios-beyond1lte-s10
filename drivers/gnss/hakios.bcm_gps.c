@@ -1219,12 +1219,29 @@ rom_gnss_start(void)
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
-				if (meif_send_ms(3, idle, sizeof(idle), 2, 1200)) {
-					say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 2)\n");
-				} else {
-					say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 2)\n");
+				/* esw_ctrl's Load bit makes the ME bring the baseband up (it goes through bri
+				 * again): MCU_RESP dips for seconds, so wait it out before IDLE, and retry IDLE. */
+				if (!mcu_ready(15000)) {
+					say("gps: GNSS: MCU_RESP still low 15 s after SW_UPLOAD\n");
 				}
-				packets = ssi_tl_read("meif", 5000);
+				delay(1000);
+				{
+					bool idle_sent = false;
+
+					for (int t = 0; t < 6 && !idle_sent; t++) {
+						if (t != 0) {
+							(void)mcu_ready(3000);
+							delay(500);
+						}
+						idle_sent = meif_send_ms(3, idle, sizeof(idle), 2, 1500);
+					}
+					if (idle_sent) {
+						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 2)\n");
+					} else {
+						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 2)\n");
+					}
+				}
+				packets = ssi_tl_read("meif", 8000);
 				say("gps: GNSS: %d packets after IDLE\n", packets);
 			}
 		}

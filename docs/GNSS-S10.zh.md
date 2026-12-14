@@ -788,7 +788,22 @@ ESW loaded; GetOutOfLegacy sent
 - 第二次 RESET 后等 `mcu_ready(5000)` + 0.5 s，再发 SW_UPLOAD；
 - SW_UPLOAD 与 IDLE 的 ACK 超时用 **1200 ms**，失败会打印 `not acknowledged`（不再静默）。
 
-## 76. 事实来源
+## 76. gl710 的日志（`logs/usb-console-gps710.txt`）——SW_UPLOAD 成功，IDLE 又撞上 baseband 重启
+
+- ESW 四段写入成功，GetOutOfLegacy 后 4 个包（含 `e0 ...`）；
+- 第二次 RESET：ACK + STATE_REPORT `RESET → SETUP`；
+- **SW_UPLOAD 成功**：`SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)`，随后 MEIF ACK
+  `0c 00 a5 93 00 00 06 00 02 01 09 00 a5 68`；
+- 然后 `MEIF 0x3: MCU_RESP stayed low for 3 s`：**esw_ctrl 的 Load 位让 ME 开始带起 baseband**
+  （它又走一遍 bri），MCU_RESP 拉低数秒，IDLE 再次发在窗口里、没有 ACK。
+
+## 77. gl711
+
+- SW_UPLOAD 后 `mcu_ready(15000)` 等 baseband 起来，再 delay 1 s；
+- IDLE 最多重试 6 次（每次前等 MCU_RESP、500 ms 间隔，ACK 超时 1500 ms）；
+- IDLE 后读 8 秒，等 STATE_REPORT。
+
+## 78. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
