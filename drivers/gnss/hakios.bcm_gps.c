@@ -1151,6 +1151,53 @@ bri_esw_load(void)
 		}
 		say("gps: GNSS: ESW seg %u (%u bytes) written\n", s, size[s]);
 	}
+	{
+		/* gpsd's S9 load ends by rewriting the 12-byte word at 0x5fff0: seg 0 has the first variant
+		 * (...00 00 00 01) there, and the loader's retention/jump flag picks the second one
+		 * (...03 00 00 00 01) instead. Scion's working load wrote it after the two segments. */
+		static const uint8_t stub[12] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01 };
+		uint8_t req[32], crc[16], sum = 0, c;
+		bool sent = false;
+
+		for (int t = 0; t < 3 && !sent; t++) {
+			if (t != 0) {
+				delay(20000);
+				(void)ssi_tl_read("esw stub", 20);
+			}
+			req[0] = 0xfe;
+			req[1] = 2;             /* three words */
+			req[2] = 0xfd;
+			req[3] = 0x4c;
+			shub_put32(req + 4, 0x5fff0);
+			memcpy(req + 8, stub, sizeof(stub));
+			req[20] = 0xfc;
+			sent = meif_passthru_ms(req, 21, bri_serial++, 1200);
+		}
+		if (sent) {
+			for (int i = 0; i < 12; i++) {
+				sum = (uint8_t)(sum + stub[i]);
+			}
+			c = bri_crc8(stub, sizeof(stub));
+			crc[0] = 0xfe;
+			crc[1] = 0;
+			crc[2] = 0xfd;
+			crc[3] = 0x4a;
+			shub_put32(crc + 4, 0x5fff0);
+			crc[8] = 12;
+			crc[9] = 0;
+			crc[10] = 0xfc;
+			if (bri_xfer(crc, 11, 13, 1000)) {
+				uint32_t got = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 |
+				    (uint32_t)bri_rx[10] << 16;
+
+				say("gps: GNSS: ESW stub at 5fff0: sum %06x (want %02x), crc %02x (want %02x)\n",
+				    got, sum, bri_rx[11], c);
+			}
+			say("gps: GNSS: ESW stub 00 00 00 00 00 00 00 03 00 00 00 01 written\n");
+		} else {
+			say("gps: GNSS: ESW stub write not sent\n");
+		}
+	}
 	return true;
 }
 

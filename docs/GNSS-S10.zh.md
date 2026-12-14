@@ -897,7 +897,25 @@ MEIF CONTROL(IDLE) sent (serial 2)
   失败则等 50 ms、排空 RX 后重来，最多 4 轮；
 - 地址/和/CRC 不符也算失败，重写该块（块写同地址同数据，幂等）。
 
-## 91. 事实来源
+## 91. gl717 的日志：ESW 写完，RESET #2 仍卡在 MCU_RESP
+
+- `ESW seg 1 (25844 bytes) written`、GetOutOfLegacy、e0 都在，说明写入稳定；
+- RESET #2 后 2 个包，MCU_RESP 一直低，重发两次 RESET 也没救回，SW_UPLOAD/IDLE 全失败。
+
+## 92. 关键差异：0x5fff0 的 12 字节 stub 变体
+
+- 我们 seg0 在 0x5fff0 处是 `00 00 00 00 00 00 00 00 00 00 00 01`（第一变体）；
+- Scion 在 S9 上**加载成功**的命令最后还写了第二变体
+  `00 00 00 00 00 00 00 03 00 00 00 01` 到 0x5fff0，覆盖 seg0 的内容（由 patch loader 的
+  retention/jump flag 选择）；
+- 第一变体没有 0x03 标志，baseband 复位后可能不肯跳进 overlay，ME 的 bri 验证失败 → baseband 不响应。
+
+## 93. gl718
+
+- seg0 + seg1 写完后，**在 0x5fff0 覆盖写 12 字节的第二变体 stub**，再发 GetOutOfLegacy；
+- stub 写完后用 bri 的 block check 读回和与 CRC 并打印，确认写入无误。
+
+## 94. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
