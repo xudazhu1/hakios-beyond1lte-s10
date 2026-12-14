@@ -836,6 +836,25 @@ meif_sw_upload(const char *text, uint32_t arg, uint8_t serial)
 	return meif_send(0x10, body, (uint16_t)padded, serial);
 }
 
+/* MEIF PASS_THRU (id 0x8002): [u16 n][n bytes], an odd n padded; the raw bri bytes to the baseband. */
+static bool
+meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
+{
+	uint8_t body[1100];
+	size_t padded = (n + 1) & ~(size_t)1;
+
+	if (2 + padded > sizeof(body)) {
+		return false;
+	}
+	body[0] = (uint8_t)(n & 0xff);
+	body[1] = (uint8_t)(n >> 8);
+	memcpy(body + 2, p, n);
+	if (padded > n) {
+		body[2 + n] = 0;
+	}
+	return meif_send(0x8002, body, (uint16_t)(2 + padded), serial);
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -881,7 +900,6 @@ rom_gnss_start(void)
 	 * carried serial 2 and was NACKed. */
 	{
 		uint8_t st[2] = { 0, 0 };               /* state 0 = RESET */
-		uint8_t idle[2] = { 4, 0 };             /* state 4 = IDLE */
 		uint8_t cfg[16] = { 7, 0, 1, 0, 2, 0, 3, 0, 5, 0, 8, 0, 9, 0, 10, 0 };
 
 		if (meif_send(3, st, sizeof(st), 1)) {
@@ -899,27 +917,45 @@ rom_gnss_start(void)
 		}
 		packets = ssi_tl_read("meif", 2000);
 		say("gps: GNSS: %d packets after CONFIG_GET\n", packets);
-		if (meif_send(3, idle, sizeof(idle), 3)) {
-			say("gps: GNSS: MEIF CONTROL(IDLE) sent\n");
-		}
-		packets = ssi_tl_read("meif", 2000);
-		say("gps: GNSS: %d packets after IDLE\n", packets);
-	}
-	{
-		uint8_t cfg[12] = { 0 };
-		uint8_t req[28] = { 0 };
+		{
+			/* gpsd's CONFIG_SET, 7 sub-blocks (Scion's S9 reading); serial 3. */
+			static const uint8_t cfgset[] = {
+				0x07, 0x00,
+				0x05, 0x00, 0x10, 0x00, 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x06, 0x00, 0x0a, 0x00, 0x0a, 0x00,
+				0x0a, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+				0x08, 0x00, 0x08, 0x00, 0x00, 0x02, 0x01, 0x00,
+				0x02, 0x80, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x06, 0x80, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x07, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x01, 0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			};
 
-		cfg[2] = 0x11;                          /* u32 flags = 17 */
-		req[0] = 1;                             /* request id 1 */
-		req[2] = 1;                             /* period 1 s */
-		if (meif_send(0x8183, cfg, sizeof(cfg), 4)) {
-			say("gps: GNSS: MEIF 0x8183 (MicroNav config) sent\n");
+			if (meif_send(6, cfgset, sizeof(cfgset), 3)) {
+				say("gps: GNSS: MEIF CONFIG_SET (serial 3) sent\n");
+			}
+			packets = ssi_tl_read("meif", 1000);
+			say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
 		}
-		if (meif_send(0x818e, req, sizeof(req), 5)) {
-			say("gps: GNSS: MEIF 0x818E (batching, 1 s) sent\n");
+		/* bri bring-up probe: CONTROL(PASSTHROUGH) (state 10), then the baseband's autobaud (16 x 0x80). The
+		 * baseband (ESW) is what the ME says is not responding; the AP has to feed it through PASSTHROUGH. */
+		{
+			uint8_t pt[2] = { 10, 0 };
+			uint8_t ab[16];
+
+			if (meif_send(3, pt, sizeof(pt), 4)) {
+				say("gps: GNSS: MEIF CONTROL(PASSTHROUGH) sent\n");
+			}
+			packets = ssi_tl_read("bri", 2000);
+			say("gps: GNSS: %d packets after PASSTHROUGH\n", packets);
+			memset(ab, 0x80, sizeof(ab));
+			if (meif_passthru(ab, sizeof(ab), 4)) {
+				say("gps: GNSS: bri autobaud (16 x 0x80) sent\n");
+			}
+			packets = ssi_tl_read("bri", 2000);
+			say("gps: GNSS: %d packets after bri autobaud\n", packets);
 		}
 	}
-	packets = ssi_tl_read("gnss", 5000);
+	packets = ssi_tl_read("gnss", 3000);
 	say("gps: GNSS: %d packets read after MEIF (0x1F/0x38 would show above)\n", packets);
 }
 

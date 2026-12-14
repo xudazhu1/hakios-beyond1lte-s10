@@ -569,7 +569,60 @@ app: RPC 1f ... 0e 00 a5 93 01 00 08 00 04 01 00 04 12 00 a5 68   ← 0x818E 后
   0x8183(serial 4) → 0x818E(serial 5)；
 - 0x1F 的 hex 打印扩到 80 字节，看完整的 CONFIG_VALUES。
 
-## 52. 事实来源
+## 52. gl699 的日志（`logs/usb-console-gps699.txt`）——SW_UPLOAD 被确认
+
+```
+app: RPC 1f ... a5 93 00 00 06 00 02 01 09 00 a5 68        ← SW_UPLOAD 的 MEIF ACK
+GNSS: MEIF SW_UPLOAD esw_ctrl:1,1,0 sent
+app: RPC 1f ... a5 93 08 00 98 00 03 02 07 00 01 00 40 00 ...  ← CONFIG_VALUES
+GNSS: 3 packets after CONFIG_GET
+GNSS: 2 packets after IDLE
+GNSS: MEIF 0x818E (batching, 1 s) sent
+app: RPC 1f ... a5 93 01 00 08 00 04 02 00 05 14 00 a5 68  ← NACK，serial 5
+```
+
+- `esw_ctrl:1,1,0` 被 MEIF ACK，CONFIG_VALUES 正常；
+- 但日志里**没有 `MEIF 0x8183 sent`**：它的可靠包没被确认，`meif_send` 静默返回 false；
+- 0x818E 的 serial 于是跳到 5，芯片按 serial 不连续 NACK（payload `00 05`：reason 0、serial 5）。
+
+## 53. gl700
+
+- `0x8183` 失败时打印并重发一次；
+- 补上 gpsd 的 **CONFIG_SET**（7 个子块、86 字节，Scion 的 S9 读出值），serial 3；
+- 顺序：RESET(1) → SW_UPLOAD(1) → CONFIG_GET(2) → CONFIG_SET(3) → IDLE(4) → 0x8183(5) → 0x818E(6)。
+
+## 54. gl699 的 MEIF 结果（`logs/usb-console-gps699-boot.txt`）——baseband 没响应
+
+```
+app: RPC 1f, 54 bytes: 34 00 a5 93 02 00 2e 00 ... "GPS BB not responding -- ERR"
+app: RPC 1f, 28 bytes: 1a 00 a5 93 04 00 14 00 05 05 01 00 09 00 ...   ← STATE_REPORT SETUP→ERROR
+```
+
+- MEIF 的 ACK、STATE_REPORT（RESET→SETUP）、CONFIG_VALUES、SW_UPLOAD 全部正常；
+- IDLE 时 ME 回 **MEIF ERROR（id 2）`GPS BB not responding -- ERR`**，状态 SETUP→ERROR；
+- 与 Scion 的 S9 完全一致：测量引擎（ME）在跑，但底下的 **baseband（ESW）没有启动**。
+
+## 55. S10 的 ESW（从 gpsd.bin 提取）
+
+`gpsd.bin` 的 `.gnu_debugdata` 给出符号 `a4775_B0_ImageSegments` = 0x77fa78，4 段：
+
+| baseband 地址 | 大小 | 文件 |
+|---|---|---|
+| `0x5fdf0` | 528 | `drivers/gnss/bcm4775_esw_seg0.bin` |
+| `0x78000` | 25844 | `bcm4775_esw_seg1.bin` |
+| `0x40000` | 117480 | `bcm4775_esw_seg2.bin` |
+| `0x60000` | 69136 | `bcm4775_esw_seg3.bin` |
+
+合计 **213 KB**。S9 的旧 ESW（`@292538`）只有 2 段 26 KB，S10 的 `@394878` 带完整 baseband
+（`0x40000`/`0x60000`），这就是 `GPS BB not responding` 的原因。
+
+## 56. gl701
+
+- 发 **MEIF CONTROL(PASSTHROUGH)**（state 10）；
+- 再发 **MEIF PASS_THRU（0x8002）** 的 bri autobaud（16×0x80）；
+- 看 baseband 是否应答（PASSTHROUGH 的 STATE_REPORT、bri 的回包）。
+
+## 57. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
