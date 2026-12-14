@@ -991,7 +991,26 @@ MEIF CONTROL(IDLE) sent (serial 82)
 - IDLE 之后追加 **CONTROL(ON)**（state 5，serial 继续）；
 - 成功则读 20 秒 MEIF，看 STATE_REPORT `IDLE → ON` 与测量/ASIC 数据。
 
-## 103. 事实来源
+## 103. gl722 的日志：IDLE 确认，ON 被 NACK
+
+```
+MEIF CONTROL(IDLE) sent (serial 82)
+  → 11 packets: STATE_REPORT（新状态 4）+ MEIF ASIC (0x15)
+MEIF CONTROL(ON) sent (serial 83)
+  → MEIF NACK（id 1）
+```
+
+- IDLE 的 STATE_REPORT（`04 00 ... 04 00`）与 ASIC (0x15) 都到了，IDLE 确认；
+- ON 立即收到 NACK：Scion 记录控制处理器在状态转移未完成时 NACK（"Trans in progress"），
+  IDLE 的转移可能刚落定、target 未清；也可能 ON 需要先有一组 aiding。
+
+## 104. gl723
+
+- IDLE 后先等 **2 秒**再发 ON；
+- ON 失败重试 **4 次**（间隔 1 秒，serial 不变）；
+- 仍读 20 秒的 MEIF。
+
+## 105. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

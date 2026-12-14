@@ -1371,14 +1371,16 @@ rom_gnss_start(void)
 				{
 					/* The engine is in IDLE now (STATE_REPORT's new state 4, then MEIF ASIC
 					 * messages). CONTROL(ON) is the next step: gpsd sends it when it wants
-					 * measurements. */
+					 * measurements. gl722's ON was NACKed right after IDLE - the control handler
+					 * refuses while a transition is still settling, so wait and retry. */
 					static const uint8_t on[2] = { 5, 0 };          /* state 5 = ON */
 					uint8_t on_serial = bri_serial++;
 					bool on_sent = false;
 
-					for (int t = 0; t < 3 && !on_sent; t++) {
+					delay(2000);
+					for (int t = 0; t < 4 && !on_sent; t++) {
 						if (t != 0) {
-							delay(500);
+							delay(1000);
 						}
 						on_sent = meif_send_ms(3, on, sizeof(on), on_serial, 1500);
 					}
