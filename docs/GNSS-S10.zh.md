@@ -1261,7 +1261,25 @@ GlMe_PeIfImpl::SendAsicDacData
 - ON 之后 `ssi_tl_read("meif")` 从 30 秒延长到 **120 秒**；
 - hub log 中含 `$GP/$GN/$GL/$BD/$GA` 或 `NMEA` 的行以 `gps: NMEA:` 前缀打印，便于在启动日志里找。
 
-## 127. 事实来源
+## 127. gl733 结果（120 秒窗口仍无 NMEA）
+
+- `gps: NMEA:` 0 条，hub log 33 条；
+- `33 packets after disable_indoor`（1 秒内 33 包），随后 `PVT gnss_start not acknowledged`；
+- 之后 120 秒窗口基本静默：`10 packets after gnss_start`、`0 packets read after MEIF`；
+- hub log 里仍有 `GlMe_PeIfImpl::SendAsicDacData`，说明引擎在跑，但没进入搜索。
+
+判断：facility 在 `disable_indoor`/`gnss_start` **之前**打开，hub log 一爆发（33 包/秒），
+`gnss_start` 的可靠 ACK 被淹没，请求没有送达（`not acknowledged`），引擎停在
+“MeEngLoaded、Asic On，但没开始搜索”的状态。
+
+## 128. gl734
+
+- ON 后顺序改为：**`disable_indoor`（重试 3 次）→ `gnss_start`（重试 3 次）→
+  `enable_log_to_host` → 4 个 facility**；
+- 两个 PVT 请求每失败一次隔 500 ms 重试，最多 3 次；
+- 目的：先让引擎真正开始搜索，再打开会刷屏的 hub log，避免 ACK 再次被淹没。
+
+## 129. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
