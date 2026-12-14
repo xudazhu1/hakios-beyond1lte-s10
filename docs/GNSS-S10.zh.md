@@ -499,7 +499,14 @@ gps: GNSS: 10 packets read after gnss_start
 **至此：ROM → 应用固件 → BBD RPC → GNSS 引擎启动 → `$pglirm` 握手全部打通。**
 剩下的是 MEIF：按 gpsd 的方式回复 `$pglirm`（MEIF 0x8183/0x818E 等）或走 lhd 的测量引擎路径。
 
-## 45. 事实来源
+## 45. gl696
+
+- 实现 MEIF 发送（`meif_send`）：`[u16 id][u16 len][u16 serial][payload][u16 sum]`，外层 `A5 93` + 帧 + `A5 68`
+  （帧内 0xA5 双写），放进 RPC 0x1E `[u16 n][bytes]` 的可靠包；
+- 回应 `$pglirm`：先发 `0x8183`（MicroNav 配置，flags 17），再发 `0x818E`（batching 请求，id 1、周期 1 s），
+  读 8 秒看芯片是否 ACK、是否进入测量（0x1F）。
+
+## 46. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

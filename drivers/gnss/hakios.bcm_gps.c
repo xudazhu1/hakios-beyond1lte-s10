@@ -771,6 +771,50 @@ rom_download(void)
 	return true;
 }
 
+/* A MEIF message to the on-chip engine (Scion's S9 reading of gpsd): [u16 id][u16 len][u16 serial][payload]
+ * [u16 sum], framed as A5 93 ... A5 68 with every A5 doubled; sent in RPC 0x1E [u16 n][bytes]. len covers
+ * everything before the sum, and the sum adds those bytes. */
+static bool
+meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
+{
+	uint8_t msg[160], frame[400], body[420], pay[480];
+	size_t m = 0, at = 0, k;
+	uint16_t sum = 0, len = (uint16_t)(6 + n);
+
+	msg[m++] = (uint8_t)(id & 0xff);
+	msg[m++] = (uint8_t)(id >> 8);
+	msg[m++] = (uint8_t)(len & 0xff);
+	msg[m++] = (uint8_t)(len >> 8);
+	msg[m++] = serial;
+	msg[m++] = 0;
+	if (n > 0) {
+		memcpy(msg + m, payload, n);
+		m += n;
+	}
+	for (size_t i = 0; i < m; i++) {
+		sum = (uint16_t)(sum + msg[i]);
+	}
+	msg[m++] = (uint8_t)(sum & 0xff);
+	msg[m++] = (uint8_t)(sum >> 8);
+
+	frame[at++] = 0xa5;
+	frame[at++] = 0x93;
+	for (size_t i = 0; i < m; i++) {
+		frame[at++] = msg[i];
+		if (msg[i] == 0xa5) {
+			frame[at++] = 0xa5;
+		}
+	}
+	frame[at++] = 0xa5;
+	frame[at++] = 0x68;
+
+	body[0] = (uint8_t)(at & 0xff);
+	body[1] = (uint8_t)(at >> 8);
+	memcpy(body + 2, frame, at);
+	k = shub_rpc_put(pay, 0x1e, body, (uint16_t)(2 + at));
+	return tl_send_reliable(pay, (uint16_t)k);
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -808,7 +852,26 @@ rom_gnss_start(void)
 		}
 	}
 	packets = ssi_tl_read("gnss", 5000);
-	say("gps: GNSS: %d packets read after gnss_start (0x1F/0x38 would show above)\n", packets);
+	say("gps: GNSS: %d packets read after gnss_start\n", packets);
+
+	/* The answer to `$pglirm,req_breadcrumb,pvtOnChip` is gpsd's MEIF: the MicroNav config (0x8183, flags 17)
+	 * and a minimal batching request (0x818E, request 1, period 1 s). */
+	{
+		uint8_t cfg[12] = { 0 };
+		uint8_t req[28] = { 0 };
+
+		cfg[2] = 0x11;                          /* u32 flags = 17 */
+		req[0] = 1;                             /* request id 1 */
+		req[2] = 1;                             /* period 1 s */
+		if (meif_send(0x8183, cfg, sizeof(cfg), 1)) {
+			say("gps: GNSS: MEIF 0x8183 (MicroNav config) sent\n");
+		}
+		if (meif_send(0x818e, req, sizeof(req), 2)) {
+			say("gps: GNSS: MEIF 0x818E (batching, 1 s) sent\n");
+		}
+	}
+	packets = ssi_tl_read("gnss", 8000);
+	say("gps: GNSS: %d packets read after MEIF (0x1F/0x38 would show above)\n", packets);
 }
 
 /* RPC 0x2E [u32 entry]: start the application, then read the frames it streams. */
