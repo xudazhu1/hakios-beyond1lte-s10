@@ -787,6 +787,21 @@ rom_download(void)
 /* A MEIF message to the on-chip engine (Scion's S9 reading of gpsd): [u16 id][u16 len][u16 serial][payload]
  * [u16 sum], framed as A5 93 ... A5 68 with every A5 doubled; sent in RPC 0x1E [u16 n][bytes]. len covers
  * everything before the sum, and the sum adds those bytes. */
+/* The chip answers SPI frames only while MCU_RESP is high: after a RESET the ME reinitialises the baseband (its
+ * own bri pass), MCU_RESP dips, and frames sent in that window are dropped (gl709: SW_UPLOAD and IDLE got no
+ * acknowledgement, and the read right after said MCU_RESP 0). Wait for the pin before a MEIF message. */
+static bool
+mcu_ready(uint32_t ms)
+{
+	for (uint32_t i = 0; i < ms; i++) {
+		if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
+			return true;
+		}
+		delay(1000);
+	}
+	return false;
+}
+
 static bool
 meif_send_ms(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial, int ack_ms)
 {
@@ -795,6 +810,10 @@ meif_send_ms(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial, in
 	static uint8_t msg[1200], frame[2600], body[2700], pay[2800];
 	size_t m = 0, at = 0, k;
 	uint16_t sum = 0, len = (uint16_t)(6 + n);
+
+	if (!mcu_ready(3000)) {
+		say("gps: GNSS: MEIF 0x%x: MCU_RESP stayed low for 3 s\n", id);
+	}
 
 	msg[m++] = (uint8_t)(id & 0xff);
 	msg[m++] = (uint8_t)(id >> 8);
@@ -861,7 +880,7 @@ meif_sw_upload(const char *text, uint32_t arg, uint8_t serial)
 	body[1] = 0x80;                         /* type 0x8000 */
 	shub_put32(body + 2, arg);
 	memcpy(body + 6, text, n);
-	return meif_send(0x10, body, (uint16_t)padded, serial);
+	return meif_send_ms(0x10, body, (uint16_t)padded, serial, 1200);
 }
 
 /* MEIF PASS_THRU (id 0x8002): [u16 n][n bytes], an odd n padded; the raw bri bytes to the baseband. */
@@ -1189,13 +1208,21 @@ rom_gnss_start(void)
 				}
 				packets = ssi_tl_read("meif", 2000);
 				say("gps: GNSS: %d packets after the second RESET\n", packets);
+				if (!mcu_ready(5000)) {
+					say("gps: GNSS: MCU_RESP still low after the second RESET\n");
+				}
+				delay(500);
 				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,1,0;", 0, 1)) {
 					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)\n");
+				} else {
+					say("gps: GNSS: SW_UPLOAD not acknowledged (serial 1)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
-				if (meif_send(3, idle, sizeof(idle), 2)) {
+				if (meif_send_ms(3, idle, sizeof(idle), 2, 1200)) {
 					say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 2)\n");
+				} else {
+					say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 2)\n");
 				}
 				packets = ssi_tl_read("meif", 5000);
 				say("gps: GNSS: %d packets after IDLE\n", packets);

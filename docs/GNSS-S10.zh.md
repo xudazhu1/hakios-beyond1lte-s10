@@ -772,7 +772,23 @@ ESW loaded; GetOutOfLegacy sent
   3. `CONTROL(IDLE)`，serial **2**（RESET 后 serial 从 1 重新连续计数）；
 - 预期：STATE_REPORT **SETUP → IDLE**，之后才能 ON。
 
-## 74. 事实来源
+## 74. gl709 的日志（`logs/usb-console-gps709.txt`）——RESET #2 成功，SW_UPLOAD 撞上 baseband 重启
+
+- ESW 四段再次全部写入成功，GetOutOfLegacy 收到 `e0 ...`（17 字节）；
+- 第二次 RESET：**TL ACK + MEIF ACK（id 0）+ STATE_REPORT `RESET → SETUP`**（serial 1，旧状态 0、新状态 1）；
+- SW_UPLOAD 和 IDLE 都**没有**等到传输层 ACK，日志没有 `sent`；
+- 证据：`ROM: meif: nothing (last status 00, length 0, HOST_REQ 0, MCU_RESP 0)` —— **MCU_RESP = 0**：
+  RESET 后 ME 在重新初始化 baseband（它自己再走一遍 bri 验证 ESW），这期间 SPI 写入被丢弃，
+  SW_UPLOAD 的 6 × 300 ms 重试全落在这个窗口；
+- 之后芯片恢复（继续发 RPC 0x21 sensor algo 日志），说明 ME 本身活着。
+
+## 75. gl710
+
+- `meif_send_ms()` 发送前 `mcu_ready(3000)`：MCU_RESP 低时先等它恢复（超时打印）；
+- 第二次 RESET 后等 `mcu_ready(5000)` + 0.5 s，再发 SW_UPLOAD；
+- SW_UPLOAD 与 IDLE 的 ACK 超时用 **1200 ms**，失败会打印 `not acknowledged`（不再静默）。
+
+## 76. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
