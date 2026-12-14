@@ -936,7 +936,27 @@ baseband 便不再响应（"GPS BB not responding" / MCU_RESP 卡低）。
 - flow control echo 之后补发 0xC0000130 的 8 字节写；
 - ESW + stub 写完后发 **0xC000006C = 7**（3 次尝试），再 GetOutOfLegacy。
 
-## 97. 事实来源
+## 97. gl719 的日志：SW_UPLOAD 成功，但 esw_ctrl 的 Load=1 让 ME 卡住
+
+```
+bri write C000006C <- 7 (retain/overlay) sent
+ESW loaded; GetOutOfLegacy sent  (3 packets)
+MEIF CONTROL(RESET) #2 sent      (3 packets)
+SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)   ← 成功
+MEIF 0x6: MCU_RESP stayed low for 3 s
+CONFIG_SET logging not acknowledged (serial 2)
+```
+
+- SW_UPLOAD 被接受（serial 1 ACK），但随后 MCU_RESP 拉低、再也不回来；
+- `esw_ctrl:1,1,0` 的 **Load=1** 让 ME 去"加载 ESW"；Scion 已确认 hub patch **没有 ESW 镜像**
+  （load 分支被移除），ME 尝试加载时无镜像可用，卡住。
+
+## 98. gl720
+
+- `esw_ctrl` 改为 **`1,0,0`**：Retain=1（ESW 已保留，不要重新加载）、Load=0、无动态电源；
+- 其余交接流程（RESET → SW_UPLOAD → logging → IDLE）不变。
+
+## 99. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

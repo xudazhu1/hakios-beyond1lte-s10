@@ -1356,8 +1356,8 @@ rom_gnss_start(void)
 					say("gps: GNSS: MCU_RESP still low after the second RESET\n");
 				}
 				delay(500);
-				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,1,0;", 0, 1)) {
-					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)\n");
+				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,0,0;", 0, 1)) {
+					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,0,0; sent (serial 1)\n");
 				} else {
 					say("gps: GNSS: SW_UPLOAD not acknowledged (serial 1)\n");
 				}
