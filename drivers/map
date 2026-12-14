@@ -109,6 +109,7 @@ net      bsd/dev/hakios.net.c
 virtio   bsd/dev/hakios.virtio_net.c
 
 gnss     bsd/dev/hakios.bcm_gps.c
+gnss     bsd/dev/hakios.bcm_gps_patch.h
 
 core     bsd/dev/hakios.version.c
 core     bsd/dev/hakios.platform.c

@@ -56,6 +56,7 @@
 #include <sys/hakios.xnu.h>
 #include <sys/systm.h>
 #include "hakios.bcm_shub.h"
+#include "hakios.bcm_gps_patch.h"       /* bcm4775_patch[]: the <Blob> of Samsung's r_os/bbd_patch_file_beyond.h */
 
 /* PERIC0: the chip's supply enable and its two MCU handshake lines */
 #define GPS_PWR_EN_BANK         EXYNOS_GPIO_PERIC0_GPG0
@@ -447,6 +448,40 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint
  * arriving as the next SSI frame. Feeding every frame's bytes to this receiver lets the EOP complete the packet. */
 static struct shub_tl_rx tlrx;
 
+/* The transport's sequence numbers, handed over by the sync answer (the S9 driver's handle_internal()). */
+static struct {
+	uint8_t tx_seq, tx_rel, rx_seq;         /* next to send; next reliable; last received */
+	bool synced;
+	bool rel_acked;
+	uint8_t rel_acked_id;
+	uint32_t packets, garbage;
+} tlstate;
+
+static struct {
+	bool seen;
+	uint32_t asic, rom, patch;
+} hubver;
+
+/* The RPCs of a packet's payload: of interest here, RPC 0x03 [u32 asic][u32 rom][u32 patch level]. */
+static void
+tl_rpcs(const uint8_t *p, uint16_t n)
+{
+	size_t at = 0;
+	uint16_t id, len;
+	const uint8_t *d;
+
+	while (shub_rpc_next(p, n, &at, &id, &d, &len) == 1) {
+		if (id != SHUB_RPC_VERSION || len < 12) {
+			continue;
+		}
+		hubver.asic = shub_le32(d);
+		hubver.rom = shub_le32(d + 4);
+		hubver.patch = shub_le32(d + 8);
+		hubver.seen = true;
+		say("gps: ROM: version: ASIC %08x, ROM %08x, patch %08x\n", hubver.asic, hubver.rom, hubver.patch);
+	}
+}
+
 static int
 tl_feed(const char *what, const uint8_t *d, size_t n)
 {
@@ -467,11 +502,31 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 			continue;
 		}
 		packets++;
-		for (uint16_t j = 0; j < p.size && j < 20 && k + 4 < sizeof(line); j++) {
-			k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", p.payload[j]);
+		tlstate.packets++;
+		if (p.flags & SHUB_F_RELIABLE_ACK) {
+			tlstate.rel_acked_id = p.detail[2];
+			tlstate.rel_acked = true;
 		}
-		say("gps: ROM: %s: packet seq %u flags %x size %u:%s\n", what, p.seq, p.flags, p.size,
-		    p.size ? line : " (none)");
+		if (p.flags & SHUB_F_INTERNAL) {
+			if (p.size >= 8 && p.payload[0] == SHUB_TLI_SEQ_RESPONSE) {
+				tlstate.tx_seq = (uint8_t)(p.payload[2] + 1);
+				tlstate.tx_rel = (uint8_t)(p.payload[4] + 1);
+				tlstate.rx_seq = p.payload[5];
+				tlstate.synced = true;
+				say("gps: ROM: sync answered: next seq %u, next reliable %u\n", tlstate.tx_seq, tlstate.tx_rel);
+			}
+			continue;
+		}
+		tlstate.rx_seq = p.seq;
+		tl_rpcs(p.payload, p.size);
+		if (p.size > 0) {
+			for (uint16_t j = 0; j < p.size && j < 20 && k + 4 < sizeof(line); j++) {
+				k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", p.payload[j]);
+			}
+			say("gps: ROM: %s: packet seq %u flags %x size %u:%s\n", what, p.seq, p.flags, p.size, line);
+		} else if ((p.flags & SHUB_F_GARBAGE) && tlstate.garbage++ < 4) {
+			say("gps: ROM: %s: the hub saw %u garbage bytes\n", what, p.detail[5]);
+		}
 	}
 	return packets;
 }
@@ -504,18 +559,64 @@ ssi_tl_read(const char *what, int ms)
 	return packets;
 }
 
-static void
+/* One reliable packet, resent until the hub's RELIABLE_ACK names this reliable sequence number (the S9 driver's
+ * send_reliable()). Everything read meanwhile goes through the TL receiver. */
+static bool
+tl_send_reliable(const uint8_t *payload, uint16_t size)
+{
+	uint8_t pkt[SHUB_TL_MAX + 32];
+	struct shub_pkt p = { 0 };
+
+	for (int tries = 0; tries < 6; tries++) {
+		size_t n;
+
+		p.seq = tlstate.tx_seq;
+		p.flags = SHUB_F_RELIABLE;
+		p.detail[1] = tlstate.tx_rel;
+		p.payload = payload;
+		p.size = size;
+		n = shub_tl_build(pkt, sizeof(pkt), &p);
+		if (n == 0 || !ssi_stream_write(pkt, n)) {
+			return false;
+		}
+		tlstate.rel_acked = false;
+		for (int i = 0; i < 30; i++) {          /* 300 ms for the acknowledgement */
+			uint8_t d[600];
+			uint8_t status = 0;
+			uint32_t len = 0;
+			size_t got;
+
+			got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+			if (got == 0) {
+				got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+			}
+			if (got != 0) {
+				(void)tl_feed("reliable", d, got);
+				if (tlstate.rel_acked && tlstate.rel_acked_id == tlstate.tx_rel) {
+					tlstate.tx_rel++;
+					tlstate.tx_seq++;
+					return true;
+				}
+			}
+			delay(10000);
+		}
+	}
+	return false;
+}
+
+/* autobaud, the transport's sync, and the version: false when the hub did not answer the sync or the version. */
+static bool
 rom_sync(void)
 {
 	uint8_t burst[36], pkt[64], payload[8];
 	struct shub_pkt p = { 0 };
 	uint8_t req[2] = { SHUB_TLI_SEQ_REQUEST, 1 };
-	size_t n, got;
+	size_t n;
 
 	memset(burst, 0x80, sizeof(burst));
 	if (!ssi_stream_write(burst, sizeof(burst))) {
 		say("gps: ROM: the autobaud burst not sent\n");
-		return;
+		return false;
 	}
 	delay(100000);
 
@@ -526,25 +627,109 @@ rom_sync(void)
 	n = shub_tl_build(pkt, sizeof(pkt), &p);
 	if (n == 0 || !ssi_stream_write(pkt, n)) {
 		say("gps: ROM: the sync request not sent\n");
-		return;
+		return false;
 	}
-	got = (size_t)ssi_tl_read("sync answer", 1000);
-	if (got == 0) {
+	(void)ssi_tl_read("sync answer", 1000);
+	if (!tlstate.synced) {
 		say("gps: ROM: no sync answer\n");
-		return;
+		return false;
 	}
 
 	/* The version is a reliable RPC 0x00 (the S9 driver's ask_version()); the hub answers a RELIABLE_ACK and then
 	 * RPC 0x03 [u32 asic][u32 rom][u32 patch]. */
-	memset(&p, 0, sizeof(p));
-	p.seq = 2;
-	p.flags = SHUB_F_RELIABLE;
-	p.detail[1] = 0;                /* the first reliable sequence number */
 	p.size = (uint16_t)shub_rpc_put(payload, SHUB_RPC_VERSION_REQ, NULL, 0);
-	p.payload = payload;
+	if (!tl_send_reliable(payload, p.size)) {
+		say("gps: ROM: the version request not acknowledged\n");
+		return false;
+	}
+	for (int i = 0; i < 100 && !hubver.seen; i++) {
+		uint8_t d[600];
+		uint8_t status = 0;
+		uint32_t len = 0;
+		size_t got;
+
+		got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+		if (got == 0) {
+			got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+		}
+		if (got != 0) {
+			(void)tl_feed("version", d, got);
+			continue;
+		}
+		delay(10000);
+	}
+	return hubver.seen;
+}
+
+/* Write the application: every record of the patch as RPC 0x05 [u32 address][u16 n][data] in a reliable packet,
+ * acknowledged before the next (the S9 driver's load_patch()). */
+static bool
+rom_download(void)
+{
+	struct shub_patch_info info;
+	size_t at = 0;
+	uint32_t addr, sent = 0;
+	const uint8_t *rec;
+	uint16_t n;
+	uint8_t pay[SHUB_TL_MAX];
+
+	if (!shub_patch_check(bcm4775_patch, BCM4775_PATCH_SIZE, &info)) {
+		say("gps: ROM: the patch is not writes only\n");
+		return false;
+	}
+	say("gps: ROM: patch: %u writes, %u bytes, %08x-%08x; sending\n", info.records, info.bytes, info.lo, info.hi);
+	while (shub_patch_next(bcm4775_patch, BCM4775_PATCH_SIZE, &at, &addr, &rec, &n) == 1) {
+		uint8_t body[6 + SHUB_PATCH_MAX_RECORD];
+		size_t k;
+
+		shub_put32(body, addr);
+		body[4] = (uint8_t)n;
+		body[5] = (uint8_t)(n >> 8);
+		memcpy(body + 6, rec, n);
+		k = shub_rpc_put(pay, SHUB_RPC_WRITE_MEM, body, (uint16_t)(6 + n));
+		if (!tl_send_reliable(pay, (uint16_t)k)) {
+			say("gps: ROM: write %u of %u (%08x, %u bytes) not acknowledged; stopping\n", sent + 1, info.records,
+			    addr, n);
+			return false;
+		}
+		sent++;
+		if (sent % 50 == 0) {
+			say("gps: ROM: %u of %u written\n", sent, info.records);
+		}
+	}
+	say("gps: ROM: all %u writes sent; starting it at 00800161\n", sent);
+	return true;
+}
+
+/* RPC 0x2E [u32 entry]: start the application, then let it answer autobaud and sync as the ROM did. */
+static void
+rom_start(void)
+{
+	uint8_t pkt[64], pay[16], entry[4];
+	struct shub_pkt p = { 0 };
+	size_t n;
+
+	shub_put32(entry, 0x00800161u);
+	p.seq = tlstate.tx_seq;
+	p.flags = 0;
+	p.size = (uint16_t)shub_rpc_put(pay, SHUB_RPC_START_APP, entry, sizeof(entry));
+	p.payload = pay;
 	n = shub_tl_build(pkt, sizeof(pkt), &p);
-	if (n != 0 && ssi_stream_write(pkt, n)) {
-		(void)ssi_tl_read("version answer", 1000);
+	if (n == 0 || !ssi_stream_write(pkt, n)) {
+		say("gps: ROM: the start request not sent\n");
+		return;
+	}
+	tlstate.tx_seq++;
+	delay(40000);
+
+	memset(&tlrx, 0, sizeof(tlrx));
+	memset(&tlstate, 0, sizeof(tlstate));
+	memset(&hubver, 0, sizeof(hubver));
+	say("gps: ROM: the application should be running; autobaud and sync again\n");
+	if (rom_sync()) {
+		say("gps: ROM: the application is up\n");
+	} else {
+		say("gps: ROM: the application did not answer\n");
 	}
 }
 
@@ -569,7 +754,13 @@ ssi_hello_try(void)
 	if (ssi_reg_read(HSI_CTRL, &v) == 0) {
 		say("gps: SSI read HSI_CTRL %08x: %08x\n", HSI_CTRL, v);
 	}
-	rom_sync();
+	if (!rom_sync()) {
+		say("gps: ROM: the ROM did not answer; not downloading the application\n");
+		return;
+	}
+	if (rom_download()) {
+		rom_start();
+	}
 }
 
 static bool

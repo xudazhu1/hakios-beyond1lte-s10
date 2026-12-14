@@ -314,7 +314,28 @@ EOP（`b0 01`）落在下一个 SSI 流帧里（日志里 `version answer 2 byte
 - `ssi_tl_read()` 在时间窗内连续读（`0x10` 全双工，失败再 `0x30` 半双工），读到包为止；
 - 版本请求改用 S9 的可靠包（`SHUB_F_RELIABLE`，reliable seq 0），期望 `RELIABLE_ACK` + RPC 0x03。
 
-## 29. 事实来源
+## 29. gl687 的日志（`logs/usb-console-gps687.txt`）——ROM 版本读出来了
+
+```
+gps: ROM: sync answer: packet seq 0 flags 1a0 size 8: 01 01 01 00 ff 00 00 ff
+gps: ROM: version answer: packet seq 1 flags 25 size 0: (none)
+gps: ROM: version answer: packet seq 2 flags 0 size 14: 03 0c b0 75 47 00 7c 52 04 00 00 00 00 00
+```
+
+- 跨帧累加后 sync 响应完整解析（`next seq 2, next reliable 0`），与 S9 的 `handle_internal()` 判定一致。
+- 第一包 `flags 0x25`（ACK | RELIABLE_ACK | GARBAGE，size 0）：芯片对可靠版本请求的确认。
+- 第二包 size 14 是 RPC：`03`（VERSION）、长度 `0c`、`ASIC 0x004775b0`、`ROM 0x0004527c`、`patch 0`。
+  即 **BCM4775 的 ROM，应用未加载**。
+
+## 30. gl688：下载应用
+
+- 三星 `r_os/bbd_patch_file_beyond.h` 的 `<Blob>` 提取为 `drivers/gnss/bcm4775_patch.bin`：445094 字节、
+  486 条 `F1` 写记录、范围 `0x00800000`–`0x0086bd5c`、入口 `0x00800161`（与 `<PatchAddress>` 一致）。
+  生成 `hakios.bcm_gps_patch.h` 编进内核（445 KB）。
+- 每条记录按 RPC 0x05 `[u32 address][u16 n][data]` 可靠发送，等 `RELIABLE_ACK` 再发下一条；
+- 然后 RPC 0x2E `[u32 0x00800161]` 启动，40 ms 后重新 autobaud + sync，再读版本（这次应是应用的）。
+
+## 31. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
