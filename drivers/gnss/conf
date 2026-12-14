@@ -1,0 +1,12 @@
+# drivers/gnss/conf: the GNSS receivers.
+# CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel; "standard" files are always built.
+# tools/hakios-config.py reads this file; docs/drivers-config.md says what each word means and how it reaches XNU.
+
+driver BCM_GPS
+	file    bsd/dev/hakios.bcm_gps.c
+	requires EXYNOS_SPI EXYNOS_ACPM
+	default n
+	help    the Galaxy S10's Broadcom BCM4773/BCM47765 GNSS hub on spi@10970000 (USI16 of PERIC1, chip select
+	help    gph0-3): its pins and supply read (gps=1), the GPS half powered and the chip's MCU handshake waited for
+	help    (gps=2), then two of its registers read over SSI (gps=3). vdd_mcu_1p8 is the S2MPS19's LDO21M; the GPS
+	help    half's enable is GPS_PWR_EN gpg0-2. The sensors behind the same chip are not driven by this file

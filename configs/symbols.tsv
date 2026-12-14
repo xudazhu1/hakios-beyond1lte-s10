@@ -6,7 +6,7 @@ ABOX_BURST	arg	abox_burst	Audio and battery	k	hakios.exynos_abox.c	RDMA0's CTRL0
 ABOX_DVFS	arg	abox_dvfs	Audio and battery	k	hakios.exynos_abox.c	ACPM's AUD DVFS domain (index 9) set to this before step 3 (none: left as found, only read)
 ABOX_GAIN	arg	abox_gain	Audio and battery	k	hakios.exynos_abox.c	eighths of a dB of gain before the speakers' guard, 0 to 96 (0)
 ABOX_HPF	arg	abox_hpf	Audio and battery	k	hakios.exynos_abox.c	the guard's high-pass corner: 200 (the default), 150 or 120 Hz; lower lets more of the bass through
-ABOX_MIC	arg	abox_mic	Audio and battery	k	hakios.exynos_abox.c	with abox=8: /dev/hakios-mic, the codec's main microphone for iOS, recorded through UAIF0 and WDMA1
+ABOX_MIC	arg	abox_mic	User space	k	hakios.cs35l40_abox.c	
 ABOX_MMU_OFF	arg	abox_mmu_off	Audio and battery	k	hakios.exynos_abox.c	refuse a translating SysMMU instead of switching it off (1: CTRL 0, as found needed on the S9)
 ABOX_RDMA_CTRL0	arg	abox_rdma_ctrl0	Audio and battery	k	hakios.exynos_abox.c	bits of RDMA0's CTRL0 besides ENABLE, to try a format there (none: as it reads after reset)
 ABOX_RDMA_CTRL1	arg	abox_rdma_ctrl1	Audio and battery	k	hakios.exynos_abox.c	RDMA0's CTRL1 (none: as it reads after reset)
@@ -19,6 +19,9 @@ ABOX_SECS	arg	abox_secs	Audio and battery	k	hakios.exynos_abox.c	how long step 7
 ABOX_SYSPOWER	arg	abox_syspower	Audio and battery	k	hakios.exynos_abox.c	leave SYSPOWER_CTRL ("DRAM on") and the ACLK/BCLK_UAIF1 Q-channels alone while streaming (1: set)
 ABOX_TONE	arg	abox_tone	Audio and battery	k	hakios.exynos_abox.c	
 ABOX_VOL	arg	abox_vol	Audio and battery	k	hakios.exynos_abox.c	RDMA0's VOL_FACTOR [23:0] (none: 0x800000 if it reads 0, else left)
+ACPM_LOG	arg	acpm_log	User space	k	hakios.platform.c	
+ACPM_LOG_WATCH	arg	acpm_log_watch	User space	k	hakios.platform.c	the APM's log ring, the entries added since the last look (1 to 60 s)
+ACPM_TMU	arg	acpm_tmu	User space	k	hakios.platform.c	the APM's TMU (channel 9, d2s exynos9820.dts), zone 0 every 5 s, from the thread
 ADRENO	arg	adreno	GPU and display	k	hakios.adreno.c	
 ADRENO_BLIND	arg	adreno_blind	GPU and display	k	hakios.adreno.c	
 ADRENO_DIRTY	arg	adreno_dirty	GPU and display	k	hakios.adreno.c	
@@ -204,13 +207,21 @@ CP_SIM	arg	cp_sim	User space	k	hakios.shannon.c	in low power mode, once the SIM 
 CP_VSS	arg	cp_vss	User space	k	hakios.shannon.c	the image's VSS part (the voice processor's) is not copied
 CP_WAIT	arg	cp_wait	User space	k	hakios.shannon.c	seconds the started modem is watched before it is put back in reset (20; 25 with the link)
 CP_WARM	arg	cp_warm	User space	k	hakios.shannon.c	go on with a CP that an earlier kernel of this power-on started (after a warm restart), reading and writing its memory as before 18 Nov
+CPU9820_LPM	arg	cpu9820_lpm	User space	k	hakios.exynos9820_cpu.c	
+CPU9820_LPM_DRCG	arg	cpu9820_lpm_drcg	User space	k	hakios.exynos9820_cpu.c	
+CPU9820_LPM_MUX	arg	cpu9820_lpm_mux	User space	k	hakios.exynos9820_cpu.c	
+CPU9820_LPM_QCH	arg	cpu9820_lpm_qch	User space	k	hakios.exynos9820_cpu.c	
+CPU9820_LPM_STOP	arg	cpu9820_lpm_stop	User space	k	hakios.exynos9820_cpu.c	
+CPU9820_PREP	arg	cpu9820_prep	User space	k	hakios.exynos9820_cpu.c	
 CPUFREQ_GOV	arg	cpufreq_gov	User space	k	hakios.exynos_cpufreq.c	run it (0, or none: the fixed rates of cpufreq_lit= and cpufreq_big=)
+CPUFREQ_GOV_ACPM_TEMP	arg	cpufreq_gov_acpm_temp	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_DUAL	arg	cpufreq_gov_big_dual	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_MAX	arg	cpufreq_gov_big_max	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_MIN	arg	cpufreq_gov_big_min	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_OC	arg	cpufreq_gov_big_oc	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_QUAD	arg	cpufreq_gov_big_quad	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_BIG_SINGLE	arg	cpufreq_gov_big_single	User space	k	hakios.exynos_cpufreq.c	
+CPUFREQ_GOV_BIG_UNLOCK	arg	cpufreq_gov_big_unlock	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_LIT_MAX	arg	cpufreq_gov_lit_max	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_LIT_MIN	arg	cpufreq_gov_lit_min	User space	k	hakios.exynos_cpufreq.c	
 CPUFREQ_GOV_LOG	arg	cpufreq_gov_log	User space	k	hakios.exynos_cpufreq.c	a summary line this often (0: none; 1)
@@ -219,6 +230,8 @@ CPUFREQ_OCP	arg	cpufreq_ocp	User space	k	hakios.exynos_cpufreq.c	the PMIC's CPU 
 CPUFREQ_OCP_REGS	arg	cpufreq_ocp_regs	User space	k	hakios.exynos_cpufreq.c	
 CPULOAD	arg	cpuload	CPU, memory and boot	k	hakios.cpufreq.c	every MS milliseconds, how busy each of our cores was meanwhile, in percent, to the loader's log (tools/frames.py shows it per gesture)
 CPUMASK	arg	cpumask	Loader	l	loader.c	
+CS35L40	arg	cs35l40	User space	k	hakios.cs35l40.c	
+CS35L40_ABOX	arg	cs35l40_abox	User space	k	hakios.cs35l40_abox.c	
 CS47L93	arg	cs47l93	Audio and battery	k	hakios.cs47l93.c	the first N steps (1 looks, 2 powers the codec and reads its ID, 6 makes the microphone ready)
 CS47L93_DIV	arg	cs47l93_div	Audio and battery	k	hakios.cs47l93.c	
 CS47L93_HP	arg	cs47l93_hp	Audio and battery	k	hakios.cs47l93.c	the headphones (THE HEADPHONES below): Cirrus's register patch at power-up, then, once the six
@@ -229,6 +242,7 @@ DDR	arg	ddr	CPU, memory and boot	k	hakios.cpufreq.c	the memory's bus clock manag
 DDR_REST	arg	ddr_rest	CPU, memory and boot	k	hakios.cpufreq.c	
 DDR_VOTE	arg	ddr_vote	CPU, memory and boot	k	hakios.cpufreq.c	
 DEVSH	arg	devsh	USB	k	hakios.dwc3.c	
+DIAG	arg	diag	Loader	l	loader.c	
 DISPLAY_PROBE	arg	display_probe	GPU and display	k	hakios.adreno.c	before any step: read what the firmware left the display controller doing (display_probe() below; two clocks are turned on, nothing else written)
 DL_MAX	arg	dl_max	User space	u	inject_sb.c	
 EARLY_LOG	arg	early_log	CPU, memory and boot	k	loader_return.c	right after ml_parse_cpu_topology(), what the kernel will match each processor's MPIDR against
@@ -264,6 +278,7 @@ FBTRACE	arg	fbtrace	GPU and display	k	MiniIOMobileFramebuffer.cpp	log the first 
 FBWIDTH	arg	fbwidth	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject_sb.c	
 FP_S9	arg	fp_s9	User space	k	hakios.exynos_iris.c	
 FPS_LOG	arg	fps_log	GPU and display	k	MiniIOMobileFramebuffer.cpp,hakios.ufs.c	a line a second while frames come ("fps: ...", in the loader's log and the kernel's): swaps
+FWLOG_DUMP	arg	fwlog_dump	User space	k	hakios.platform.c	the firmware's own logs, from the Exynos 9820 vendor kernel's layout (GPL)
 GAMUT	arg	gamut	Loader	l	loader.c	
 GL	arg	gl	User space	u	inject.c,inject_sb.c	not even with a GPU; gl=1: also without one, by Mesa's software driver (slow; for working on eagl.c in QEMU)
 GLBLIT	arg	glblit	GPU and display	u	eagl.c	the surface's memory, as before
@@ -315,9 +330,12 @@ GOV_POLICY	arg	gov_policy	User space	k	hakios.exynos_cpufreq.c
 GOV_STAT	arg	gov_stat	User space	k	hakios.exynos_cpufreq.c	the line of numbers to compare by (1; 0: none)
 GOV_TARGET	arg	gov_target	User space	k	hakios.exynos_cpufreq.c	the busiest core's share wanted at the new rate (60; 30 to 95)
 GOV_WAKE	arg	gov_wake	User space	k	hakios.exynos_cpufreq.c	a finger coming down asks for the GPU's frame floor at once, before the first frame needs it (off)
+GPS	arg	gps	GNSS	k	hakios.bcm_gps.c	the bus's clocks on and the USI made an SPI (as Samsung leaves it: mode 3), the pins as its device tree
+GPS_DIV	arg	gps_div	GNSS	k	hakios.bcm_gps.c	
+GPS_KEEP	arg	gps_keep	GNSS	k	hakios.bcm_gps.c	put the hub back to sleep (MCU_REQ and GPS_PWR_EN low) when the steps end; default 1: left powered
 GPU3D	arg	gpu3d	User space	k	hakios.vgpu3d_xnu.c	
 GPU3D_SIZE	arg	gpu3d_size	User space	k	hakios.vgpu3d_xnu.c	
-GPU_CACHED	arg	gpu_cached	GPU and display	k	hakios.gpu.cpp	
+GPU_CACHED	arg	gpu_cached	GPU and display	k	hakios.gpu.cpp,hakios.mali.cpp	
 GPU_EXACT	arg	gpu_exact	GPU and display	k	hakios.adreno.c	
 GPU_KEEP	arg	gpu_keep	GPU and display	k	hakios.gpu.cpp	
 GPU_LOG	arg	gpu_log	GPU and display	k	hakios.adreno.c	
@@ -326,6 +344,8 @@ GPU_VA	arg	gpu_va	GPU and display	k	hakios.adreno.c
 HAKIOS_DEV_STRICT	arg	hakios_dev_strict	User space	k	hakios.dev_strict.h	
 HALT_OFF	arg	halt_off	Chip, thermal and PMIC	k	hakios.exynos_poweroff.c	
 HAPTIC_EFFECT	arg	haptic_effect	Haptics and torch	k	hakios.haptic.c	
+HSI2C_DBG	arg	hsi2c_dbg	Audio and battery	k	hakios.max77705.c	
+INIT_PAUSE	arg	init_pause	User space	u	init.c	
 IOAES	arg	ioaes	User space	k	MiniIOAESAccelerator.cpp	no IOAESAccelerator at all, as the kernel was before this driver
 IRIS_S9	arg	iris_s9	User space	k	hakios.exynos_iris.c	run the first N steps: 1 read the pins, CIS_CLK2, LDOs and the LED's ID; 2 power the sensor
 IRIS_S9_EXP	arg	iris_s9_exp	User space	k	hakios.exynos_iris.c	exposure in lines of 6.56 us (default 0x0339 = 825, at most 5075)
@@ -364,14 +384,25 @@ MALI_NAP_US	arg	mali_nap_us	GPU and display	k	hakios.mali.c	poll interval for a 
 MALI_PLL	arg	mali_pll	GPU and display	k	hakios.mali.c	leave PLL_G3D as the boot set it; the step stops if it is not running
 MALI_TRACE	arg	mali_trace	GPU and display	k	hakios.mali.c	one line per job: "tl: j SEQ f|v q QUEUED b BEGAN e ENDED", in microseconds
 MAX77705	arg	max77705	Audio and battery	k	hakios.max77705.c	
+MAX77705_ADC	arg	max77705_adc	Audio and battery	k	hakios.max77705.c	
+MAX77705_BUS	arg	max77705_bus	Audio and battery	k	hakios.max77705.c	
 MAX77705_CHG	arg	max77705_chg	Audio and battery	k	hakios.max77705_guard.h	
+MAX77705_CMU	arg	max77705_cmu	Audio and battery	k	hakios.max77705.c	
+MAX77705_DELAY	arg	max77705_delay	Audio and battery	k	hakios.max77705.c	
 MAX77705_DIAG	arg	max77705_diag	Audio and battery	k	hakios.max77705.c	
 MAX77705_FG_S	arg	max77705_fg_s	Audio and battery	k	hakios.max77705.c	the gauge's short line (only reads)
 MAX77705_HAPTIC	arg	max77705_haptic	Audio and battery	k	hakios.max77705.c	
+MAX77705_HB	arg	max77705_hb	Audio and battery	k	hakios.max77705.c	every S seconds, a line that says the kernel is still running (a bus access may hang the SoC)
 MAX77705_IPCLK	arg	max77705_ipclk	Audio and battery	k	hakios.max77705.c	
+MAX77705_NOBUS	arg	max77705_nobus	Audio and battery	k	hakios.max77705.c	
+MAX77705_PINBASE	arg	max77705_pinbase	Audio and battery	k	hakios.max77705.c	
+MAX77705_PINS	arg	max77705_pins	Audio and battery	k	hakios.max77705.c	
+MAX77705_QCH	arg	max77705_qch	Audio and battery	k	hakios.max77705.c	
 MAX77705_SIOP	arg	max77705_siop	Audio and battery	k	hakios.max77705_guard.h	the guard's in-use limit (SIOP) off; it is on with the guard unless this says 0
 MAX77705_STEPS	arg	max77705_steps	Audio and battery	k	hakios.max77705.c	
+MAX77705_SWEEP	arg	max77705_sweep	Audio and battery	k	hakios.max77705.c	
 MAX77705_USBSW	arg	max77705_usbsw	Audio and battery	k	hakios.max77705.c	
+MAX77705_USI	arg	max77705_usi	Audio and battery	k	hakios.max77705.c	
 MAX77705_WDT	arg	max77705_wdt	Audio and battery	k	hakios.max77705.c	the charger's watchdog kicked, only while it is on (see the top of this file)
 MAX98512	arg	max98512	Audio and battery	k	hakios.max98512.c	a look: the bus brought up (its clocks, the USI, the pins), both chips' revisions and registers
 MAX98512_GAIN	arg	max98512_gain	Audio and battery	k	hakios.max98512.c	the bottom speaker's gain at start, 1 to 5 (+3 to +15 dB; 1); the top one's is always 1
@@ -403,12 +434,6 @@ MFC_INT_KHZ	arg	mfc_int_khz	User space	k	hakios.exynos_mfc.c
 MFC_IRQ	arg	mfc_irq	User space	k	hakios.exynos_mfc.c	with 4 or more: wait for the block's interrupt instead of polling
 MFC_MIF_KHZ	arg	mfc_mif_khz	User space	k	hakios.exynos_mfc.c	
 MFC_ZC	arg	mfc_zc	User space	k	hakios.exynos_mfc.c	
-MIC_ADC	arg	mic_adc	Audio and battery	k	hakios.mic.c	
-MIC_INPUT	arg	mic_input	Audio and battery	k	hakios.mic.c	
-MIC_MAIN	arg	mic_main	Audio and battery	k	hakios.mic.c	
-MIC_SECS	arg	mic_secs	Audio and battery	k	hakios.mic.c	listen time for mic=3, 1..600 s (default 10)
-MIC_TAP	arg	mic_tap	Audio and battery	k	hakios.mic.c	
-MIC_TEST	arg	mic_test	Audio and battery	k	hakios.mic.c	
 MODEM_APN	arg	modem_apn	Cellular	k	hakios.mpss.c	a session to that APN instead of the default profile
 MODEM_DATA_NOBIND	arg	modem_data_nobind	Cellular	k	hakios.mpss.c	
 MODEM_DATA_OFF	arg	modem_data_off	Cellular	k	hakios.mpss.c	
@@ -448,6 +473,56 @@ MODEM_SIM_SWITCH_OFF	arg	modem_sim_switch_off	Cellular	k	hakios.mpss.c
 MODEM_STEP	arg	modem_step	Cellular	k	hakios.mpss.c	the steps once the root is there, then back to the loader if modem_return=1 says so
 MODEM_WAIT	arg	modem_wait	Cellular	k	hakios.mpss.c	
 MODEM_WDA_OFF	arg	modem_wda_off	Cellular	k	hakios.mpss.c	
+MTL_BLEND	arg	mtl_blend	User space	u	hakiosmetal_air.m	
+MTL_BOX	arg	mtl_box	User space	u	hakiosmetal_air.m	
+MTL_BVCM	arg	mtl_bvcm	User space	u	hakiosmetal_air.m	
+MTL_CLAMP	arg	mtl_clamp	User space	u	hakiosmetal_air.m	
+MTL_CLEARPROBE	arg	mtl_clearprobe	User space	u	hakiosmetal_air.m	
+MTL_DRAWBOX	arg	mtl_drawbox	User space	u	hakiosmetal_air.m	
+MTL_DRAWLOG	arg	mtl_drawlog	User space	u	hakiosmetal_air.m	
+MTL_DUMP	arg	mtl_dump	User space	u	hakiosmetal_air.m	
+MTL_FAMILY	arg	mtl_family	User space	u	hakiosmetal_air.m	
+MTL_FEATURESET	arg	mtl_featureset	User space	u	hakiosmetal_air.m	
+MTL_FLAT167	arg	mtl_flat167	User space	u	hakiosmetal_air.m	
+MTL_FLAT32	arg	mtl_flat32	User space	u	hakiosmetal_air.m	
+MTL_FLATBIG	arg	mtl_flatbig	User space	u	hakiosmetal_air.m	
+MTL_FWIDTH	arg	mtl_fwidth	User space	u	hakiosmetal_air.m	
+MTL_GREEN	arg	mtl_green	User space	u	hakiosmetal_air.m	
+MTL_HIDE9	arg	mtl_hide9	User space	u	hakiosmetal_air.m	
+MTL_HIDEA2S1	arg	mtl_hidea2s1	User space	u	hakiosmetal_air.m	
+MTL_HIDEBIG	arg	mtl_hidebig	User space	u	hakiosmetal_air.m	
+MTL_HIDEBVCM	arg	mtl_hidebvcm	User space	u	hakiosmetal_air.m	
+MTL_HIDELINES	arg	mtl_hidelines	User space	u	hakiosmetal_air.m	
+MTL_HIDEPLATE	arg	mtl_hideplate	User space	u	hakiosmetal_air.m	
+MTL_HIDESHADOW	arg	mtl_hideshadow	User space	u	hakiosmetal_air.m	
+MTL_HIDETATC	arg	mtl_hidetatc	User space	u	hakiosmetal_air.m	
+MTL_HIDETCIM	arg	mtl_hidetcim	User space	u	hakiosmetal_air.m	
+MTL_HIDETIMGBVCM	arg	mtl_hidetimgbvcm	User space	u	hakiosmetal_air.m	
+MTL_HIDETLUB	arg	mtl_hidetlub	User space	u	hakiosmetal_air.m	
+MTL_HIDETN19	arg	mtl_hidetn19	User space	u	hakiosmetal_air.m	
+MTL_ICON	arg	mtl_icon	User space	u	hakiosmetal_air.m	
+MTL_MASKSTAT	arg	mtl_maskstat	User space	u	hakiosmetal_air.m	
+MTL_NOBLEND	arg	mtl_noblend	User space	u	hakiosmetal_air.m	
+MTL_NOBOOST	arg	mtl_noboost	User space	u	hakiosmetal_air.m	
+MTL_NODITHER	arg	mtl_nodither	User space	u	hakiosmetal_air.m	
+MTL_NOFILTER	arg	mtl_nofilter	User space	u	hakiosmetal_air.m	
+MTL_NONE	arg	mtl_none	User space	u	hakiosmetal_air.m	
+MTL_NOVARIANT_ICIR	arg	mtl_novariant_icir	User space	u	hakiosmetal_air.m	
+MTL_NOVARIANTS	arg	mtl_novariants	User space	u	hakiosmetal_air.m	
+MTL_ONLYBVCM	arg	mtl_onlybvcm	User space	u	hakiosmetal_air.m	
+MTL_OPAQUE	arg	mtl_opaque	User space	u	hakiosmetal_air.m	
+MTL_PIXPROBE	arg	mtl_pixprobe	User space	u	hakiosmetal_air.m	
+MTL_SHIFT	arg	mtl_shift	User space	u	hakiosmetal_air.m	
+MTL_SOLID	arg	mtl_solid	User space	u	hakiosmetal_air.m	
+MTL_SOLIDBVCM	arg	mtl_solidbvcm	User space	u	hakiosmetal_air.m	
+MTL_TEXSIZES	arg	mtl_texsizes	User space	u	hakiosmetal_air.m	
+MTL_TIME	arg	mtl_time	User space	u	hakiosmetal_air.m	
+MTL_TINYTEX	arg	mtl_tinytex	User space	u	hakiosmetal_air.m	
+MTL_TRACE	arg	mtl_trace	User space	u	hakiosmetal_air.m	
+MTL_UI	arg	mtl_ui	User space	u	hakiosmetal_air.m	
+MTL_UILAST	arg	mtl_uilast	User space	u	hakiosmetal_air.m	
+MTL_UVDEBUG	arg	mtl_uvdebug	User space	u	hakiosmetal_air.m	
+MTL_VERTC	arg	mtl_vertc	User space	u	hakiosmetal_air.m	
 OCP_GUARD	arg	ocp_guard	User space	k	hakios.exynos_cpufreq.c	the over-current guard, NOT run on a phone (docs/ios27/OCP.md; 0, the default: off) 1 observe, 2 and the OCP block's registers read, 3 stage one
 OCP_GUARD_FLAGS	arg	ocp_guard_flags	User space	k	hakios.exynos_cpufreq.c	with ocp_guard: also the S2MPS18's INT5 read each second (BUCK2 at its current limit)
 PAN	arg	pan	CPU, memory and boot	k	(patch)	
@@ -457,11 +532,14 @@ PANEL_GAMMA	arg	panel_gamma	GPU and display	k	hakios.s6e3ha8.c	gamma and AOR sen
 PANEL_GAMMA_LOG	arg	panel_gamma_log	GPU and display	k	hakios.s6e3ha8.c	all 74 rows in the log, as Android's kernel prints them at start ("gamma[nits] : ...") to set beside Android's log of the same phone
 PANEL_SLEEP	arg	panel_sleep	GPU and display	k	GenericARMPE.cpp,hakios.s6e3ha8.c	
 PANEL_WRITE	arg	panel_write	GPU and display	k	hakios.s6e3ha8.c	read and calculate, but send no brightness packets (diagnostic override; writes default on)
+PARAM_DUMP	arg	param_dump	User space	k	hakios.platform.c	the param and up_param partitions, read and printed
 PASSCODE_DEBUG	arg	passcode_debug	User space	u	passcoded.m	
 PASSCODE_RESET	arg	passcode_reset	User space	k	MiniAppleKeyStore.cpp	
 PASSCODE_SELFTEST	arg	passcode_selftest	User space	k	MiniAppleKeyStore.cpp	
 PERFCTL	arg	perfctl	User space	k	hakios.perfctl.c	
+PMIC_IRQ	arg	pmic_irq	User space	k	hakios.platform.c	the S2MPS19's latched interrupts, read that often (a line only when one is set)
 PMIC_LIST	arg	pmic_list	Chip, thermal and PMIC	k	hakios.pmic.c	only the clock, not the inventory of every block
+PMIC_SRC	arg	pmic_src	User space	k	hakios.platform.c	
 POSTER_RETRY	arg	poster_retry	User space	u	poster_retry.c	
 PRESS_POWER	arg	press_power	Touch and buttons	k	hakios.buttons.c	a short press of the power key that many seconds after boot, and another ten seconds later, given to Darwin as the key's own are (hakios_touch_post):
 PRESS_POWER_MS	arg	press_power_ms	Touch and buttons	k	hakios.buttons.c	
@@ -477,6 +555,7 @@ REC_START	arg	rec_start	GPU and display	k	MiniIOMobileFramebuffer.cpp
 REC_STEP	arg	rec_step	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 RECOVERY	arg	recovery	Loader	l	loader.c,wdt_exynos.c	
 REGTRACE	arg	regtrace	CPU, memory and boot	k	(patch)	
+RESET_TEST	arg	reset_test	User space	k	hakios.platform.c	a test of the reset path (and its marker), N seconds after boot
 RETURN_CPU	arg	return_cpu	CPU, memory and boot	k	loader_return.c	
 RETURN_PANIC	arg	return_panic	CPU, memory and boot	k	loader_return.c	
 ROOT_APFS	arg	root_apfs	User space	u	init.c	the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
@@ -547,6 +626,8 @@ SOUND_GUARD_AS	arg	sound_guard_as	Audio and battery	k	hakios.sound.c
 SOUND_PAUSE	arg	sound_pause	Audio and battery	k	hakios.sound.c	
 SOUND_SECS	arg	sound_secs	Audio and battery	k	hakios.sound.c	
 SPEAKER_PROBE	arg	speaker_probe	Audio and battery	k	hakios.speaker.c	reads registers and nothing else: the pins, the power names (below)
+SPIN_MEM	hex	spin_mem	User space	k	hakios.platform.c	
+SPIN_TEST	arg	spin_test	User space	k	hakios.platform.c	N threads of pure arithmetic, for the load question (see the header comment of the patch)
 SPLASH	arg	splash	Loader	kl	loader.c,scion_splash.c	
 SPLASH_LINES	arg	splash_lines	User space	k	scion_splash.c	
 SURF_CLEAR	arg	surf_clear	GPU and display	k	MiniIOSurface.cpp	kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes)
@@ -585,7 +666,8 @@ TU_DEBUG	arg	tu_debug	User space	u	HakiosMetalCA.m	Turnip's TU_DEBUG in the wind
 UCACHE_TRAP	arg	ucache_trap	User space	k	hakios_arm_init.h	
 UFS_BENCH	arg	ufs_bench	Storage and APFS	k	hakios.ufs.c	what one request through the loader costs, by size
 UFS_CHECK	arg	ufs_check	Storage and APFS	k	hakios.ufs.c	
-UFS_NATIVE	arg	ufs_native	Storage and APFS	kl	hakios.ufs.c,hakios.ufshc.c,loader.c	this kernel's own UFS driver has the controller for the run, no loader (1: beside UEFI's; 5: only look)
+UFS_HB	arg	ufs_hb	Storage and APFS	k	hakios.ufs.c	the storage path's state, a line that often (0: none; 5 or more)
+UFS_NATIVE	arg	ufs_native	Storage and APFS	kl	hakios.ufs.c,hakios.ufshc.c,loader.c	through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run --
 UFS_NATIVE_BENCH	arg	ufs_native_bench	Storage and APFS	k	hakios.ufs.c	
 UFS_NATIVE_BUFFER	hex	ufs_native_buffer	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_CACHED	arg	ufs_native_cached	Storage and APFS	k	hakios.ufshc.c	
@@ -605,6 +687,8 @@ UFS_NATIVE_TEST	arg	ufs_native_test	Storage and APFS	k	hakios.ufs.c	own mode's t
 UFS_NATIVE_VERIFY	arg	ufs_native_verify	Storage and APFS	k	hakios.ufs.c	
 UFS_NATIVE_WRITE	arg	ufs_native_write	Storage and APFS	k	hakios.ufs.c	own mode: the one partition that takes writes, through /dev/rufs_NAME (never EFS, BOOT, PARAM ...)
 UFS_PROBE	arg	ufs_probe	Loader	l	loader.c	
+UFS_SPLIT_MB	arg	ufs_split_mb	Storage and APFS	k	hakios.ufs.c	the write partition's first N MiB hold the system image, a read-only block device of its own
+UFS_TEST	arg	ufs_test	User space	k	hakios.platform.c	N threads reading random 64 KB pieces of SYSTEM through this kernel's own driver, from 10 s on
 UFS_WRITE_GUID	arg	ufs_write_guid	Loader	l	loader.c	
 UI_LITE	arg	ui_lite	User space	u	inject_sb.c	the system's own "Reduce Transparency" and "Reduce Motion" (Settings, Accessibility), for this
 USB_GADGET	arg	usb_gadget	USB	k	hakios.dwc3.c	the steps (0, or none: nothing)
@@ -665,7 +749,7 @@ WIFI_MISSION	arg	wifi_mission	Wi-Fi	k	hakios.wlfw.c
 WIFI_NEW	arg	wifi_new	Wi-Fi	k	hakios.wifi.c	steps K and later have not been seen to work (default: the last one)
 WIFI_NVRAM	arg	wifi_nvram	Wi-Fi	k	hakios.brcmfmac.c	the NVRAM's name there (default: the module's, from the chip's OTP; else a guess, logged)
 WIFI_PAUSE	arg	wifi_pause	Wi-Fi	k	hakios.wifi.c	
-WIFI_PCIE	arg	wifi_pcie	Wi-Fi	k	hakios.exynos_pcie.c	a look, reading only: the PMU's isolation, CMU_FSYS1's gates and Q-channels, the five pins
+WIFI_PCIE	arg	wifi_pcie	Wi-Fi	k	hakios.exynos9820_pcie.c,hakios.exynos_pcie.c	a look, reading only: the PMU's PHY isolation, CMU_FSYS1's gates of the Gen2 block, SYSREG_FSYS1, ELBI. The DBI is not read: with the PHY isolated
 WIFI_PCIE_COHERENT	arg	wifi_pcie_coherent	Wi-Fi	k	hakios.exynos_pcie.c	
 WIFI_PCIE_MMU_BYPASS	arg	wifi_pcie_mmu_bypass	Wi-Fi	k	hakios.exynos_pcie.c	
 WIFI_PCIE_MMU_PROBE	arg	wifi_pcie_mmu_probe	Wi-Fi	k	hakios.exynos_pcie.c	
@@ -687,4 +771,5 @@ WIFI_VENDOR_PART	arg	wifi_vendor_part	Wi-Fi	k	hakios.brcmfmac.c	the partition th
 WIFI_WAIT	arg	wifi_wait	Wi-Fi	k	hakios.wifi.c	how long step 11 watches for the DSP to say that it is up (default 10)
 WIFI_WATCH	arg	wifi_watch	Wi-Fi	k	hakios.wifi.c	
 WIFI_WIDE	arg	wifi_wide	Wi-Fi	k	lx_80211.c	
+WTSR_OFF	arg	wtsr_off	User space	k	hakios.platform.c	the S2MPS19's RTC watchdog (WTSR, RTC register 0x01 bit 6) and SMPL (bit 7), left armed by S-Boot, are
 XPCPROXY_IDVERSION	arg	xpcproxy_idversion	User space	k	hakios.exec.c	

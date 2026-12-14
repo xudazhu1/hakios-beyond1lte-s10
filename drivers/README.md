@@ -21,6 +21,7 @@ drivers/
 ├── storage/            ufs/ (UFSHCI with per-SoC hooks), ext4, sparse and image devices
 ├── wifi/               the station and Apple80211 surface; lx/ (the Linux-driver layer), brcmfmac/ (BCM4361 on Exynos PCIe)
 ├── bluetooth/          bcm4361/, the WCN6750's first step
+├── gnss/               the Broadcom BCM4773/BCM47765 hub on the S10's SPI (GPS first, the sensors later)
 ├── modem/, net/, haptic/
 ```
 

@@ -116,6 +116,38 @@
 #define EXYNOS_PERIC1_USI17_MUX               0x02C0u        /* PLL_CON0_MUX_CLKCMU_PERIC1_USI17_USI_USER */
 #define EXYNOS_GPIO_PERIC1_GPH0               0x0E0u         /* the bank of SCL (pin 6) and SDA (pin 7) */
 #define EXYNOS_GPIO_PERIC1_GPH1               0x100u         /* the bank of the two reset lines (pins 1, 2) */
+
+/* PERIC1's USI16: the GNSS hub's SPI (spi@10970000), and the chip's handshake pins on ALIVE and PERIC0.
+ *   the bus     the S10's device tree (beyond1lte_kor_26.dts, fragment@2: target spi_17, BCM4773@0 with
+ *               spi-max-frequency 25 MHz, spi-cpol, spi-cpha; spi17-bus gph0-0..2 and spi17-cs-func gph0-3,
+ *               function 2). Its clocks, from Samsung's cmucal-sfr.c and exynos9820.h: GATE_USI16_USI is
+ *               (530 + 39): RSTNSYNC +0x2080, IPCLK +0x2108, PCLK +0x210c; DOUT_CLK_PERIC1_USI16_USI
+ *               (530 + 55) is DIV +0x1830; UMUX_CLKCMU_PERIC1_USI16_USI (530 + 14) is MUX +0x2a0;
+ *               QCH_CON_USI16_USI_QCH +0x3070. The mode word is usi@10821028 (usi_v2_mode "spi": 2).
+ *   the chip    ssp-gps-pwr-en gpg0-2 (output), ssp-host-req gpa1-7 (EINTW, the chip's interrupt to the AP),
+ *               ssp-mcu-req gpg4-1 (output), ssp-mcu-resp gpg4-2 (input), ssp-batch-wake-irq gpa0-5 (output,
+ *               high = AP awake), ssp-shub-int gpa4-0 (EINTW). Banks, from exynos9820_pin_banks0/5/6:
+ *               ALIVE 0x15850000 gpa0 +0x000 gpa1 +0x020 gpa4 +0x080; PERIC0 0x10430000 gpg0 +0x080
+ *               gpg4 +0x0e0; PERIC1 0x10830000 gph0 +0x0e0. CON +0, DAT +4, PUD +8, DRV +0xc; four bits a
+ *               pin in CON, two in PUD and DRV.
+ *   the supply  the hub's vdd_mcu_1p8 is the S2MPS19's LDO21M (the overlay's regulator-name "vdd_mcu_1p8",
+ *               pin LDO21M, 1.8 V, regulator-always-on); the GPS half's own enable is gpg0-2.
+ * Sources: Samsung's GPL drivers/sensorhub/brcm (ssp_dev.c, bbdpl/bcm_gps_spi.c), read for the facts. */
+#define EXYNOS_GPIO_PERIC0_GPG0               0x080u
+#define EXYNOS_GPIO_PERIC0_GPG4               0x0E0u
+#define EXYNOS_GPIO_ALIVE_GPA0                0x000u
+#define EXYNOS_GPIO_ALIVE_GPA1                0x020u
+#define EXYNOS_GPIO_ALIVE_GPA4                0x080u
+#define EXYNOS_PERIC1_USI16_MODE_PA           0x10821028UL   /* usi@10821028, "spi" */
+#define EXYNOS_PERIC1_USI16_SPI_PA            0x10970000UL   /* spi@10970000 (spi17) */
+#define EXYNOS_PERIC1_USI16_GATE0             0x2080u        /* RSTNSYNC_CLK_PERIC1_USI16_USI */
+#define EXYNOS_PERIC1_USI16_GATE1             0x2108u        /* USI16_USI IPCLK */
+#define EXYNOS_PERIC1_USI16_GATE2             0x210Cu        /* USI16_USI PCLK */
+#define EXYNOS_PERIC1_USI16_NGATES            3
+#define EXYNOS_PERIC1_USI16_QCH               0x3070u        /* QCH_CON_USI16_USI_QCH */
+#define EXYNOS_PERIC1_USI16_DIV               0x1830u        /* DIV_CLK_PERIC1_USI16_USI [3:0] */
+#define EXYNOS_PERIC1_USI16_MUX               0x02A0u        /* PLL_CON0_MUX_CLKCMU_PERIC1_USI16_USI_USER */
+#define EXYNOS_GPS_SPI_PINS                   (EXYNOS_GPIO_PERIC1_PA + EXYNOS_GPIO_PERIC1_GPH0)
 /* CMGP: the battery's MAX77705 (USI_CMGP03's I2C at hsi2c bus 45) and the battery's thermistor (the CMGP ADC) */
 #define EXYNOS_CMU_CMGP_PA                    0x15C00000UL   /* (to be confirmed on this SoC) */
 #define EXYNOS_CMGP_USI03_MODE_PA             0x15C22030UL   /* B: usi_03_cmgp, "i2c" */
