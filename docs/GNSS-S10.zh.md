@@ -45,6 +45,10 @@ GPIO 块（Samsung `pinctrl-exynos-arm64.c` 的 `exynos9820_pin_banks*`）：
 `GPS_PWR_EN`（`gpg0-2`）。三星电机文档里的 S2MPS19 LDO 寄存器：LDO17 = `0x56`，所以 LDO21 = `0x5a`；
 电压字段 `0x2c` = 1.8 V（0.7 V + 25 mV × 44），使能位 `0xc0`。
 
+**S2MPS19 的访问方式**（`drivers/mfd/s2mps19_core.c`、overlay 的 `s2mps19mfd@00`）：
+`acpm-speedy-channel = <0>` + `i2c-speedy-address`，所以走 **ACPM 的 SPEEDY 通道 0**，type 用 PMIC 的
+I2C 地址 `0x01`（`I2C_ADDR_PMIC`，RTC 是 `0x02`）。不是其它 PMIC 用的 channel 2 + type 0..5。
+
 ## 3. 原厂 Android 软件栈（vendor 分区）
 
 AP 固件（G973NKSU7HXJ2，Android 12）的 `vendor.img` 里：
@@ -119,7 +123,33 @@ GPS 上电/握手（`bcm_gps_spi.c`）：
 如果 `MCU_RESP did NOT answer`，按顺序检查：LDO21M 是否真的开着、`GPS_PWR_EN` 电平、SPI 的 USI
 模式字与时钟门控、`MCU_REQ/RESP` 方向。此时不要继续往下改协议，先解决上电与握手。
 
-## 7. 事实来源
+## 7. gl676 的第一次日志（2026-12-14，`logs/usb-console-gps676.txt`）
+
+驱动与内建参数生效：日志有 `gps: the GNSS hub, 3 steps`、step 1 的六个引脚与 step 2 的完整输出。发现：
+
+1. **LDO21M 用 channel 2 / type 3..5 读回 `0x00`**：通道错了。S2MPS19 在 SPEEDY 通道 0，type `0x01`
+   （见第 2 节），gl677 改为 `hakios_acpm_pmic_read_ch(0, 0x01, 0x5a)`，读不到或不为 1.8 V 就写
+   `0x2c`/`0xc0` 再读回。
+2. **SPI 控制器写后读全 0**：`gps-spi: CH_CFG 00000000 ... SLAVE_SEL 00000000 ... USI_CON 00000000`，
+   说明 `CH_CFG`（本应 `0x0c`，mode 3）和 `SLAVE_SEL`（本应 1）都没写进去。同时 PERIC1 的 GPIO 块
+   （gph0 所在）没有开自己的 PCLK/QCH（`0x2030`/`0x3010`，CS35L40 驱动里是开着的）。gl677 打开它们，
+   并在 power 后打印 CMU 门控、USI 模式与 SPI 的写后读值。
+3. **`MCU_RESP` 100 ms 内没有应答**，`HOST_REQ 0`、`SHUB_INT 1`。先解决电源与 SPI，再谈握手；
+   gl677 把 `GPS_PWR_EN` 高后的等待从 20 ms 加到 200 ms，并做两次各 100 ms 的 hello。
+
+日志里另有 `gnssd: the BCM4775, fixes to locationd as its GPS (com.apple.gpsd)`：用户态的
+`userland/src/gnssd.m`、`gnss_chip.c`、`gnsstool.c` 还在，它们走的是 S9 的 `/dev/hakios-gnss`（SSP）
+路径。S10 的传输层是 BBD/SSI，等硬件打通后再决定是把 BBD 封装成同样的接口，还是在新驱动里实现
+`gnss_chip` 的协议；内核协议之外的 ESW/MEIF 逻辑（`gnss_chip.c`）可以复用。
+
+## 8. gl677 的改动
+
+- LDO21M：SPEEDY 通道 0 / type 1（`0x5a`），不在 1.8 V 或未开就写 `0x2c`、`0xc0` 并读回。
+- PERIC1 GPIO 时钟：`0x2030` 的 PCLK、`0x3010` 的 QCH 打开后再写 gph0 的 CON/PUD。
+- 冷启动等待 20 ms → 200 ms；hello 两次。
+- power 后打印 CMU 门控、USI 模式、SPI 的 `CH_CFG`/`SLAVE_SEL`/`USI_CON`（验证写是否生效）。
+
+## 9. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
