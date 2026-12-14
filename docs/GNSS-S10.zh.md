@@ -968,7 +968,30 @@ CONFIG_SET logging not acknowledged (serial 2)
 - 直接 SW_UPLOAD（`esw_ctrl:1,0,0`）→ logging → IDLE；
 - MEIF serial **不再从 1 重新开始**，而是延续 bri 会话的 `bri_serial` 连续计数（不重置就不跳号）。
 
-## 101. 事实来源
+## 101. gl721 的日志（`logs/usb-console-gps721.txt`）——交接成功，引擎进入 IDLE
+
+```
+ESW seg 0/1 written, stub 正确
+bri write C000006C <- 7 sent
+ESW loaded; GetOutOfLegacy sent  (4 packets)
+SW_UPLOAD lte_band_13:0;esw_ctrl:1,0,0; sent
+CONFIG_SET logging on sent  → MEIF ACK (id 0)
+MEIF CONTROL(IDLE) sent (serial 82)
+  → STATE_REPORT（新状态 4 = IDLE）
+  → MEIF ASIC (0x15) 消息
+```
+
+- **MEIF STATE_REPORT SETUP → IDLE**，紧接着出现 MEIF ASIC (0x15) 消息——与 Scion 的 S9 成功日志
+  （"STATE_REPORT SETUP -> IDLE, followed by MEIF ASIC (0x15) messages"）一致；
+- 片上 GNSS 引擎（MiniMe + MicroNav）已就绪；
+- 关键因素：跳过第二次 RESET、`esw_ctrl:1,0,0`（不空加载 ESW）。
+
+## 102. gl722
+
+- IDLE 之后追加 **CONTROL(ON)**（state 5，serial 继续）；
+- 成功则读 20 秒 MEIF，看 STATE_REPORT `IDLE → ON` 与测量/ASIC 数据。
+
+## 103. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -1366,8 +1366,30 @@ rom_gnss_start(void)
 						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", idle_serial);
 					}
 				}
-				packets = ssi_tl_read("meif", 15000);
+				packets = ssi_tl_read("meif", 5000);
 				say("gps: GNSS: %d packets after IDLE\n", packets);
+				{
+					/* The engine is in IDLE now (STATE_REPORT's new state 4, then MEIF ASIC
+					 * messages). CONTROL(ON) is the next step: gpsd sends it when it wants
+					 * measurements. */
+					static const uint8_t on[2] = { 5, 0 };          /* state 5 = ON */
+					uint8_t on_serial = bri_serial++;
+					bool on_sent = false;
+
+					for (int t = 0; t < 3 && !on_sent; t++) {
+						if (t != 0) {
+							delay(500);
+						}
+						on_sent = meif_send_ms(3, on, sizeof(on), on_serial, 1500);
+					}
+					if (on_sent) {
+						say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", on_serial);
+					} else {
+						say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
+					}
+				}
+				packets = ssi_tl_read("meif", 20000);
+				say("gps: GNSS: %d packets after ON\n", packets);
 			}
 		}
 	}
