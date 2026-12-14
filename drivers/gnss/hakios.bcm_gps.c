@@ -1696,6 +1696,19 @@ rom_gnss_start(void)
 							 * satellites. disable_indoor goes first (its ACK can be drowned by
 							 * the hub's log burst, gl733); the logs come before gnss_start so
 							 * that the engine's ONCHIP_NMEA is on when it starts (gl734). */
+							/* gl734's working order: the hub's log first (ONCHIP_NMEA only comes
+							 * out when the facilities are on before the engine starts), then
+							 * disable_indoor (it retriggers the PVT task), then gnss_start. */
+							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
+								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
+							}
+							{
+								int ok = meif_log_facilities();
+
+								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
+							}
 							{
 								bool ok = false;
 
@@ -1712,19 +1725,6 @@ rom_gnss_start(void)
 								}
 								packets = ssi_tl_read("gnss", 500);
 								say("gps: GNSS: %d packets after disable_indoor\n", packets);
-							}
-							/* The hub's log first, then gnss_start: gl734 (logs before the start)
-							 * had the ONCHIP_NMEA sentences; gl735-gl740 (the start first) had
-							 * none of them. */
-							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
-								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
-							} else {
-								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
-							}
-							{
-								int ok = meif_log_facilities();
-
-								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
 							{
 								bool ok = false;
