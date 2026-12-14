@@ -885,7 +885,19 @@ MEIF CONTROL(IDLE) sent (serial 2)
 - `bri_esw_load()` 只写 **seg0 + seg1**（S9 的 26 KB 布局），seg2/seg3 留在头文件里不用；
 - 其余交接流程不变（RESET → SW_UPLOAD → logging → IDLE）。
 
-## 89. 事实来源
+## 89. gl716 的日志：seg1 +10752 的 CRC 查询三次无应答
+
+- seg0 写入成功，seg1 写到 +10752（第 15 块）时 `no CRC answer (0 bytes, 3 tries)`；
+- 这次不是布局问题（seg1 之前 4 段时代全部能写）：芯片的 bri 侧偶尔丢一整个块或丢应答，
+  S9 的文档也提过 "about one read in 200 goes unanswered"。
+
+## 90. gl717
+
+- ESW 块处理改成**整块轮次重试**：每轮「写块（3 次尝试）+ CRC 查询（3 次尝试）+ 比对」，
+  失败则等 50 ms、排空 RX 后重来，最多 4 轮；
+- 地址/和/CRC 不符也算失败，重写该块（块写同地址同数据，幂等）。
+
+## 91. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

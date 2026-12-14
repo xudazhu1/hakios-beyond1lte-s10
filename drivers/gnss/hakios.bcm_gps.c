@@ -1083,24 +1083,6 @@ bri_esw_load(void)
 			shub_put32(req + 4, addr[s] + off);
 			memcpy(req + 8, data[s] + off, n);
 			req[8 + n] = 0xfc;
-			{
-				/* gl707: seg 2 +19200's acknowledgement never came inside the 300 ms the small
-				 * RPCs use. Give a block 1200 ms, and repeat the block twice more: a block write is
-				 * idempotent (same address, same bytes). */
-				bool sent = false;
-
-				for (int t = 0; t < 3 && !sent; t++) {
-					if (t != 0) {
-						delay(20000);
-						(void)ssi_tl_read("esw retry", 20);
-					}
-					sent = meif_passthru_ms(req, (uint16_t)(9 + n), bri_serial++, 1200);
-				}
-				if (!sent) {
-					say("gps: GNSS: ESW seg %u +%u: the write frame not sent (3 tries)\n", s, off);
-					return false;
-				}
-			}
 			for (uint32_t i = 0; i < n; i++) {
 				sum += data[s][off + i];
 			}
@@ -1115,26 +1097,52 @@ bri_esw_load(void)
 			crc[9] = (uint8_t)(n >> 8);
 			crc[10] = 0xfc;
 			{
-				bool asked = bri_xfer(crc, 11, 13, 1000);
+				/* gl716: at seg 1 +10752 three CRC queries in a row were never answered. A block
+				 * write is idempotent, so repeat the whole round (write, then check) - the chip's
+				 * bri side drops a block or an answer now and then. */
+				bool block_ok = false;
 
-				for (int t = 0; t < 2 && !asked; t++) {
-					delay(20000);
-					(void)ssi_tl_read("esw crc", 20);
-					asked = bri_xfer(crc, 11, 13, 1000);
+				for (int r = 0; r < 4 && !block_ok; r++) {
+					bool sent = false, asked = false;
+
+					if (r != 0) {
+						delay(50000);
+						(void)ssi_tl_read("esw retry", 50);
+					}
+					for (int t = 0; t < 3 && !sent; t++) {
+						if (t != 0) {
+							delay(20000);
+							(void)ssi_tl_read("esw retry", 20);
+						}
+						sent = meif_passthru_ms(req, (uint16_t)(9 + n), bri_serial++, 1200);
+					}
+					if (!sent) {
+						continue;
+					}
+					for (int t = 0; t < 3 && !asked; t++) {
+						if (t != 0) {
+							delay(20000);
+							(void)ssi_tl_read("esw crc", 20);
+						}
+						asked = bri_xfer(crc, 11, 13, 1000);
+					}
+					if (!asked) {
+						continue;
+					}
+					got = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16;
+					if (((uint32_t)bri_rx[4] | (uint32_t)bri_rx[5] << 8 | (uint32_t)bri_rx[6] << 16 |
+					    (uint32_t)bri_rx[7] << 24) == addr[s] + off && got == sum && bri_rx[11] == c) {
+						block_ok = true;
+					} else {
+						say("gps: GNSS: ESW seg %u +%u: answer %02x%02x%02x addr %02x%02x%02x%02x crc %02x, want %06x %02x\n",
+						    s, off, bri_rx[8], bri_rx[9], bri_rx[10], bri_rx[4], bri_rx[5], bri_rx[6],
+						    bri_rx[7], bri_rx[11], sum, c);
+					}
 				}
-				if (!asked) {
-					say("gps: GNSS: ESW seg %u +%u: no CRC answer (%zu bytes, 3 tries)\n", s, off,
-					    bri_rx_len);
+				if (!block_ok) {
+					say("gps: GNSS: ESW seg %u +%u: gave up after 4 rounds\n", s, off);
 					return false;
 				}
-			}
-			got = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16;
-			if (((uint32_t)bri_rx[4] | (uint32_t)bri_rx[5] << 8 | (uint32_t)bri_rx[6] << 16 |
-			    (uint32_t)bri_rx[7] << 24) != addr[s] + off || got != sum || bri_rx[11] != c) {
-				say("gps: GNSS: ESW seg %u +%u: answer %02x%02x%02x addr %02x%02x%02x%02x crc %02x, want %06x %02x\n",
-				    s, off, bri_rx[8], bri_rx[9], bri_rx[10], bri_rx[4], bri_rx[5], bri_rx[6], bri_rx[7],
-				    bri_rx[11], sum, c);
-				return false;
 			}
 			off += n;
 			if ((off / 768) % 32 == 0) {
