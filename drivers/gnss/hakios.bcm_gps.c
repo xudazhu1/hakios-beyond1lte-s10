@@ -28,9 +28,9 @@
  *   gps=1        read only: the bus's USI mode, CMU gates/divider and pins, the six handshake pins' CON/DAT/PUD/DRV, and
  *                the S2MPS19's LDO21M (0x5a through SPEEDY channel 0, type 1: 1.8 V is 0x2c in the voltage field, 0xc0
  *                the "on" bits)
- *   gps=2        LDO21M to 1.8 V and on, PERIC1's GPIO clock on, the bus's clocks on and the USI made an SPI (mode 3),
- *                the pins as its device tree says, GPS_PWR_EN low 100 ms then high 1000 ms (a cold start), MCU_REQ
- *                high and MCU_RESP waited for four times 100 ms
+ *   gps=2        LDO21M to 1.8 V and on, PERIC1's bus and IP gates in CMU_CMU (0x20c4/0x20c8) and its GPIO clock on,
+ *                the bus's clocks on and the USI made an SPI (mode 3), the pins as its device tree says, GPS_PWR_EN
+ *                low 100 ms then high 2000 ms (a cold start), MCU_REQ high and MCU_RESP waited for four times 100 ms
  *   gps=3        the hello, then two register reads over SSI (HSI_CTRL 0x40104090, RNGDMA_RX_BASE 0x40104040); each
  *                answer's address echo is checked
  *   gps_div=<0-15>  USI16's IP clock divider (15: 200 MHz / 16, SCLK a quarter of that, about 3.1 MHz; the device tree
@@ -81,7 +81,7 @@
 #define PIN_DRV_3               0x3
 
 #define PWR_OFF_MS              100         /* GPS_PWR_EN low: the GPS half starts from cold (ztOS's 100 ms) */
-#define PWR_SETTLE_MS           1000
+#define PWR_SETTLE_MS           2000
 #define HELLO_MS                100
 
 /* PERIC1's GPIO block needs its own PCLK and Q-channel on before its pins can be written (Samsung's cmucal:
@@ -123,7 +123,7 @@ static struct hakios_exynos_spi bus = {
 	.mode = 3,                                              /* CPOL 1, CPHA 1 */
 };
 
-static vm_offset_t alive, peric0, peric1;
+static vm_offset_t alive, peric0, peric1, cmu_top;
 static uint32_t steps, keep = 1, div_ratio = 15;
 
 static inline uint32_t
@@ -351,11 +351,21 @@ power_on(void)
 	if ((ldo & LDO_VSEL) != LDO_1V8 || (ldo & LDO_ON) != LDO_ON) {
 		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_1V8, LDO_VSEL);
 		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_ON, LDO_ON);
-		delay(5000);
+		delay(100000);
 		ldo = pmic_ldo21_read();
 		say("gps: 2: LDO21M written 1.8 V and on; now reads %02x: %s, %s\n", ldo,
 		    (ldo & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V", (ldo & LDO_ON) == LDO_ON ? "on" : "NOT on");
 	}
+
+	/* PERIC1's IP clock comes from CLKCMU_PERIC1_IP, whose gate is in CMU_CMU (0x1a240000): 0x20c4 for the bus,
+	 * 0x20c8 for the IP side; SYSREG_PERIC1's PCLK is 0x2094. gl678 showed the USI block's own registers
+	 * writable (USI_CON 1 -> 1, 0 -> 0) while the SPI controller's read 0 after every write, which is what a
+	 * stopped IP clock looks like. */
+	wr(cmu_top, 0x20c4, rd(cmu_top, 0x20c4) | (1u << 20) | (1u << 21));
+	wr(cmu_top, 0x20c8, rd(cmu_top, 0x20c8) | (1u << 20) | (1u << 21));
+	wr(bus.cmu, 0x2094, rd(bus.cmu, 0x2094) | (1u << 20) | (1u << 21));
+	say("gps: 2: PERIC1 bus gate %08x, IP gate %08x, SYSREG PCLK %08x; USI16 mux %08x\n",
+	    rd(cmu_top, 0x20c4), rd(cmu_top, 0x20c8), rd(bus.cmu, 0x2094), rd(bus.cmu, 0x2A0));
 
 	/* PERIC1's GPIO must have its own clock before gph0's CON can be written. */
 	wr(bus.cmu, PERIC1_GPIO_PCLK, rd(bus.cmu, PERIC1_GPIO_PCLK) | (1u << 20) | (1u << 21));
@@ -423,7 +433,8 @@ run(void)
 	alive = ml_io_map(EXYNOS_GPIO_ALIVE_PA, 0x1000);
 	peric0 = ml_io_map(EXYNOS_GPIO_PERIC0_PA, 0x1000);
 	peric1 = ml_io_map(EXYNOS_GPIO_PERIC1_PA, 0x1000);
-	if (!alive || !peric0 || !peric1) {
+	cmu_top = ml_io_map(EXYNOS_CMU_TOP_PA, 0x4000);
+	if (!alive || !peric0 || !peric1 || !cmu_top) {
 		say("gps: the GPIO blocks could not be mapped\n");
 		return;
 	}

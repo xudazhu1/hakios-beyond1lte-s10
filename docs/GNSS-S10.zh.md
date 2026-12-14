@@ -149,7 +149,36 @@ GPS 上电/握手（`bcm_gps_spi.c`）：
 - 冷启动等待 20 ms → 200 ms；hello 两次。
 - power 后打印 CMU 门控、USI 模式、SPI 的 `CH_CFG`/`SLAVE_SEL`/`USI_CON`（验证写是否生效）。
 
-## 9. 事实来源
+## 8. gl677 的日志（`logs/usb-console-gps677.txt`）
+
+- `USI16 mode 2`、`CMU gates 300000 300000 300000`、`QCH 3f0003`、`DIV f`、`GPIO PCLK 300000`：USI 与它
+  自己的门控都写进去了。
+- SPI 的 SFR 仍然写后读全 0（`CH_CFG 0`、`SLAVE_SEL 0`），`USI_OPTION 1`。
+- LDO 读 0：**参数错了**——`hakios_acpm_pmic_read_ch()` 的第一个参数是 ACPM 的 IPC 通道（设备树
+  `acpm-ipc-channel = <2>`），`type` 才是 PMIC 的 I2C 地址 `0x01`。
+- `MCU_RESP` 仍不应答。
+
+## 9. gl678 的日志（`logs/usb-console-gps678.txt`）
+
+- **LDO21M 原本就是关的**：`LDO21M 2c: 1.8 V, NOT on`，写 `0x2c/0xc0` 后读回 `ec: 1.8 V, on`。所以 GPS 半边
+  之前确实没电；LDO17/LDO18 也读到 `ec/e8`，证明 ACPM 通道 2 + type 1 是对的。
+- **gph0 引脚生效**：`CON 33002222`（低 16 位四个 function 2），PERIC1 GPIO 写有效。
+- **SPI 控制器的 SFR 写不进，但 USI 块可写**：`USI_CON <- 1 reads 1`、`<- 0 reads 0`，而
+  `SLAVE_SEL <- 1 reads 0`、`CH_CFG <- 0x0c reads 0`。
+- **`MCU_RESP` 仍为 0**（LDO 已开、NSTDBY 高 1 s）。
+
+结论：USI 块（0xC4/0xC8，SYSREG 侧）有时钟，SPI 控制器块（0x00-0x2C）没有。查 Samsung 的时钟表：
+USI16 的 IPCLK 来自 `CLKCMU_PERIC1_IP`（mux `0x2a0` 的 bit 4 = 1），它的总 gate 在 **CMU_CMU**
+（`EXYNOS_CMU_TOP_PA` = 0x1A240000）的 **0x20c8**（IP）/ 0x20c4（BUS）；SYSREG_PERIC1 的 PCLK 在
+CMU_PERIC1 的 0x2094。这些一直没开——之前只开了 USI16 自己的 GOUT gate（0x2080/0x2108/0x210c）。
+
+## 10. gl679 的改动
+
+- 打开 CMU_CMU 的 0x20c4（PERIC1 BUS）、0x20c8（PERIC1 IP）与 CMU_PERIC1 的 0x2094（SYSREG PCLK）。
+- LDO21M 写完后等 100 ms；`GPS_PWR_EN` 高后等 2 s，再 hello（4 次）。
+- 继续打印 CMU_CMU 门控与 USI16 mux；SPI SFR 写后读诊断保留。
+
+## 11. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

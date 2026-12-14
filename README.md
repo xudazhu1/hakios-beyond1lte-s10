@@ -15,7 +15,7 @@
 | 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40 |
 | 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic` |
 | Wi-Fi | ✅ | BCM4375（PCIe） |
-| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：gl678 修 ACPM 通道（channel 2/type 1）并加 SPI SFR 写后读诊断，SPI/握手待验证，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
+| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：gl679 打开 CMU_CMU 的 PERIC1 BUS/IP gate，SPI SFR 与握手待验证，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
 | 蓝牙 | ❌ | BCM4375，固件/配对未完成 |
 | 蜂窝 | ❌ | 无通话/SMS |
 | 摄像头 | ❌ | 未开始 |
