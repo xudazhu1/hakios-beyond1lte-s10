@@ -178,7 +178,22 @@ CMU_PERIC1 的 0x2094。这些一直没开——之前只开了 USI16 自己的 
 - LDO21M 写完后等 100 ms；`GPS_PWR_EN` 高后等 2 s，再 hello（4 次）。
 - 继续打印 CMU_CMU 门控与 USI16 mux；SPI SFR 写后读诊断保留。
 
-## 11. 事实来源
+## 11. gl679 的日志（`logs/usb-console-gps679.txt`）
+
+- CMU_CMU 的 `0x20c4`（PERIC1 BUS）与 `0x20c8`（PERIC1 IP）读到 `00300000`，SYSREG PCLK `0x2094` 也是
+  `00300000`，USI16 mux `00000010`；USI 模式 2、USI16 自己的 gates `300000`。
+- **SPI 控制器 SFR 仍然写不进**（`CH_CFG`/`SLAVE_SEL` 写后读 0，`USI_CON` 可写），`MCU_RESP` 仍 0。
+- 结论：PERIC1 的总 gate 不是原因。剩下两种可能：0x10970000 这一页本身不可访问（TZPC/secure 保护），或者
+  USI 模式字没有真正切到 SPI（尽管读回 2）。
+
+## 12. gl680 的对照实验
+
+- 读同域已知可用的 `hsi2c38@109A0000`（扬声器）与 `0x10970000` 的同一批偏移作对照；
+- 对 `0x10970000` 的 +0 做原始写 `0x12345678` 再读（CH_CFG 共用该字）；
+- 把 USI16 的 IPCLK mux 切到 bit4=0（OSCCLK_PERIC1，26 MHz）、div=0，再测 SPI SFR——若这时能写，问题就是
+  CLKCMU_PERIC1_IP 这一路没有实际时钟；随后恢复 mux/div。
+
+## 13. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

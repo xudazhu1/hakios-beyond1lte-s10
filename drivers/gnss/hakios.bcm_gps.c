@@ -336,6 +336,44 @@ spi_write_test(void)
 	}
 }
 
+/* Is 0x10970000's page reachable at all? hsi2c@109a0000 (the speakers' bus, known to work) is the control: same
+ * PERIC1 block, 0x30000 away. Then a raw write to 0x10970000's first word, which the SPI's CH_CFG shares. */
+static void
+page_probe(void)
+{
+	vm_offset_t hsi = ml_io_map(0x109A0000ULL, 0x1000);
+	vm_offset_t usi = ml_io_map(0x10970000ULL, 0x1000);
+
+	if (!hsi || !usi) {
+		say("gps: page probe: 0x109a0000 %d, 0x10970000 %d (could not map)\n", hsi != 0, usi != 0);
+		return;
+	}
+	say("gps: page probe: hsi2c38 @109a0000 reads %08x %08x %08x %08x\n",
+	    rd(hsi, 0x00), rd(hsi, 0x04), rd(hsi, 0x08), rd(hsi, 0x20));
+	say("gps: page probe: usi16-spi @10970000 reads %08x %08x %08x %08x\n",
+	    rd(usi, 0x00), rd(usi, 0x04), rd(usi, 0x08), rd(usi, 0x20));
+	wr(usi, 0x00, 0x12345678);
+	say("gps: page probe: usi16-spi write 0x12345678 to +0 reads %08x\n", rd(usi, 0x00));
+}
+
+/* USI16's IPCLK's mux bit 4: 0 is OSCCLK_PERIC1 (26 MHz), 1 CLKCMU_PERIC1_IP. Try the oscillator with div 0, in
+ * case the IP side has no clock in practice, and put the mux back afterwards. */
+static void
+mux_test(void)
+{
+	uint32_t orig = rd(bus.cmu, 0x2A0);
+
+	wr(bus.cmu, 0x2A0, orig & ~0x10u);
+	wr(bus.cmu, 0x1830, rd(bus.cmu, 0x1830) & ~0xFu);
+	delay(5000);
+	hakios_exynos_spi_reset(&bus);
+	say("gps: mux test: mux %08x div %08x; CH_CFG %08x SLAVE_SEL %08x USI_CON %08x USI_OPTION %08x\n",
+	    rd(bus.cmu, 0x2A0), rd(bus.cmu, 0x1830), rd(bus.regs, 0x00), rd(bus.regs, 0x0C), rd(bus.regs, 0xC4),
+	    rd(bus.regs, 0xC8));
+	wr(bus.cmu, 0x2A0, orig);
+	wr(bus.cmu, 0x1830, (rd(bus.cmu, 0x1830) & ~0xFu) | (div_ratio & 0xFu));
+}
+
 static bool
 power_on(void)
 {
@@ -378,7 +416,9 @@ power_on(void)
 	say("gps: gph0 CON %08x PUD %08x DAT %08x (pins 0..3 should be function 2: CON low nibbles 0x2222)\n",
 	    bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 0), bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 8),
 	    bank_rd(peric1, EXYNOS_GPIO_PERIC1_GPH0, 4));
+	page_probe();
 	spi_write_test();
+	mux_test();
 	hakios_exynos_spi_reset(&bus);
 
 	pin_dat(peric0, GPS_PWR_EN_BANK, GPS_PWR_EN_PIN, false);
