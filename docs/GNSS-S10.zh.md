@@ -242,7 +242,24 @@ gl682 起改为写 `0x10821048`。
 - hello 失败后不放弃：仍发 16 个 `0x80`（lhd 的 autobaud），并按 SSI 调试协议读 `HSI_CTRL`（0x40104090）与
   0x00，打印收发的字节；之后再看 `MCU_RESP` 是否被 SPI 活动带起来。
 
-## 20. 事实来源
+## 21. gl683 的日志（`logs/usb-console-gps683.txt`）——芯片 ROM 在 SPI 上应答
+
+- autobaud 16×0x80 回全 0（ROM 不回显，正常）。
+- SSI 读 `0x40104090` 的回包 `08 90 40 10 40 ...`：按原厂 `bcm_reg32Iread` 的偏移（它的
+  `rx->data[1..4]` 地址回显 = 我们的 `rx[2..5]`，`rx->data[5..8]` 数据 = `rx[6..9]`）解析，地址回显是
+  我们发出去的 `90 40 10 40`。
+- SSI 读 0 的回包 `08 00 00 00 00 f8 ff 91`：地址回显 0，数据 `0x0091fff8`——**正是 ROM 向表表的初始 SP**
+  （Scion 文档里 S9 的 ROM 也是 `0x0091fff8`）。
+
+结论：**SPI 物理层和芯片 ROM 的 SSI 应答都通了**；`MCU_RESP` 为 0 不是阻塞（S10 的这颗芯片可能不要求
+这个握手，或 RESP 走的是另一条路径）。
+
+## 22. gl684
+
+- 修正 `ssi_reg_read` 的回包偏移（地址 `rx[2..5]`，数据 `rx[6..9]`）。
+- hello 失败后读 ROM 向量表 0x0/0x4 与 `HSI_CTRL`，确认 ROM 应答与寄存器值。
+
+## 23. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

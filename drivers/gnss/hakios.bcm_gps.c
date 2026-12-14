@@ -263,8 +263,9 @@ ssi_frame(const uint8_t *tx, uint8_t *rx, uint32_t len)
 
 /*
  * One 32-bit register read in Samsung's debug protocol: a 0x80 frame arms the read (0x24 is the register-file FIFO's
- * offset, 5 the bytes that follow, 0x02 an AHB read), then a 0xa0 frame clocks the answer in. The answer's bytes 1..4
- * echo the address, 5..8 are the value, little-endian.
+ * offset, 5 the bytes that follow, 0x02 an AHB read), then a 0xa0 frame clocks the answer in. The answer is the
+ * status byte, then (as bcm_gps_regs.c's bcm_reg32Iread reads rx->data[1..4]) the address echo in rx[2..5], then the
+ * value in rx[6..9], little-endian.
  */
 static uint32_t
 ssi_reg_read(uint32_t addr, uint32_t *value)
@@ -293,13 +294,13 @@ ssi_reg_read(uint32_t addr, uint32_t *value)
 		return EIO;
 	}
 
-	echo = (uint32_t)rx[1] | (uint32_t)rx[2] << 8 | (uint32_t)rx[3] << 16 | (uint32_t)rx[4] << 24;
+	echo = (uint32_t)rx[2] | (uint32_t)rx[3] << 8 | (uint32_t)rx[4] << 16 | (uint32_t)rx[5] << 24;
 	if (value) {
-		*value = (uint32_t)rx[5] | (uint32_t)rx[6] << 8 | (uint32_t)rx[7] << 16 | (uint32_t)rx[8] << 24;
+		*value = (uint32_t)rx[6] | (uint32_t)rx[7] << 8 | (uint32_t)rx[8] << 16 | (uint32_t)rx[9] << 24;
 	}
 	if ((echo & ~0x3u) != (addr & ~0x3u)) {
-		say("gps: the read of %08x answered for %08x (status %02x, bytes %02x %02x %02x %02x %02x %02x %02x %02x)\n",
-		    addr, echo, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], rx[8]);
+		say("gps: the read of %08x answered for %08x (status %02x, bytes %02x %02x %02x %02x %02x %02x %02x %02x %02x)\n",
+		    addr, echo, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], rx[8], rx[9]);
 	}
 	return echo == addr ? 0 : EIO;
 }
@@ -399,11 +400,14 @@ ssi_hello_try(void)
 		say("gps: SPI autobaud (16 x 0x80) -> %02x %02x %02x %02x %02x %02x %02x %02x\n",
 		    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]);
 	}
+	if (ssi_reg_read(0x00000000, &v) == 0) {
+		say("gps: SSI read 0 (ROM vector table, S9's SP is 0091fff8): %08x\n", v);
+	}
+	if (ssi_reg_read(0x00000004, &v) == 0) {
+		say("gps: SSI read 4: %08x\n", v);
+	}
 	if (ssi_reg_read(HSI_CTRL, &v) == 0) {
 		say("gps: SSI read HSI_CTRL %08x: %08x\n", HSI_CTRL, v);
-	}
-	if (ssi_reg_read(0x00000000, &v) == 0) {
-		say("gps: SSI read 0: %08x\n", v);
 	}
 }
 
