@@ -1479,7 +1479,12 @@ pvt_text(const char *text)
 static int
 meif_log_facilities(void)
 {
-	static const uint8_t facilities[] = { 0x0e, 0x16, 0x4f, 0x97 };
+	/* gl746: 0x0e/0x16 (with the rest) made the hub print CkgGetRuntimeInfo twice
+	 * and then stop the log for the whole 120 s window (every read status 16,
+	 * length 128, all zero). Scion's S9 notes say the same thing about Ckg's
+	 * facility, and that only 0x4f and 0x97 carry the GlOnChipReqMgr/MicroNav/ME
+	 * lines (0x0e/0x16 alone gave nothing). Turn on just those two. */
+	static const uint8_t facilities[] = { 0x4f, 0x97 };
 	uint8_t pay[16];
 	int ok = 0;
 
@@ -1490,8 +1495,8 @@ meif_log_facilities(void)
 		if (tl_send_reliable(pay, (uint16_t)k)) {
 			ok++;
 		}
-		/* Scion's gnssd turns the four facilities on 2 s apart: turning the hub's log
-		 * on in one burst has left the log stream stuck after its first lines (gl744:
+		/* Scion's gnssd turns the facilities on 2 s apart: turning the hub's log on
+		 * in one burst has left the log stream stuck after its first lines (gl744:
 		 * after ff00, gl745: after ff03). Read the log between them. */
 		if (f + 1 < sizeof(facilities)) {
 			(void)ssi_tl_read("log", 2000);
@@ -1789,7 +1794,7 @@ rom_gnss_start(void)
 							{
 								int ok = meif_log_facilities();
 
-								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
+								say("gps: GNSS: RPC 0x2B log facilities 4f/97: %d of 2 acknowledged\n", ok);
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);

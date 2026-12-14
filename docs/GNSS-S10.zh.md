@@ -1392,8 +1392,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - RPC 0x18 无条件打印（`gps: app: RPC 18 ASSERT ...`）；
 - `ssi_tl_read` 每 10 秒打印心跳：`N s: P packets, R reads, E empty, last status .. len .., HOST_REQ .. MCU_RESP ..`；
 - `disable_indoor`/`gnss_start` 恢复 gl734 的 3 次重试（间隔 500 ms）。
+- **gl746 结果**：能开机、无 panic；`disable_indoor`/`gnss_start`/`enable_log_to_host` 全 ACK；facilities 4/4 ACK；
+  但只出现 `ff00` 和两条 `CkgGetRuntimeInfo,...`（facility 0e/16 的输出），之后 hub log 完全停止；整个 120 秒
+  `ssi_tl_read` 心跳都是 `0 packets, 1000 empty, last status 16 len 128, HOST_REQ 1 MCU_RESP 1`，无 NMEA。
 
-## 139. 事实来源
+## 139. gl747：facilities 只开 0x4f/0x97
+
+- gl746 说明 S10 固件上 0e/16 会输出 `CkgGetRuntimeInfo` 并让日志流停止（Scion 也警告这个 facility 会刷屏）；
+- Scion 的 S9 经验：GlOnChipReqMgr/MicroNav/ME 日志只需要 **0x4f 和 0x97**，0e/16 单独开没有有用输出；
+- gl747：facilities 改为 `{0x4f, 0x97}`，仍 2 秒间隔、间隔中读日志；其余诊断（RPC 0x18、心跳、重试）保留。
+
+## 140. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
