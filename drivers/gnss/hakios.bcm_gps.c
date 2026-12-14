@@ -1346,6 +1346,24 @@ rom_gnss_start(void)
 		} else {
 			say("gps: GNSS: RPC 0x2B SetLoggingConfig not acknowledged\n");
 		}
+		/* The hub's log facilities, as gnssd (gnss_chip.c gc_log_facility) and lhd turn them on:
+		 * [u8 1][u8 facility][u32 0xffffffff] each. The on-chip engine's ONCHIP_NMEA lines arrive as
+		 * RPC 0x19 text from these; with only SetLoggingConfig above, gl730's 30 s after
+		 * gnss_start had 0 packets and not one "hub log:" line. */
+		{
+			static const uint8_t facilities[] = { 0x0e, 0x16, 0x4f, 0x97 };
+			int ok = 0;
+
+			for (unsigned f = 0; f < sizeof(facilities); f++) {
+				uint8_t q[6] = { 1, facilities[f], 0xff, 0xff, 0xff, 0xff };
+
+				k = shub_rpc_put(pay, 0x2b, q, sizeof(q));
+				if (tl_send_reliable(pay, (uint16_t)k)) {
+					ok++;
+				}
+			}
+			say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
+		}
 	}
 
 	n = shub_rpc_put(pay, 0x1c, &on, 1);
@@ -1498,9 +1516,9 @@ rom_gnss_start(void)
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
 				if (meif_config_set_full(bri_serial++)) {
-					say("gps: GNSS: CONFIG_SET (six items) sent (serial 2)\n");
+					say("gps: GNSS: CONFIG_SET (seven items) sent (serial 2)\n");
 				} else {
-					say("gps: GNSS: CONFIG_SET (six items) not acknowledged (serial 2)\n");
+					say("gps: GNSS: CONFIG_SET (seven items) not acknowledged (serial 2)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
@@ -1551,6 +1569,13 @@ rom_gnss_start(void)
 							 * LoadMeasEngine, and the engine starts its full-sky search;
 							 * "disable_indoor" keeps it from powering down after 16 s with no
 							 * satellites. */
+							/* lhd/gnssd ask the hub to send its log to the host before the engine starts;
+							 * ONCHIP_NMEA goes out on those facilities (gl731 turns them on). */
+							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
+								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
+							}
 							if (pvt_text("disable_indoor")) {
 								say("gps: GNSS: PVT disable_indoor acknowledged\n");
 							} else {

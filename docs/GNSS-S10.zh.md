@@ -1182,7 +1182,32 @@ STATE_REPORT（MEIF id 4，len 0x14）的 payload 结构由此确定：
 如果抖动仍无效，下一步按三星的做法做**冷启动**（GPS_PWR_EN 低→高、重新 hello、重载
 `bcm_sensorhub_a1`、重写 ESW），而不是继续重发 MEIF RESET。
 
-## 121. 事实来源
+## 121. gl730 结果（启动链全部打通）
+
+`mcu_ready()` 的 MCU_REQ 抖动生效：
+
+- RESET #2 后 `2 packets`，`MCU_RESP came back after the second RESET`（gl726–729 都是永远低）；
+- serial 1–5 全部 ACK：SW_UPLOAD、CONFIG_SET、EXT_LNA、IDLE、ON；
+- `PVT disable_indoor acknowledged`；
+- `PVT gnss_start acknowledged (Asic On, LoadMeasEngine)`。
+
+这是第一次整条链走到 `gnss_start`（gl725 只到 ON）。但之后：
+
+- `0 packets read after MEIF`、`gnss_start` 后 30 秒 0 包、`hub log:` 一条都没有；
+- locationd 每次启动都 SIGSEGV（串口日志 `exited due to SIGSEGV`，连续 19 次），
+  gnssd 等不到定位请求，`chip_thread` 从未启动（它只在 `chip_want` 时开芯片）。
+
+## 122. gl731
+
+- 照 gnssd/lhd 补 **4 个 hub log facility**：RPC 0x2B `[1][facility][0xffffffff]`，
+  facility `0x0e/0x16/0x4f/0x97`（`gnss_chip.c` 的 `gc_log_facility()`）；
+- ON 之后补 `pvt_text("enable_log_to_host_LOG_INFO_Overwrite")`；
+- CONFIG_SET 的日志字符串改成 “seven items”。
+
+ONCHIP_NMEA 是走这些 facility 的 hub log（RPC 0x19）上来的；gl730 只发了
+SetLoggingConfig（`[1][7][0xffffdfff]`），没有开任何一个 facility，所以 ASIC 的文本一条都没有。
+
+## 123. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
