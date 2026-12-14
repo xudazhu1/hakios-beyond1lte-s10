@@ -1366,8 +1366,20 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 
 - ON 后改为 `disable_indoor`（单次）→ 读 500 ms → `gnss_start`（单次）→ `enable_log_to_host` → 4 个 facility → 长读；
 - 目标：复现 gl734 的 `ONCHIP_NMEA` 输出，同时保留 gl740 的旧 root.apfs + 新 gnssd（sysctl）。
+- **gl744 结果**：能开机、无 panic（`selftest: panic reports: 0`），ACK 全部恢复：
+  `PVT disable_indoor acknowledged`、`PVT gnss_start acknowledged`、`PVT enable_log_to_host acknowledged`、
+  `RPC 0x2B log facilities 0e/16/4f/97: 4 of 4 acknowledged`，并收到 `ff00 Q0119293I Broadcom Gnss enabled log to host`。
+- 但之后 `gps: ROM: meif: nothing (last status 15, length 128, HOST_REQ 1, MCU_RESP 1)`、`0 packets after gnss_start`、无 NMEA。
 
-## 137. 事实来源
+## 137. gl745：读取窗口被 128 字节空读烧完
+
+- 原因：facilities 打开后每次 SSI 读到 `status 15, length 128` 但解析不出 TL 包（gl690 同样现象），
+  `ssi_tl_read` 在 `n != 0` 时 `continue` 不延时，12000 次循环几秒就烧完（对照系统日志时间，`0 packets after
+  gnss_start` 出现在 23:30 这一分钟内，而非 120 秒后）；等 hub 真正开始输出 `ff01` 等日志时驱动已不再读；
+- `ssi_tl_read`：读到数据但 `tl_feed` 无包时也 `delay(10000)` 节流（空闲读同样 10 ms），并打印前 3 次原始字节，
+  使 120 秒窗口真正持续 120 秒。
+
+## 138. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -744,16 +744,40 @@ ssi_tl_read(const char *what, int ms)
 	uint8_t status = 0;
 	uint32_t len = 0;
 	size_t n;
-	int packets = 0;
+	int packets = 0, rawonly = 0;
 
 	for (int i = 0; i < ms / 10; i++) {
+		int got;
+
 		n = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
 		if (n == 0) {
 			n = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
 		}
 		if (n != 0) {
-			packets += tl_feed(what, d, n);
-			continue;       /* a packet may continue in the next frame */
+			/* a packet may continue in the next frame */
+			got = tl_feed(what, d, n);
+			packets += got;
+			if (got == 0) {
+				/* gl744: with the log facilities on, the hub kept HOST_REQ high and
+				 * returned status 15, length 128 with no TL bytes in them (the same
+				 * "status 15, length 128" gl690 saw). Looping on those without a pause
+				 * burned the whole 120 s window in seconds, so ff01 and the engine's
+				 * lines were never read. Pace them like idle reads, and show what it
+				 * was the first three times. */
+				if (rawonly < 3) {
+					char hex[3 * 24 + 1];
+					size_t k = 0, m = n < 24 ? n : 24;
+
+					for (size_t j = 0; j < m; j++) {
+						k += (size_t)snprintf(hex + k, sizeof(hex) - k, " %02x", d[j]);
+					}
+					say("gps: ROM: %s: %zu bytes without a packet (status %02x, len %u):%s\n",
+					    what, n, status, len, hex);
+					rawonly++;
+				}
+				delay(10000);
+			}
+			continue;
 		}
 		delay(10000);
 	}
