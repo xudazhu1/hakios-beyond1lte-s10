@@ -823,6 +823,15 @@ mcu_ready(uint32_t ms)
 		if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
 			return true;
 		}
+		/* Samsung's bcm477x_hello() (bcm_gps_spi.c): while the chip has not answered,
+		 * pulse MCU_REQ low for 1 ms and high again every 20 ms. A level held high since
+		 * power-on is not a hello edge; after the ME's own reset the ESW came back but
+		 * left MCU_RESP low (gl729: RESET #2, then 0 packets and the pin never rose). */
+		if (i && (i % 20) == 0) {
+			pin_dat(peric0, MCU_REQ_BANK, MCU_REQ_PIN, false);
+			delay(1000);
+			pin_dat(peric0, MCU_REQ_BANK, MCU_REQ_PIN, true);
+		}
 		delay(1000);
 	}
 	return pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN);
@@ -1469,7 +1478,9 @@ rom_gnss_start(void)
 						packets = ssi_tl_read("meif", 2000);
 						say("gps: GNSS: %d packets after the second RESET\n", packets);
 						reset_ok = mcu_ready(8000);
-						if (!reset_ok) {
+						if (reset_ok) {
+							say("gps: GNSS: MCU_RESP came back after the second RESET\n");
+						} else {
 							say("gps: GNSS: MCU_RESP still low after the second RESET\n");
 						}
 					}

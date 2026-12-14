@@ -1125,7 +1125,7 @@ MEIF CONTROL(ON) sent (serial 5)    → 19 packets
 - `/bin/hw/lhd`（276 KB，Broadcom LHD2）与 `/bin/hw/gpsd`（8.3 MB，GLL）；
 - `/etc/sensor/lhd.conf`：
   - `LhePinMux=P17=M1`（外部 LNA 引脚）；
-  - `LheBbdPacket=/dev/ttyBCM`、`LheAutoBaudDelayMS=10`、`LheMaxMcuResetTries=3`；
+  - `LheBbdPacket=/dev/ttyBCM`、`LheAutoBaudDelayMS=10`、`LheMaxMcuResetTries=4`；
 - `/etc/gnss/gps.xml`：
   - `FrqPlan="FRQ_PLAN_26MHZ_2PPM_49_152MHZ_300PPB"`（26 MHz TCXO + **49.152 MHz 外部振荡器 300 ppb**）；
   - `RfType="GL_RF_4755_BRCM_EXT_LNA"`、`MultiCarrLnaMask="L1_EXT_ON"`、`RfPathLossDb 5.0`。
@@ -1143,7 +1143,46 @@ MEIF CONTROL(ON) sent (serial 5)    → 19 packets
 - `meif_config_set_full()` 改为**七项**：item 5 字节 07、新增 item 10 EXT_OSC
   （`00 00 ee 02 4c 00 01 00` = 49152000 Hz、0.3 ppm、present）。
 
-## 118. 事实来源
+## 118. gl729 结果
+
+- 开头 **RPC 0x34 `[17][1]`、RPC 0x2B `[1][7][0xffffdfff]` 都 ACK**；ESW seg0/seg1 + stub 写入成功；
+- GetOutOfLegacy 后 10 秒共 **8 包**（gl727 是 1 包）：RPC 1f 里收到 MEIF id 0 / id 4，以及
+  `Sensor_Gy...`、`Sensor_AC...` 的 368 字节大包——ESW 确实在跑，包数不是就绪标志；
+- RESET #2 发出前 ESW 正常报告了 STATE_REPORT：`0→1`（SETUP）、`0→10`（PASSTHROUGH）；
+  RESET 一发出它立刻把 MCU_RESP 拉低；3 次重试都是 0 包、RESP 一直低。
+- 与 gl725（成功）对比：gl725 在 RESET #2 前也是同样的 `0→1`、`0→10`，RESET 后才多一条
+  `0→1`（重新进入 SETUP）。所以**状态序列不是区别**，RESET 本身仍是概率行为；固定等 10 秒没有改变结果。
+
+STATE_REPORT（MEIF id 4，len 0x14）的 payload 结构由此确定：
+`[u8 seq][u8 status][u16 old_state][u16 new_state] ...`，例如
+`08 05 04 00 05 00 01 00 8c 12` = old 4（IDLE）→ new 5（ON）。
+
+## 119. 三星内核的复位方式（关键）
+
+`drivers/sensorhub/brcm/bbdpl/bbd.c` 的 `bbd_mcu_reset()`：
+
+- 注释原文：**"to fix lhd hang issue, we don't use lhd's control interface to reset mcu"**；
+- 开 `CONFIG_LHD_KILLER` 时直接 `send_sig(SIGKILL, lhd)`，由 init 重启 lhd，
+  lhd 重新上电、重新下载 patch——**三星的 “MCU reset” 是整个 GPS 子系统冷启动，不是 MEIF 软复位**。
+
+`bbdpl/bcm_gps_spi.c` 的 `bcm477x_hello()`：
+
+- 每次 RX/TX work 前拉高 `MCU_REQ`，等 `MCU_RESP`（最多 100 ms）；
+- 期间每 20 ms 把 `MCU_REQ` 拉低 1 ms 再拉高——握手需要**边沿**；
+- hello 失败就 `bbd_mcu_reset(true)`（进入上面的冷启动）。
+
+我们之前的 `mcu_ready()` 只等 `MCU_RESP`，从不动 `MCU_REQ`（开机后它一直是高）；ESW 复位后
+看不到 hello 边沿，可能就是它一直不把 `MCU_RESP` 拉回来的原因。
+
+## 120. gl730
+
+- `mcu_ready()` 照 `bcm477x_hello()`：等待 `MCU_RESP` 期间每 20 ms 拉低 `MCU_REQ` 1 ms 再拉高；
+- RESET #2 后 RESP 回来时打印 `MCU_RESP came back after the second RESET`。
+
+如果抖动仍无效，下一步按三星的做法做**冷启动**（GPS_PWR_EN 低→高、重新 hello、重载
+`bcm_sensorhub_a1`、重写 ESW），而不是继续重发 MEIF RESET。
+
+## 121. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
