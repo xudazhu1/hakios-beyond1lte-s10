@@ -1416,19 +1416,16 @@ rom_gnss_start(void)
 				 * gnssd (d8957eb run) has the working order: RESET (serial outside the count), then
 				 * serials 1-5 - esw_ctrl:1,1,0, gpsd's full CONFIG_SET (no EXT_OSC), EXT_LNA, IDLE,
 				 * ON, each confirmed by a STATE_REPORT. Follow that.
-				 * gl725 (3 packets after e0) reset fine, gl726 (e0 alone) wedged MCU_RESP: the RESET
-				 * needs the baseband to have finished coming up. Read until the stream is quiet. */
+				 * gl725 (3 packets after e0) reset fine, gl726/727 (e0 alone) wedged MCU_RESP. A quiet
+				 * stream does not mean the baseband is done - it can pause between packets - so wait
+				 * a fixed ten seconds, reading, before the RESET. */
 				{
-					int total = packets, quiet = 0;
+					int total = packets;
 
-					while (quiet < 100 && total < 40) {
-						int got = ssi_tl_read("bri", 10);
-
-						total += got;
-						quiet = got == 0 ? quiet + 1 : 0;
+					for (int i = 0; i < 100; i++) {
+						total += ssi_tl_read("bri", 100);
 					}
-					say("gps: GNSS: %d packets while the baseband came up (%d ms quiet)\n", total,
-					    quiet * 10);
+					say("gps: GNSS: %d packets in the 10 s after GetOutOfLegacy\n", total);
 				}
 				{
 					bool reset_ok = false;

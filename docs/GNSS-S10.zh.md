@@ -1106,7 +1106,19 @@ MEIF CONTROL(ON) sent (serial 5)    → 19 packets
 - 打印 `%d packets while the baseband came up (%d ms quiet)` 便于下次判断；
 - 之后照旧 RESET #2（重试 3 轮）→ serial 1-5 的完整序列。
 
-## 114. 事实来源
+## 114. gl727 的日志：安静 1 秒仍只有 e0，RESET 还是卡
+
+- `1 packets after GetOutOfLegacy`、`1 packets while the baseband came up (1000 ms quiet)`；
+- RESET #2 后 1 个包、MCU_RESP 低，三次重试无效，序列全失败；
+- 安静不等于启动完成：baseband 在包之间会停顿。gl725 的 "3 packets" 里有 2 个是 TL 层包，
+  不是 ESW 的消息，所以这个计数也不是可靠的就绪标志。
+
+## 115. gl728
+
+- GetOutOfLegacy 后改为**固定读 10 秒**（100 × `ssi_tl_read("bri", 100)`），再 RESET；
+- 打印 `%d packets in the 10 s after GetOutOfLegacy` 便于对比成功/失败两次的差异。
+
+## 116. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
