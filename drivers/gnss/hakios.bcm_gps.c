@@ -771,12 +771,13 @@ rom_download(void)
 	return true;
 }
 
-/* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then read whatever the app answers. The app's own
- * RPCs for the GNSS side are 0x1C/0x1E/0x1F/0x38 (lhd's names, read by Scion's S9 work). */
+/* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
+ * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
+ * its `$pglirm,...` for the host, 0x1F is navigation data. */
 static void
 rom_gnss_start(void)
 {
-	uint8_t pay[16], on = 1;
+	uint8_t pay[64], on = 1;
 	size_t n;
 	int packets;
 
@@ -787,7 +788,27 @@ rom_gnss_start(void)
 		say("gps: GNSS: RPC 0x1C Start(1) not acknowledged\n");
 	}
 	packets = ssi_tl_read("gnss", 2000);
-	say("gps: GNSS: %d packets read after Start (0x1F/0x38 would show above)\n", packets);
+	say("gps: GNSS: %d packets read after Start\n", packets);
+
+	{
+		static const char text[] = "gnss_start";
+		uint8_t body[32];
+		size_t len = sizeof(text);              /* the text and its NUL */
+		size_t k;
+
+		body[0] = (uint8_t)len;
+		body[1] = 0;
+		memcpy(body + 2, text, len);
+		body[2 + len] = 0;
+		k = shub_rpc_put(pay, 0x401, body, (uint16_t)(2 + len + 1));
+		if (tl_send_reliable(pay, (uint16_t)k)) {
+			say("gps: GNSS: RPC 0x401 gnss_start acknowledged\n");
+		} else {
+			say("gps: GNSS: RPC 0x401 gnss_start not acknowledged\n");
+		}
+	}
+	packets = ssi_tl_read("gnss", 5000);
+	say("gps: GNSS: %d packets read after gnss_start (0x1F/0x38 would show above)\n", packets);
 }
 
 /* RPC 0x2E [u32 entry]: start the application, then read the frames it streams. */

@@ -463,7 +463,43 @@ gps: ROM: application: nothing (last status 15, length 1632, ...)
 
 - `ssi_txbuf`/`ssi_rxbuf` 与 `ssi_tl_read` 的读缓冲都扩到 **4096 字节**，1632 字节这样的一批数据能完整读入再解析。
 
-## 42. 事实来源
+## 42. gl694 的日志（`logs/usb-console-gps694.txt`）——应用数据完整、Start 被确认
+
+```
+round 1: 8 packets, 8 RPCs logged
+  RPC 21, 505 bytes: ... "PD: UT 3..."        (以及另外 7 个 RPC)
+ROM: the application's RPCs above: 8 packets, 8 RPCs logged
+GNSS: RPC 0x1C Start(1) acknowledged
+GNSS: 1 packets read after Start
+```
+
+- 4096 的读缓冲让 1632 字节的一批数据完整进入 TL 解析，一次读出 8 个 RPC；
+- RPC 0x1C `Start(1)` 被应用确认；之后只多了一个 CPUART 日志，还没有 `$pglirm` 或导航数据。
+
+## 43. gl695
+
+- 在 0x1C 之后按 Scion 的 S9 验证过的格式发 **RPC 0x401 `GnssPvtDebugRequest("gnss_start")`**：
+  `[u16 n][text + NUL][u8 0]`（Scion 提醒过：少尾部 u8 会让芯片断言）；
+- 之后读 5 秒，`0x38`（`$pglirm,...`）与 `0x1F`（导航数据）会打印出来。
+
+## 44. gl695 的日志（`logs/usb-console-gps695.txt`）——GNSS 引擎应答
+
+```
+gps: GNSS: RPC 0x1C Start(1) acknowledged
+gps: GNSS: RPC 0x401 gnss_start acknowledged
+gps: app: RPC 38, 67 bytes: 40 00 24 70 67 6c 69 72 6d 2c ... |@.$pglirm,req_breadcrumb,pvtOnChip,periodSec,36000,batchOpti|
+gps: GNSS: 10 packets read after gnss_start
+```
+
+- `RPC 0x1C`（lhd 的 `Start`）与 `RPC 0x401`（`GnssPvtDebugRequest("gnss_start")`）都被应用确认；
+- 芯片随即用 **RPC 0x38 `GnssControl`** 回 `$pglirm,req_breadcrumb,pvtOnChip,periodSec,36000,batchOption,...`——
+  与 Scion 在 S9 上记录的“Android lhd 收到的第一个 GNSS 响应”一致；
+- 这是芯片请主机（lhd/gpsd）启动 on-chip PVT（breadcrumb）的握手。
+
+**至此：ROM → 应用固件 → BBD RPC → GNSS 引擎启动 → `$pglirm` 握手全部打通。**
+剩下的是 MEIF：按 gpsd 的方式回复 `$pglirm`（MEIF 0x8183/0x818E 等）或走 lhd 的测量引擎路径。
+
+## 45. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
