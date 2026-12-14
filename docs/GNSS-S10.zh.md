@@ -696,7 +696,19 @@ bri debug register: 00000000 (debugger clear)
   `fe 00 fd 4a <addr> <u16 size> fc` 读回 24 位和与 CRC-8（0x4D、MSB first、初值 0）比对；
 - 全部段完成后发 **GetOutOfLegacy**（`ff 00 fd 05 55 aa 00 ff fc`），读 ESW 的 `e0 ...` 启动包。
 
-## 66. 事实来源
+## 66. gl705 的日志（`logs/usb-console-gps705.txt`）——缓冲溢出导致内核崩溃
+
+- `bri debug register: 00000000` 之后没有 `ESW seg 0`，串口出现 **COM6 lost → 重新打开**，系统重启后
+  又跑了一次 probe：**内核在第一条 ESW 写入时崩溃**。
+- 原因：`meif_send()` 的 `msg[160]` 只够小消息；ESW 块是 1029 字节的 PASS_THRU，`len = 6 + 1032 = 1038`
+  直接把栈缓冲写爆，内核崩溃。
+
+## 67. gl706
+
+- `meif_send()` 的 `msg/frame/body/pay` 改为 **static** 的 1200/2600/2700/2800 字节（能容纳 1038 字节消息及
+  最坏两倍的 A5 转义），不再用 160/400 的栈缓冲。
+
+## 68. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

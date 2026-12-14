@@ -783,7 +783,9 @@ rom_download(void)
 static bool
 meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 {
-	uint8_t msg[160], frame[400], body[420], pay[480];
+	/* The ESW blocks are ~1030 bytes of payload: msg is 6 + n + 2, and the framed copy can double every A5, so
+	 * these are static (and not 160/400 as before, which gl705 overran and crashed the kernel on). */
+	static uint8_t msg[1200], frame[2600], body[2700], pay[2800];
 	size_t m = 0, at = 0, k;
 	uint16_t sum = 0, len = (uint16_t)(6 + n);
 
