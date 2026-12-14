@@ -674,6 +674,13 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			}
 			continue;
 		}
+		if (id == 0x18) {
+			/* the hub's assert record: always show it, even after the RPC log limit */
+			tl_hex(hex, sizeof(hex), d, len < 80 ? len : 80);
+			tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
+			say("gps: app: RPC 18 ASSERT, %u bytes:%s |%s|\n", len, len ? hex : " (none)", text);
+			continue;
+		}
 		if (id != 0x1c && id != 0x1e && id != 0x1f && id != 0x38 && rpc_logged >= 40) {
 			continue;
 		}
@@ -745,6 +752,7 @@ ssi_tl_read(const char *what, int ms)
 	uint32_t len = 0;
 	size_t n;
 	int packets = 0, rawonly = 0;
+	unsigned reads = 0, empty = 0;
 
 	for (int i = 0; i < ms / 10; i++) {
 		int got;
@@ -755,15 +763,17 @@ ssi_tl_read(const char *what, int ms)
 		}
 		if (n != 0) {
 			/* a packet may continue in the next frame */
+			reads++;
 			got = tl_feed(what, d, n);
 			packets += got;
 			if (got == 0) {
 				/* gl744: with the log facilities on, the hub kept HOST_REQ high and
 				 * returned status 15, length 128 with no TL bytes in them (the same
-				 * "status 15, length 128" gl690 saw). Looping on those without a pause
-				 * burned the whole 120 s window in seconds, so ff01 and the engine's
-				 * lines were never read. Pace them like idle reads, and show what it
-				 * was the first three times. */
+				 * "status 15, length 128" gl690 saw; gl745 showed those 128 bytes are
+				 * all zero). Looping on those without a pause burned the whole 120 s
+				 * window in seconds, so ff01 and the engine's lines were never read.
+				 * Pace them like idle reads, and show what it was the first three times. */
+				empty++;
 				if (rawonly < 3) {
 					char hex[3 * 24 + 1];
 					size_t k = 0, m = n < 24 ? n : 24;
@@ -777,9 +787,15 @@ ssi_tl_read(const char *what, int ms)
 				}
 				delay(10000);
 			}
-			continue;
+		} else {
+			empty++;
+			delay(10000);
 		}
-		delay(10000);
+		if ((i % 1000) == 999) {
+			say("gps: ROM: %s: %d s: %d packets, %u reads, %u empty, last status %02x len %u, "
+			    "HOST_REQ %u MCU_RESP %u\n", what, (i + 1) / 100, packets, reads, empty, status, len,
+			    pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN), pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN));
+		}
 	}
 	if (packets == 0) {
 		say("gps: ROM: %s: nothing (last status %02x, length %u, HOST_REQ %u, MCU_RESP %u)\n", what, status, len,
@@ -1474,6 +1490,12 @@ meif_log_facilities(void)
 		if (tl_send_reliable(pay, (uint16_t)k)) {
 			ok++;
 		}
+		/* Scion's gnssd turns the four facilities on 2 s apart: turning the hub's log
+		 * on in one burst has left the log stream stuck after its first lines (gl744:
+		 * after ff00, gl745: after ff03). Read the log between them. */
+		if (f + 1 < sizeof(facilities)) {
+			(void)ssi_tl_read("log", 2000);
+		}
 	}
 	return ok;
 }
@@ -1726,17 +1748,37 @@ rom_gnss_start(void)
 							 * ONCHIP_NMEA comes out on these facilities. gl741-743 had this
 							 * reversed (enable_log_to_host -> facilities first), which is why
 							 * the PVT requests were not acknowledged and no NMEA came. */
-							if (pvt_text("disable_indoor")) {
-								say("gps: GNSS: PVT disable_indoor acknowledged\n");
-							} else {
-								say("gps: GNSS: PVT disable_indoor not acknowledged\n");
+							{
+								bool ok = false;
+
+								for (int t = 0; t < 3 && !ok; t++) {
+									if (t != 0) {
+										delay(500000);
+									}
+									ok = pvt_text("disable_indoor");
+								}
+								if (ok) {
+									say("gps: GNSS: PVT disable_indoor acknowledged\n");
+								} else {
+									say("gps: GNSS: PVT disable_indoor not acknowledged\n");
+								}
 							}
 							packets = ssi_tl_read("gnss", 500);
 							say("gps: GNSS: %d packets after disable_indoor\n", packets);
-							if (pvt_text("gnss_start")) {
-								say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
-							} else {
-								say("gps: GNSS: PVT gnss_start not acknowledged\n");
+							{
+								bool ok = false;
+
+								for (int t = 0; t < 3 && !ok; t++) {
+									if (t != 0) {
+										delay(500000);
+									}
+									ok = pvt_text("gnss_start");
+								}
+								if (ok) {
+									say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
+								} else {
+									say("gps: GNSS: PVT gnss_start not acknowledged\n");
+								}
 							}
 							/* Only now the hub's text: ONCHIP_NMEA goes out on these facilities. */
 							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {

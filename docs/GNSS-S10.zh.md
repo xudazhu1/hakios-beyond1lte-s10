@@ -1378,8 +1378,22 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   gnss_start` 出现在 23:30 这一分钟内，而非 120 秒后）；等 hub 真正开始输出 `ff01` 等日志时驱动已不再读；
 - `ssi_tl_read`：读到数据但 `tl_feed` 无包时也 `delay(10000)` 节流（空闲读同样 10 ms），并打印前 3 次原始字节，
   使 120 秒窗口真正持续 120 秒。
+- **gl745 结果**：能开机、无 panic；`PVT disable_indoor not acknowledged`（单次发送，ACK 偶发丢失）、
+  `PVT gnss_start acknowledged`、`PVT enable_log_to_host acknowledged`、facilities 4/4 ACK；收到 `ff00`–`ff03`
+  （`Flagtail: Evnt (0x2)`、`PvtTask: retrigger pvt_task_wd_timer`、`GlMeImpl::SetProprietaryMsg`）后，
+  打印 `128 bytes without a packet (status 16, len 128): 00 00 ...`（前 3 次），此后 54 秒（到抓取结束）无新包；
+  抓取结束时 120 秒窗口尚未跑完（GPS 探测 23:44:32，抓取 23:45:26 结束）；
+- RPC 0x18（hub assert 记录）此前被 `rpc_logged >= 40` 过滤，若有 assert 也看不到。
 
-## 138. 事实来源
+## 138. gl746：放慢 facilities、打印 assert 和读取心跳
+
+- `meif_log_facilities`：4 个 facility 按 Scion 的做法每隔 2 秒发送，间隔中用 `ssi_tl_read("log", 2000)` 读日志，
+  避免一次连发把 hub 日志流打停（gl744 停在 ff00 后、gl745 停在 ff03 后）；
+- RPC 0x18 无条件打印（`gps: app: RPC 18 ASSERT ...`）；
+- `ssi_tl_read` 每 10 秒打印心跳：`N s: P packets, R reads, E empty, last status .. len .., HOST_REQ .. MCU_RESP ..`；
+- `disable_indoor`/`gnss_start` 恢复 gl734 的 3 次重试（间隔 500 ms）。
+
+## 139. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
