@@ -1064,7 +1064,35 @@ gc_engine_on(): RESET (serial outside the count), then serials 1-5:
 - serial 4：IDLE；serial 5：ON；
 - 之后读 20 秒 MEIF。
 
-## 110. 事实来源
+## 110. gl725 的日志：序列全部走通，IDLE → ON 成功
+
+```
+RESET #2 sent  (3 packets)              ← 这次 RESET 没卡
+SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)
+CONFIG_SET (six items) sent (serial 2)
+EXT_LNA sent (serial 3)
+MEIF CONTROL(IDLE) sent (serial 4)  → 7 packets
+MEIF CONTROL(ON) sent (serial 5)    → 19 packets
+```
+
+- ON 后的第一个 MEIF 包是 **STATE_REPORT：旧状态 4 (IDLE) → 新状态 5 (ON)**：
+  `1a 00 a5 93 04 00 14 00 08 05 04 00 05 00 01 00 8c 12 ...` —— 与 Scion 的
+  "CONTROL(ON) -> STATE_REPORT IDLE -> ON" 一致；
+- ON 之后的 19 个包都是 RPC 0x21 sensor 日志；没有测量数据，因为 ON 只切状态，
+  ASIC 仍处于待机（Scion："without a position request, the on-chip request manager does not keep the receiver on"）；
+- **关键结论：Scion gnssd 的序列（RESET + serial 1-5 + 完整 CONFIG_SET + EXT_LNA）在 S10 上同样有效。**
+
+## 111. gl726
+
+- ON 成功后再发 **RPC 0x401 `disable_indoor`**（防止 16 秒无卫星后自动下电）和 **`gnss_start`**：
+  Scion 确认 "gnss_start with the engine ON gives UpdateOnchipRequest -> Asic On, then LoadMeasEngine"，
+  MicroNav 开始全天空搜索，每秒输出 ONCHIP_NMEA；
+- 新增 `pvt_text()` 发送任意 PVT 字符串命令；
+- `tl_rpcs()` 解析 **hub 日志 RPC 0x19**（`[u16 n][text]`），打印 `GNSS: hub log:` 行，
+  ONCHIP_NMEA 就从这里出来；
+- ON 之后读 30 秒 MEIF。
+
+## 112. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

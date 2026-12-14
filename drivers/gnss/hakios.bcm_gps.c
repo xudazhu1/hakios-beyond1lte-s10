@@ -544,7 +544,19 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			continue;
 		}
 		/* The GNSS side's RPCs (lhd's names: 0x1C Start, 0x1E TxNavigation, 0x1F RxNavigation, 0x38 GnssControl)
-		 * are always shown; the rest is limited, because the app streams its logs. */
+		 * are always shown; the rest is limited, because the app streams its logs. The hub log (0x19) is
+		 * what carries the on-chip engine's ONCHIP_NMEA lines, so it is shown too. */
+		if (id == SHUB_RPC_LOG && len >= 2) {
+			uint16_t tn = shub_le16(d);
+
+			if (tn <= len - 2) {
+				char ltext[200];
+
+				tl_ascii(ltext, sizeof(ltext), d + 2, tn);
+				say("gps: GNSS: hub log: %s\n", ltext);
+			}
+			continue;
+		}
 		if (id != 0x1c && id != 0x1e && id != 0x1f && id != 0x38 && rpc_logged >= 40) {
 			continue;
 		}
@@ -1267,6 +1279,28 @@ bri_esw_load(void)
 	return true;
 }
 
+/* RPC 0x401 GnssPvtDebugRequest: [u16 n][the text and its NUL][u8 0]. After the engine is ON, "gnss_start" is
+ * what turns the ASIC on and loads the measurement engine (Scion's gnssd: UpdateOnchipRequest -> Asic On ->
+ * LoadMeasEngine, MicroNav's full-sky search); "disable_indoor" keeps it from powering down again after 16 s
+ * without satellites. */
+static bool
+pvt_text(const char *text)
+{
+	uint8_t pay[96], body[64];
+	size_t len = strlen(text) + 1;          /* the text and its NUL */
+	size_t k;
+
+	if (len > sizeof(body) - 3) {
+		return false;
+	}
+	body[0] = (uint8_t)len;
+	body[1] = 0;
+	memcpy(body + 2, text, len);
+	body[2 + len] = 0;
+	k = shub_rpc_put(pay, 0x401, body, (uint16_t)(2 + len + 1));
+	return tl_send_reliable(pay, (uint16_t)k);
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -1461,13 +1495,32 @@ rom_gnss_start(void)
 						}
 						if (on_sent) {
 							say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", on_serial);
+							packets = ssi_tl_read("meif", 3000);
+							say("gps: GNSS: %d packets after ON\n", packets);
+							/* ON alone leaves the ASIC in standby. Scion's gnssd: "gnss_start"
+							 * with the engine ON drives UpdateOnchipRequest -> Asic On ->
+							 * LoadMeasEngine, and the engine starts its full-sky search;
+							 * "disable_indoor" keeps it from powering down after 16 s with no
+							 * satellites. */
+							if (pvt_text("disable_indoor")) {
+								say("gps: GNSS: PVT disable_indoor acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT disable_indoor not acknowledged\n");
+							}
+							packets = ssi_tl_read("gnss", 1000);
+							say("gps: GNSS: %d packets after disable_indoor\n", packets);
+							if (pvt_text("gnss_start")) {
+								say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
+							} else {
+								say("gps: GNSS: PVT gnss_start not acknowledged\n");
+							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
 						}
 					}
 				}
-				packets = ssi_tl_read("meif", 20000);
-				say("gps: GNSS: %d packets after ON\n", packets);
+				packets = ssi_tl_read("meif", 30000);
+				say("gps: GNSS: %d packets after gnss_start\n", packets);
 			}
 		}
 	}
