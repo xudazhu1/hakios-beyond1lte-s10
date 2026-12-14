@@ -661,7 +661,24 @@ GNSS: bri autobaud (16 x 0x80) sent
   **HW version 读**（`ff 00 fd 09 00 00 00 c0 fc`）；
 - 期望 flow control 回 echo、version 回 `fe 00 fd x9 ...`（0x3000000F）。
 
-## 62. 事实来源
+## 62. gl703 的日志（`logs/usb-console-gps703.txt`）——baseband 应答
+
+```
+app: RPC 1f ... a5 93 02 80 ... fe 00 fd 0f 01 33 0e 10 fc              ← flow control echo
+app: RPC 1f ... a5 93 02 80 ... fe 00 fd 09 00 00 00 c0 0f 00 00 30 fc  ← HW version 0x3000000F
+```
+
+- flow control echo `01 33 0e 10` 与 HW version **`0x3000000F`**（Pike ASIC）与 Scion 的 S9 逐字节一致；
+- baseband（ESW 引导 ROM）在 PASSTHROUGH 下确实应答，通道完全打开。
+
+## 63. gl704
+
+- 实现 bri 收发状态机：`meif_rx` 从 RPC 0x1F 的 MEIF `0x8002` 帧里解出 baseband 数据（去 `a5 93`/`a5 68`
+  与 A5 双写），`bri_xfer` 发请求并等指定字节数；
+- flow control、HW version 改为真正的 bri 事务；
+- 加 **debug register 0xC0000A54** 读（bit 2 = debugger；clear 表示 ESW 加载通道可用）。
+
+## 64. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

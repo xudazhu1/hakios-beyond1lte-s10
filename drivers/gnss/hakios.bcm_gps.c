@@ -499,6 +499,8 @@ static struct {
 /* A few of the application's RPCs, in hex and text, then quiet (it streams data). */
 static uint32_t rpc_logged;
 
+static void meif_rx(const uint8_t *d, uint16_t n);
+
 static void
 tl_hex(char *out, size_t room, const uint8_t *p, uint16_t n)
 {
@@ -546,6 +548,9 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			continue;
 		}
 		rpc_logged++;
+		if (id == 0x1f) {
+			meif_rx(d, len);
+		}
 		tl_hex(hex, sizeof(hex), d, len < 80 ? len : 80);
 		tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
 		say("gps: app: RPC %x, %u bytes:%s |%s|\n", id, len, len ? hex : " (none)", text);
@@ -855,6 +860,82 @@ meif_passthru(const uint8_t *p, uint16_t n, uint8_t serial)
 	return meif_send(0x8002, body, (uint16_t)(2 + padded), serial);
 }
 
+/* The baseband's answers, taken out of MEIF PASS_THRU (0x8002) frames: [u16 n][n bytes] inside
+ * `a5 93 <msg> a5 68` (every A5 of msg doubled). */
+static uint8_t bri_rx[600];
+static size_t bri_rx_len;
+static uint8_t bri_serial = 1;
+
+static void
+meif_rx(const uint8_t *d, uint16_t n)
+{
+	uint8_t msg[300];
+	size_t m = 0, i;
+
+	if (n < 8 || d[2] != 0xa5 || d[3] != 0x93) {
+		return;
+	}
+	for (i = 4; i < n; i++) {
+		if (d[i] == 0xa5) {
+			if (++i >= n) {
+				break;
+			}
+			if (d[i] == 0xa5) {
+				msg[m++] = 0xa5;
+			} else if (d[i] == 0x68) {
+				break;                  /* EOP */
+			} else {
+				break;                  /* the MEIF framing doubles only A5 */
+			}
+			continue;
+		}
+		if (m < sizeof(msg)) {
+			msg[m++] = d[i];
+		}
+	}
+	if (m < 8 || (msg[0] | (uint16_t)msg[1] << 8) != 0x8002) {
+		return;
+	}
+	{
+		uint16_t len = (uint16_t)(msg[6] | (uint16_t)msg[7] << 8);
+
+		if ((size_t)len + 8 <= m && len <= sizeof(bri_rx)) {
+			memcpy(bri_rx, msg + 8, len);
+			bri_rx_len = len;
+		}
+	}
+}
+
+/* One bri transaction: the request through PASS_THRU, then SSI frames until `want` bytes of the answer are in. */
+static bool
+bri_xfer(const uint8_t *req, size_t n, size_t want, int ms)
+{
+	bri_rx_len = 0;
+	if (!meif_passthru(req, (uint16_t)n, bri_serial++)) {
+		return false;
+	}
+	for (int i = 0; i < ms / 10; i++) {
+		uint8_t d[600];
+		uint8_t status = 0;
+		uint32_t len = 0;
+		size_t got;
+
+		got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+		if (got == 0) {
+			got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+		}
+		if (got != 0) {
+			(void)tl_feed("bri", d, got);
+			if (bri_rx_len >= want) {
+				return true;
+			}
+			continue;
+		}
+		delay(10000);
+	}
+	return false;
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -918,21 +999,36 @@ rom_gnss_start(void)
 		}
 		packets = ssi_tl_read("bri", 2000);
 		say("gps: GNSS: %d packets after bri autobaud\n", packets);
-		/* bri bring-up (Scion's S9 reading): hardware flow control, then the HW version register. */
+		/* bri bring-up (Scion's S9 reading): hardware flow control, the HW version register, then the debug
+		 * register at 0xC0000A54 (bit 2 = debugger; clear means the ESW load path is open). */
 		{
 			static const uint8_t fc[] = { 0xff, 0x00, 0xfd, 0x0f, 0x01, 0x33, 0x0e, 0x10, 0xfc };
 			static const uint8_t ver[] = { 0xff, 0x00, 0xfd, 0x09, 0x00, 0x00, 0x00, 0xc0, 0xfc };
+			static const uint8_t dbg[] = { 0xff, 0x00, 0xfd, 0x09, 0x54, 0x0a, 0x00, 0xc0, 0xfc };
 
-			if (meif_passthru(fc, sizeof(fc), 2)) {
-				say("gps: GNSS: bri flow control sent\n");
+			bri_serial = 2;             /* 1 was the autobaud */
+			if (bri_xfer(fc, sizeof(fc), 9, 1500)) {
+				say("gps: GNSS: bri flow control echo: %02x %02x %02x %02x\n",
+				    bri_rx[4], bri_rx[5], bri_rx[6], bri_rx[7]);
+			} else {
+				say("gps: GNSS: bri flow control: no answer (%zu bytes)\n", bri_rx_len);
 			}
-			packets = ssi_tl_read("bri", 1500);
-			say("gps: GNSS: %d packets after bri flow control\n", packets);
-			if (meif_passthru(ver, sizeof(ver), 3)) {
-				say("gps: GNSS: bri HW version request sent\n");
+			if (bri_xfer(ver, sizeof(ver), 13, 1500)) {
+				uint32_t v = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16 |
+				    (uint32_t)bri_rx[11] << 24;
+
+				say("gps: GNSS: bri HW version: %08x\n", v);
+			} else {
+				say("gps: GNSS: bri HW version: no answer (%zu bytes)\n", bri_rx_len);
 			}
-			packets = ssi_tl_read("bri", 1500);
-			say("gps: GNSS: %d packets after bri HW version\n", packets);
+			if (bri_xfer(dbg, sizeof(dbg), 13, 1500)) {
+				uint32_t v = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16 |
+				    (uint32_t)bri_rx[11] << 24;
+
+				say("gps: GNSS: bri debug register: %08x (debugger %s)\n", v, (v & 4) ? "SET" : "clear");
+			} else {
+				say("gps: GNSS: bri debug register: no answer (%zu bytes)\n", bri_rx_len);
+			}
 		}
 	}
 	packets = ssi_tl_read("gnss", 3000);
