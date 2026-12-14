@@ -1010,7 +1010,23 @@ MEIF CONTROL(ON) sent (serial 83)
 - ON 失败重试 **4 次**（间隔 1 秒，serial 不变）；
 - 仍读 20 秒的 MEIF。
 
-## 105. 事实来源
+## 105. gl723 的日志：ON 仍被 NACK，但 NACK 说明了原因
+
+```
+NACK: id 1, payload `00 53` → reason 0（serial mismatch）, serial 0x53 = 83
+```
+
+- CONTROL 消息**不参与 MEIF serial 计数**（Scion：CONTROL messages are not counted）；
+- logging 用 81（last=81），IDLE 用 82（不计入，last 仍 81），ON 用 83 → gate 期望 82，NACK；
+- 所以 IDLE 与 ON 应该用**同一个 serial**（last+1 = 82）。
+
+## 106. gl724
+
+- IDLE 和 ON 共用 `ctl_serial = bri_serial`（不递增）；
+- IDLE 成功后等 2 秒发 ON，失败重试 4 次；
+- 之后读 20 秒 MEIF。
+
+## 107. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

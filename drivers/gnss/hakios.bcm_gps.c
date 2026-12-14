@@ -1352,42 +1352,45 @@ rom_gnss_start(void)
 				delay(1000);
 				{
 					bool idle_sent = false;
-					uint8_t idle_serial = bri_serial++;
+					/* CONTROL messages do not count in the MEIF serial gate (Scion's note), so
+					 * IDLE and ON both carry the same "last + 1" serial: gl723's ON used 83
+					 * after logging's 81 and IDLE's 82, and the gate NACKed it (reason 0,
+					 * serial 0x53). */
+					uint8_t ctl_serial = bri_serial;
 
 					for (int t = 0; t < 6 && !idle_sent; t++) {
 						if (t != 0) {
 							delay(500);
 						}
-						idle_sent = meif_send_ms(3, idle, sizeof(idle), idle_serial, 1500);
+						idle_sent = meif_send_ms(3, idle, sizeof(idle), ctl_serial, 1500);
 					}
 					if (idle_sent) {
-						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial %u)\n", idle_serial);
+						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial %u)\n", ctl_serial);
 					} else {
-						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", idle_serial);
+						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", ctl_serial);
 					}
-				}
-				packets = ssi_tl_read("meif", 5000);
-				say("gps: GNSS: %d packets after IDLE\n", packets);
-				{
-					/* The engine is in IDLE now (STATE_REPORT's new state 4, then MEIF ASIC
-					 * messages). CONTROL(ON) is the next step: gpsd sends it when it wants
-					 * measurements. gl722's ON was NACKed right after IDLE - the control handler
-					 * refuses while a transition is still settling, so wait and retry. */
-					static const uint8_t on[2] = { 5, 0 };          /* state 5 = ON */
-					uint8_t on_serial = bri_serial++;
-					bool on_sent = false;
+					packets = ssi_tl_read("meif", 5000);
+					say("gps: GNSS: %d packets after IDLE\n", packets);
+					if (idle_sent) {
+						/* The engine is in IDLE now (STATE_REPORT's new state 4, then MEIF ASIC
+						 * messages). CONTROL(ON) is the next step: gpsd sends it when it wants
+						 * measurements. Same serial as IDLE (CONTROLs do not count). */
+						static const uint8_t on[2] = { 5, 0 };          /* state 5 = ON */
+						bool on_sent = false;
 
-					delay(2000);
-					for (int t = 0; t < 4 && !on_sent; t++) {
-						if (t != 0) {
-							delay(1000);
+						delay(2000);
+						for (int t = 0; t < 4 && !on_sent; t++) {
+							if (t != 0) {
+								delay(1000);
+							}
+							on_sent = meif_send_ms(3, on, sizeof(on), ctl_serial, 1500);
 						}
-						on_sent = meif_send_ms(3, on, sizeof(on), on_serial, 1500);
-					}
-					if (on_sent) {
-						say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", on_serial);
-					} else {
-						say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
+						if (on_sent) {
+							say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", ctl_serial);
+						} else {
+							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n",
+							    ctl_serial);
+						}
 					}
 				}
 				packets = ssi_tl_read("meif", 20000);
