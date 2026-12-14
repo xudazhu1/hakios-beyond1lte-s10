@@ -1279,7 +1279,36 @@ GlMe_PeIfImpl::SendAsicDacData
 - 两个 PVT 请求每失败一次隔 500 ms 重试，最多 3 次；
 - 目的：先让引擎真正开始搜索，再打开会刷屏的 hub log，避免 ACK 再次被淹没。
 
-## 129. 事实来源
+## 129. gl734 结果（整条链路打通）
+
+顺序调整后：
+
+```
+gps: GNSS: PVT disable_indoor acknowledged
+gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)
+gps: GNSS: PVT enable_log_to_host acknowledged
+gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: 4 of 4 acknowledged
+gps: GNSS: 277 packets after gnss_start
+```
+
+- **NMEA 第一次出来**（`ONCHIP_NMEA[0]`）：
+
+```
+$GPGGA,000000.00,,,,,0,08,637813.7,,M,,M,,*51
+$GPRMC,000000.00,V,,,,,,,000000,,,N*7D
+$GPGSV,1,1,01,12,,,11*7B
+$PGLOR,0,SPD,0,000000,000000.00,s, -1.1,l,0.50,c,  2.0,D,  0, 0.0*3D
+```
+
+- `GlOnChipReqMgr::GetIndoorStatus: bIsLowPowerIndoorMode == true, nofix, svcnt = 2`：
+  室内能看到 2 颗，PRN 12 信号 11 dBHz，RF 前端（LNA/天线/49.152 MHz）是通的；
+- `GlMicroNavFixStatus Valid F Lms 9104 LatDeg 0.0000000 ...`（室内无位置，fix 无效属正常）；
+- `SIGAID(32)`、`GlMe_PeIfImpl::SendAsicData`：测量引擎在持续输出。
+
+结论：ASIC → MicroNav → ONCHIP_NMEA → RPC 0x19 的软件链路全部打通；室内无定位是正常结果，
+不需要室外验证。剩下的工作是把它接到系统（gnssd/locationd），照三星的结构收尾。
+
+## 130. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
