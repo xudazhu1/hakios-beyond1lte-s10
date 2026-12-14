@@ -525,7 +525,30 @@ GNSS: 8 packets read after MEIF
 - 再发 CONFIG_GET（count 7、参数 1/2/3/5/8/9/10），读 3 秒，等 CONFIG_VALUES；
 - 然后才是 0x8183/0x818E。
 
-## 48. 事实来源
+## 48. gl697 的日志（`logs/usb-console-gps697.txt`）——MEIF 双向打通
+
+```
+app: RPC 1f, 14 bytes: 0c 00 a5 93 00 00 06 00 01 01 08 00 a5 68        ← MEIF ACK
+GNSS: MEIF CONTROL(RESET) sent
+app: RPC 1f, 28 bytes: 1a 00 a5 93 04 00 14 00 01 00 ... a5 68          ← STATE_REPORT (id 4)
+GNSS: MEIF CONFIG_GET sent
+app: RPC 1f, 16 bytes: 0e 00 a5 93 01 00 08 00 02 00 00 02 0d 00 a5 68  ← NACK, serial 2
+```
+
+- MEIF 的帧、ACK、**STATE_REPORT**（id 4）都出来了，RESET 被接受；
+- CONFIG_GET 被 NACK，serial 是 2。Scion 的 S9 结论：**RESET 后 MEIF 的 serial 从 1 重新开始**，
+  发 CONFIG_GET 时要用 serial 1。
+
+另：S10 的固件 `bcm4775_patch.bin` 里带有 ESW 字符串
+（`esw3_dev:4775_B0@292538`、`Update PikeRfMode/LnaMask`、"Overlay was not retained!"），
+与 S9 的 star patch 不同，S10 的 r_os 固件自带 Pike ESW。
+
+## 49. gl698
+
+- RESET 后把 MEIF serial 重置为 1：CONFIG_GET 用 serial 1，IDLE（state 4）用 serial 2；
+- 0x8183/0x818E 用 serial 3/4。
+
+## 50. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

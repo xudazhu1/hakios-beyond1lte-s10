@@ -856,21 +856,28 @@ rom_gnss_start(void)
 
 	/* The answer to `$pglirm,req_breadcrumb,pvtOnChip` is gpsd's MEIF. Scion's S9 sequence starts the measurement
 	 * engine with CONTROL(RESET) (id 3, state 0) and then reads CONFIG_GET; without the RESET the engine is not
-	 * loaded and later MEIF messages are ignored. */
+	 * loaded and later MEIF messages are ignored. After a RESET the serial count restarts at 1: gl697's CONFIG_GET
+	 * carried serial 2 and was NACKed. */
 	{
 		uint8_t st[2] = { 0, 0 };               /* state 0 = RESET */
+		uint8_t idle[2] = { 4, 0 };             /* state 4 = IDLE */
 		uint8_t cfg[16] = { 7, 0, 1, 0, 2, 0, 3, 0, 5, 0, 8, 0, 9, 0, 10, 0 };
 
 		if (meif_send(3, st, sizeof(st), 1)) {
 			say("gps: GNSS: MEIF CONTROL(RESET) sent\n");
 		}
-		packets = ssi_tl_read("meif", 3000);
+		packets = ssi_tl_read("meif", 2000);
 		say("gps: GNSS: %d packets after RESET\n", packets);
-		if (meif_send(7, cfg, sizeof(cfg), 2)) {
-			say("gps: GNSS: MEIF CONFIG_GET sent\n");
+		if (meif_send(7, cfg, sizeof(cfg), 1)) {
+			say("gps: GNSS: MEIF CONFIG_GET (serial 1) sent\n");
 		}
 		packets = ssi_tl_read("meif", 3000);
 		say("gps: GNSS: %d packets after CONFIG_GET\n", packets);
+		if (meif_send(3, idle, sizeof(idle), 2)) {
+			say("gps: GNSS: MEIF CONTROL(IDLE) sent\n");
+		}
+		packets = ssi_tl_read("meif", 3000);
+		say("gps: GNSS: %d packets after IDLE\n", packets);
 	}
 	{
 		uint8_t cfg[12] = { 0 };
