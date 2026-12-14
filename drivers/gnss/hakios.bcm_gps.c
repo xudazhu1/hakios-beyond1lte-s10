@@ -1696,9 +1696,25 @@ rom_gnss_start(void)
 							 * satellites. disable_indoor goes first (its ACK can be drowned by
 							 * the hub's log burst, gl733); the logs come before gnss_start so
 							 * that the engine's ONCHIP_NMEA is on when it starts (gl734). */
-							/* gl734's working order: the hub's log first (ONCHIP_NMEA only comes
-							 * out when the facilities are on before the engine starts), then
-							 * disable_indoor (it retriggers the PVT task), then gnss_start. */
+							/* gl734's real order (the one its log shows): disable_indoor and
+							 * gnss_start go out while the hub's log is still quiet, so their
+							 * reliable ACKs are not drowned; only then the log is turned on, and
+							 * ONCHIP_NMEA comes out on these facilities. gl741-743 had this
+							 * reversed (enable_log_to_host -> facilities first), which is why
+							 * the PVT requests were not acknowledged and no NMEA came. */
+							if (pvt_text("disable_indoor")) {
+								say("gps: GNSS: PVT disable_indoor acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT disable_indoor not acknowledged\n");
+							}
+							packets = ssi_tl_read("gnss", 500);
+							say("gps: GNSS: %d packets after disable_indoor\n", packets);
+							if (pvt_text("gnss_start")) {
+								say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
+							} else {
+								say("gps: GNSS: PVT gnss_start not acknowledged\n");
+							}
+							/* Only now the hub's text: ONCHIP_NMEA goes out on these facilities. */
 							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
 								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
 							} else {
@@ -1708,18 +1724,6 @@ rom_gnss_start(void)
 								int ok = meif_log_facilities();
 
 								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
-							}
-							if (pvt_text("disable_indoor")) {
-								say("gps: GNSS: PVT disable_indoor acknowledged\n");
-							} else {
-								say("gps: GNSS: PVT disable_indoor not acknowledged\n");
-							}
-							packets = ssi_tl_read("gnss", 1000);
-							say("gps: GNSS: %d packets after disable_indoor\n", packets);
-							if (pvt_text("gnss_start")) {
-								say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
-							} else {
-								say("gps: GNSS: PVT gnss_start not acknowledged\n");
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);

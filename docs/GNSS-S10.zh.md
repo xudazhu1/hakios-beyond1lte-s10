@@ -1346,14 +1346,28 @@ gnssd: state: searching
 HakiosGPS[214] 也在跑，receiver on (the app)
 ```
 
-- 但 hub log 里没有 `ONCHIP_NMEA`：gl734 的顺序是 **logs 在 gnss_start 之前**打开，gl735 之后反了。
+- 但 hub log 里没有 `ONCHIP_NMEA`。当时误记为「gl734 的顺序是 logs 在 gnss_start 之前」，实际 gl734
+  日志 6618–6640 行是：**`disable_indoor` → `gnss_start` → `enable_log_to_host` → 4 个 facility**
+  （PVT 命令在日志打开前发出，ACK 不会被淹没）。这个误记是 gl741–743 反复失败的根源。
 
-## 135. gl741
+## 135. gl741–gl743 失败原因（顺序被改反）
 
-- ON 后的顺序改为：**`disable_indoor` → `enable_log_to_host` → 4 个 facility → `gnss_start`**；
-- disable_indoor 先发（ACK 不会被日志淹没），日志在 gnss_start 前打开（ONCHIP_NMEA 才会输出）。
+- gl741/742/743 实际顺序都是 `enable_log_to_host` → 4 个 facility → `disable_indoor` → `gnss_start`，与 gl734 相反；
+- gl743 日志证明命令本身到了：`disable_indoor not acknowledged` 之后 hub log 仍出现
+  `GlMeImpl::OnDisableIndoorDetection`、`IndoorDetectionByHostDisable: disable indoor detection by host`；
+  ACK 只是被 facilities 打开后的日志爆发淹没；
+- gl734 不是「特定 boot 时序的巧合」，而是顺序正确；
+- 参考：三星 SM-G973F GPL 内核（`grant-h/SM-G973F-Kernel`）`drivers/sensorhub/brcm/bbdpl/bcm_gps_spi.c`、
+  `bbd_rpc_lh.c` 只有 SPI/SSI 传输层与传感器 RPC，GNSS 命令在闭源 `lhd` 里；三星 TL 重传超时 1000 ms、
+  最多 10 次；Scion `gnss.md` 记录 0x2B facility 要逐个慢慢开（2 s 间隔），日志爆发会打挂可靠 RPC 通道，
+  与 gl734 的「先发 PVT 命令再开日志」一致。
 
-## 136. 事实来源
+## 136. gl744：恢复 gl734 的真实顺序
+
+- ON 后改为 `disable_indoor`（单次）→ 读 500 ms → `gnss_start`（单次）→ `enable_log_to_host` → 4 个 facility → 长读；
+- 目标：复现 gl734 的 `ONCHIP_NMEA` 输出，同时保留 gl740 的旧 root.apfs + 新 gnssd（sysctl）。
+
+## 137. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
