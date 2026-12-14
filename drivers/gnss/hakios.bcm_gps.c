@@ -48,6 +48,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
@@ -2059,6 +2060,10 @@ gps_thread(__unused void *arg, __unused wait_result_t result)
 {
 	delay(3000000);         /* 3 s: the devices and ACPM are up by then */
 	nmea_device_init();     /* /dev/hakios-nmea, for gnssd's -n (the NMEA from the engine's logs) */
+	/* cdevsw_add/devfs_make_node leave the CPU with interrupts disabled here (gl736/gl737 then
+	 * panicked on the next say(): "Console I/O from interrupt-disabled context"); put them back
+	 * before the driver's own logging and its waits. */
+	ml_set_interrupts_enabled(TRUE);
 	run();
 	thread_terminate(current_thread());
 }
