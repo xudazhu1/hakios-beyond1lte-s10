@@ -1207,7 +1207,38 @@ STATE_REPORT（MEIF id 4，len 0x14）的 payload 结构由此确定：
 ONCHIP_NMEA 是走这些 facility 的 hub log（RPC 0x19）上来的；gl730 只发了
 SetLoggingConfig（`[1][7][0xffffdfff]`），没有开任何一个 facility，所以 ASIC 的文本一条都没有。
 
-## 123. 事实来源
+## 123. gl731 结果（facility 太早，bri 被打挂）
+
+第一次 boot：`mediaremoted` 的用户态签名检查触发 userspace panic
+（`unable to create a validated cs_blob object: 85`、`load code signature error 4`、
+`panic: unexpected exec of non-platform binary ... mediaremoted`），与 GPS 无关；gl730 上同一服务正常。
+
+第二次 boot 开机成功，facility 生效：
+
+- `RPC 0x2B log facilities 0e/16/4f/97: 4 of 4 acknowledged`；
+- **hub log 第一次出现真实内容**（RPC 0x19）：
+  `Flagtail: Startup - Connected to Host (166728)(127904).`、
+  `BrcmGnssStart req params : FixIntMs 1000, RptIntMs 1000, MaxFixCnt 10, AccMaskM 50, PwrMode 1, ...`、
+  `PvtTask: retrigger pvt_task_wd_timer.` 等。
+
+但 bri 挂了：
+
+```
+gps: GNSS: 0 packets after PASSTHROUGH
+gps: GNSS: bri flow control: no answer (0 bytes)
+gps: GNSS: ESW seg 0 +0: gave up after 4 rounds
+```
+
+对照 gl730（未开 facility）bri 正常。这正是 gnssd 注释的
+“the hub's log facilities upset its RPC channel early after boot”——它在 boot 后等 3 分钟才碰 facility。
+
+## 124. gl732
+
+- 4 个 facility 从 `rom_gnss_start()`（0x1C 之前、bri/ESW 之前）移到 **ON 之后**：
+  `enable_log_to_host` 之后、`disable_indoor` 之前；
+- bri/ESW 阶段不再打开任何 facility，避免把 baseband 的 PASSTHROUGH 窗口打挂。
+
+## 125. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

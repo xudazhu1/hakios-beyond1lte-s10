@@ -1315,6 +1315,28 @@ pvt_text(const char *text)
 	return tl_send_reliable(pay, (uint16_t)k);
 }
 
+/* RPC 0x2B [u8 1][u8 facility][u32 0xffffffff] each, as gnssd's gc_log_facility() and lhd send it: the
+ * on-chip engine's ONCHIP_NMEA lines arrive as RPC 0x19 text from these. Only after ON: turned on before
+ * the bri session they upset the hub's RPC channel (gl731: PASSTHROUGH answered nothing, the ESW never
+ * loaded) - gnssd's own bring-up waits three minutes after boot before it touches them for this reason. */
+static int
+meif_log_facilities(void)
+{
+	static const uint8_t facilities[] = { 0x0e, 0x16, 0x4f, 0x97 };
+	uint8_t pay[16];
+	int ok = 0;
+
+	for (unsigned f = 0; f < sizeof(facilities); f++) {
+		uint8_t q[6] = { 1, facilities[f], 0xff, 0xff, 0xff, 0xff };
+		size_t k = shub_rpc_put(pay, 0x2b, q, sizeof(q));
+
+		if (tl_send_reliable(pay, (uint16_t)k)) {
+			ok++;
+		}
+	}
+	return ok;
+}
+
 /* lhd's first GNSS step: RPC 0x1C [u8 1], "Start" (GnssTurnOn), then the ROM's PVT debug request 0x401
  * "gnss_start" (Scion's S9 work: [u16 n][text and its NUL][u8 0]), then read whatever the app answers: RPC 0x38 is
  * its `$pglirm,...` for the host, 0x1F is navigation data. */
@@ -1346,24 +1368,10 @@ rom_gnss_start(void)
 		} else {
 			say("gps: GNSS: RPC 0x2B SetLoggingConfig not acknowledged\n");
 		}
-		/* The hub's log facilities, as gnssd (gnss_chip.c gc_log_facility) and lhd turn them on:
-		 * [u8 1][u8 facility][u32 0xffffffff] each. The on-chip engine's ONCHIP_NMEA lines arrive as
-		 * RPC 0x19 text from these; with only SetLoggingConfig above, gl730's 30 s after
-		 * gnss_start had 0 packets and not one "hub log:" line. */
-		{
-			static const uint8_t facilities[] = { 0x0e, 0x16, 0x4f, 0x97 };
-			int ok = 0;
-
-			for (unsigned f = 0; f < sizeof(facilities); f++) {
-				uint8_t q[6] = { 1, facilities[f], 0xff, 0xff, 0xff, 0xff };
-
-				k = shub_rpc_put(pay, 0x2b, q, sizeof(q));
-				if (tl_send_reliable(pay, (uint16_t)k)) {
-					ok++;
-				}
-			}
-			say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
-		}
+		/* The hub's log facilities were turned on after ON, not here: gl731 turned them on
+		 * before the bri session and the baseband stopped answering (0 packets after
+		 * PASSTHROUGH, ESW never loaded), exactly the "the hub's log facilities upset its
+		 * RPC channel early after boot" that gnssd's bring-up waits three minutes to avoid. */
 	}
 
 	n = shub_rpc_put(pay, 0x1c, &on, 1);
@@ -1575,6 +1583,11 @@ rom_gnss_start(void)
 								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
 							} else {
 								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
+							}
+							{
+								int ok = meif_log_facilities();
+
+								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
 							if (pvt_text("disable_indoor")) {
 								say("gps: GNSS: PVT disable_indoor acknowledged\n");
