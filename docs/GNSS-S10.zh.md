@@ -227,7 +227,22 @@ gl682 起改为写 `0x10821048`。
 在 I2C(4)/UART(1)/SPI(2) 三种模式下读 `0x10970000` 的同一组偏移、扫描相邻页、对照 USI17 的 mux/gates。
 这一版仍写 `0x10821028`，结果只用于确认上面的结论。
 
-## 17. 事实来源
+## 18. gl682 的日志（`logs/usb-console-gps682.txt`）——SPI 打通
+
+地址改为 `0x10821048` 后：
+
+- `CH_CFG 0000000c`、`MODE_CFG 1ff80000`、`SLAVE_SEL 00000001`，`SPI SFR` 三轮写后读全部一致；
+- `page probe: usi16-spi@10970000` 不再是 0（`0000000c 00000000 1ff80000 ...`）；
+- 三种模式对照也对：I2C 模式 `+00=8`、UART `+00=1`、SPI `+0C=1`（SLAVE_SEL）。
+- **`MCU_RESP` 仍为 0**（LDO on、`GPS_PWR_EN` 高 2 s、4 次 hello）。
+
+## 19. gl683：直接 SPI autobaud + SSI 读
+
+- LDO21M 若已 on，先关 100 ms 再开（冷启动循环）。
+- hello 失败后不放弃：仍发 16 个 `0x80`（lhd 的 autobaud），并按 SSI 调试协议读 `HSI_CTRL`（0x40104090）与
+  0x00，打印收发的字节；之后再看 `MCU_RESP` 是否被 SPI 活动带起来。
+
+## 20. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

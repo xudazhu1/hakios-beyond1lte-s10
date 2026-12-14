@@ -387,6 +387,26 @@ usi_mode_probe(void)
 	    rd(bus.cmu, 0x2C0), rd(bus.cmu, 0x2084), rd(bus.cmu, 0x2110), rd(bus.cmu, 0x2114));
 }
 
+static void
+ssi_hello_try(void)
+{
+	uint8_t ab[16], rx[16] = { 0 };
+	uint32_t v = 0;
+
+	memset(ab, 0x80, sizeof(ab));
+	memset(rx, 0, sizeof(rx));
+	if (ssi_frame(ab, rx, sizeof(ab)) == 0) {
+		say("gps: SPI autobaud (16 x 0x80) -> %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7]);
+	}
+	if (ssi_reg_read(HSI_CTRL, &v) == 0) {
+		say("gps: SSI read HSI_CTRL %08x: %08x\n", HSI_CTRL, v);
+	}
+	if (ssi_reg_read(0x00000000, &v) == 0) {
+		say("gps: SSI read 0: %08x\n", v);
+	}
+}
+
 static bool
 power_on(void)
 {
@@ -399,14 +419,18 @@ power_on(void)
 	ldo = pmic_ldo21_read();
 	say("gps: 2: vdd_mcu_1p8 (LDO21M) reads %02x: %s, %s\n", ldo,
 	    (ldo & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V", (ldo & LDO_ON) == LDO_ON ? "on" : "NOT on");
-	if ((ldo & LDO_VSEL) != LDO_1V8 || (ldo & LDO_ON) != LDO_ON) {
-		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_1V8, LDO_VSEL);
-		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_ON, LDO_ON);
+	if ((ldo & LDO_ON) == LDO_ON) {
+		/* A warm PMIC leaves it on; a cold start for the chip needs the rail cycled. */
+		say("gps: 2: LDO21M on already; off 100 ms for a cold start\n");
+		(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, 0, LDO_ON);
 		delay(100000);
-		ldo = pmic_ldo21_read();
-		say("gps: 2: LDO21M written 1.8 V and on; now reads %02x: %s, %s\n", ldo,
-		    (ldo & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V", (ldo & LDO_ON) == LDO_ON ? "on" : "NOT on");
 	}
+	(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_1V8, LDO_VSEL);
+	(void)hakios_acpm_pmic_update_ch(S2MPS19_ACPM_CH, S2MPS19_TYPE_PMIC, LDO21, LDO_ON, LDO_ON);
+	delay(100000);
+	ldo = pmic_ldo21_read();
+	say("gps: 2: LDO21M written 1.8 V and on; now reads %02x: %s, %s\n", ldo,
+	    (ldo & LDO_VSEL) == LDO_1V8 ? "1.8 V" : "not 1.8 V", (ldo & LDO_ON) == LDO_ON ? "on" : "NOT on");
 
 	/* PERIC1's IP clock comes from CLKCMU_PERIC1_IP, whose gate is in CMU_CMU (0x1a240000): 0x20c4 for the bus,
 	 * 0x20c8 for the IP side; SYSREG_PERIC1's PCLK is 0x2094. gl678 showed the USI block's own registers
@@ -464,6 +488,12 @@ power_on(void)
 	say("gps: 2: MCU_RESP %s (4 x %u ms at most); HOST_REQ %u, SHUB_INT %u\n",
 	    answer ? "answered" : "did NOT answer", HELLO_MS, pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN),
 	    pin_get(alive, SHUB_INT_BANK, SHUB_INT_PIN));
+	if (!answer) {
+		ssi_hello_try();
+		say("gps: 2: after the SPI try: MCU_RESP %u HOST_REQ %u SHUB_INT %u\n",
+		    pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN), pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN),
+		    pin_get(alive, SHUB_INT_BANK, SHUB_INT_PIN));
+	}
 	pins_show();
 	return answer;
 }

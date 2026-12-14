@@ -15,7 +15,7 @@
 | 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40 |
 | 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic` |
 | Wi-Fi | ✅ | BCM4375（PCIe） |
-| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：gl682 修正 USI16 模式字地址（0x10821048），见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
+| GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：gl682 打通 SPI（USI16 模式字 0x10821048），gl683 试 autobaud/SSI，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
 | 蓝牙 | ❌ | BCM4375，固件/配对未完成 |
 | 蜂窝 | ❌ | 无通话/SMS |
 | 摄像头 | ❌ | 未开始 |
