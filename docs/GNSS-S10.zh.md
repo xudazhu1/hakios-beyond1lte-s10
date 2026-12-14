@@ -1238,7 +1238,30 @@ gps: GNSS: ESW seg 0 +0: gave up after 4 rounds
   `enable_log_to_host` 之后、`disable_indoor` 之前；
 - bri/ESW 阶段不再打开任何 facility，避免把 baseband 的 PASSTHROUGH 窗口打挂。
 
-## 125. 事实来源
+## 125. gl732 结果（引擎真正启动）
+
+- boot 正常，无 panic；
+- bri 恢复：PASSTHROUGH 4 包、`flow control echo: 01 33 0e 10`、ESW seg0/seg1 + stub 写入成功；
+- RESET #2 成功（`MCU_RESP came back`）、serial 1–5 全 ACK、ON；
+- ON 后 facility 4/4 ACK，hub log 出现真正的引擎状态：
+
+```
+Broadcom Gnss enabled log to host LogPriorityMask 127.
+GlMeImpl::OnDisableIndoorDetection / GlMe_PeIfImpl::OnDisableIndoorDetection
+GlOnChipReqMgr::ProcessPowerCycleLogic: MeIfStateOn, MeEngLoaded, Asic On, 1000, 13000.
+GlMe_PeIfImpl::SendAsicDacData
+```
+
+`MeIfStateOn, MeEngLoaded, Asic On` = 测量引擎已加载、ASIC 已开；`disable_indoor` 实际生效
+（OnDisableIndoorDetection），尽管 `PVT gnss_start` 的 ACK 丢了（`not acknowledged`）。
+30 秒的读取窗口在卫星/PVT 结果之前就结束了。
+
+## 126. gl733
+
+- ON 之后 `ssi_tl_read("meif")` 从 30 秒延长到 **120 秒**；
+- hub log 中含 `$GP/$GN/$GL/$BD/$GA` 或 `NMEA` 的行以 `gps: NMEA:` 前缀打印，便于在启动日志里找。
+
+## 127. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

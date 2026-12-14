@@ -523,6 +523,23 @@ tl_ascii(char *out, size_t room, const uint8_t *p, uint16_t n)
 	out[k] = 0;
 }
 
+/* A plain substring test: the kernel's libkern has no strstr. */
+static bool
+tl_has(const char *text, const char *needle)
+{
+	for (size_t i = 0; text[i] != 0; i++) {
+		size_t j = 0;
+
+		while (needle[j] != 0 && text[i + j] == needle[j]) {
+			j++;
+		}
+		if (needle[j] == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* The RPCs of a packet's payload: RPC 0x03 is the version [u32 asic][u32 rom][u32 patch level]; the app's
  * SENSOR_RSP (0x21) and SENSOR_REQ (0x20) carry its sensor frames, and everything else is logged for the record. */
 static void
@@ -553,7 +570,15 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 				char ltext[200];
 
 				tl_ascii(ltext, sizeof(ltext), d + 2, tn);
-				say("gps: GNSS: hub log: %s\n", ltext);
+				/* The engine's own sentences and measurement reports are the point of all this:
+				 * mark them so they stand out in a long boot, and keep the rest of the hub's text
+				 * as it comes. */
+				if (tl_has(ltext, "$GP") || tl_has(ltext, "$GN") || tl_has(ltext, "$GL") ||
+				    tl_has(ltext, "$BD") || tl_has(ltext, "$GA") || tl_has(ltext, "NMEA")) {
+					say("gps: NMEA: %s\n", ltext);
+				} else {
+					say("gps: GNSS: hub log: %s\n", ltext);
+				}
 			}
 			continue;
 		}
@@ -1606,7 +1631,7 @@ rom_gnss_start(void)
 						}
 					}
 				}
-				packets = ssi_tl_read("meif", 30000);
+				packets = ssi_tl_read("meif", 120000);
 				say("gps: GNSS: %d packets after gnss_start\n", packets);
 			}
 		}
