@@ -1401,8 +1401,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl746 说明 S10 固件上 0e/16 会输出 `CkgGetRuntimeInfo` 并让日志流停止（Scion 也警告这个 facility 会刷屏）；
 - Scion 的 S9 经验：GlOnChipReqMgr/MicroNav/ME 日志只需要 **0x4f 和 0x97**，0e/16 单独开没有有用输出；
 - gl747：facilities 改为 `{0x4f, 0x97}`，仍 2 秒间隔、间隔中读日志；其余诊断（RPC 0x18、心跳、重试）保留。
+- **gl747 结果**：能开机、无 panic；`disable_indoor`/`gnss_start`/`enable_log_to_host` 全 ACK；facilities 2/2 ACK；
+  hub log 恢复为 **158 条**（`ff00` 到 `ffb5`，最后是 `GlMe_PeIfImpl::SendAsicDacData`），但 10 秒后包数停在 154；
+  之后 110 秒心跳 `0 new packets, last status 16 len 128`；无 NMEA、无 assert。
 
-## 140. 事实来源
+## 140. gl748：加回 0x16（ONCHIP_NMEA 的 log category 22）
+
+- Scion 文档：`ONCHIP_NMEA` 是 **log category 22**，即 facility `0x16`；gl747 的 `{0x4f,0x97}` 没开 22，所以看不到 NMEA；
+- gl746 已证明 `0x0e` 是 `CkgGetRuntimeInfo` 的来源并会让日志流停止；
+- gl748：facilities 改为 `{0x16, 0x4f, 0x97}`，2 秒间隔、间隔中读日志，其余不变。
+
+## 141. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
