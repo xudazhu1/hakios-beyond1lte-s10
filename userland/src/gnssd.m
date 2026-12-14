@@ -1192,7 +1192,6 @@ replay_tick(void)
 {
 	char l[256];
 	bool gga = false;
-
 	for (;;) {
 		long at = ftell(replay);
 		if (fgets(l, sizeof(l), replay) == NULL) { rewind(replay); break; }
@@ -1205,6 +1204,26 @@ replay_tick(void)
 	nmea_close_epoch(&file_parser, fix_ready);
 }
 
+/* -n sysctl:<name>: the kernel's GNSS driver posts its ONCHIP_NMEA lines to a sysctl
+ * (kern.hakios.nmea) when a cdev node is not an option; poll it and feed the usual parser. */
+static void
+sysctl_tick(void)
+{
+	char b[512];
+	size_t len = sizeof(b);
+
+	if (sysctlbyname(nmea_path + 7, b, &len, NULL, 0) != 0 || len == 0) return;
+	for (size_t i = 0; i < len; i++) {
+		if (b[i] == '\n' || linelen == sizeof(linebuf) - 1) {
+			linebuf[linelen] = 0;
+			if (linelen) nmea_sentence(&file_parser, linebuf, fix_ready);
+			linelen = 0;
+		} else {
+			linebuf[linelen++] = b[i];
+		}
+	}
+}
+
 static void
 file_on(void)
 {
@@ -1212,6 +1231,14 @@ file_on(void)
 
 	nmea_reset(&file_parser);
 	linelen = 0;
+	if (strncmp(nmea_path, "sysctl:", 7) == 0) {
+		src_tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+		dispatch_source_set_timer(src_tick, dispatch_time(DISPATCH_TIME_NOW, 0), 200 * NSEC_PER_MSEC,
+		    50 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(src_tick, ^{ sysctl_tick(); });
+		dispatch_resume(src_tick);
+		return;
+	}
 	if (strcmp(nmea_path, "-") != 0 && stat(nmea_path, &st) == 0 && S_ISREG(st.st_mode)) {
 		replay = fopen(nmea_path, "r");
 		if (replay == NULL) { set_state(@"error", @(strerror(errno))); return; }

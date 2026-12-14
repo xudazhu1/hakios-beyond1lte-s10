@@ -48,21 +48,16 @@
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
-#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include <sys/conf.h>
 #include <sys/errno.h>
-#include <sys/fcntl.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_spi.h>
 #include <sys/hakios.exynos9820_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
-#include <sys/uio.h>
-#include <sys/vnode.h>
-#include <miscfs/devfs/devfs.h>
 #include "hakios.bcm_shub.h"
 #include "hakios.bcm_gps_patch.h"       /* bcm4775_patch[]: the <Blob> of Samsung's r_os/bbd_patch_file_beyond.h */
 #include "hakios.bcm_gps_esw.h"         /* the 4 ESW segments from gpsd's a4775_B0_ImageSegments */
@@ -538,12 +533,11 @@ tl_ascii(char *out, size_t room, const uint8_t *p, uint16_t n)
  * the fixes to locationd over Apple's gpsd protocol. This is the split Samsung's lhd/gpsd
  * have: the transport in the kernel, the NMEA/gpsd state machine in user space.
  */
-#define NMEA_DEV_NAME "hakios-nmea"
+SYSCTL_DECL(_kern_hakios);      /* the node is drivers/core/hakios.platform.c's */
+
 #define NMEA_RING (16 * 1024)
 static uint8_t nmea_ring[NMEA_RING];
 static uint32_t nmea_head, nmea_tail;
-static int nmea_readers;
-static bool nmea_waiting;
 static LCK_GRP_DECLARE(nmea_lck_grp, "hakios_nmea");
 static LCK_MTX_DECLARE(nmea_lock, &nmea_lck_grp);
 
@@ -551,106 +545,37 @@ static void
 nmea_post(const char *line, size_t n)
 {
 	lck_mtx_lock(&nmea_lock);
-	if (nmea_readers > 0 && NMEA_RING - (nmea_head - nmea_tail) > n) {
+	if (NMEA_RING - (nmea_head - nmea_tail) > n) {
 		for (size_t i = 0; i < n; i++) {
 			nmea_ring[nmea_head++ % NMEA_RING] = (uint8_t)line[i];
 		}
 		nmea_ring[nmea_head++ % NMEA_RING] = '\n';
-		if (nmea_waiting) {
-			nmea_waiting = false;
-			wakeup(&nmea_head);
-		}
 	}
 	lck_mtx_unlock(&nmea_lock);
 }
 
+/* kern.hakios.nmea: everything posted since the last read, as text. gnssd polls it (its -n
+ * "sysctl:kern.hakios.nmea"): a cdev made from this driver's thread panicked the serial console
+ * in gl736-gl738 ("Console I/O from interrupt-disabled context"), so this path never touches
+ * devfs. */
 static int
-nmea_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+nmea_sysctl SYSCTL_HANDLER_ARGS
 {
-	lck_mtx_lock(&nmea_lock);
-	nmea_readers++;
-	lck_mtx_unlock(&nmea_lock);
-	return 0;
-}
-
-static int
-nmea_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
-{
-	lck_mtx_lock(&nmea_lock);
-	if (nmea_readers > 0 && --nmea_readers == 0) {
-		nmea_tail = nmea_head;
-	}
-	lck_mtx_unlock(&nmea_lock);
-	return 0;
-}
-
-static int
-nmea_read(__unused dev_t dev, struct uio *uio, int ioflag)
-{
-	uint8_t chunk[512];
-	int error = 0;
+	uint8_t buf[1024];
+	size_t n = 0;
 
 	lck_mtx_lock(&nmea_lock);
-	while (nmea_head == nmea_tail) {
-		if (ioflag & IO_NDELAY) {
-			lck_mtx_unlock(&nmea_lock);
-			return EWOULDBLOCK;
-		}
-		nmea_waiting = true;
-		error = msleep(&nmea_head, &nmea_lock, PZERO | PCATCH, NMEA_DEV_NAME, NULL);
-		if (error != 0) {
-			lck_mtx_unlock(&nmea_lock);
-			return error;
-		}
-	}
-	while (nmea_head != nmea_tail && uio_resid(uio) > 0) {
-		uint32_t k = 0;
-
-		while (k < sizeof(chunk) && nmea_head != nmea_tail && (user_ssize_t)k < uio_resid(uio)) {
-			chunk[k++] = nmea_ring[nmea_tail++ % NMEA_RING];
-		}
-		lck_mtx_unlock(&nmea_lock);
-		error = uiomove((caddr_t)chunk, (int)k, uio);
-		lck_mtx_lock(&nmea_lock);
-		if (error != 0) {
-			break;
-		}
+	while (nmea_head != nmea_tail && n < sizeof(buf)) {
+		buf[n++] = nmea_ring[nmea_tail++ % NMEA_RING];
 	}
 	lck_mtx_unlock(&nmea_lock);
-	return error;
-}
-
-static int
-nmea_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
-{
-	return EINVAL;
-}
-
-static const struct cdevsw nmea_cdevsw = {
-	.d_open = nmea_open,
-	.d_close = nmea_close,
-	.d_read = nmea_read,
-	.d_write = nmea_write,
-	.d_ioctl = eno_ioctl,
-	.d_stop = eno_stop,
-	.d_reset = eno_reset,
-	.d_select = eno_select,
-	.d_mmap = eno_mmap,
-	.d_strategy = eno_strat,
-	.d_type = 0,
-};
-
-static void
-nmea_device_init(void)
-{
-	int major = cdevsw_add(-1, &nmea_cdevsw);
-
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, NMEA_DEV_NAME) == NULL) {
-		say("gps: /dev/%s could not be made\n", NMEA_DEV_NAME);
-		return;
+	if (n == 0) {
+		return 0;
 	}
-	say("gps: /dev/%s made\n", NMEA_DEV_NAME);
+	return SYSCTL_OUT(req, buf, n);
 }
+SYSCTL_PROC(_kern_hakios, OID_AUTO, nmea, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    nmea_sysctl, "A", "the on-chip GNSS engine's ONCHIP_NMEA sentences since the last read");
 
 static const char *
 tl_find(const char *text, const char *needle)
@@ -2059,11 +1984,6 @@ static void
 gps_thread(__unused void *arg, __unused wait_result_t result)
 {
 	delay(3000000);         /* 3 s: the devices and ACPM are up by then */
-	nmea_device_init();     /* /dev/hakios-nmea, for gnssd's -n (the NMEA from the engine's logs) */
-	/* cdevsw_add/devfs_make_node leave the CPU with interrupts disabled here (gl736/gl737 then
-	 * panicked on the next say(): "Console I/O from interrupt-disabled context"); put them back
-	 * before the driver's own logging and its waits. */
-	ml_set_interrupts_enabled(TRUE);
 	run();
 	thread_terminate(current_thread());
 }

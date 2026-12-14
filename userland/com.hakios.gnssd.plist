@@ -15,7 +15,7 @@
 		     FIFO (-n) and serves the fixes to locationd as com.apple.gpsd: Samsung's lhd/gpsd split, with
 		     the transport in the kernel. -->
 		<string>-n</string>
-		<string>/dev/hakios-nmea</string>
+		<string>sysctl:kern.hakios.nmea</string>
 	</array>
 	<key>MachServices</key>
 	<dict>
