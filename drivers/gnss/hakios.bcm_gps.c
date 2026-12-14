@@ -918,6 +918,22 @@ rom_gnss_start(void)
 		}
 		packets = ssi_tl_read("bri", 2000);
 		say("gps: GNSS: %d packets after bri autobaud\n", packets);
+		/* bri bring-up (Scion's S9 reading): hardware flow control, then the HW version register. */
+		{
+			static const uint8_t fc[] = { 0xff, 0x00, 0xfd, 0x0f, 0x01, 0x33, 0x0e, 0x10, 0xfc };
+			static const uint8_t ver[] = { 0xff, 0x00, 0xfd, 0x09, 0x00, 0x00, 0x00, 0xc0, 0xfc };
+
+			if (meif_passthru(fc, sizeof(fc), 2)) {
+				say("gps: GNSS: bri flow control sent\n");
+			}
+			packets = ssi_tl_read("bri", 1500);
+			say("gps: GNSS: %d packets after bri flow control\n", packets);
+			if (meif_passthru(ver, sizeof(ver), 3)) {
+				say("gps: GNSS: bri HW version request sent\n");
+			}
+			packets = ssi_tl_read("bri", 1500);
+			say("gps: GNSS: %d packets after bri HW version\n", packets);
+		}
 	}
 	packets = ssi_tl_read("gnss", 3000);
 	say("gps: GNSS: %d packets read after MEIF (0x1F/0x38 would show above)\n", packets);

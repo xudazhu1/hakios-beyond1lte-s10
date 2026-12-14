@@ -642,7 +642,26 @@ app: RPC 1f ... a5 93 02 00 12 00 05 04 07 10 02 80 ...  ← MEIF ERROR (id 2)
 - RESET(serial 1) → 等 1 秒 → **PASSTHROUGH(serial 2)** → 等 2 秒 → bri autobaud(serial 1) → 等 2 秒；
 - 去掉中间所有配置（SW_UPLOAD/CONFIG_GET/CONFIG_SET 留到 ESW 加载之后、IDLE 之前）。
 
-## 59. 事实来源
+## 60. gl702 的日志（`logs/usb-console-gps702.txt`）——PASSTHROUGH 成功
+
+```
+RPC 1f ... a5 93 04 00 14 00 01 ...              ← STATE_REPORT (RESET)
+GNSS: MEIF CONTROL(PASSTHROUGH) sent
+RPC 1f ... a5 93 00 00 06 00 02 00 08 00 ...     ← ACK
+RPC 1f ... a5 93 04 00 14 00 01 00 00 00 0a 00 ... ← STATE_REPORT SETUP→PASSTHROUGH
+GNSS: bri autobaud (16 x 0x80) sent
+```
+
+- **CONTROL(PASSTHROUGH) → ACK + STATE_REPORT `01 → 0a`（SETUP → PASSTHROUGH）**，通道打开；
+- bri autobaud 没有回包，与 Scion 的记录一致（autobaud 本身不应答）。
+
+## 61. gl703
+
+- PASSTHROUGH 之后按 bri 协议发 **hardware flow control**（`ff 00 fd 0f 01 33 0e 10 fc`）和
+  **HW version 读**（`ff 00 fd 09 00 00 00 c0 fc`）；
+- 期望 flow control 回 echo、version 回 `fe 00 fd x9 ...`（0x3000000F）。
+
+## 62. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
