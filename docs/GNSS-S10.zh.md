@@ -274,7 +274,19 @@ gl682 起改为写 `0x10821048`。
   读：先 3 字节（status, u16 len），再 len+3 字节，payload 从第 4 字节起。
 - 流程：autobaud 36×0x80 → INTERNAL seq request → 读响应 → RPC 0x00 → 读 RPC 0x03（ASIC/ROM/patch）。
 
-## 25. 事实来源
+## 25. gl685 的日志（`logs/usb-console-gps685.txt`）
+
+- ROM 确认（`0091fff8` / `0001a7d1`）。
+- autobaud 36×0x80 与 TL sync 请求都发出去了，但读回 0 字节；**SPI 之后 `HOST_REQ` 变成 1**——芯片有数据等着
+  主机来读，说明它收到了我们的东西（或它有启动信息要发）。
+- version 应答 0 字节。
+
+## 26. gl686
+
+- 读操作改为**按 `HOST_REQ` 轮询**（500 ms），全双工读命令 `0x10` 与半双工 `0x30` 都试；
+- 打印读头的 `status`/`length`，以判断是“没数据”还是“帧格式不对”。
+
+## 27. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

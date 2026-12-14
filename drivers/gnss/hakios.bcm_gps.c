@@ -409,24 +409,29 @@ ssi_stream_write(const uint8_t *p, size_t n)
 	return ssi_frame(ssi_txbuf, NULL, (uint32_t)n + 5) == 0;
 }
 
-/* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. */
+/* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. The read
+ * frame's command byte is 0x10 in full duplex (SSI_WRITE_TRANS) or 0x30 in half duplex (SSI_READ_TRANS), both with
+ * the 2-byte length; gl685 read nothing back although HOST_REQ rose, so both are tried. */
 static size_t
-ssi_stream_read(uint8_t *out, size_t max)
+ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max)
 {
 	uint32_t len;
+	uint8_t status;
 
 	memset(ssi_txbuf, 0, 3);
-	ssi_txbuf[0] = 0x10;
+	ssi_txbuf[0] = cmd;
 	memset(ssi_rxbuf, 0, 3);
 	if (ssi_frame(ssi_txbuf, ssi_rxbuf, 3) != 0) {
 		return 0;
 	}
+	status = ssi_rxbuf[0];
 	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
 	if (len == 0 || len + 3 > sizeof(ssi_rxbuf) || len > max) {
+		say("gps: SSI read cmd %02x: status %02x, length %u (nothing to take)\n", cmd, status, len);
 		return 0;
 	}
 	memset(ssi_txbuf, 0, len + 3);
-	ssi_txbuf[0] = 0x10;
+	ssi_txbuf[0] = cmd;
 	memset(ssi_rxbuf, 0, len + 3);
 	if (ssi_frame(ssi_txbuf, ssi_rxbuf, len + 3) != 0) {
 		return 0;
@@ -437,6 +442,27 @@ ssi_stream_read(uint8_t *out, size_t max)
 	}
 	memcpy(out, ssi_rxbuf + 3, len);
 	return len;
+}
+
+/* Take what the chip has: with HOST_REQ up, poll both read commands for `ms`. */
+static size_t
+ssi_read_poll(uint8_t *out, size_t max, int ms)
+{
+	int i;
+	size_t n;
+
+	for (i = 0; i < ms / 10; i++) {
+		if (pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN)) {
+			if ((n = ssi_stream_read_cmd(0x10, out, max)) != 0) {
+				return n;
+			}
+			if ((n = ssi_stream_read_cmd(0x30, out, max)) != 0) {
+				return n;
+			}
+		}
+		delay(10000);
+	}
+	return 0;
 }
 
 static void
@@ -489,7 +515,7 @@ rom_sync(void)
 		return;
 	}
 	delay(100000);
-	got = ssi_stream_read(data, sizeof(data));
+	got = ssi_read_poll(data, sizeof(data), 500);
 	tl_dump("sync answer", data, got);
 
 	p.seq = 2;
@@ -498,8 +524,7 @@ rom_sync(void)
 	p.payload = payload;
 	n = shub_tl_build(pkt, sizeof(pkt), &p);
 	if (n != 0 && ssi_stream_write(pkt, n)) {
-		delay(150000);
-		got = ssi_stream_read(data, sizeof(data));
+		got = ssi_read_poll(data, sizeof(data), 500);
 		tl_dump("version answer", data, got);
 	}
 }
