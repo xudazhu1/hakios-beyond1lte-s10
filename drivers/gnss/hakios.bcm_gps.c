@@ -1479,13 +1479,11 @@ pvt_text(const char *text)
 static int
 meif_log_facilities(void)
 {
-	/* gl746: 0x0e/0x16 (with the rest) made the hub print CkgGetRuntimeInfo twice
-	 * and then stop the log for the whole 120 s window (every read status 16,
-	 * length 128, all zero). gl747: 0x4f/0x97 alone kept the hub's ME log flowing
-	 * (158 lines) but never showed ONCHIP_NMEA. That sentence is log category 22
-	 * (0x16), so 0x16 has to be on; 0x0e is the one that floods Ckg. Turn on
-	 * 0x16, 0x4f and 0x97; leave 0x0e out. */
-	static const uint8_t facilities[] = { 0x16, 0x4f, 0x97 };
+	/* gl746/748: 0x16 is what floods CkgGetRuntimeInfo and stops the log for the
+	 * whole read window; it is not where ONCHIP_NMEA comes from. gl747: 0x4f/0x97
+	 * alone kept the hub's ME log flowing (158 lines) but never showed NMEA. Try
+	 * 0x0e with 0x4f/0x97: 0x0e was in gl734's working set and does not print Ckg. */
+	static const uint8_t facilities[] = { 0x0e, 0x4f, 0x97 };
 	uint8_t pay[16];
 	int ok = 0;
 
@@ -1795,7 +1793,7 @@ rom_gnss_start(void)
 							{
 								int ok = meif_log_facilities();
 
-								say("gps: GNSS: RPC 0x2B log facilities 16/4f/97: %d of 3 acknowledged\n", ok);
+								say("gps: GNSS: RPC 0x2B log facilities 0e/4f/97: %d of 3 acknowledged\n", ok);
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);

@@ -1410,8 +1410,16 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - Scion 文档：`ONCHIP_NMEA` 是 **log category 22**，即 facility `0x16`；gl747 的 `{0x4f,0x97}` 没开 22，所以看不到 NMEA；
 - gl746 已证明 `0x0e` 是 `CkgGetRuntimeInfo` 的来源并会让日志流停止；
 - gl748：facilities 改为 `{0x16, 0x4f, 0x97}`，2 秒间隔、间隔中读日志，其余不变。
+- **gl748 结果**：能开机、无 panic；三个 facility 全 ACK；但只出现 `ff00` 和两条 `CkgGetRuntimeInfo`，
+  日志再次停止；120 秒心跳 0 packets、`status 16 len 128`，无 NMEA。说明 **Ckg 来自 0x16**，0x16 不是 NMEA 来源。
 
-## 141. 事实来源
+## 141. gl749：试 0x0e（不含 0x16）
+
+- gl747（4f/97）日志正常但无 NMEA；gl746/748 证明 0x16 会出 Ckg 并卡住日志；
+- 唯一未单独试过的是 0x0e（gl734 成功组合中有它，且当时没有 Ckg）；
+- gl749：facilities `{0x0e, 0x4f, 0x97}`，2 秒间隔、间隔中读日志。
+
+## 142. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
