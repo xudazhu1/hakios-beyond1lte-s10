@@ -1330,66 +1330,40 @@ rom_gnss_start(void)
 				packets = ssi_tl_read("bri", 2000);
 				say("gps: GNSS: %d packets after GetOutOfLegacy\n", packets);
 
-				/* Handover to the on-chip engine, Scion's S9 order: the second RESET puts the baseband
-				 * back in its boot ROM but the RAM keeps the overlay (esw_ctrl retain), so the engine
-				 * has its ESW. Serials restart at 1 after a RESET: SW_UPLOAD 1, then IDLE 2.
-				 * gl709/711/713: the RESET sometimes caught the baseband before its ESW had finished
-				 * coming up (GetOutOfLegacy's `e0` packet is the start, not the end), and MCU_RESP then
-				 * stayed low for 20+ s. Wait longer, and re-issue the RESET if the pin does not come back. */
+				/* gl721: no second RESET. It wedged the ME's baseband bring-up in most boots
+				 * (gl709/711/713/714/715-720: MCU_RESP low, nothing answered); the baseband is already
+				 * running the ESW here (GetOutOfLegacy's `e0`). Go straight to the config and IDLE,
+				 * with the MEIF serial continuing from the bri session (no reset, no restart at 1). */
 				delay(2000);
-				for (int r = 0; r < 3; r++) {
-					if (r != 0) {
-						say("gps: GNSS: MCU_RESP did not come back; RESET #2 again (%d)\n", r + 1);
-					}
-					if (meif_send(3, st, sizeof(st), 0)) {
-						say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
-					}
-					/* Leave the bus alone while the ME brings the baseband back up: every failed
-					 * handover (gl709/711/713/714) read SPI right through this window, and the chip
-					 * never came back; the two that worked (gl710/712) saw its sensor log after. */
-					delay(3000);
-					packets = ssi_tl_read("meif", 2000);
-					say("gps: GNSS: %d packets after the second RESET\n", packets);
-					if (mcu_ready(8000)) {
-						break;
-					}
-					say("gps: GNSS: MCU_RESP still low after the second RESET\n");
-				}
-				delay(500);
-				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,0,0;", 0, 1)) {
-					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,0,0; sent (serial 1)\n");
+				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,0,0;", 0, bri_serial++)) {
+					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,0,0; sent\n");
 				} else {
-					say("gps: GNSS: SW_UPLOAD not acknowledged (serial 1)\n");
+					say("gps: GNSS: SW_UPLOAD not acknowledged\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
-				if (meif_logging_on(2)) {
-					say("gps: GNSS: CONFIG_SET logging on sent (serial 2)\n");
+				if (meif_logging_on(bri_serial++)) {
+					say("gps: GNSS: CONFIG_SET logging on sent\n");
 				} else {
-					say("gps: GNSS: CONFIG_SET logging not acknowledged (serial 2)\n");
+					say("gps: GNSS: CONFIG_SET logging not acknowledged\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
-				/* esw_ctrl's Load bit makes the ME bring the baseband up (it goes through bri
-				 * again): MCU_RESP dips for seconds, so wait it out before IDLE, and retry IDLE. */
-				if (!mcu_ready(15000)) {
-					say("gps: GNSS: MCU_RESP still low 15 s after SW_UPLOAD\n");
-				}
 				delay(1000);
 				{
 					bool idle_sent = false;
+					uint8_t idle_serial = bri_serial++;
 
 					for (int t = 0; t < 6 && !idle_sent; t++) {
 						if (t != 0) {
-							(void)mcu_ready(3000);
 							delay(500);
 						}
-						idle_sent = meif_send_ms(3, idle, sizeof(idle), 3, 1500);
+						idle_sent = meif_send_ms(3, idle, sizeof(idle), idle_serial, 1500);
 					}
 					if (idle_sent) {
-						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial 3)\n");
+						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial %u)\n", idle_serial);
 					} else {
-						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial 3)\n");
+						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", idle_serial);
 					}
 				}
 				packets = ssi_tl_read("meif", 15000);

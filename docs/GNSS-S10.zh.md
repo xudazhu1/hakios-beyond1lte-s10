@@ -956,7 +956,19 @@ CONFIG_SET logging not acknowledged (serial 2)
 - `esw_ctrl` 改为 **`1,0,0`**：Retain=1（ESW 已保留，不要重新加载）、Load=0、无动态电源；
 - 其余交接流程（RESET → SW_UPLOAD → logging → IDLE）不变。
 
-## 99. 事实来源
+## 99. gl720 的日志：还是卡在 RESET #2
+
+- RESET #2 后 2 个包、MCU_RESP 低，重发 RESET 无效，SW_UPLOAD 根本没发出去；
+- 统计：RESET #2 只有 gl710/712/719 三次没卡，其余（gl709/711/713/714/715/716/717/718/720）全卡死；
+- RESET #2 的成功率太低，它本身是主要障碍。
+
+## 100. gl721
+
+- **去掉 RESET #2**：ESW 已在 PASSTHROUGH 里启动（`e0`），baseband 正在跑；
+- 直接 SW_UPLOAD（`esw_ctrl:1,0,0`）→ logging → IDLE；
+- MEIF serial **不再从 1 重新开始**，而是延续 bri 会话的 `bri_serial` 连续计数（不重置就不跳号）。
+
+## 101. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
