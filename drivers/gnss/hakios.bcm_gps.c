@@ -2057,8 +2057,8 @@ run(void)
 static void
 gps_thread(__unused void *arg, __unused wait_result_t result)
 {
-	nmea_device_init();     /* /dev/hakios-nmea, for gnssd's -n (the NMEA from the engine's logs) */
 	delay(3000000);         /* 3 s: the devices and ACPM are up by then */
+	nmea_device_init();     /* /dev/hakios-nmea, for gnssd's -n (the NMEA from the engine's logs) */
 	run();
 	thread_terminate(current_thread());
 }
