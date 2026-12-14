@@ -905,6 +905,50 @@ meif_logging_on(uint8_t serial)
 	return meif_send_ms(6, body, sizeof(body), serial, 1200);
 }
 
+/* CONFIG_SET (id 6) with gpsd's items, no EXT_OSC: 5 MEASUREMENT_CONF, 8 ME_OSC_PARAMS,
+ * 0x8002 MISC_CONFIG, 0x8006 PLATFORM_SPECIFIC, 7 RF_PARAMS, 0x8001 LOGGINGS on. Sizes include the
+ * 4-byte item header. Values from gpsd's builder / Scion's gnss.md. */
+static bool
+meif_config_set_full(uint8_t serial)
+{
+	uint8_t body[80];
+	size_t at = 0;
+	static const uint8_t item5[12] = { 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x06, 0x00,
+	    0x0a, 0x00, 0x0a, 0x00 };
+	static const uint8_t item8[4] = { 0x00, 0x02, 0x01, 0x00 };
+	static const uint8_t misc[12] = { 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const uint8_t logs[12] = { 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 };
+
+	body[at++] = 6;
+	body[at++] = 0;                                 /* six items */
+	body[at++] = 5; body[at++] = 0; body[at++] = 16; body[at++] = 0;
+	memcpy(body + at, item5, sizeof(item5)); at += sizeof(item5);
+	body[at++] = 8; body[at++] = 0; body[at++] = 8; body[at++] = 0;
+	memcpy(body + at, item8, sizeof(item8)); at += sizeof(item8);
+	body[at++] = 0x02; body[at++] = 0x80; body[at++] = 16; body[at++] = 0;
+	memcpy(body + at, misc, sizeof(misc)); at += sizeof(misc);
+	body[at++] = 0x06; body[at++] = 0x80; body[at++] = 8; body[at++] = 0;
+	memset(body + at, 0, 4); at += 4;
+	body[at++] = 7; body[at++] = 0; body[at++] = 8; body[at++] = 0;
+	memset(body + at, 0, 4); at += 4;
+	body[at++] = 0x01; body[at++] = 0x80; body[at++] = 16; body[at++] = 0;
+	memcpy(body + at, logs, sizeof(logs)); at += sizeof(logs);
+	return meif_send_ms(6, body, (uint16_t)at, serial, 1200);
+}
+
+/* CONFIG_SET with EXT_LNA (sub-block 25 = 1), Scion's gnssd sends it between the config and IDLE. */
+static bool
+meif_ext_lna(uint8_t serial)
+{
+	uint8_t body[10];
+
+	body[0] = 1;
+	body[1] = 0;                                    /* one item */
+	body[2] = 25; body[3] = 0; body[4] = 8; body[5] = 0;
+	body[6] = 1; body[7] = 0; body[8] = 0; body[9] = 0;
+	return meif_send_ms(6, body, sizeof(body), serial, 1200);
+}
+
 /* MEIF SW_UPLOAD (id 0x10): [u16 type][u32 arg][text][zero pad to 4]. Type 0x8000 carries the config strings, e.g.
  * `lte_band_13:0;esw_ctrl:1,1,0;` (Scion's S9 sequence: Retain ESW, Load ESW, no dynamic power). */
 static bool
@@ -1333,63 +1377,92 @@ rom_gnss_start(void)
 				/* gl721: no second RESET. It wedged the ME's baseband bring-up in most boots
 				 * (gl709/711/713/714/715-720: MCU_RESP low, nothing answered); the baseband is already
 				 * running the ESW here (GetOutOfLegacy's `e0`). Go straight to the config and IDLE,
-				 * with the MEIF serial continuing from the bri session (no reset, no restart at 1). */
+				 * with the MEIF serial continuing from the bri session (no reset, no restart at 1).
+				 * gl721-724 got to IDLE that way (STATE_REPORT 4), but ON was always NACKed. Scion's
+				 * gnssd (d8957eb run) has the working order: RESET (serial outside the count), then
+				 * serials 1-5 - esw_ctrl:1,1,0, gpsd's full CONFIG_SET (no EXT_OSC), EXT_LNA, IDLE,
+				 * ON, each confirmed by a STATE_REPORT. Follow that. */
 				delay(2000);
-				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,0,0;", 0, bri_serial++)) {
-					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,0,0; sent\n");
+				{
+					bool reset_ok = false;
+
+					for (int r = 0; r < 3 && !reset_ok; r++) {
+						if (r != 0) {
+							say("gps: GNSS: MCU_RESP did not come back; RESET #2 again (%d)\n", r + 1);
+						}
+						if (meif_send(3, st, sizeof(st), 0)) {
+							say("gps: GNSS: MEIF CONTROL(RESET) #2 sent\n");
+						}
+						delay(3000);
+						packets = ssi_tl_read("meif", 2000);
+						say("gps: GNSS: %d packets after the second RESET\n", packets);
+						reset_ok = mcu_ready(8000);
+						if (!reset_ok) {
+							say("gps: GNSS: MCU_RESP still low after the second RESET\n");
+						}
+					}
+					if (!reset_ok) {
+						say("gps: GNSS: the second RESET never brought MCU_RESP back\n");
+					}
+				}
+				delay(500);
+				bri_serial = 1;         /* serials restart at 1 after a RESET */
+				if (meif_sw_upload("lte_band_13:0;esw_ctrl:1,1,0;", 0, bri_serial++)) {
+					say("gps: GNSS: SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0; sent (serial 1)\n");
 				} else {
-					say("gps: GNSS: SW_UPLOAD not acknowledged\n");
+					say("gps: GNSS: SW_UPLOAD not acknowledged (serial 1)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
-				if (meif_logging_on(bri_serial++)) {
-					say("gps: GNSS: CONFIG_SET logging on sent\n");
+				if (meif_config_set_full(bri_serial++)) {
+					say("gps: GNSS: CONFIG_SET (six items) sent (serial 2)\n");
 				} else {
-					say("gps: GNSS: CONFIG_SET logging not acknowledged\n");
+					say("gps: GNSS: CONFIG_SET (six items) not acknowledged (serial 2)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
-				delay(1000);
+				if (meif_ext_lna(bri_serial++)) {
+					say("gps: GNSS: EXT_LNA sent (serial 3)\n");
+				} else {
+					say("gps: GNSS: EXT_LNA not acknowledged (serial 3)\n");
+				}
+				packets = ssi_tl_read("meif", 1000);
+				say("gps: GNSS: %d packets after EXT_LNA\n", packets);
 				{
 					bool idle_sent = false;
-					/* CONTROL messages do not count in the MEIF serial gate (Scion's note), so
-					 * IDLE and ON both carry the same "last + 1" serial: gl723's ON used 83
-					 * after logging's 81 and IDLE's 82, and the gate NACKed it (reason 0,
-					 * serial 0x53). */
-					uint8_t ctl_serial = bri_serial;
+					uint8_t idle_serial = bri_serial++;
 
 					for (int t = 0; t < 6 && !idle_sent; t++) {
 						if (t != 0) {
 							delay(500);
 						}
-						idle_sent = meif_send_ms(3, idle, sizeof(idle), ctl_serial, 1500);
+						idle_sent = meif_send_ms(3, idle, sizeof(idle), idle_serial, 1500);
 					}
 					if (idle_sent) {
-						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial %u)\n", ctl_serial);
+						say("gps: GNSS: MEIF CONTROL(IDLE) sent (serial %u)\n", idle_serial);
 					} else {
-						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", ctl_serial);
+						say("gps: GNSS: MEIF CONTROL(IDLE) not acknowledged (serial %u)\n", idle_serial);
 					}
 					packets = ssi_tl_read("meif", 5000);
 					say("gps: GNSS: %d packets after IDLE\n", packets);
 					if (idle_sent) {
 						/* The engine is in IDLE now (STATE_REPORT's new state 4, then MEIF ASIC
-						 * messages). CONTROL(ON) is the next step: gpsd sends it when it wants
-						 * measurements. Same serial as IDLE (CONTROLs do not count). */
+						 * messages). CONTROL(ON) is the next step, serial 5 in Scion's order. */
 						static const uint8_t on[2] = { 5, 0 };          /* state 5 = ON */
 						bool on_sent = false;
+						uint8_t on_serial = bri_serial++;
 
-						delay(2000);
+						delay(1000);
 						for (int t = 0; t < 4 && !on_sent; t++) {
 							if (t != 0) {
 								delay(1000);
 							}
-							on_sent = meif_send_ms(3, on, sizeof(on), ctl_serial, 1500);
+							on_sent = meif_send_ms(3, on, sizeof(on), on_serial, 1500);
 						}
 						if (on_sent) {
-							say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", ctl_serial);
+							say("gps: GNSS: MEIF CONTROL(ON) sent (serial %u)\n", on_serial);
 						} else {
-							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n",
-							    ctl_serial);
+							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
 						}
 					}
 				}

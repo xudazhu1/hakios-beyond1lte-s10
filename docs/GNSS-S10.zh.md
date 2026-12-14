@@ -1026,7 +1026,45 @@ NACK: id 1, payload `00 53` → reason 0（serial mismatch）, serial 0x53 = 83
 - IDLE 成功后等 2 秒发 ON，失败重试 4 次；
 - 之后读 20 秒 MEIF。
 
-## 107. 事实来源
+## 107. gl724 的日志：ON 用 82 仍 NACK
+
+```
+NACK: payload `00 52` → reason 0, serial 0x52 = 82
+```
+
+- 82 和 83 都试过、都 NACK，说明 ON 的拒绝不只是 serial 问题；
+- 需要对照真实可工作的序列。
+
+## 108. 网络资料（Scion 的 gnssd.md，2026-11-12 的 d8957eb run）
+
+Scion 的 `docs/gnssd.md` 给出**最终可工作的引擎启动序列**（S9，BCM4775）：
+
+```
+gc_engine_on(): RESET (serial outside the count), then serials 1-5:
+  serial 1: SW_UPLOAD "lte_band_13:0;esw_ctrl:1,1,0;"
+  serial 2: gpsd's CONFIG_SET without EXT_OSC
+            (six items: 5, 8, 0x8002, 0x8006, 7, 0x8001 logging on)
+  serial 3: EXT_LNA (sub-block 25 = 1)
+  serial 4: IDLE
+  serial 5: ON
+  each confirmed by a STATE_REPORT
+```
+
+- 与我们的差异：**RESET 后 serial 重新从 1 开始**、**CONTROL 也按顺序数**（IDLE=4、ON=5）、
+  **完整 CONFIG_SET**（不只是 logging）、**EXT_LNA 子块**；
+- `gnss.md` 也确认 ON 在 S9 上成功：`CONTROL(ON) -> STATE_REPORT IDLE -> ON`；
+- 我们跳过 RESET、serial 82、只发 logging，ON 一直被 NACK——状态机走的不是这条验证过的路径。
+
+## 109. gl725
+
+- 复刻 gnssd 的序列：RESET #2（重试 3 轮，等 STATE_REPORT 与 MCU_RESP）→ `bri_serial = 1`；
+- serial 1：`SW_UPLOAD lte_band_13:0;esw_ctrl:1,1,0;`；
+- serial 2：`meif_config_set_full()`（六项：5/8/0x8002/0x8006/7/0x8001 logging）；
+- serial 3：`meif_ext_lna()`（子块 25 = 1）；
+- serial 4：IDLE；serial 5：ON；
+- 之后读 20 秒 MEIF。
+
+## 110. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
