@@ -803,7 +803,20 @@ ESW loaded; GetOutOfLegacy sent
 - IDLE 最多重试 6 次（每次前等 MCU_RESP、500 ms 间隔，ACK 超时 1500 ms）；
 - IDLE 后读 8 秒，等 STATE_REPORT。
 
-## 78. 事实来源
+## 78. gl711 的日志（`logs/usb-console-gps711.txt`）——只等引脚会让芯片卡住
+
+- ESW 写入成功，第二次 RESET 的 ACK + STATE_REPORT（RESET → SETUP）都到了；
+- 但随后 `MCU_RESP still low after the second RESET`，并且之后 20+ 秒一直是
+  `MEIF 0x3: MCU_RESP stayed low for 3 s`，SW_UPLOAD/IDLE 全部失败；
+- 对比 gl710：同样 RESET #2 后，SW_UPLOAD 直接发（`tl_send_reliable` 期间持续读 SPI）就成功；
+- 结论：MCU_RESP 低时芯片是在等主机读走它的数据，`mcu_ready` 只读引脚、不读 SPI，芯片就卡在那里。
+
+## 79. gl712
+
+- `mcu_ready()` 等待时也读 SSI（`ssi_stream_read_cmd` + `tl_feed("mcu", ...)`），排空 RX 的同时等 MCU_RESP；
+- 其余沿用 gl711 的 SW_UPLOAD/IDLE 时序。
+
+## 80. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

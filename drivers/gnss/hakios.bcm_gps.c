@@ -789,17 +789,31 @@ rom_download(void)
  * everything before the sum, and the sum adds those bytes. */
 /* The chip answers SPI frames only while MCU_RESP is high: after a RESET the ME reinitialises the baseband (its
  * own bri pass), MCU_RESP dips, and frames sent in that window are dropped (gl709: SW_UPLOAD and IDLE got no
- * acknowledgement, and the read right after said MCU_RESP 0). Wait for the pin before a MEIF message. */
+ * acknowledgement, and the read right after said MCU_RESP 0). Wait for the pin, and keep reading the SSI stream
+ * while doing so: gl711 waited on the pin alone and the chip stayed low (its transmit buffer was never drained). */
 static bool
 mcu_ready(uint32_t ms)
 {
 	for (uint32_t i = 0; i < ms; i++) {
+		uint8_t d[256];
+		uint8_t status = 0;
+		uint32_t len = 0;
+		size_t got;
+
+		got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+		if (got == 0) {
+			got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+		}
+		if (got != 0) {
+			(void)tl_feed("mcu", d, got);
+			continue;
+		}
 		if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
 			return true;
 		}
 		delay(1000);
 	}
-	return false;
+	return pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN);
 }
 
 static bool
