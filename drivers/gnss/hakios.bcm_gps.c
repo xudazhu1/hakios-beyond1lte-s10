@@ -1709,37 +1709,17 @@ rom_gnss_start(void)
 
 								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
-							{
-								bool ok = false;
-
-								for (int t = 0; t < 3 && !ok; t++) {
-									if (t != 0) {
-										delay(500000);
-									}
-									ok = pvt_text("disable_indoor");
-								}
-								if (ok) {
-									say("gps: GNSS: PVT disable_indoor acknowledged\n");
-								} else {
-									say("gps: GNSS: PVT disable_indoor not acknowledged\n");
-								}
-								packets = ssi_tl_read("gnss", 500);
-								say("gps: GNSS: %d packets after disable_indoor\n", packets);
+							if (pvt_text("disable_indoor")) {
+								say("gps: GNSS: PVT disable_indoor acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT disable_indoor not acknowledged\n");
 							}
-							{
-								bool ok = false;
-
-								for (int t = 0; t < 3 && !ok; t++) {
-									if (t != 0) {
-										delay(500000);
-									}
-									ok = pvt_text("gnss_start");
-								}
-								if (ok) {
-									say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
-								} else {
-									say("gps: GNSS: PVT gnss_start not acknowledged\n");
-								}
+							packets = ssi_tl_read("gnss", 1000);
+							say("gps: GNSS: %d packets after disable_indoor\n", packets);
+							if (pvt_text("gnss_start")) {
+								say("gps: GNSS: PVT gnss_start acknowledged (Asic On, LoadMeasEngine)\n");
+							} else {
+								say("gps: GNSS: PVT gnss_start not acknowledged\n");
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
