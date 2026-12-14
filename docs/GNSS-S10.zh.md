@@ -866,7 +866,26 @@ MEIF CONTROL(IDLE) sent (serial 2)
 - RESET #2 发出后**安静等 3 秒**（不读 SPI），再读 2 秒应答、`mcu_ready(8000)` 检查 MCU_RESP；
 - 不回来才重发 RESET（最多 3 轮）。
 
-## 86. 事实来源
+## 86. gl715 的日志：又卡在 RESET #2
+
+- ESW 四段写入成功，e0 启动包正常；
+- RESET #2 后 2 个包（ACK + STATE_REPORT），MCU_RESP 一直低，重试 3 次都无回应，SW_UPLOAD/IDLE 全失败；
+- 安静等待没有改变结果：问题不在主机读 SPI 的干扰。
+
+## 87. 新的根因假设：ESW 段数
+
+- 我们的 ESW 来自 S10 gpsd 的 4 段（0x5fdf0 528、0x78000 25844、0x40000 117480、0x60000 69136，共 213 KB）；
+- **S9 的 ESW 只有两段**（0x5fdf0 528、0x78000 25844）+ 12 字节 stub @0x5fff0，我们的 seg0 已经覆盖 0x5fff0；
+- 也就是说 seg0/seg1 的大小与 S9 完全一致，seg2/seg3 是 S10 构建的扩展区域；
+- S9 的 ME 固件在 RESET 后的 bri 校验很可能不接受 0x40000/0x60000 的额外数据，于是 baseband 起不来
+  （MCU_RESP 卡低、IDLE 报 "GPS BB not responding"）。
+
+## 88. gl716
+
+- `bri_esw_load()` 只写 **seg0 + seg1**（S9 的 26 KB 布局），seg2/seg3 留在头文件里不用；
+- 其余交接流程不变（RESET → SW_UPLOAD → logging → IDLE）。
+
+## 89. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

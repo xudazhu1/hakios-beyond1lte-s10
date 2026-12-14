@@ -1045,7 +1045,12 @@ bri_crc8(const uint8_t *p, size_t n)
 /* Load the ESW through bri: blocks of 768 bytes (`fe <words-1> fd 4c <addr> <data> fc`), each verified by
  * `fe 00 fd 4a <addr> <u16 size> fc` -> `fe 00 fd xa <addr> <u24 sum> <crc8> fc`. The blocks were 1020 bytes in
  * gl705/706, but the MEIF/A5 escaping then takes the RPC past SHUB_TL_MAX (1100) on any block with a few A5s:
- * gl706's seg 1 +0 was refused by shub_tl_build() before it even reached the bus. */
+ * gl706's seg 1 +0 was refused by shub_tl_build() before it even reached the bus.
+ *
+ * Only segments 0 and 1 are written (528 @ 0x5fdf0, 25844 @ 0x78000, the same sizes as gpsd's S9 ESW; the two cover
+ * 0x5fff0's 12-byte stub too). Segments 2 and 3 (0x40000, 0x60000; 182 KB) are the S10 build's extension: with them
+ * in, the S9 ME firmware's post-RESET bri pass never brought the baseband up (gl710/712/715: MCU_RESP stayed low or
+ * IDLE ended in "GPS BB not responding"). */
 static bool
 bri_esw_load(void)
 {
@@ -1056,7 +1061,7 @@ bri_esw_load(void)
 	    BCM4775_ESW_SEG3_SIZE };
 	static uint8_t req[1024];
 
-	for (unsigned s = 0; s < 4; s++) {
+	for (unsigned s = 0; s < 2; s++) {
 		uint32_t off = 0;
 
 		while (off < size[s]) {
