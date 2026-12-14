@@ -1118,7 +1118,32 @@ MEIF CONTROL(ON) sent (serial 5)    → 19 packets
 - GetOutOfLegacy 后改为**固定读 10 秒**（100 × `ssi_tl_read("bri", 100)`），再 RESET；
 - 打印 `%d packets in the 10 s after GetOutOfLegacy` 便于对比成功/失败两次的差异。
 
-## 116. 事实来源
+## 116. 三星固件里的实际做法（S10 vendor.img 提取）
+
+从 `vendor.raw`（S10 官方 AP 的 vendor 分区）提取出：
+
+- `/bin/hw/lhd`（276 KB，Broadcom LHD2）与 `/bin/hw/gpsd`（8.3 MB，GLL）；
+- `/etc/sensor/lhd.conf`：
+  - `LhePinMux=P17=M1`（外部 LNA 引脚）；
+  - `LheBbdPacket=/dev/ttyBCM`、`LheAutoBaudDelayMS=10`、`LheMaxMcuResetTries=3`；
+- `/etc/gnss/gps.xml`：
+  - `FrqPlan="FRQ_PLAN_26MHZ_2PPM_49_152MHZ_300PPB"`（26 MHz TCXO + **49.152 MHz 外部振荡器 300 ppb**）；
+  - `RfType="GL_RF_4755_BRCM_EXT_LNA"`、`MultiCarrLnaMask="L1_EXT_ON"`、`RfPathLossDb 5.0`。
+
+对照我们的驱动，缺了三处三星实际做的事：
+
+1. **RPC 0x34 SetPinMuxing `[17][1]`**（lhd 在 LhReady 时发，外部 LNA 的引脚 mux）——我们从未发过；
+2. **RPC 0x2B SetLoggingConfig `[1][7][0xffffdfff]`**（lhd 在传输同步后发）——我们也没发；
+3. **CONFIG_SET 缺 item 10 EXT_OSC**：gps.xml 有 49.152 MHz/300 ppb 外部振荡器，
+   gpsd 真实 CONFIG_SET 会带 item 10 且 item 5 的字节是 7（present），我们用的是 06、六项。
+
+## 117. gl729
+
+- `rom_gnss_start()` 开头补 **RPC 0x34 `[17][1]`** 和 **RPC 0x2B `[1][7][0xffffdfff]`**（照 lhd）；
+- `meif_config_set_full()` 改为**七项**：item 5 字节 07、新增 item 10 EXT_OSC
+  （`00 00 ee 02 4c 00 01 00` = 49152000 Hz、0.3 ppm、present）。
+
+## 118. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

@@ -917,24 +917,29 @@ meif_logging_on(uint8_t serial)
 	return meif_send_ms(6, body, sizeof(body), serial, 1200);
 }
 
-/* CONFIG_SET (id 6) with gpsd's items, no EXT_OSC: 5 MEASUREMENT_CONF, 8 ME_OSC_PARAMS,
- * 0x8002 MISC_CONFIG, 0x8006 PLATFORM_SPECIFIC, 7 RF_PARAMS, 0x8001 LOGGINGS on. Sizes include the
- * 4-byte item header. Values from gpsd's builder / Scion's gnss.md. */
+/* CONFIG_SET (id 6) with gpsd's items: 5 MEASUREMENT_CONF, 10 EXT_OSC (this phone's gps.xml is
+ * FRQ_PLAN_26MHZ_2PPM_49_152MHZ_300PPB, so a 49.152 MHz / 0.3 ppm external oscillator is present),
+ * 8 ME_OSC_PARAMS, 0x8002 MISC_CONFIG, 0x8006 PLATFORM_SPECIFIC, 7 RF_PARAMS, 0x8001 LOGGINGS on.
+ * Sizes include the 4-byte item header. Values from gpsd's builder / Scion's gnss.md: with the ext
+ * osc present, item 5's byte at +8 is 7, not the chip's default 6. */
 static bool
 meif_config_set_full(uint8_t serial)
 {
-	uint8_t body[80];
+	uint8_t body[96];
 	size_t at = 0;
-	static const uint8_t item5[12] = { 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x06, 0x00,
+	static const uint8_t item5[12] = { 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x07, 0x00,
 	    0x0a, 0x00, 0x0a, 0x00 };
+	static const uint8_t item10[8] = { 0x00, 0x00, 0xee, 0x02, 0x4c, 0x00, 0x01, 0x00 }; /* 49152000 Hz, 0.3 ppm, present */
 	static const uint8_t item8[4] = { 0x00, 0x02, 0x01, 0x00 };
 	static const uint8_t misc[12] = { 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	static const uint8_t logs[12] = { 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 };
 
-	body[at++] = 6;
-	body[at++] = 0;                                 /* six items */
+	body[at++] = 7;
+	body[at++] = 0;                                 /* seven items */
 	body[at++] = 5; body[at++] = 0; body[at++] = 16; body[at++] = 0;
 	memcpy(body + at, item5, sizeof(item5)); at += sizeof(item5);
+	body[at++] = 10; body[at++] = 0; body[at++] = 12; body[at++] = 0;
+	memcpy(body + at, item10, sizeof(item10)); at += sizeof(item10);
 	body[at++] = 8; body[at++] = 0; body[at++] = 8; body[at++] = 0;
 	memcpy(body + at, item8, sizeof(item8)); at += sizeof(item8);
 	body[at++] = 0x02; body[at++] = 0x80; body[at++] = 16; body[at++] = 0;
@@ -1310,6 +1315,29 @@ rom_gnss_start(void)
 	uint8_t pay[64], on = 1;
 	size_t n;
 	int packets;
+
+	/* lhd's own bring-up, from the S10 vendor image (lhd.conf: LhePinMux=P17=M1, and Broadcom
+	 * LHD2 sends SetLoggingConfig once the transport syncs): the external LNA's pin mux, then the
+	 * hub's logging facilities, before RPC 0x1C. Scion's gnssd does the same (pin mux 17 -> 1,
+	 * then the log facilities). */
+	{
+		static const uint8_t pinmux[2] = { 17, 1 };
+		static const uint8_t lg[6] = { 1, 7, 0xff, 0xdf, 0xff, 0xff };  /* on, level, 0xffffdfff */
+		uint8_t k;
+
+		k = shub_rpc_put(pay, 0x34, pinmux, sizeof(pinmux));
+		if (tl_send_reliable(pay, (uint16_t)k)) {
+			say("gps: GNSS: RPC 0x34 SetPinMuxing [17][1] acknowledged\n");
+		} else {
+			say("gps: GNSS: RPC 0x34 SetPinMuxing not acknowledged\n");
+		}
+		k = shub_rpc_put(pay, 0x2b, lg, sizeof(lg));
+		if (tl_send_reliable(pay, (uint16_t)k)) {
+			say("gps: GNSS: RPC 0x2B SetLoggingConfig acknowledged\n");
+		} else {
+			say("gps: GNSS: RPC 0x2B SetLoggingConfig not acknowledged\n");
+		}
+	}
 
 	n = shub_rpc_put(pay, 0x1c, &on, 1);
 	if (tl_send_reliable(pay, (uint16_t)n)) {
