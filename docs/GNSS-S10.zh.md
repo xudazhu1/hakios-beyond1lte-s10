@@ -1319,7 +1319,17 @@ $PGLOR,0,SPD,0,000000,000000.00,s, -1.1,l,0.50,c,  2.0,D,  0, 0.0*3D
 - gnssd 原来的 `/dev/hakios-gnss` 芯片路径是 S9（starlte）的 CHUB SPI（`CONFIG_HAKIOS_SSP is not set`），
   S10 上不存在，因此不再使用。
 
-## 132. 事实来源
+## 132. gl736：把 /redwood 放进 boot payload（不刷 USERDATA）
+
+- `boot.img` 的 XNUP payload 里有 `ramdisk` 条目（12,750,848 字节），`/redwood`（root.apfs）就在里面；
+- 用 `D:\adb\S10\ipsw\iPhone10,3_16.5_20F66_Restore.ipsw` 跑 `sysimage/unpack.sh` 生成 `sysimage/`
+  （3.2G rootfs + 2.6G dyld cache），`userland/build.sh` 才能编译 `gnssd`（否则走 prebuilt 分支，没有它）；
+- 新 root.apfs 4 MB（`gnssd` 131,408 字节，plist 为 `-n /dev/hakios-nmea`）；
+- 新脚本 `scripts/pack-replace-ramdisk.sh`：以 gl735 为基底，只替换 payload 的 ramdisk 条目、
+  不足 12,750,848 字节时补零保持全部偏移，生成 gl736；**USERDATA/system.apfs 不动**；
+- gl736 = gl735 内核 + 新 root.apfs。
+
+## 133. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
