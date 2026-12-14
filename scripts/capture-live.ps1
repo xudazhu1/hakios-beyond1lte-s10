@@ -10,10 +10,14 @@
 #
 # NOTE: the parameter is $PortName and the port object is $sp on purpose.  PowerShell variable names are
 # case-insensitive, so a parameter $Port and an object $port are the same variable and silently overwrite each other.
+#
+# -FromOpen: wait for the port without a limit, and count -Seconds from the moment it is first opened (so a run can
+# be started before the phone is flashed and still capture the boot, instead of spending its 40 s on an absent port).
 param(
     [string]$PortName = 'COM6',
     [string]$Out = 'D:\project\hakios\usb-console-live.txt',
-    [int]$Seconds = 0
+    [int]$Seconds = 0,
+    [switch]$FromOpen
 )
 $ErrorActionPreference = 'Continue'
 $stopFile = 'D:\project\hakios\usb-console.stop'
@@ -22,6 +26,7 @@ if (Test-Path $stopFile) { Remove-Item $stopFile -Force }
 $sw = New-Object System.IO.StreamWriter($Out, $false, [System.Text.Encoding]::UTF8)
 $sw.AutoFlush = $true
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
+$openedAt = $null
 $sp = $null
 try {
     while ($true) {
@@ -29,7 +34,9 @@ try {
             $sw.WriteLine("`n=== stopped by $stopFile at $([math]::Round($clock.Elapsed.TotalSeconds,1))s ===")
             break
         }
-        if ($Seconds -gt 0 -and $clock.Elapsed.TotalSeconds -ge $Seconds) {
+        $sinceOpen = if ($null -ne $openedAt) { $clock.Elapsed.TotalSeconds - $openedAt } else { -1 }
+        if ($Seconds -gt 0 -and ((-not $FromOpen -and $clock.Elapsed.TotalSeconds -ge $Seconds) -or
+                                   ($FromOpen -and $sinceOpen -ge $Seconds))) {
             $sw.WriteLine("`n=== stopped after $Seconds s ===")
             break
         }
@@ -44,6 +51,7 @@ try {
                     $sp.StopBits = [System.IO.Ports.StopBits]::One
                     $sp.ReadTimeout = 200
                     $sp.Open()
+                    if ($null -eq $openedAt) { $openedAt = $clock.Elapsed.TotalSeconds }
                     $sw.WriteLine("`n=== $PortName opened at $([math]::Round($clock.Elapsed.TotalSeconds,1))s ===")
                 } catch { $sp = $null }
             }
