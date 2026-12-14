@@ -915,7 +915,28 @@ MEIF CONTROL(IDLE) sent (serial 2)
 - seg0 + seg1 写完后，**在 0x5fff0 覆盖写 12 字节的第二变体 stub**，再发 GetOutOfLegacy；
 - stub 写完后用 bri 的 block check 读回和与 CRC 并打印，确认写入无误。
 
-## 94. 事实来源
+## 94. gl718 的日志：stub 写对了，RESET 还是卡
+
+- `ESW stub at 5fff0: sum 000004 (want 04), crc 9e (want 9e)` —— stub 内容正确写入；
+- e0 启动包正常，RESET #2 的 ACK + STATE_REPORT 也到了，之后 MCU_RESP 又低，重发 RESET 无效；
+- 说明 0x5fff0 的 stub 不是根因。
+
+## 95. 漏掉的 bri 寄存器写
+
+Scion 的 bri 清单里，gpsd rodata 还有两条我们没发的消息：
+
+- `fe 00 fd 43 6c 00 00 c0 07 00 00 00 fc`：写 **0xC000006C = 7**（retain/overlay 控制）；
+- `fe 01 fd 43 30 01 00 c0 01 00 80 80 80 80 80 80 fc`：写 **0xC0000130**（硬件 flow control 门限）。
+
+缺少 0xC000006C 的写，baseband 在 RESET 时可能不保留 RAM 里的 ESW overlay，ME 的 bri 校验读不到版本，
+baseband 便不再响应（"GPS BB not responding" / MCU_RESP 卡低）。
+
+## 96. gl719
+
+- flow control echo 之后补发 0xC0000130 的 8 字节写；
+- ESW + stub 写完后发 **0xC000006C = 7**（3 次尝试），再 GetOutOfLegacy。
+
+## 97. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

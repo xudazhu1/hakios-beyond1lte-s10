@@ -1198,6 +1198,28 @@ bri_esw_load(void)
 			say("gps: GNSS: ESW stub write not sent\n");
 		}
 	}
+	{
+		/* gpsd's bri rodata also carries `fe 00 fd 43 6c 00 00 c0 07 00 00 00 fc`: a write of 7 to
+		 * 0xC000006C, the baseband's retain/overlay control, right next to the load messages. Without
+		 * it the RESET after the load resets the baseband to its bare ROM (gl710/712's IDLE said
+		 * "GPS BB not responding"; gl715-718's MCU_RESP stayed low). */
+		static const uint8_t ctl[] = { 0xfe, 0x00, 0xfd, 0x43, 0x6c, 0x00, 0x00, 0xc0,
+		    0x07, 0x00, 0x00, 0x00, 0xfc };
+		bool sent = false;
+
+		for (int t = 0; t < 3 && !sent; t++) {
+			if (t != 0) {
+				delay(20000);
+				(void)ssi_tl_read("esw ctl", 20);
+			}
+			sent = meif_passthru_ms(ctl, sizeof(ctl), bri_serial++, 1200);
+		}
+		if (sent) {
+			say("gps: GNSS: bri write C000006C <- 7 (retain/overlay) sent\n");
+		} else {
+			say("gps: GNSS: bri write C000006C <- 7 not sent\n");
+		}
+	}
 	return true;
 }
 
@@ -1268,6 +1290,10 @@ rom_gnss_start(void)
 		 * register at 0xC0000A54 (bit 2 = debugger; clear means the ESW load path is open). */
 		{
 			static const uint8_t fc[] = { 0xff, 0x00, 0xfd, 0x0f, 0x01, 0x33, 0x0e, 0x10, 0xfc };
+			/* gpsd's rodata has this write to 0xC0000130 next to the flow-control echo: the hardware
+			 * flow control's thresholds (8 bytes: 01 00 then 80 x6). */
+			static const uint8_t fc2[] = { 0xfe, 0x01, 0xfd, 0x43, 0x30, 0x01, 0x00, 0xc0,
+			    0x01, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xfc };
 			static const uint8_t ver[] = { 0xff, 0x00, 0xfd, 0x09, 0x00, 0x00, 0x00, 0xc0, 0xfc };
 			static const uint8_t dbg[] = { 0xff, 0x00, 0xfd, 0x09, 0x54, 0x0a, 0x00, 0xc0, 0xfc };
 
@@ -1278,6 +1304,7 @@ rom_gnss_start(void)
 			} else {
 				say("gps: GNSS: bri flow control: no answer (%zu bytes)\n", bri_rx_len);
 			}
+			(void)meif_passthru_ms(fc2, sizeof(fc2), bri_serial++, 1200);
 			if (bri_xfer(ver, sizeof(ver), 13, 1500)) {
 				uint32_t v = (uint32_t)bri_rx[8] | (uint32_t)bri_rx[9] << 8 | (uint32_t)bri_rx[10] << 16 |
 				    (uint32_t)bri_rx[11] << 24;
