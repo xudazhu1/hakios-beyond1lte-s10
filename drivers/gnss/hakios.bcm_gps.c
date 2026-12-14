@@ -1693,9 +1693,9 @@ rom_gnss_start(void)
 							 * with the engine ON drives UpdateOnchipRequest -> Asic On ->
 							 * LoadMeasEngine, and the engine starts its full-sky search;
 							 * "disable_indoor" keeps it from powering down after 16 s with no
-							 * satellites. Both go out before the hub's logs are turned on: in
-							 * gl733 the facilities came first, the log burst drowned the
-							 * gnss_start ACK, and the engine never started searching. */
+							 * satellites. disable_indoor goes first (its ACK can be drowned by
+							 * the hub's log burst, gl733); the logs come before gnss_start so
+							 * that the engine's ONCHIP_NMEA is on when it starts (gl734). */
 							{
 								bool ok = false;
 
@@ -1712,7 +1712,23 @@ rom_gnss_start(void)
 								}
 								packets = ssi_tl_read("gnss", 500);
 								say("gps: GNSS: %d packets after disable_indoor\n", packets);
-								ok = false;
+							}
+							/* The hub's log first, then gnss_start: gl734 (logs before the start)
+							 * had the ONCHIP_NMEA sentences; gl735-gl740 (the start first) had
+							 * none of them. */
+							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
+								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
+							} else {
+								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
+							}
+							{
+								int ok = meif_log_facilities();
+
+								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
+							}
+							{
+								bool ok = false;
+
 								for (int t = 0; t < 3 && !ok; t++) {
 									if (t != 0) {
 										delay(500000);
@@ -1724,18 +1740,6 @@ rom_gnss_start(void)
 								} else {
 									say("gps: GNSS: PVT gnss_start not acknowledged\n");
 								}
-							}
-							/* Only now the hub's text: lhd/gnssd ask for it before the engine
-							 * starts and ONCHIP_NMEA goes out on these facilities. */
-							if (pvt_text("enable_log_to_host_LOG_INFO_Overwrite")) {
-								say("gps: GNSS: PVT enable_log_to_host acknowledged\n");
-							} else {
-								say("gps: GNSS: PVT enable_log_to_host not acknowledged\n");
-							}
-							{
-								int ok = meif_log_facilities();
-
-								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);

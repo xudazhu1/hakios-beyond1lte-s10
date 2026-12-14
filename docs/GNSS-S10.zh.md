@@ -1329,7 +1329,31 @@ $PGLOR,0,SPD,0,000000,000000.00,s, -1.1,l,0.50,c,  2.0,D,  0, 0.0*3D
   不足 12,750,848 字节时补零保持全部偏移，生成 gl736；**USERDATA/system.apfs 不动**；
 - gl736 = gl735 内核 + 新 root.apfs。
 
-## 133. 事实来源
+## 134. gl740：旧用户态 + 新 gnssd（系统链路打通）
+
+- gl736-738 的 panic **不是内核**：gl739 内核 + 旧 gl587 ramdisk（`gl739-diag`）正常开机，
+  GPS probe 完整（`gps: the GNSS hub, 3 steps`、pinmux/0x1C/ESW 全通）；
+- 新 root.apfs（build.sh 在 gl736 重新构建的 init 等）才是 panic 来源；
+- gl740 的做法：提取旧 gl587 root.apfs（600 项），**只替换新的 `gnssd`（131,504 字节，`-n sysctl`）
+  和 `com.hakios.gnssd.plist`**，其余保持旧版，用 `mkapfs.py` 重打成 12,750,848 字节（正好是 ramdisk 条目大小）；
+- gl740 结果：**无 panic**，gnssd 正常运行：
+
+```
+/redwood/bin/gnssd -n sysctl:kern.hakios.nmea
+gnssd: locationd: BUILD_DEVICE / START
+gnssd: receiver on (locationd), session log ...
+gnssd: state: searching
+HakiosGPS[214] 也在跑，receiver on (the app)
+```
+
+- 但 hub log 里没有 `ONCHIP_NMEA`：gl734 的顺序是 **logs 在 gnss_start 之前**打开，gl735 之后反了。
+
+## 135. gl741
+
+- ON 后的顺序改为：**`disable_indoor` → `enable_log_to_host` → 4 个 facility → `gnss_start`**；
+- disable_indoor 先发（ACK 不会被日志淹没），日志在 gnss_start 前打开（ONCHIP_NMEA 才会输出）。
+
+## 136. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
