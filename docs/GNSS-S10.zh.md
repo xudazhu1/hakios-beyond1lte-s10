@@ -259,7 +259,22 @@ gl682 起改为写 `0x10821048`。
 - 修正 `ssi_reg_read` 的回包偏移（地址 `rx[2..5]`，数据 `rx[6..9]`）。
 - hello 失败后读 ROM 向量表 0x0/0x4 与 `HSI_CTRL`，确认 ROM 应答与寄存器值。
 
-## 23. 事实来源
+## 23. gl684 的日志（`logs/usb-console-gps684.txt`）——ROM 确认
+
+- `SSI read 0 (ROM vector table): 0091fff8`、`SSI read 4: 0001a7d1`——与 Scion 文档里 S9 的 BCM4775 ROM
+  （初始 SP `0x0091fff8`、reset `0x0001a7d1`）完全一致。
+- `HSI_CTRL` 读 0（未初始化）。
+- `MCU_RESP` 仍 0，但 ROM 已在 SPI 上应答，不是阻塞。
+
+## 24. gl685：ROM 的 TL sync 与版本
+
+- 复用本项目 S9 SSP 驱动已验证的 Broadcom TL（`hakios.bcm_shub.h`）：`0xB0 0x00` SOP + seq/size/flags/
+  detail/payload/CRC8 + `0xB0 0x01` EOP，0xB0/0x11/0x13 转义。
+- 放进 S10 的 SSI 流帧（`bcm_gps_spi.c` 的 `bcm_ssi_tx`）：`[0x10][u16 len][TL bytes][fc 0 0]`；
+  读：先 3 字节（status, u16 len），再 len+3 字节，payload 从第 4 字节起。
+- 流程：autobaud 36×0x80 → INTERNAL seq request → 读响应 → RPC 0x00 → 读 RPC 0x03（ASIC/ROM/patch）。
+
+## 25. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

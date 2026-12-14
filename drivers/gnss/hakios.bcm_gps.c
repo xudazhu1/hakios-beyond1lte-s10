@@ -55,6 +55,7 @@
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include <sys/systm.h>
+#include "hakios.bcm_shub.h"
 
 /* PERIC0: the chip's supply enable and its two MCU handshake lines */
 #define GPS_PWR_EN_BANK         EXYNOS_GPIO_PERIC0_GPG0
@@ -388,6 +389,121 @@ usi_mode_probe(void)
 	    rd(bus.cmu, 0x2C0), rd(bus.cmu, 0x2084), rd(bus.cmu, 0x2110), rd(bus.cmu, 0x2114));
 }
 
+/* ---- the ROM's transport (Broadcom's, the same TL the S9's SSP driver runs; see hakios.bcm_shub.h) ---- */
+static uint8_t ssi_txbuf[600], ssi_rxbuf[600];
+
+/* One SSI stream frame, the way bcm_gps_spi.c's bcm_ssi_tx sends it: cmd 0x10 (write, 2-byte length), the bytes,
+ * then two flow-control bytes. */
+static bool
+ssi_stream_write(const uint8_t *p, size_t n)
+{
+	if (n + 5 > sizeof(ssi_txbuf)) {
+		return false;
+	}
+	ssi_txbuf[0] = 0x10;
+	ssi_txbuf[1] = (uint8_t)n;
+	ssi_txbuf[2] = (uint8_t)(n >> 8);
+	memcpy(ssi_txbuf + 3, p, n);
+	ssi_txbuf[3 + n] = 0;
+	ssi_txbuf[4 + n] = 0;
+	return ssi_frame(ssi_txbuf, NULL, (uint32_t)n + 5) == 0;
+}
+
+/* bcm_ssi_rx(): a 3-byte frame first (status, u16 length), then length + 3 bytes, the payload at [3]. */
+static size_t
+ssi_stream_read(uint8_t *out, size_t max)
+{
+	uint32_t len;
+
+	memset(ssi_txbuf, 0, 3);
+	ssi_txbuf[0] = 0x10;
+	memset(ssi_rxbuf, 0, 3);
+	if (ssi_frame(ssi_txbuf, ssi_rxbuf, 3) != 0) {
+		return 0;
+	}
+	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
+	if (len == 0 || len + 3 > sizeof(ssi_rxbuf) || len > max) {
+		return 0;
+	}
+	memset(ssi_txbuf, 0, len + 3);
+	ssi_txbuf[0] = 0x10;
+	memset(ssi_rxbuf, 0, len + 3);
+	if (ssi_frame(ssi_txbuf, ssi_rxbuf, len + 3) != 0) {
+		return 0;
+	}
+	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
+	if (len > max) {
+		len = (uint32_t)max;
+	}
+	memcpy(out, ssi_rxbuf + 3, len);
+	return len;
+}
+
+static void
+tl_dump(const char *what, const uint8_t *data, size_t n)
+{
+	struct shub_tl_rx rx;
+	char line[200];
+	size_t k = 0;
+
+	memset(&rx, 0, sizeof(rx));
+	for (size_t i = 0; i < n; i++) {
+		if (shub_tl_byte(&rx, data[i]) == SHUB_TL_PACKET) {
+			struct shub_pkt p;
+
+			if (shub_tl_parse(rx.buf, rx.len, &p) == SHUB_TL_OK) {
+				say("gps: ROM: %s packet: seq %u flags %x size %u: %02x %02x %02x %02x\n", what, p.seq,
+				    p.flags, p.size, p.size > 0 ? p.payload[0] : 0, p.size > 1 ? p.payload[1] : 0,
+				    p.size > 2 ? p.payload[2] : 0, p.size > 3 ? p.payload[3] : 0);
+			}
+		}
+	}
+	for (size_t i = 0; i < n && k + 4 < sizeof(line); i++) {
+		k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", data[i]);
+	}
+	say("gps: ROM: %s %zu bytes:%s\n", what, n, n ? line : " (none)");
+}
+
+static void
+rom_sync(void)
+{
+	uint8_t burst[36], pkt[64], payload[8], data[600];
+	struct shub_pkt p = { 0 };
+	uint8_t req[2] = { SHUB_TLI_SEQ_REQUEST, 1 };
+	size_t n, got;
+
+	memset(burst, 0x80, sizeof(burst));
+	if (!ssi_stream_write(burst, sizeof(burst))) {
+		say("gps: ROM: the autobaud burst not sent\n");
+		return;
+	}
+	delay(100000);
+
+	p.seq = 1;
+	p.flags = SHUB_F_INTERNAL | SHUB_F_IGNORE_SEQID;
+	p.payload = req;
+	p.size = sizeof(req);
+	n = shub_tl_build(pkt, sizeof(pkt), &p);
+	if (n == 0 || !ssi_stream_write(pkt, n)) {
+		say("gps: ROM: the sync request not sent\n");
+		return;
+	}
+	delay(100000);
+	got = ssi_stream_read(data, sizeof(data));
+	tl_dump("sync answer", data, got);
+
+	p.seq = 2;
+	p.flags = 0;
+	p.size = (uint16_t)shub_rpc_put(payload, SHUB_RPC_VERSION_REQ, NULL, 0);
+	p.payload = payload;
+	n = shub_tl_build(pkt, sizeof(pkt), &p);
+	if (n != 0 && ssi_stream_write(pkt, n)) {
+		delay(150000);
+		got = ssi_stream_read(data, sizeof(data));
+		tl_dump("version answer", data, got);
+	}
+}
+
 static void
 ssi_hello_try(void)
 {
@@ -409,6 +525,7 @@ ssi_hello_try(void)
 	if (ssi_reg_read(HSI_CTRL, &v) == 0) {
 		say("gps: SSI read HSI_CTRL %08x: %08x\n", HSI_CTRL, v);
 	}
+	rom_sync();
 }
 
 static bool
