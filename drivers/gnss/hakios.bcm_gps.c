@@ -854,8 +854,24 @@ rom_gnss_start(void)
 	packets = ssi_tl_read("gnss", 5000);
 	say("gps: GNSS: %d packets read after gnss_start\n", packets);
 
-	/* The answer to `$pglirm,req_breadcrumb,pvtOnChip` is gpsd's MEIF: the MicroNav config (0x8183, flags 17)
-	 * and a minimal batching request (0x818E, request 1, period 1 s). */
+	/* The answer to `$pglirm,req_breadcrumb,pvtOnChip` is gpsd's MEIF. Scion's S9 sequence starts the measurement
+	 * engine with CONTROL(RESET) (id 3, state 0) and then reads CONFIG_GET; without the RESET the engine is not
+	 * loaded and later MEIF messages are ignored. */
+	{
+		uint8_t st[2] = { 0, 0 };               /* state 0 = RESET */
+		uint8_t cfg[16] = { 7, 0, 1, 0, 2, 0, 3, 0, 5, 0, 8, 0, 9, 0, 10, 0 };
+
+		if (meif_send(3, st, sizeof(st), 1)) {
+			say("gps: GNSS: MEIF CONTROL(RESET) sent\n");
+		}
+		packets = ssi_tl_read("meif", 3000);
+		say("gps: GNSS: %d packets after RESET\n", packets);
+		if (meif_send(7, cfg, sizeof(cfg), 2)) {
+			say("gps: GNSS: MEIF CONFIG_GET sent\n");
+		}
+		packets = ssi_tl_read("meif", 3000);
+		say("gps: GNSS: %d packets after CONFIG_GET\n", packets);
+	}
 	{
 		uint8_t cfg[12] = { 0 };
 		uint8_t req[28] = { 0 };
@@ -863,14 +879,14 @@ rom_gnss_start(void)
 		cfg[2] = 0x11;                          /* u32 flags = 17 */
 		req[0] = 1;                             /* request id 1 */
 		req[2] = 1;                             /* period 1 s */
-		if (meif_send(0x8183, cfg, sizeof(cfg), 1)) {
+		if (meif_send(0x8183, cfg, sizeof(cfg), 3)) {
 			say("gps: GNSS: MEIF 0x8183 (MicroNav config) sent\n");
 		}
-		if (meif_send(0x818e, req, sizeof(req), 2)) {
+		if (meif_send(0x818e, req, sizeof(req), 4)) {
 			say("gps: GNSS: MEIF 0x818E (batching, 1 s) sent\n");
 		}
 	}
-	packets = ssi_tl_read("gnss", 8000);
+	packets = ssi_tl_read("gnss", 5000);
 	say("gps: GNSS: %d packets read after MEIF (0x1F/0x38 would show above)\n", packets);
 }
 

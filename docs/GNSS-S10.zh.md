@@ -506,7 +506,26 @@ gps: GNSS: 10 packets read after gnss_start
 - 回应 `$pglirm`：先发 `0x8183`（MicroNav 配置，flags 17），再发 `0x818E`（batching 请求，id 1、周期 1 s），
   读 8 秒看芯片是否 ACK、是否进入测量（0x1F）。
 
-## 46. 事实来源
+## 46. gl696 的日志（`logs/usb-console-gps696.txt`）
+
+```
+GNSS: RPC 0x401 gnss_start acknowledged
+GNSS: 13 packets read after gnss_start
+GNSS: MEIF 0x8183 (MicroNav config) sent
+GNSS: MEIF 0x818E (batching, 1 s) sent
+GNSS: 8 packets read after MEIF
+```
+
+- 两个 MEIF 都被可靠包确认，但之后没有 0x1F 的 MEIF 回复（8 个包是应用自己的 0x21 日志）；
+- 与 Scion 的 S9 结论一致：**没有 CONTROL(RESET)，测量引擎没有加载，后面的 MEIF 被忽略**。
+
+## 47. gl697
+
+- 先发 **MEIF CONTROL(RESET)**（id 3，state 0），读 3 秒，等芯片的 STATE_REPORT（`a5 93 04 ...`）；
+- 再发 CONFIG_GET（count 7、参数 1/2/3/5/8/9/10），读 3 秒，等 CONFIG_VALUES；
+- 然后才是 0x8183/0x818E。
+
+## 48. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
