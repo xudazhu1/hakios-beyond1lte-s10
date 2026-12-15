@@ -1449,6 +1449,10 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   `tl_feed` 的每包 hex 只打印前 100 包；boot-arg `gps_log_all=1` 恢复全量；
 - 参考：omamobile-gnss（BCM4775x）的内核驱动只做 SPI 传输（`/dev/ttyBCM`），NMEA 由用户态持续读；stock 的
   读命令字节是 0x70（full-duplex read），与我们 gl750 用 0x30 解锁的现象一致。
+- **gl751 结果（成功）**：能开机、无 panic；`ONCHIP_NMEA` 持续到抓取结束（hub 时间到 `Q0683xxx`，约 684 秒，
+  远超 gl750 的 300 秒窗口），包数累计到 306955+（每 60 秒一段）；日志文件 6.9 MB（gl750 为 29.7 MB，限流生效）；
+  gnssd 持续 `receiver on (locationd)`、`state: starting` → `state: searching`，locationd 的 START/STOP 跟随；
+  无 RPC 18 assert；GSV 可见 4 颗星（PRN 03/16/26/31，C/N0 32/16/23/30）。
 
 ## 144. 事实来源
 
