@@ -1428,6 +1428,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - `ssi_stream_read_cmd` 读到全 0 payload 时，用 half-duplex `0x30` 再读一次；非全 0 就采用；
 - 最后 `ssi_tl_read("meif", 120000)` 延长到 300000，验证 34 包之后是否继续出 NMEA；
 - facilities 保持 `{0x0e, 0x4f, 0x97}`。
+- **gl750 结果（成功）**：能开机、无 panic（`selftest: panic reports: 0`）；`disable_indoor`/`gnss_start`/
+  `enable_log_to_host`/facilities 3/3 全 ACK；300 秒窗口持续收包（10 s 3876 → 300 s 134647，最后
+  `134647 packets after gnss_start`、`1474 packets read after MEIF`）；
+  **`ONCHIP_NMEA` 持续输出 124 条**，例如：
+  `ONCHIP_NMEA[0][$GPGGA,000000.00,,,,,0,08,637813.7,,M,,M,,*51]`、
+  `ONCHIP_NMEA[0][$GPRMC,000000.00,V,,,,,,,000000,,,N*7D]`、
+  `ONCHIP_NMEA[0][$GPGSV,1,1,01,31,,,29*71]`、`$PGLOR,0,SPD,...`；
+  gnssd 正常：`receiver on (locationd)`、`state: starting` → `state: searching`、`locationd: BUILD_DEVICE`；
+  室内无位置（GGA 空、RMC V），符合预期；
+- 关键修复：全 0 的 128 字节是 hub 发送路径被写事务读命令堵住的信号；改用 half-duplex `0x30` 读后日志流恢复
+  （gl749 中真实日志被堵约 110 秒，gl750 持续 300 秒无阻塞）。
 
 ## 143. 事实来源
 
