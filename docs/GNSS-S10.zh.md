@@ -1440,7 +1440,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - 关键修复：全 0 的 128 字节是 hub 发送路径被写事务读命令堵住的信号；改用 half-duplex `0x30` 读后日志流恢复
   （gl749 中真实日志被堵约 110 秒，gl750 持续 300 秒无阻塞）。
 
-## 143. 事实来源
+## 143. gl751：常驻读取 + 日志限流
+
+- gl750 只在开机后读 300 秒，之后 GPS probe 线程结束，gnssd 的 `kern.hakios.nmea` 不再有新句子；
+- gl751：`rom_gnss_start` 末尾改为常驻循环（每次 `ssi_tl_read("meif", 60000)`，无限循环，每 60 秒打印累计包数）；
+- 日志限流：RPC 0x19 只打印 `ONCHIP_NMEA` 和前 200 条 hub log + 关键状态行（`LoadMeasEngine`、`INIT_STAGE`、
+  `Asic`、`PvtTask`、`Indoor`、`FixStatus`、`SIGAID`、assert、`COMMAND NOT RECOGNIZED`、`GPS BB`），
+  `tl_feed` 的每包 hex 只打印前 100 包；boot-arg `gps_log_all=1` 恢复全量；
+- 参考：omamobile-gnss（BCM4775x）的内核驱动只做 SPI 传输（`/dev/ttyBCM`），NMEA 由用户态持续读；stock 的
+  读命令字节是 0x70（full-duplex read），与我们 gl750 用 0x30 解锁的现象一致。
+
+## 144. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

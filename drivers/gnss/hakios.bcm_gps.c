@@ -514,6 +514,12 @@ static struct {
 /* A few of the application's RPCs, in hex and text, then quiet (it streams data). */
 static uint32_t rpc_logged;
 
+/* gl751: with the facilities on, the engine logs hundreds of lines a second (137k
+ * in 300 s). Keep ONCHIP_NMEA and the handful of lines that show engine state;
+ * gps_log_all=1 restores the full log. */
+static uint32_t hub_log_shown;
+static uint32_t log_all;
+
 static void meif_rx(const uint8_t *d, uint16_t n);
 
 static void
@@ -673,14 +679,17 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 
 				tl_ascii(ltext, sizeof(ltext), d + 2, tn);
 				nmea_take(ltext);
-				/* The engine's own sentences and measurement reports are the point of all this:
-				 * mark them so they stand out in a long boot, and keep the rest of the hub's text
-				 * as it comes. */
-				if (tl_has(ltext, "$GP") || tl_has(ltext, "$GN") || tl_has(ltext, "$GL") ||
-				    tl_has(ltext, "$BD") || tl_has(ltext, "$GA") || tl_has(ltext, "NMEA")) {
+				if (tl_has(ltext, "ONCHIP_NMEA")) {
 					say("gps: NMEA: %s\n", ltext);
-				} else {
+				} else if (log_all || hub_log_shown < 200 ||
+				    tl_has(ltext, "LoadMeasEngine") || tl_has(ltext, "INIT_STAGE") ||
+				    tl_has(ltext, "Asic") || tl_has(ltext, "PvtTask") ||
+				    tl_has(ltext, "Indoor") || tl_has(ltext, "FixStatus") ||
+				    tl_has(ltext, "SIGAID") || tl_has(ltext, "assert") ||
+				    tl_has(ltext, "Assert") || tl_has(ltext, "COMMAND NOT RECOGNIZED") ||
+				    tl_has(ltext, "GPS BB")) {
 					say("gps: GNSS: hub log: %s\n", ltext);
+					hub_log_shown++;
 				}
 			}
 			continue;
@@ -743,10 +752,12 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 		tlstate.rx_seq = p.seq;
 		tl_rpcs(p.payload, p.size);
 		if (p.size > 0) {
-			for (uint16_t j = 0; j < p.size && j < 20 && k + 4 < sizeof(line); j++) {
-				k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", p.payload[j]);
+			if (log_all || tlstate.packets <= 100) {
+				for (uint16_t j = 0; j < p.size && j < 20 && k + 4 < sizeof(line); j++) {
+					k += (size_t)snprintf(line + k, sizeof(line) - k, " %02x", p.payload[j]);
+				}
+				say("gps: ROM: %s: packet seq %u flags %x size %u:%s\n", what, p.seq, p.flags, p.size, line);
 			}
-			say("gps: ROM: %s: packet seq %u flags %x size %u:%s\n", what, p.seq, p.flags, p.size, line);
 		} else if ((p.flags & SHUB_F_GARBAGE) && tlstate.garbage++ < 4) {
 			say("gps: ROM: %s: the hub saw %u garbage bytes\n", what, p.detail[5]);
 		}
@@ -1826,13 +1837,23 @@ rom_gnss_start(void)
 						}
 					}
 				}
-				packets = ssi_tl_read("meif", 300000);
-				say("gps: GNSS: %d packets after gnss_start\n", packets);
+				/* gl751: the on-chip engine sends one ONCHIP_NMEA set per second, and
+				 * gnssd reads them from kern.hakios.nmea. The read must not stop after
+				 * the first window (gl750 ended after 300 s, leaving gnssd with nothing
+				 * new). Keep serving the hub until the thread is gone. */
+				{
+					unsigned total = 0;
+
+					for (;;) {
+						int chunk = ssi_tl_read("meif", 60000);
+
+						total += (unsigned)chunk;
+						say("gps: GNSS: %u packets after gnss_start in total\n", total);
+					}
+				}
 			}
 		}
 	}
-	packets = ssi_tl_read("gnss", 3000);
-	say("gps: GNSS: %d packets read after MEIF (0x1F/0x38 would show above)\n", packets);
 }
 
 /* RPC 0x2E [u32 entry]: start the application, then read the frames it streams. */
@@ -2093,6 +2114,7 @@ bcm_gps_init(void)
 	if (PE_parse_boot_argn("gps_div", &div_ratio, sizeof(div_ratio)) && div_ratio > 0xF) {
 		div_ratio = 0xF;
 	}
+	(void)PE_parse_boot_argn("gps_log_all", &log_all, sizeof(log_all));
 	if (kernel_thread_start(gps_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
