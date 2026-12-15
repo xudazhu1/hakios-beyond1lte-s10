@@ -1,9 +1,9 @@
 #!/bin/bash
 # pack-replace-kernel.sh <内核文件> <镜像版本名> [基底 tar]
 #
-# 从 gl612 起的打包方式：以 gl587 的 boot.img 为基底，只替换 XNUP payload 里的 kernel 条目，
+# 以 gl587 的 boot.img 为基底，只替换 XNUP payload 里的 kernel 条目，
 # 其余字节（BootShim、UEFI FD、loader.efi、ramdisk、cmdline、kernel.ver、DTB、image_size）全部保持
-# gl587 原样。新 kernel 不足基底 kernel 大小时补零，保证所有偏移不变。
+# gl587 原样。kernel 变大时重排 payload 内的条目并更新 boot shim 的 image_size。
 #
 # 为什么要这样做：gl610/611 用 build-image.sh 从头打的包，和 587 逐段对比后只有 kernel 和 kernel.ver
 # 不同，UFS 就报 `loader published no page`；而所有 587 原样的包都能开机。这个脚本把“除 kernel 外
@@ -40,26 +40,45 @@ ks = struct.unpack('<I', d[8:12])[0]
 blob = bytearray(d[0x800:0x800 + ks])
 
 SHIM, FD = 176, 0x200000
-pos = SHIM + FD + 8
-found = None
+MAGIC = 0x50554E58
+pos = SHIM + FD
+magic, psize = struct.unpack('<II', blob[pos:pos + 8])
+if magic != MAGIC:
+    sys.exit('基底 payload 不是 XNUP（magic %08x）' % magic)
+
+entries = []
+p = pos + 8
 while True:
-    name = bytes(blob[pos:pos + 16]).split(b'\0')[0]
+    name = bytes(blob[p:p + 16]).split(b'\0')[0]
     if not name:
         break
-    size = struct.unpack('<I', blob[pos + 16:pos + 20])[0]
-    data_off = pos + 24
-    if name == b'kernel':
-        found = (data_off, size)
-    pos = data_off + ((size + 15) & ~15)
+    size = struct.unpack('<I', blob[p + 16:p + 20])[0]
+    entries.append((name, bytes(blob[p + 24:p + 24 + size])))
+    p += 24 + ((size + 15) & ~15)
 
-if found is None:
-    sys.exit('基底 payload 里没有 kernel 条目')
-off, size = found
 new = open(kernel, 'rb').read()
-if len(new) > size:
-    sys.exit('新内核 %d 字节，比基底 kernel 条目（%d 字节）大，偏移会移动，拒绝打包' % (len(new), size))
-blob[off:off + len(new)] = new
-blob[off + len(new):off + size] = b'\0' * (size - len(new))
+found = False
+rebuilt = []
+shub = __import__('os').environ.get('SHUB', '').strip()
+for name, data in entries:
+    if name == b'kernel':
+        data = new
+        found = True
+    if name == b'cmdline' and shub:
+        # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
+        data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
+        print('cmdline: + shub=%s' % shub)
+    rebuilt.append((name, data))
+if not found:
+    sys.exit('基底 payload 里没有 kernel 条目')
+
+body = b''.join(struct.pack('<16sII', name, len(data), 0) + data + b'\0' * (-len(data) % 16)
+                for name, data in rebuilt) + b'\0' * 24
+payload = struct.pack('<II', MAGIC, len(body)) + body
+blob = bytearray(bytes(blob[:SHIM + FD]) + payload)
+blob += b'\0' * (-len(blob) % 16)
+# the shim's arm64 header, image_size: the whole, rounded to 64 KiB (mkxnuimg.py writes it the same way)
+struct.pack_into('<Q', blob, 16, (len(blob) + 0xFFFF) & ~0xFFFF)
 
 # 去掉手动限频，让 governor 自动决定（cpufreq_gov=1 保留：它就是自动调频）
 limit = b'cpufreq_gov=1 cpufreq_gov_big_max=2400000 cpufreq_gov_big_unlock=1'
@@ -72,7 +91,8 @@ else:
     print('cmdline: 没有找到手动限频参数（基底可能不同）')
 
 open(out, 'wb').write(blob)
-print('基底 kernel 条目：%d 字节；新内核：%d 字节，补零 %d 字节' % (size, len(new), size - len(new)))
+print('基底 kernel 条目：%d 字节；新内核：%d 字节；payload 条目重排后 kernel 段：%d 字节' %
+      (ks, len(new), len(blob)))
 PY
 
 cd "$BUILD"

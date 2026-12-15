@@ -871,7 +871,7 @@ tl_send_reliable_ms(const uint8_t *payload, uint16_t size, int ack_ms)
 		}
 		tlstate.rel_acked = false;
 		for (int i = 0; i < ack_ms / 10; i++) {          /* the acknowledgement */
-			uint8_t d[600];
+			static uint8_t d[2048];
 			uint8_t status = 0;
 			uint32_t len = 0;
 			size_t got;
@@ -879,6 +879,17 @@ tl_send_reliable_ms(const uint8_t *payload, uint16_t size, int ack_ms)
 			got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
 			if (got == 0) {
 				got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+			}
+			/* gl759: the hub answers status 16/len 128 with all-zero payloads while its log
+			 * stream is running; without the half-duplex retry the ACK behind them never comes out. */
+			if (got != 0 && bytes_zero(d, got)) {
+				uint8_t status2 = 0;
+				uint32_t len2 = 0;
+				size_t got2 = ssi_stream_read_cmd(0x30, d, sizeof(d), &status2, &len2);
+
+				if (got2 != 0 && !bytes_zero(d, got2)) {
+					got = got2;
+				}
 			}
 			if (got != 0) {
 				(void)tl_feed("reliable", d, got);

@@ -1529,6 +1529,21 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl759：内核常驻读取循环中检测到系统时间 > 2020-01-01 后，通过 RPC 0x1E 发一次 0x8181（`pex_time_aid`），
   用连续的 MEIF serial（ON 后 `bri_serial` = 6）。
 
+## 151b. gl759 抓取结果（ramdisk 基底错误）与 gl760 修复
+
+- gl759 抓取（`logs/usb-console-gps759.txt`）：内核部分正常，`CONFIG_SET (six items, no EXT_OSC) sent (serial 2)`、
+  `PVT disable_indoor acknowledged`、`PVT gnss_start acknowledged (Asic On, LoadMeasEngine)`、4 facilities 都 ACK；
+  但日志里没有 `gnssd: sysctl:kern.hakios.nmea, fixes to locationd as its GPS`，反而出现：
+  `gnssd 12:31:59: state: error: /dev/hakios-gnss: No such file or directory`
+  —— `build.sh` 调 `pack-replace-kernel.sh` 时没传基底，默认用 gl587 的 ramdisk（旧 root.apfs，plist 无 `-n sysctl:`，
+  镜像内 gnssd 131,408 字节），gnssd 按芯片模式启动，app 不能搜星；
+- 同一日志有两次 `gps: GNSS: PEX UTC time aiding not acknowledged`（间隔 60 秒）：`tl_send_reliable_ms()` 等 ACK 时
+  没有 `ssi_tl_read()` 的 0x30 半双工 fallback，日志流下读到的是 `status 16/len 128` 全零帧，ACK 出不来；
+- gl760：`tl_send_reliable_ms()` 的读循环加同样的 0x30 fallback（缓冲 600→2048）；`build.sh` 支持 `BASE=<tar>` 传给
+  `pack-replace-kernel.sh`，本次 `BASE=gl758.tar`（ramdisk gnssd 131,584 字节、sha d37dc8d0...）只替换内核；
+  根目录升级版 `pack-replace-kernel.sh`（payload 重排）同步进仓库 `scripts/`；
+- 镜像 sha256 `d1fc3ecbe56aad4ea0927d4857adce5b48804dc1bf473c53509b91676aeec450`。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

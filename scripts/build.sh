@@ -33,5 +33,7 @@ bash xnu/sync-drivers.sh
 touch xnu-src/xnu-8796.121.2/bsd/dev/hakios.platform.c
 make kernel JOBS=${JOBS:-16}
 
-ROOT="$ROOT" BUILD="$BUILD" bash "$ROOT/scripts/pack-replace-kernel.sh" "$BUILD/hakios-kernel" "$IMAGE"
+# BASE=<镜像.tar> keeps that image's payload (ramdisk/root.apfs/loader) and swaps only the kernel.
+# Without it the default gl587 base is used, whose ramdisk has the old gnssd launch arguments.
+ROOT="$ROOT" BUILD="$BUILD" bash "$ROOT/scripts/pack-replace-kernel.sh" "$BUILD/hakios-kernel" "$IMAGE" "${BASE:-}"
 echo "产物：$ROOT/dist/$IMAGE.tar"
