@@ -1600,6 +1600,18 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   MEIF/PEX 配置状态（或子项格式与芯片期望不符），使 gl763 的时间/握手效果消失；
 - gl765：回退 `meif_low_signal`（删除函数与调用），恢复到 gl763 的流程（0x8183/0x818e + 0x8181 + gl762 诊断）。
 
+## 151h. gl765 抓取结果与 gl766（S10 四段 ESW）
+
+- gl765 抓取（`logs/usb-console-gps765.txt`）：回退生效，`0x8183`/`0x818e` ACK、`UpdateHostRequest : REQ_TYPE_BATCHING` 出现；
+  但这次 `GlMicroNavFixStatusUtc(T)` 0 条、`Utc(F)` 43 条，GGA 仍 `000000.00`；`PEX UTC time aiding 1797319075.575731 sent`
+  （15:17:55）也没让 UTC 变 T；星历解码失败率高：`Ephemeris Decode Parity Fail Rate=100.0% (3 out of 3) sv8 ss=24.`、
+  `=75.0% (3 out of 4) sv7`、`=80.0% (4 out of 5)`；`sats: G2 12dB; G7 16dB; G8 21dB; G16 32dB; G27 29dB;`，无 fix。
+  说明 gl763 的 Utc(T) 是当时星历解码部分成功（失败率 11.8%）带来的，并不稳定；
+- ESW 检查：seg2（117 KB）里的字符串是 S10 ME 的搜索/跟踪代码（`rm_request_track2..`、`dump_sat_trk_state`、
+  `E1B_results`、`Acq_window1`、`###_AR_` 等），seg3 69 KB；gl716 之后只写了 seg0+seg1（S9 的 26 KB 布局），
+  没有在 gl734+ 的成熟流程（0x30 fallback、mcu_ready/重试、0x8183/0x818e 等）下试过 S10 的完整 4 段；
+- gl766：`bri_esw_load()` 的段循环 0..2 改为 0..4，加载 gpsd 的四段 ESW（213 KB），其余与 gl765 相同。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

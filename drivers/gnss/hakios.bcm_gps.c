@@ -1371,10 +1371,11 @@ bri_crc8(const uint8_t *p, size_t n)
  * gl705/706, but the MEIF/A5 escaping then takes the RPC past SHUB_TL_MAX (1100) on any block with a few A5s:
  * gl706's seg 1 +0 was refused by shub_tl_build() before it even reached the bus.
  *
- * Only segments 0 and 1 are written (528 @ 0x5fdf0, 25844 @ 0x78000, the same sizes as gpsd's S9 ESW; the two cover
- * 0x5fff0's 12-byte stub too). Segments 2 and 3 (0x40000, 0x60000; 182 KB) are the S10 build's extension: with them
- * in, the S9 ME firmware's post-RESET bri pass never brought the baseband up (gl710/712/715: MCU_RESP stayed low or
- * IDLE ended in "GPS BB not responding"). */
+ * gl766: write all four segments of S10 gpsd's a4775_B0_ImageSegments (528 @ 0x5fdf0, 25844 @ 0x78000, 117480 @
+ * 0x40000, 69136 @ 0x60000 = 213 KB). gl716..gl765 wrote only segments 0 and 1 (the 26 KB S9 layout): gl709-715
+ * loaded four segments and failed after the second RESET (MCU_RESP stayed low, IDLE "GPS BB not responding"), but
+ * that was before the gl734+ bring-up order, mcu_ready()/retry handling and the 0x30 SSI fallback; the S10 ME
+ * firmware is the 4-segment image (segments 2/3 carry the S10 search/tracking code) and is what gpsd loads. */
 static bool
 bri_esw_load(void)
 {
@@ -1385,7 +1386,7 @@ bri_esw_load(void)
 	    BCM4775_ESW_SEG3_SIZE };
 	static uint8_t req[1024];
 
-	for (unsigned s = 0; s < 2; s++) {
+	for (unsigned s = 0; s < 4; s++) {
 		uint32_t off = 0;
 
 		while (off < size[s]) {
