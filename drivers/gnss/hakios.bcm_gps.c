@@ -1120,29 +1120,27 @@ meif_logging_on(uint8_t serial)
 	return meif_send_ms(6, body, sizeof(body), serial, 1200);
 }
 
-/* CONFIG_SET (id 6) with gpsd's items: 5 MEASUREMENT_CONF, 10 EXT_OSC (this phone's gps.xml is
- * FRQ_PLAN_26MHZ_2PPM_49_152MHZ_300PPB, so a 49.152 MHz / 0.3 ppm external oscillator is present),
- * 8 ME_OSC_PARAMS, 0x8002 MISC_CONFIG, 0x8006 PLATFORM_SPECIFIC, 7 RF_PARAMS, 0x8001 LOGGINGS on.
- * Sizes include the 4-byte item header. Values from gpsd's builder / Scion's gnss.md: with the ext
- * osc present, item 5's byte at +8 is 7, not the chip's default 6. */
+/* CONFIG_SET (id 6) with gpsd's items: 5 MEASUREMENT_CONF, 8 ME_OSC_PARAMS, 0x8002 MISC_CONFIG,
+ * 0x8006 PLATFORM_SPECIFIC, 7 RF_PARAMS, 0x8001 LOGGINGS on.
+ * No EXT_OSC (item 10): this phone has no 49.152 MHz CNTIN reference (the CP/modem that would
+ * provide it never runs), and announcing a reference that is not there made the ME search with a
+ * clock it cannot see (Scion's gnss.md; gl757: outdoors 7 GPS at 33 dB for 9 minutes, no fix).
+ * item 5's byte at +8 is back to 6: no ext osc. Sizes include the 4-byte item header. */
 static bool
 meif_config_set_full(uint8_t serial)
 {
 	uint8_t body[96];
 	size_t at = 0;
-	static const uint8_t item5[12] = { 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x07, 0x00,
+	static const uint8_t item5[12] = { 0xe8, 0x03, 0x01, 0x00, 0x00, 0x03, 0x06, 0x00,
 	    0x0a, 0x00, 0x0a, 0x00 };
-	static const uint8_t item10[8] = { 0x00, 0x00, 0xee, 0x02, 0x4c, 0x00, 0x01, 0x00 }; /* 49152000 Hz, 0.3 ppm, present */
 	static const uint8_t item8[4] = { 0x00, 0x02, 0x01, 0x00 };
 	static const uint8_t misc[12] = { 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	static const uint8_t logs[12] = { 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 };
 
-	body[at++] = 7;
-	body[at++] = 0;                                 /* seven items */
+	body[at++] = 6;
+	body[at++] = 0;                                 /* six items: no EXT_OSC */
 	body[at++] = 5; body[at++] = 0; body[at++] = 16; body[at++] = 0;
 	memcpy(body + at, item5, sizeof(item5)); at += sizeof(item5);
-	body[at++] = 10; body[at++] = 0; body[at++] = 12; body[at++] = 0;
-	memcpy(body + at, item10, sizeof(item10)); at += sizeof(item10);
 	body[at++] = 8; body[at++] = 0; body[at++] = 8; body[at++] = 0;
 	memcpy(body + at, item8, sizeof(item8)); at += sizeof(item8);
 	body[at++] = 0x02; body[at++] = 0x80; body[at++] = 16; body[at++] = 0;
@@ -1728,9 +1726,9 @@ rom_gnss_start(void)
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after SW_UPLOAD\n", packets);
 				if (meif_config_set_full(bri_serial++)) {
-					say("gps: GNSS: CONFIG_SET (seven items) sent (serial 2)\n");
+					say("gps: GNSS: CONFIG_SET (six items, no EXT_OSC) sent (serial 2)\n");
 				} else {
-					say("gps: GNSS: CONFIG_SET (seven items) not acknowledged (serial 2)\n");
+					say("gps: GNSS: CONFIG_SET (six items, no EXT_OSC) not acknowledged (serial 2)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);

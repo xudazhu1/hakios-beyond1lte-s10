@@ -1500,7 +1500,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - 其余与 gl755 相同（gl751 内核 + 新 gnssd）；app 在 fix 时显示 latitude/longitude/altitude/speed/course，
   locationd 通过 PVTM 收到位置。
 
-## 149. 事实来源
+## 149. gl757：去掉不存在的 EXT_OSC 参考时钟
+
+- 室外 session log（9 分 28 秒）：4–7 颗 GPS，`G3 33dB; G16 31dB; G27 28dB; G28 31dB; G31 27dB`，持续
+  `0 used / fix 0D`，说明不是信号问题；
+- 根因：`meif_config_set_full` 仍发 item 10 EXT_OSC（49.152 MHz / 0.3 ppm present）且 item 5 +8 字节=7；
+  Scion 文档明确：没有 CP/CNTIN 参考时钟时声明外部振荡器，引擎会按不存在的参考工作；应去掉 item 10、
+  +8 字节改回 6；
+- gl757：CONFIG_SET 改为 6 项（5、8、0x8002、0x8006、7、0x8001），item 5 +8=6，不发 EXT_OSC；
+  以 gl756 为基底替换内核（gl751 内核 + 新 gnssd）。
+
+## 150. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
