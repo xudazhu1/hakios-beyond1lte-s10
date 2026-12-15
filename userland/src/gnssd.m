@@ -1221,10 +1221,15 @@ sysctl_tick(void)
 
 	/* With no fix the engine's GGA/RMC UTC stays 000000.00, and nmea_epoch() only
 	 * closes an epoch when that time changes, so fix_ready() never ran and the
-	 * status had no satellites (gl753). End one epoch a second regardless. */
+	 * status had no satellites (gl753). End one epoch a second when there is no
+	 * UTC; with a real UTC, nmea_epoch() closes on the next GGA/RMC and
+	 * GGA/RMC/GSV of one second stay in the same fix (forcing it here could split
+	 * them and make an outdoor fix flicker). */
 	now = mono_s();
 	if (now - last_epoch >= 1.0) {
-		nmea_close_epoch(&file_parser, fix_ready);
+		if (!file_parser.have_epoch || file_parser.epoch_tod <= 0) {
+			nmea_close_epoch(&file_parser, fix_ready);
+		}
 		last_epoch = now;
 	}
 	if ((e = sysctlbyname(nmea_path + 7, b, &len, NULL, 0)) != 0) {

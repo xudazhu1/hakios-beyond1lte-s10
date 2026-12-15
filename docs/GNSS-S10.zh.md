@@ -1492,7 +1492,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   `stats: ... 4 in view / 0 used, fix 0D`、`sats: G3 9dB; G4 12dB; G28 15dB; G29 26dB;`（11:26:38–11:27:58 持续）；
   无 `gnssd: sysctl` 错误。室内无位置（0 used / fix 0D）属正常，卫星列表已进入 status。
 
-## 148. 事实来源
+## 148. gl756：室外 fix 的 epoch 处理
+
+- gl755 的每秒强制关闭在室内（UTC=`000000.00`）有效；室外有真实 UTC 时可能与 `nmea_epoch()` 的自然关闭冲突，
+  把同一秒的 GGA/RMC/GSV 拆到不同 epoch，导致 fix 闪烁；
+- gl756：只在 `!have_epoch || epoch_tod <= 0` 时每秒强制关闭；有 UTC 时由下一句 GGA/RMC 自然关闭；
+- 其余与 gl755 相同（gl751 内核 + 新 gnssd）；app 在 fix 时显示 latitude/longitude/altitude/speed/course，
+  locationd 通过 PVTM 收到位置。
+
+## 149. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
