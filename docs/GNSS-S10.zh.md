@@ -1544,6 +1544,16 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   根目录升级版 `pack-replace-kernel.sh`（payload 重排）同步进仓库 `scripts/`；
 - 镜像 sha256 `d1fc3ecbe56aad4ea0927d4857adce5b48804dc1bf473c53509b91676aeec450`。
 
+## 151c. gl760 抓取结果（gnssd 正常，时间注入等待 NTP）与 gl761
+
+- gl760 抓取（`logs/usb-console-gps760.txt`）：ramdisk 基底修复生效，进程为 `/redwood/bin/gnssd -n sysctl:kern.hakios.nmea`，
+  日志 `gnssd: sysctl:kern.hakios.nmea, fixes to locationd as its GPS (com.apple.gpsd)`、`state: searching`、
+  `sats: G9 27dB; G26 24dB; G31 36dB;` 都正常，`/dev/hakios-gnss` 报错消失；
+- 但日志里没有任何 `PEX UTC time aiding` 行：开机时系统时间是 1970-01-01（`gnssd 08:00:38`，session-19700101），
+  直到抓取结束前 2 秒才跳到真实时间 2026-12-15 12:47（`gnssd 12:47:16: stats: ...`），此时 60 秒循环还没到下一次检查；
+- gl761：把常驻读取的 60 秒大循环拆成 12 个 5 秒小段，每段结束检查系统时间并发送 0x8181（失败后 30 秒再试），
+  这样 NTP 同步时间后几秒内就会注入；累计包数仍每 60 秒打印一次。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

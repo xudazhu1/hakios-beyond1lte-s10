@@ -1876,27 +1876,33 @@ rom_gnss_start(void)
 				{
 					unsigned total = 0;
 					bool time_aid_sent = false;
+					int aid_retry = 0;
 
 					for (;;) {
-						int chunk = ssi_tl_read("meif", 60000);
+						/* gl761: read in 5 s slices so a system time that becomes valid (NTP)
+						 * while the hub stream is running is aided within seconds, not a full minute. */
+						for (int slice = 0; slice < 12; slice++) {
+							total += (unsigned)ssi_tl_read("meif", 5000);
+							if (aid_retry > 0) {
+								aid_retry--;
+							} else if (!time_aid_sent) {
+								clock_sec_t secs = 0;
+								clock_usec_t usecs = 0;
 
-						total += (unsigned)chunk;
-						say("gps: GNSS: %u packets after gnss_start in total\n", total);
-						if (!time_aid_sent) {
-							clock_sec_t secs = 0;
-							clock_usec_t usecs = 0;
-
-							clock_get_calendar_microtime(&secs, &usecs);
-							if (secs > 1577836800) {        /* after 2020-01-01: RTC/NTP has the real date */
-								if (pex_time_aid((uint64_t)secs, (uint32_t)usecs, bri_serial++)) {
-									say("gps: GNSS: PEX UTC time aiding %ld.%06u sent\n", (long)secs,
-									    (unsigned)usecs);
-									time_aid_sent = true;
-								} else {
-									say("gps: GNSS: PEX UTC time aiding not acknowledged\n");
+								clock_get_calendar_microtime(&secs, &usecs);
+								if (secs > 1577836800) {        /* after 2020-01-01: RTC/NTP has the real date */
+									if (pex_time_aid((uint64_t)secs, (uint32_t)usecs, bri_serial++)) {
+										say("gps: GNSS: PEX UTC time aiding %ld.%06u sent\n", (long)secs,
+										    (unsigned)usecs);
+										time_aid_sent = true;
+									} else {
+										say("gps: GNSS: PEX UTC time aiding not acknowledged\n");
+										aid_retry = 6;          /* try again in 30 s, not every slice */
+									}
 								}
 							}
 						}
+						say("gps: GNSS: %u packets after gnss_start in total\n", total);
 					}
 				}
 			}
