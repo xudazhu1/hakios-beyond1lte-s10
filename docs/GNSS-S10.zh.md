@@ -1554,6 +1554,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl761：把常驻读取的 60 秒大循环拆成 12 个 5 秒小段，每段结束检查系统时间并发送 0x8181（失败后 30 秒再试），
   这样 NTP 同步时间后几秒内就会注入；累计包数仍每 60 秒打印一次。
 
+## 151d. gl761 抓取结果（0x8181 已 ACK）与 gl762 诊断
+
+- gl761 抓取（`logs/usb-console-gps761.txt`）：`tl_send_reliable_ms` 的 0x30 fallback 生效，
+  `gps: GNSS: PEX UTC time aiding 1797310389.107202 sent`（UTC 2026-12-15 04:53:09，值正确）；
+- gnssd 正常：`sats: G9 15dB; G16 10dB; G18 23dB; G26 31dB; G27 28dB; G28 12dB; G31 25dB;`，仍 `0 used / fix 0D`；
+  `GlMicroNavFixStatusUtc(F) Y:0 M:0 D:0 ...` 仍无效，`Sats(0)`、`SIGAID(32)`、`AddSatCarr` 不变——0x8181 被传输层 ACK
+  但引擎没有采用时间；
+- gl762 诊断：`meif_rx` 原来只处理 MEIF 0x8002 PASS_THRU，把 0xD/0x8000 DEBUG/LOGGING 等消息直接丢掉；现在打印
+  前 60 条非 0x8002 消息的 id/hex/文本；hub log 过滤新增 `Asst/Eph/Alm/Week/Tow/Subframe/BitSync/Decode/Pex/Gll/
+  MicroNav/Constellation/Selection/Meas/SatTrack/SetTime/Utc/TimeInject` 等关键词，观察引擎收到时间辅助后的反应。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

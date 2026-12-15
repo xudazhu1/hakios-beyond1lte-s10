@@ -694,7 +694,15 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 				    tl_has(ltext, "SetRfType") || tl_has(ltext, "GlMeSrd") ||
 				    tl_has(ltext, "SetRetainEsw") || tl_has(ltext, "SetLoadEsw") ||
 				    tl_has(ltext, "LnaConf") || tl_has(ltext, "RfLoss") ||
-				    tl_has(ltext, "Osc") || tl_has(ltext, "INIT_STAGE")) {
+				    tl_has(ltext, "Osc") || tl_has(ltext, "INIT_STAGE") ||
+				    tl_has(ltext, "Asst") || tl_has(ltext, "Eph") || tl_has(ltext, "Alm") ||
+				    tl_has(ltext, "Week") || tl_has(ltext, "Tow") || tl_has(ltext, "Subframe") ||
+				    tl_has(ltext, "BitSync") || tl_has(ltext, "Decode") || tl_has(ltext, "Pex") ||
+				    tl_has(ltext, "PEX") || tl_has(ltext, "Gll") || tl_has(ltext, "GLL") ||
+				    tl_has(ltext, "MicroNav") || tl_has(ltext, "Constellation") ||
+				    tl_has(ltext, "Selection") || tl_has(ltext, "Meas") || tl_has(ltext, "SatTrack") ||
+				    tl_has(ltext, "SetTime") || tl_has(ltext, "Utc") || tl_has(ltext, "UTC") ||
+				    tl_has(ltext, "TimeInject")) {
 					say("gps: GNSS: hub log: %s\n", ltext);
 					hub_log_shown++;
 				}
@@ -1281,8 +1289,27 @@ meif_rx(const uint8_t *d, uint16_t n)
 			msg[m++] = d[i];
 		}
 	}
-	if (m < 8 || (msg[0] | (uint16_t)msg[1] << 8) != 0x8002) {
+	if (m < 8) {
 		return;
+	}
+	{
+		uint16_t id = (uint16_t)(msg[0] | (uint16_t)msg[1] << 8);
+
+		if (id != 0x8002) {
+			/* gl762 diagnostic: the engine's MEIF DEBUG/LOGGING messages (0xD/0x8000) were
+			 * dropped here. Show the first few so we can see what the ME/GLL says when PEX
+			 * time aiding arrives. */
+			static unsigned other_shown;
+			char hex[64], text[100];
+
+			if (other_shown < 60) {
+				other_shown++;
+				tl_hex(hex, sizeof(hex), msg, m < 20 ? (uint16_t)m : 20);
+				tl_ascii(text, sizeof(text), msg + 6, m > 6 ? (uint16_t)(m - 6) : 0);
+				say("gps: GNSS: MEIF msg %04x, %u bytes:%s |%s|\n", id, (unsigned)m, hex, text);
+			}
+			return;
+		}
 	}
 	{
 		uint16_t len = (uint16_t)(msg[6] | (uint16_t)msg[7] << 8);
