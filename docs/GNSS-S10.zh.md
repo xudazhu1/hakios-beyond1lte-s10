@@ -1418,8 +1418,18 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl747（4f/97）日志正常但无 NMEA；gl746/748 证明 0x16 会出 Ckg 并卡住日志；
 - 唯一未单独试过的是 0x0e（gl734 成功组合中有它，且当时没有 Ckg）；
 - gl749：facilities `{0x0e, 0x4f, 0x97}`，2 秒间隔、间隔中读日志。
+- **gl749 结果**：能开机、无 panic；三个 facility 全 ACK；`ff00`、两条 Ckg、之后 ME/PVT 日志断续出现；
+  120 秒心跳前 110 秒都是 0 packets，最后一行突然 `120 s: 34 packets`；最后日志 `ff22`–`ff27`
+  （`Flagtail: Evnt`、`PvtTask: retrigger`、`SetAsicData`、`ChipData`）的 hub 时间戳仍在约 112.75 秒，
+  说明真实日志在 hub 侧被堵了约 110 秒才被读出。无 NMEA。
 
-## 142. 事实来源
+## 142. gl750：全 0 数据改用 0x30 读，长读延长到 300 秒
+
+- `ssi_stream_read_cmd` 读到全 0 payload 时，用 half-duplex `0x30` 再读一次；非全 0 就采用；
+- 最后 `ssi_tl_read("meif", 120000)` 延长到 300000，验证 34 包之后是否继续出 NMEA；
+- facilities 保持 `{0x0e, 0x4f, 0x97}`。
+
+## 143. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

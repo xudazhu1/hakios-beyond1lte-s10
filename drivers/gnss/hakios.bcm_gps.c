@@ -482,6 +482,17 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint
 	return len;
 }
 
+static bool
+bytes_zero(const uint8_t *p, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (p[i] != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /* The chip's TL stream, kept across frames: gl686's sync answer was 17 bytes ending at the CRC, its EOP (b0 01) only
  * arriving as the next SSI frame. Feeding every frame's bytes to this receiver lets the EOP complete the packet. */
 static struct shub_tl_rx tlrx;
@@ -762,6 +773,21 @@ ssi_tl_read(const char *what, int ms)
 			n = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
 		}
 		if (n != 0) {
+			/* gl749: after the ME log stopped, the hub returned status 16, length 128,
+			 * all-zero payloads for ~110 s and then suddenly released 34 real packets
+			 * (ff22-ff27). Try the half-duplex READ_TRANS command when that happens:
+			 * the write-transaction form may be what leaves the hub's TX path stuck. */
+			if (bytes_zero(d, n)) {
+				uint8_t status2 = 0;
+				uint32_t len2 = 0;
+				size_t n2 = ssi_stream_read_cmd(0x30, d, sizeof(d), &status2, &len2);
+
+				if (n2 != 0 && !bytes_zero(d, n2)) {
+					n = n2;
+					status = status2;
+					len = len2;
+				}
+			}
 			/* a packet may continue in the next frame */
 			reads++;
 			got = tl_feed(what, d, n);
@@ -1800,7 +1826,7 @@ rom_gnss_start(void)
 						}
 					}
 				}
-				packets = ssi_tl_read("meif", 120000);
+				packets = ssi_tl_read("meif", 300000);
 				say("gps: GNSS: %d packets after gnss_start\n", packets);
 			}
 		}
