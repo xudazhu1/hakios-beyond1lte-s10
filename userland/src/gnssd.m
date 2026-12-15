@@ -1215,8 +1215,18 @@ sysctl_tick(void)
 	 * satellites). Keep room for the kernel's whole chunk and say once if it fails. */
 	char b[4096];
 	size_t len = sizeof(b);
+	static double last_epoch;
+	double now;
 	int e;
 
+	/* With no fix the engine's GGA/RMC UTC stays 000000.00, and nmea_epoch() only
+	 * closes an epoch when that time changes, so fix_ready() never ran and the
+	 * status had no satellites (gl753). End one epoch a second regardless. */
+	now = mono_s();
+	if (now - last_epoch >= 1.0) {
+		nmea_close_epoch(&file_parser, fix_ready);
+		last_epoch = now;
+	}
 	if ((e = sysctlbyname(nmea_path + 7, b, &len, NULL, 0)) != 0) {
 		static int shown;
 
@@ -1366,6 +1376,7 @@ session_stats(void)
 		    dg.tables);
 	pthread_mutex_unlock(&diag_lock);
 	slog("%s", l);
+	say("%s\n", l);                 /* also on the console: the field test without a computer */
 	if (f && f->nsat > 0) {
 		k = snprintf(l, sizeof(l), "sats:");
 		for (int i = 0; i < f->nsat && k < (int)sizeof(l) - 40; i++) {
@@ -1377,6 +1388,7 @@ session_stats(void)
 			k += snprintf(l + k, sizeof(l) - k, ";");
 		}
 		slog("%s", l);
+		say("%s\n", l);
 	}
 }
 

@@ -1472,7 +1472,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl753：以 **gl751.tar**（gl751 内核）为基底、只替换 `/root/root-gl752.apfs`（新 gnssd + 旧用户态），
   内核与 root 组合正确。
 
-## 146. 事实来源
+## 146. gl754：修室内无 UTC 时卫星列表为空
+
+- 现象：gl753 内核 NMEA 正常、`the app: Start` 正常，但卫星列表为空；
+- 原因：室内无定位时 GGA/RMC 的 UTC 恒为 `000000.00`，`nmea_epoch()` 只在 UTC 变化时关闭 epoch，
+  `fix_ready()` 从未被调用，`have_last` 为 false，status 的 `sats` 一直为空；
+- 修复：`sysctl_tick` 每秒强制 `nmea_close_epoch()`；`session_stats` 的 `stats:`/`sats:` 同时输出到串口；
+- gl754 = gl751 内核 + root-gl754.apfs（新 gnssd 131,584 字节 + 旧用户态）。
+
+## 147. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
