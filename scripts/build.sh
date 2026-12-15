@@ -7,6 +7,7 @@
 #   D:\project\hakios\dist\<版本名>.tar      产物
 #
 # 用法：wsl -d Ubuntu -- bash -lc "bash /mnt/d/project/hakios/scripts/build.sh boot-beyond1lte-batt-c8-gpu-gl669"
+# 基底镜像默认读 dist/base-image.txt（不再默认 gl587）；临时更换：BASE=/mnt/d/project/hakios/dist/<基底>.tar bash ...
 set -euo pipefail
 
 ROOT=/mnt/d/project/hakios

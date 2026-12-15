@@ -12,13 +12,19 @@ set -euo pipefail
 
 RD=${1:?需要 root.apfs}
 IMAGE=${2:?需要镜像版本名，例如 boot-beyond1lte-batt-c8-gpu-gl736}
-BASE=${3:-/mnt/d/project/hakios/dist/boot-beyond1lte-batt-c8-gpu-gl735.tar}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${ROOT:-/mnt/d/project/hakios}
 BUILD=${BUILD:-/root/hakios-build/scion-kernel}
 
+# 基底镜像：第三个参数 > BASE 环境变量 > dist/base-image.txt（不再默认 gl735）。
+BASE=${3:-${BASE:-}}
+if [ -z "$BASE" ] && [ -s "$ROOT/dist/base-image.txt" ]; then
+	BASE="$ROOT/dist/$(head -n 1 "$ROOT/dist/base-image.txt" | tr -d '\r\n')"
+fi
+[ -n "$BASE" ] || { echo "没有基底镜像：在 $ROOT/dist/base-image.txt 写入当前基底镜像文件名，或用第三个参数/BASE= 指定" >&2; exit 1; }
 [ -f "$RD" ] || { echo "找不到 root.apfs：$RD" >&2; exit 1; }
 [ -f "$BASE" ] || { echo "找不到基底镜像：$BASE" >&2; exit 1; }
+echo "基底镜像：$BASE"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -68,6 +74,9 @@ rm -rf out/odin && mkdir out/odin
 cp "out/$IMAGE.img" out/odin/boot.img
 tar -C out/odin -cf "out/$IMAGE.tar" boot.img
 cp -f "out/$IMAGE.tar" "$ROOT/dist/$IMAGE.tar"
+# 新镜像带着最新的 root.apfs：设为后续 build.sh 的默认基底。
+printf '%s\n' "$IMAGE.tar" > "$ROOT/dist/base-image.txt"
+echo "已把基底镜像更新为：$IMAGE.tar（$ROOT/dist/base-image.txt）"
 
 sha256sum "$ROOT/dist/$IMAGE.tar"
 python3 "$HERE/../tools/bootimg.py" "out/$IMAGE.img" | sed -n '1,16p'

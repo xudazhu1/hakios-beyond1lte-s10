@@ -18,11 +18,18 @@ set -euo pipefail
 
 K=${1:?需要内核文件}
 IMAGE=${2:?需要镜像版本名，例如 boot-beyond1lte-batt-c8-gpu-gl613}
-BASE=${3:-/mnt/d/project/hakios/dist/boot-beyond1lte-batt-c8-gpu-gl587.tar}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${ROOT:-/mnt/d/project/hakios}
 BUILD=${BUILD:-/root/hakios-build/scion-kernel}
 
+# 基底镜像：第三个参数 > BASE 环境变量（build.sh 传入）> dist/base-image.txt。
+# 不再默认 gl587：它的 ramdisk 是旧 root.apfs（gnssd 无 -n sysctl 启动参数），会把后续版本打回不能搜星。
+BASE=${3:-${BASE:-}}
+if [ -z "$BASE" ] && [ -s "$ROOT/dist/base-image.txt" ]; then
+	BASE="$ROOT/dist/$(head -n 1 "$ROOT/dist/base-image.txt" | tr -d '\r\n')"
+fi
+[ -n "$BASE" ] || { echo "没有基底镜像：在 $ROOT/dist/base-image.txt 写入当前基底镜像文件名，或用第三个参数/BASE= 指定" >&2; exit 1; }
+echo "基底镜像：$BASE"
 [ -f "$K" ] || { echo "找不到内核文件：$K" >&2; exit 1; }
 [ -f "$BASE" ] || { echo "找不到基底镜像：$BASE" >&2; exit 1; }
 
