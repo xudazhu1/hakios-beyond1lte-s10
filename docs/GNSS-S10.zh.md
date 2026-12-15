@@ -1591,6 +1591,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   `[u16 count 1][u16 0x0105][u16 8][u16 value][u16 0]`（MEIF len 16）；
 - gl764：在六项 CONFIG_SET 之后、EXT_LNA 之前发送 `meif_low_signal(true)`（串口打印 ACK），打开低信号强度模式。
 
+## 151g. gl764 抓取结果（低信号模式破坏 PEX 握手）与 gl765 回退
+
+- gl764 抓取（`logs/usb-console-gps764.txt`）：`CONFIG_SET low signal strength mode ON acknowledged`（5803 行）、
+  0x8183/0x818e 也 ACK（7285/7327 行），但之后**没有** `UpdateHostRequest : REQ_TYPE_BATCHING`，UTC 回退：
+  `GlMicroNavFixStatusUtc(F)` 52 条、`Utc(T)` 0 条，NMEA 全是 `$GPGGA,000000.00`，无 `Ephemeris Decode` 行，
+  `sats` 只有 3 颗（G7 30dB; G8 19dB; G16 30dB）；说明追加的 CONFIG_SET 子项 0x0105 被传输层 ACK 但扰乱了
+  MEIF/PEX 配置状态（或子项格式与芯片期望不符），使 gl763 的时间/握手效果消失；
+- gl765：回退 `meif_low_signal`（删除函数与调用），恢复到 gl763 的流程（0x8183/0x818e + 0x8181 + gl762 诊断）。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

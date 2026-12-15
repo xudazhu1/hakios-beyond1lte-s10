@@ -1197,21 +1197,6 @@ meif_config_set_full(uint8_t serial)
 	return meif_send_ms(6, body, (uint16_t)at, serial, 1200);
 }
 
-/* CONFIG_SET sub-block 0x0105 (8 bytes): gpsd's GlPe_MeIfImpl::SetLowSignalStrengthMode(bool). Payload is 10
- * bytes: [u16 count 1][u16 0x0105][u16 8][u16 value][u16 0] (MEIF len 16), as in its disassembly. */
-static bool
-meif_low_signal(bool on, uint8_t serial)
-{
-	uint8_t body[10];
-
-	body[0] = 1; body[1] = 0;
-	body[2] = 0x05; body[3] = 0x01;
-	body[4] = 8; body[5] = 0;
-	body[6] = on ? 1 : 0; body[7] = 0;
-	body[8] = 0; body[9] = 0;
-	return meif_send_ms(6, body, sizeof(body), serial, 1200);
-}
-
 /* CONFIG_SET with EXT_LNA (sub-block 25 = 1), Scion's gnssd sends it between the config and IDLE. */
 static bool
 meif_ext_lna(uint8_t serial)
@@ -1808,15 +1793,6 @@ rom_gnss_start(void)
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
-				/* gl764: gpsd enables the low signal strength mode for weak-signal/indoor
-				 * reception (CONFIG_SET sub-block 0x0105 = 1, GlPe_MeIfImpl::SetLowSignalStrengthMode). */
-				if (meif_low_signal(true, bri_serial++)) {
-					say("gps: GNSS: CONFIG_SET low signal strength mode ON acknowledged\n");
-				} else {
-					say("gps: GNSS: CONFIG_SET low signal strength mode ON not acknowledged\n");
-				}
-				packets = ssi_tl_read("meif", 500);
-				say("gps: GNSS: %d packets after low signal mode\n", packets);
 				if (meif_ext_lna(bri_serial++)) {
 					say("gps: GNSS: EXT_LNA sent (serial 3)\n");
 				} else {
