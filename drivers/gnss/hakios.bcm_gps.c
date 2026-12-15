@@ -1180,6 +1180,37 @@ meif_config_set_full(uint8_t serial)
 	return meif_send_ms(6, body, (uint16_t)at, serial, 1200);
 }
 
+/* MEIF 0x17 SetOnChipConfigParameters. gpsd's GlPe_MeIfImpl::meif_state_report_msg (0x44d3d4) builds:
+ *   snprintf("%s;lna_mask:%d;rf_mode:%d;gps_carrier_type:", OnChipConfigParameters, GetOnChipLnaMask(),
+ *            GetOnChipRfMode()); then appends the 32 GetOnChipGpsCarrierType() bytes + '0' ('1' when 1).
+ * ApplyGllConfigToGlEngine maps gps.xml onto those settings: OnChipConfigParameters is empty,
+ * MultiCarrLnaMask=L1_EXT_ON -> 1, MultiCarrRFMode=GL_MULTI_CARR_RF_MODE_L1 -> 1, and the 32 carrier-type
+ * bytes keep their GlSettingsImpl ctor default of 1 -> 32 '1's. GlPe_MeIfImpl::SetOnChipConfigParameters
+ * (0x450e38) sends it as MEIF id 0x17: payload [u16 strlen][string][zero pad], with the header length field
+ * equal to 10 + strlen + (4 - strlen % 4). gl768: this message was never sent, so the on-chip engine ran
+ * with none of the LNA-mask / RF-mode / carrier-type configuration gpsd normally gives it. */
+static bool
+meif_onchip_config(uint8_t serial)
+{
+	static const char text[] =
+	    ";lna_mask:1;rf_mode:1;gps_carrier_type:11111111111111111111111111111111";
+	uint8_t body[96];
+	size_t n = sizeof(text) - 1;
+	size_t pad = 4 - (n & 3);
+	size_t at = 0;
+
+	if (n > 0x5f7) {
+		return false;
+	}
+	body[at++] = (uint8_t)(n & 0xff);
+	body[at++] = (uint8_t)(n >> 8);
+	memcpy(body + at, text, n);
+	at += n;
+	memset(body + at, 0, 2 + pad);
+	at += 2 + pad;
+	return meif_send_ms(0x17, body, (uint16_t)at, serial, 1200);
+}
+
 /* CONFIG_SET with EXT_LNA (sub-block 25 = 1), Scion's gnssd sends it between the config and IDLE. */
 static bool
 meif_ext_lna(uint8_t serial)
@@ -1777,10 +1808,17 @@ rom_gnss_start(void)
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after CONFIG_SET\n", packets);
-				if (meif_ext_lna(bri_serial++)) {
-					say("gps: GNSS: EXT_LNA sent (serial 3)\n");
+				if (meif_onchip_config(bri_serial++)) {
+					say("gps: GNSS: MEIF 0x17 SetOnChipConfigParameters (lna_mask:1;rf_mode:1;gps_carrier_type:32x1) acknowledged\n");
 				} else {
-					say("gps: GNSS: EXT_LNA not acknowledged (serial 3)\n");
+					say("gps: GNSS: MEIF 0x17 SetOnChipConfigParameters not acknowledged\n");
+				}
+				packets = ssi_tl_read("meif", 1000);
+				say("gps: GNSS: %d packets after MEIF 0x17\n", packets);
+				if (meif_ext_lna(bri_serial++)) {
+					say("gps: GNSS: EXT_LNA sent (serial 4)\n");
+				} else {
+					say("gps: GNSS: EXT_LNA not acknowledged (serial 4)\n");
 				}
 				packets = ssi_tl_read("meif", 1000);
 				say("gps: GNSS: %d packets after EXT_LNA\n", packets);

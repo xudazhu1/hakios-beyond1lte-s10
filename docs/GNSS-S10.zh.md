@@ -1634,3 +1634,26 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   `drivers/pinctrl/samsung/pinctrl-exynos-arm64.c`。
 - 时钟/GPIO 的既有序号（USI16/USI17、`gph0` 的 bank 偏移）与 S10 扬声器驱动
   （`drivers/audio/codec/hakios.cs35l40.c`）一致。
+
+## 153. gl768：补发 MEIF 0x17 SetOnChipConfigParameters
+
+- gl767c 抓取确认去掉 0x8181 后 UTC 恢复（`GlMicroNavFixStatusUtc(T) Y:2012 M:7 D:1 H:0 M:4 S:40..50`），但只有 2-3 颗 14-20 dB 的 GPS 星，
+  `SIGAID(32): ... 32 GPS, 0 SBAS, 0 GLNS, 0 QZSS 0 GAL` 仍只有 GPS。
+- 静态分析原厂 gpsd：`GlPe_MeIfImpl::meif_state_report_msg`（0x44d3d4）在发完 CONFIG_SET 后，先发
+  SW_UPLOAD 字符串 `lte_band_13:%d;%s`（`%s`=MeConfigParameters），再调用虚函数
+  `GlPe_MeIfImpl::SetOnChipConfigParameters`，后者（0x450e38）用 MEIF id 0x17 发出：
+  `[u16 strlen][str][padding]`，其中 str 由
+  `snprintf("%s;lna_mask:%d;rf_mode:%d;gps_carrier_type:", OnChipConfigParameters, GetOnChipLnaMask(), GetOnChipRfMode())`
+  再追加 `GetOnChipGpsCarrierType()` 的 32 字节（每字节 +0x30，变成 32 个 '0'/'1' 字符）组成。
+- 由 gps.xml 的数值：`OnChipConfigParameters` 为空；`ApplyGllConfigToGlEngine` 把
+  `MultiCarrLnaMask=L1_EXT_ON` 解析为 1 → `SetOnChipLnaMask(1)`；`MultiCarrRFMode=GL_MULTI_CARR_RF_MODE_L1`
+  解析为 1 → `SetOnChipRfMode(1)`；`OnChipMultiCarrRFMode`/`OnChipGpsCarrierType`/`GpsCarrierType` 未配置，
+  carrier type 保持 GlSettingsImpl 构造函数的 32 字节默认 0x01 → 32 个 '1'。
+  另外 `RfType=GL_RF_4755_BRCM_EXT_LNA`(35) 在 ProcessGllAttr（0x5bab58）会被强制改成 0x22=34
+  (`GL_RF_4755_BRCM`)；`GlMeSrdAsicConfig::SetRfType(34)` 走 0x33cfec 分支，把 +0x360 星座位图设为 0x5555（全星座），
+  说明 RfType 本身不是只有 GPS 的原因。
+- 由此得到原厂会发的字符串：
+  `;lna_mask:1;rf_mode:1;gps_carrier_type:11111111111111111111111111111111`
+  （长度 71；gpsd 的 MEIF 帧长度字段为 10+strlen+pad）。
+- gl768：`meif_onchip_config()` 在 CONFIG_SET 之后、EXT_LNA 之前补发 MEIF 0x17；后续 serial 顺延为
+  EXT_LNA 4、IDLE 5、ON 6。验证是否 ACK、搜星数量/SIGAID 星座是否变化、RF 灵敏度是否提升。
