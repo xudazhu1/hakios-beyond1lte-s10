@@ -1519,7 +1519,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   关键行过滤增加 `SetRefClockParams`、`IsExtOsc`、`MeasCNTIN`、`SetCntinMeas`、`GetOscOffset`、`ME Loaded`、
   `SetPike`、`SetRfType`、`GlMeSrd`、`SetRetainEsw`、`SetLoadEsw`、`LnaConf`、`RfLoss`、`Osc`、`INIT_STAGE`。
 
-## 151. 事实来源
+## 151. gl759：PEX UTC 时间注入（0x8181）
+
+- gl758 抓取：`CONFIG_SET (six items, no EXT_OSC)`、`disable_indoor`（`GetTimeToNextUpdateMs ..., !Indoor`）、`gnss_start` 都正常，
+  ME 也在跟踪卫星（`GlMeSrdSatTrackMgr::AddSatCarr`），但 `GlMicroNavFixStatusUtc(F)` 无时间、`Sats(0)`，推测 2017 固件
+  缺当前时间/周数；
+- 从 `gpsd.bin` 的 `GlPePexHostEncoder::SendUtcTimeAiding` 解出消息格式：id 0x8181，len 20，serial，2 字节 0，
+  u32 秒、u32 2^32 小数、u32 flags；
+- gl759：内核常驻读取循环中检测到系统时间 > 2020-01-01 后，通过 RPC 0x1E 发一次 0x8181（`pex_time_aid`），
+  用连续的 MEIF serial（ON 后 `bri_serial` = 6）。
+
+## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
