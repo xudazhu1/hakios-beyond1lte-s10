@@ -1480,7 +1480,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - 修复：`sysctl_tick` 每秒强制 `nmea_close_epoch()`；`session_stats` 的 `stats:`/`sats:` 同时输出到串口；
 - gl754 = gl751 内核 + root-gl754.apfs（新 gnssd 131,584 字节 + 旧用户态）。
 
-## 147. 事实来源
+## 147. gl755：修正 ramdisk 替换路径
+
+- gl752/gl754 的 root.apfs 解包根是卷根，gnssd 在 `/tmp/gl740-root/bin/gnssd`；之前复制到了
+  `/tmp/gl740-root/redwood/bin/gnssd`（多一层），所以镜像里的 gnssd 仍是 131,504（gl740 旧版），
+  设备上一直跑旧 gnssd（日志第 960 行 `-rwxr-xr-x 1 131504 /redwood/bin/gnssd` 可证）；
+- gl755 复制到正确路径，重打 root.apfs（12,750,848 字节）；验证 gl755.tar 的 ramdisk 中 gnssd = 131,584；
+- gl755 = gl751 内核 + 新 gnssd（4KB buffer + 每秒 epoch 关闭 + stats/sats 串口输出）。
+
+## 148. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
