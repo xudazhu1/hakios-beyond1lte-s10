@@ -1487,6 +1487,10 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   设备上一直跑旧 gnssd（日志第 960 行 `-rwxr-xr-x 1 131504 /redwood/bin/gnssd` 可证）；
 - gl755 复制到正确路径，重打 root.apfs（12,750,848 字节）；验证 gl755.tar 的 ramdisk 中 gnssd = 131,584；
 - gl755 = gl751 内核 + 新 gnssd（4KB buffer + 每秒 epoch 关闭 + stats/sats 串口输出）。
+- **gl755 结果（全链路通）**：能开机、无 panic；设备 gnssd 131,584 字节；`ONCHIP_NMEA` 50 条、包数 50402；
+  `the app: Start` → `receiver on (the app)` → `state: searching`；
+  `stats: ... 4 in view / 0 used, fix 0D`、`sats: G3 9dB; G4 12dB; G28 15dB; G29 26dB;`（11:26:38–11:27:58 持续）；
+  无 `gnssd: sysctl` 错误。室内无位置（0 used / fix 0D）属正常，卫星列表已进入 status。
 
 ## 148. 事实来源
 
