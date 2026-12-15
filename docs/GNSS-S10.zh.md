@@ -1464,7 +1464,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   重打 12,750,848 字节；
 - 验证：刷 gl752 后打开 HakiosGPS 按 Start，等 20–30 秒；室内应看到 GSV 卫星（3–4 颗），仍无位置属正常。
 
-## 145. 事实来源
+## 145. gl752 结果与 gl753（打包基底错误）
+
+- `pack-replace-ramdisk.sh` 用的是 **gl740.tar** 基底，而 gl740 的内核是 gl739（没有 gl750 的 0x30 修复和常驻 NMEA）；
+  所以 gl752 的 NMEA 为 0，app 看不到卫星；
+- gl752 中 `the app: Start` 正常出现（`receiver on (the app)`、`state: searching`），说明 app→gnssd 通知是通的；
+- gl753：以 **gl751.tar**（gl751 内核）为基底、只替换 `/root/root-gl752.apfs`（新 gnssd + 旧用户态），
+  内核与 root 组合正确。
+
+## 146. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
