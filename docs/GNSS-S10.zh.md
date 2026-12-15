@@ -1565,6 +1565,23 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   前 60 条非 0x8002 消息的 id/hex/文本；hub log 过滤新增 `Asst/Eph/Alm/Week/Tow/Subframe/BitSync/Decode/Pex/Gll/
   MicroNav/Constellation/Selection/Meas/SatTrack/SetTime/Utc/TimeInject` 等关键词，观察引擎收到时间辅助后的反应。
 
+## 151e. 窗边强星仍无 fix（gl762 session log + gl763 恢复 PEX 0x8183/0x818E）
+
+- 用户拔线到窗边，gl762（gl761 的时间注入逻辑 + gl759 的 0x30 fallback）运行 306 秒，session log：
+  `14:14:35 +04:36 stats: state searching, engine -, step -, search 0 s, 5 in view / 0 used, fix 0D`、
+  `sats: G4 19dB; G8 19dB; G9 39dB; G16 27dB; G27 27dB;`（前面还有 `G4 31dB; G8 27dB; G9 27dB; G16 23dB;`），
+  全程无 `fix:`/`TTFF`——强星 39 dB、5 颗星仍不 fix，排除信号问题；
+- 查 git 历史：gl696 曾回复 `$pglirm,req_breadcrumb,pvtOnChip` 握手的 PEX 消息——`0x8183`（MicroNav 配置，flags 17）
+  和 `0x818e`（batching 请求 id 1、周期 1 s）；但 gl696 的 payload 长度是猜的（0x8183 用了 12 字节、0x818e 28 字节），
+  且 gl701 把它们从 `rom_gnss_start()` 删掉换成 ESW/bri 路线后**再没发过**；
+- 从 `gpsd.bin` 反汇编确认正确格式：
+  - `GlPePexHostEncoder::SendMicroNavConfig(u32, u16)`：id 0x8183，len 16，payload 10 字节
+    `[u16 0][u32 arg1][u16 arg2][u16 0]`（arg1=flags 17，arg2=0）；
+  - `SendGeofenceInfo`：id 0x818e，len 28（无 geofence 点时），payload 22 字节
+    `[reqInfo 10 字节][4 zero][reqInfo+0xc u32][count u16=0][2 zero]`（request 1、period 1 s）；
+- gl763：在 `PVT gnss_start acknowledged`、`enable_log_to_host`、log facilities 之后、常驻读取循环之前，
+  用 `meif_send_ms` 发 0x8183（10 字节 payload）和 0x818e（22 字节 payload），打印 ACK；串口/hub 诊断保持 gl762。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

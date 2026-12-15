@@ -1891,6 +1891,31 @@ rom_gnss_start(void)
 
 								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
+							/* gl763: answer the chip's $pglirm,req_breadcrumb,pvtOnChip handshake
+							 * (RPC 0x38) the way gpsd's GlPePexHostEncoder does: MicroNav config
+							 * 0x8183 (SendMicroNavConfig, payload [u16 0][u32 flags 17][u16 0][u16 0],
+							 * len 16) and the batching/geofence request 0x818E (SendGeofenceInfo,
+							 * payload 22 bytes, len 28: request 1, period 1 s, no geofence points).
+							 * gl696 sent both before the ESW/RESET sequence and with the wrong
+							 * lengths; gl701 removed them and they were never sent again, so the
+							 * on-chip engine ran without its PEX host config (Sats(0), 0 PeMeas). */
+							{
+								uint8_t cfg[10] = { 0 }, req[22] = { 0 };
+
+								shub_put32(cfg + 2, 17);        /* u32 arg1 = flags 17 */
+								if (meif_send_ms(0x8183, cfg, sizeof(cfg), bri_serial++, 1200)) {
+									say("gps: GNSS: PEX MicroNav config (0x8183, flags 17) acknowledged\n");
+								} else {
+									say("gps: GNSS: PEX MicroNav config (0x8183, flags 17) not acknowledged\n");
+								}
+								req[0] = 1;                     /* request id 1 */
+								req[2] = 1;                     /* period 1 s */
+								if (meif_send_ms(0x818e, req, sizeof(req), bri_serial++, 1200)) {
+									say("gps: GNSS: PEX batching request (0x818e, id 1, 1 s) acknowledged\n");
+								} else {
+									say("gps: GNSS: PEX batching request (0x818e, id 1, 1 s) not acknowledged\n");
+								}
+							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
 						}
