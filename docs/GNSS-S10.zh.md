@@ -1612,6 +1612,20 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   没有在 gl734+ 的成熟流程（0x30 fallback、mcu_ready/重试、0x8183/0x818e 等）下试过 S10 的完整 4 段；
 - gl766：`bri_esw_load()` 的段循环 0..2 改为 0..4，加载 gpsd 的四段 ESW（213 KB），其余与 gl765 相同。
 
+## 151i. gl766 抓取结果（四段 ESW 可运行）与 gl767（去掉 0x8181）
+
+- gl766 抓取（`logs/usb-console-gps766.txt`）：S10 完整四段 ESW 全部写入并成功启动：
+  `ESW seg 0 (528 bytes) written`、`ESW seg 1 (25844 bytes) written`、`ESW seg 2 (117480 bytes) written`、
+  `ESW seg 3 (69136 bytes) written`、`ESW loaded; GetOutOfLegacy sent`、`MCU_RESP came back after the second RESET`、
+  `MEIF CONTROL(IDLE) sent (serial 4)`（8169 行）；之后引擎在运行（`sats: G2 19dB; G7 25dB; G8 11dB; G14 16dB; G16 12dB;`、
+  `Ephemeris Decode Parity Fail Rate=11.4% (4 out of 35) sv27 ss=25.0`）——gl716 的“S9 ME 不接受 seg2/3”结论不成立；
+- 但仍 `SIGAID(32): ... 32 GPS, 0 SBAS, 0 GLNS, 0 QZSS 0 GAL`、`GlMicroNavFixStatusUtc(T)` 0 条、`Utc(F)` 27 条、
+  `$GPGGA,000000.00`、无 fix；抓取窗口开始前的 ON/PVT/PEX 日志段不在文件中（IDLE 在 15:27:58，抓取 15:28:22 开始），
+  但从 hub log `MeIfStateOn, MeEngLoaded, Asic On` 可知引擎已 ON；
+- gl767：去掉 gl759/gl761 添加的 PEX 0x8181 UTC 时间注入（`pex_time_aid` 与常驻循环里的 5 秒时间检查），
+  因为 gl763（未发 0x8181）出现过 `GlMicroNavFixStatusUtc(T) Y:2026...`，而 gl765/766 发了 `0x8181 flags 0` 后 UTC 一直 F，
+  怀疑自造的 flags=0 时间辅助反而把 UTC 置无效；其余保持 gl766（四段 ESW + 0x8183/0x818e + 0x8181 之外的诊断）。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。

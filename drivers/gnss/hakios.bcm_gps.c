@@ -1117,23 +1117,6 @@ meif_send(uint16_t id, const uint8_t *payload, uint16_t n, uint8_t serial)
 	return meif_send_ms(id, payload, n, serial, 300);
 }
 
-/* PEX MicroNav UTC time aiding (0x8181), as gpsd's GlPePexHostEncoder::SendUtcTimeAiding:
- * [u16 id 0x8181][u16 len 20][u16 serial][u16 0][u32 seconds][u32 2^32 fraction][u32 flags].
- * The 2017 on-chip GLL otherwise starts at its build-date week and never gets a GPS UTC. */
-static bool
-pex_time_aid(uint64_t secs, uint32_t usecs, uint8_t serial)
-{
-	uint8_t p[14];
-	uint32_t s = (uint32_t)secs;
-	uint32_t f = (uint32_t)(((uint64_t)usecs << 32) / 1000000u);
-
-	memset(p, 0, sizeof(p));
-	shub_put32(p + 2, s);
-	shub_put32(p + 6, f);
-	shub_put32(p + 10, 0);
-	return meif_send_ms(0x8181, p, sizeof(p), serial, 1200);
-}
-
 /* MEIF CONFIG_SET (id 6) with gpsd's logging sub-block 0x8001, the one that makes the ME's own log lines
  * (GlMe/GlMeSrd) come back as MEIF DEBUG/LOGGING: [u16 count][u16 0x8001][u16 16][u16 priority][u16 0][u32 mask]
  * [u32 0]. 24 bytes of MEIF length, as gpsd's ConfigureMeLogging sends. */
@@ -1928,33 +1911,15 @@ rom_gnss_start(void)
 				 * new). Keep serving the hub until the thread is gone. */
 				{
 					unsigned total = 0;
-					bool time_aid_sent = false;
-					int aid_retry = 0;
 
+					/* gl767: no PEX 0x8181 UTC time aiding. gl763 (which never sent it) got a valid
+					 * GlMicroNavFixStatusUtc(T)/GGA time once ephemeris decoded; gl765/766 sent 0x8181
+					 * (flags 0) after NTP and Utc stayed F, so the hand-built aiding is removed until the
+					 * chip's own GPS time can be observed cleanly. */
 					for (;;) {
-						/* gl761: read in 5 s slices so a system time that becomes valid (NTP)
-						 * while the hub stream is running is aided within seconds, not a full minute. */
-						for (int slice = 0; slice < 12; slice++) {
-							total += (unsigned)ssi_tl_read("meif", 5000);
-							if (aid_retry > 0) {
-								aid_retry--;
-							} else if (!time_aid_sent) {
-								clock_sec_t secs = 0;
-								clock_usec_t usecs = 0;
+						int chunk = ssi_tl_read("meif", 60000);
 
-								clock_get_calendar_microtime(&secs, &usecs);
-								if (secs > 1577836800) {        /* after 2020-01-01: RTC/NTP has the real date */
-									if (pex_time_aid((uint64_t)secs, (uint32_t)usecs, bri_serial++)) {
-										say("gps: GNSS: PEX UTC time aiding %ld.%06u sent\n", (long)secs,
-										    (unsigned)usecs);
-										time_aid_sent = true;
-									} else {
-										say("gps: GNSS: PEX UTC time aiding not acknowledged\n");
-										aid_retry = 6;          /* try again in 30 s, not every slice */
-									}
-								}
-							}
-						}
+						total += (unsigned)chunk;
 						say("gps: GNSS: %u packets after gnss_start in total\n", total);
 					}
 				}
