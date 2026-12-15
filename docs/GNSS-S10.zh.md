@@ -1657,3 +1657,25 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   （长度 71；gpsd 的 MEIF 帧长度字段为 10+strlen+pad）。
 - gl768：`meif_onchip_config()` 在 CONFIG_SET 之后、EXT_LNA 之前补发 MEIF 0x17；后续 serial 顺延为
   EXT_LNA 4、IDLE 5、ON 6。验证是否 ACK、搜星数量/SIGAID 星座是否变化、RF 灵敏度是否提升。
+
+## 154. gl768b 抓取结果与 gl769：恢复原厂 7 项 CONFIG_SET（含 item 10）
+
+- gl768 首次抓取（`logs/usb-console-gps768.txt`）系统在 launchd 后 0.7 s 起大面积用户态
+  `SIGSEGV`（232 次、36 次 `crashed into the shared cache area`，SpringBoard/backboardd 崩溃循环），
+  卡在开机画面；重新刷入同一 gl768 后第二次抓取（`logs/usb-console-gps768b.txt`，300 s）
+  仅 3 次 SIGBUS、shared cache 0、SpringBoard 只启动 1 次，系统正常，`locinfo -w` 仍写两份
+  `.GlobalPreferences.plist`（99 字节）。说明前一次是偶发启动不稳定，不是 gl768 逻辑必现。
+- gl768b 的 GPS 结果：`MEIF 0x17 ... acknowledged`、`0x8183` 与 `0x818e` 都 ACK；但
+  `SIGAID(32): 32 GPS, 0 SBAS, 0 GLNS, 0 QZSS 0 GAL` 不变；300 s 内 `SetPeMeas` 的 MeMeas 平均 4.6、最多 6；
+  `$GPGSV` 去重只出现 7 颗 GPS（PRN 1,2,8,14,17,22,30），最高 G30 31 dB；无 `Ephemeris Decode`、
+  `Utc(T)` 0 条、无 fix；AGC 与 gl766/767 相同（GPS_GAL AAGC 24.12 dB，GLO/BDS 34.58 dB），
+  说明 0x17 的 lna_mask/rf_mode/carrier_type 没有改变接收增益。另一部手机同环境单 GPS view 15、used 12~15。
+- 重新对照原厂 gpsd `meif_config_set_msg`（0x44fef0）与 `SetFrequencyPlan`（0x52ea44）：
+  gps.xml 的 `FRQ_PLAN_26MHZ_2PPM_49_152MHZ_300PPB` 是枚举 47（跳表 0x52eea0），设置
+  [0x60]=0x02ee0000 (49,152,000 Hz)、[0x58]=2e-6 (2 ppm)、[0x68]=3e-7 (300 ppb)、[0x70]=1；
+  因此原厂 CONFIG_SET 是 **7 项**：item 5 的 u16[6]=7，且总带 item 10
+  `0a 00 0c 00 | 00 00 ee 02 4c 00 01 00`（49152000 Hz、76=300ppb×256、present=1）。
+  gl768 仍是 6 项、不带 item 10、item5=6（gl757 的推测）；gl729-756 虽带 item 10，但当时只有 S9 的
+  两段 ESW 且缺 0x8183/0x818e，从未与四段 ESW 一起测过。
+- gl769：`meif_config_set_full` 恢复 7 项与原厂字节一致（item5 +6→07，item 10 插在 item5 与 item8 之间）；
+  其余保持 gl768（四段 ESW、0x8183/0x818e、MEIF 0x17、无 0x8181）。验证是否提升搜星/星历/UTC/fix。
