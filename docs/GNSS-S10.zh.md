@@ -1510,7 +1510,16 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl757：CONFIG_SET 改为 6 项（5、8、0x8002、0x8006、7、0x8001），item 5 +8=6，不发 EXT_OSC；
   以 gl756 为基底替换内核（gl751 内核 + 新 gnssd）。
 
-## 150. 事实来源
+## 150. gl758：诊断版（开回 0x16，打印引擎内部关键行）
+
+- gl757 抓取：`CONFIG_SET (six items, no EXT_OSC) sent`、`SIGAID(32)`、`GlMicroNavFixStatus Valid F`、`Asic On` 都在，
+  但 UTC 一直无效、`GetIndoorStatus: bIsLowPowerIndoorMode == true, nofix`，没有 `OnDisableIndoorDetection` /
+  `SetRefClockParams` 行（这些属于 0x16 facility，当前只开了 0e/4f/97）；
+- gl758：facilities 恢复 `{0x0e, 0x16, 0x4f, 0x97}`（0x30 读 fallback 已在，观察 Ckg 是否还会卡住日志），
+  关键行过滤增加 `SetRefClockParams`、`IsExtOsc`、`MeasCNTIN`、`SetCntinMeas`、`GetOscOffset`、`ME Loaded`、
+  `SetPike`、`SetRfType`、`GlMeSrd`、`SetRetainEsw`、`SetLoadEsw`、`LnaConf`、`RfLoss`、`Osc`、`INIT_STAGE`。
+
+## 151. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、

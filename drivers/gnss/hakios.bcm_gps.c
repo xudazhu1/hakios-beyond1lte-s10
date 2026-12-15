@@ -687,7 +687,14 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 				    tl_has(ltext, "Indoor") || tl_has(ltext, "FixStatus") ||
 				    tl_has(ltext, "SIGAID") || tl_has(ltext, "assert") ||
 				    tl_has(ltext, "Assert") || tl_has(ltext, "COMMAND NOT RECOGNIZED") ||
-				    tl_has(ltext, "GPS BB")) {
+				    tl_has(ltext, "GPS BB") || tl_has(ltext, "SetRefClockParams") ||
+				    tl_has(ltext, "IsExtOsc") || tl_has(ltext, "MeasCNTIN") ||
+				    tl_has(ltext, "SetCntinMeas") || tl_has(ltext, "GetOscOffset") ||
+				    tl_has(ltext, "ME Loaded") || tl_has(ltext, "SetPike") ||
+				    tl_has(ltext, "SetRfType") || tl_has(ltext, "GlMeSrd") ||
+				    tl_has(ltext, "SetRetainEsw") || tl_has(ltext, "SetLoadEsw") ||
+				    tl_has(ltext, "LnaConf") || tl_has(ltext, "RfLoss") ||
+				    tl_has(ltext, "Osc") || tl_has(ltext, "INIT_STAGE")) {
 					say("gps: GNSS: hub log: %s\n", ltext);
 					hub_log_shown++;
 				}
@@ -1514,11 +1521,10 @@ pvt_text(const char *text)
 static int
 meif_log_facilities(void)
 {
-	/* gl746/748: 0x16 is what floods CkgGetRuntimeInfo and stops the log for the
-	 * whole read window; it is not where ONCHIP_NMEA comes from. gl747: 0x4f/0x97
-	 * alone kept the hub's ME log flowing (158 lines) but never showed NMEA. Try
-	 * 0x0e with 0x4f/0x97: 0x0e was in gl734's working set and does not print Ckg. */
-	static const uint8_t facilities[] = { 0x0e, 0x4f, 0x97 };
+	/* gl758 diagnostic: 0x16 back in, now that the 0x30 read fallback keeps the stream
+	 * moving (gl750), to see the engine-side lines (SetRefClockParams, IsExtOsc,
+	 * LoadMeasEngine, OnDisableIndoorDetection) that the other facilities do not carry. */
+	static const uint8_t facilities[] = { 0x0e, 0x16, 0x4f, 0x97 };
 	uint8_t pay[16];
 	int ok = 0;
 
@@ -1828,7 +1834,7 @@ rom_gnss_start(void)
 							{
 								int ok = meif_log_facilities();
 
-								say("gps: GNSS: RPC 0x2B log facilities 0e/4f/97: %d of 3 acknowledged\n", ok);
+								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
 						} else {
 							say("gps: GNSS: MEIF CONTROL(ON) not acknowledged (serial %u)\n", on_serial);
