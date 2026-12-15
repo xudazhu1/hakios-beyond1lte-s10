@@ -1582,6 +1582,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
 - gl763：在 `PVT gnss_start acknowledged`、`enable_log_to_host`、log facilities 之后、常驻读取循环之前，
   用 `meif_send_ms` 发 0x8183（10 字节 payload）和 0x818e（22 字节 payload），打印 ACK；串口/hub 诊断保持 gl762。
 
+## 151f. gl764：低信号强度模式（CONFIG_SET 0x0105）
+
+- 用户反馈另一部三星手机室内 `view 50+ / used 40+`；我们日志 `SIGAID(32): ... 32 GPS, 0 SBAS, 0 GLNS, 0 QZSS 0 GAL.`
+  只有 GPS 单星座 L1，原厂 gps.xml 的 `EnableBeidou="true"`、`EnableGalileo="true"`、`MultiCarrLnaMask="L1_EXT_ON"`、
+  `MultiCarrRFMode="GL_MULTI_CARR_RF_MODE_L1"` 还没下发（多星座/多频是下一步）；
+- 从 gpsd 反汇编 `GlPe_MeIfImpl::SetLowSignalStrengthMode(bool)`：发 CONFIG_SET（id 6），payload 10 字节
+  `[u16 count 1][u16 0x0105][u16 8][u16 value][u16 0]`（MEIF len 16）；
+- gl764：在六项 CONFIG_SET 之后、EXT_LNA 之前发送 `meif_low_signal(true)`（串口打印 ACK），打开低信号强度模式。
+
 ## 152. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
