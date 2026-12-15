@@ -1209,10 +1209,21 @@ replay_tick(void)
 static void
 sysctl_tick(void)
 {
-	char b[512];
+	/* The kernel handler returns up to 1024 bytes per call; a smaller buffer made
+	 * sysctlbyname fail with ENOMEM whenever the ring had more than that, and the
+	 * ring was never drained (gl751: gnssd printed no stats/sats, the app no
+	 * satellites). Keep room for the kernel's whole chunk and say once if it fails. */
+	char b[4096];
 	size_t len = sizeof(b);
+	int e;
 
-	if (sysctlbyname(nmea_path + 7, b, &len, NULL, 0) != 0 || len == 0) return;
+	if ((e = sysctlbyname(nmea_path + 7, b, &len, NULL, 0)) != 0) {
+		static int shown;
+
+		if (shown++ < 3) say("gnssd: sysctl %s: %s\n", nmea_path + 7, strerror(e));
+		return;
+	}
+	if (len == 0) return;
 	for (size_t i = 0; i < len; i++) {
 		if (b[i] == '\n' || linelen == sizeof(linebuf) - 1) {
 			linebuf[linelen] = 0;

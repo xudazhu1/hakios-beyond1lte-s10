@@ -1454,7 +1454,17 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   gnssd 持续 `receiver on (locationd)`、`state: starting` → `state: searching`，locationd 的 START/STOP 跟随；
   无 RPC 18 assert；GSV 可见 4 颗星（PRN 03/16/26/31，C/N0 32/16/23/30）。
 
-## 144. 事实来源
+## 144. gl752：修 gnssd 的 sysctl 读缓冲
+
+- 现象：gl751 内核 NMEA 持续，但 HakiosGPS 看不到卫星；gl751 日志里没有 `the app: Start`，也没有 `stats:`/`sats:`；
+- 原因：内核 `nmea_sysctl` 一次最多输出 1024 字节，gnssd 的 `sysctl_tick` 只给 **512 字节**；ring 积压超过 512 时
+  `sysctlbyname` 返回 ENOMEM，gnssd 从此读不到，卫星列表为空；
+- 修复：`sysctl_tick` buffer 512 → 4096，失败时打印 `gnssd: sysctl ...`（前 3 次）；
+- root.apfs 仍用 gl740 的旧用户态，只替换新 `gnssd`（131,536 字节）和 plist（`-n sysctl:kern.hakios.nmea`），
+  重打 12,750,848 字节；
+- 验证：刷 gl752 后打开 HakiosGPS 按 Start，等 20–30 秒；室内应看到 GSV 卫星（3–4 颗），仍无位置属正常。
+
+## 145. 事实来源
 
 - 原厂 AP：`d:\adb\s10\AP_G973NKSU7HXJ2_...tar.md5` 的 `dt.img.lz4` / `dtbo.img.lz4` / `vendor.img.lz4`。
 - 三星 GPL 内核（exynos9820）：`drivers/sensorhub/brcm/`、`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_kor_26.dts`、
