@@ -88,20 +88,25 @@ blob += b'\0' * (-len(blob) % 16)
 struct.pack_into('<Q', blob, 16, (len(blob) + 0xFFFF) & ~0xFFFF)
 
 # 去掉手动限频，让 governor 自动决定（cpufreq_gov=1 保留：它就是自动调频），
-# 并利用腾出的等长空格位原位写入 brightness_bridge=1（供 SpringBoard 的 libhakios.sb.dylib 读取）
+# 并利用腾出的等长空格位原位写入 brightness_bridge=1 backlight=2（供 SpringBoard 与 CoreBrightness 使用）
 limit = b'cpufreq_gov=1 cpufreq_gov_big_max=2400000 cpufreq_gov_big_unlock=1'
-keep = b'cpufreq_gov=1 brightness_bridge=1'
+keep = b'cpufreq_gov=1 brightness_bridge=1 backlight=2'
 blank_slot = b'cpufreq_gov=1' + b' ' * (len(limit) - len(b'cpufreq_gov=1'))
+bridge_slot = b'cpufreq_gov=1 brightness_bridge=1' + b' ' * (len(limit) - len(b'cpufreq_gov=1 brightness_bridge=1'))
 if limit in blob:
     i = blob.index(limit)
     blob[i:i + len(limit)] = keep + b' ' * (len(limit) - len(keep))
-    print('cmdline: 去掉手动限频，保留 cpufreq_gov=1 并原位加入 brightness_bridge=1')
-elif blank_slot in blob and b'brightness_bridge=' not in blob:
+    print('cmdline: 去掉手动限频，保留 cpufreq_gov=1 并原位加入 brightness_bridge=1 backlight=2')
+elif blank_slot in blob:
     i = blob.index(blank_slot)
     blob[i:i + len(blank_slot)] = keep + b' ' * (len(blank_slot) - len(keep))
-    print('cmdline: 在 cpufreq_gov=1 后的空格槽位原位加入 brightness_bridge=1')
+    print('cmdline: 在 cpufreq_gov=1 后的空格槽位原位加入 brightness_bridge=1 backlight=2')
+elif bridge_slot in blob:
+    i = blob.index(bridge_slot)
+    blob[i:i + len(bridge_slot)] = keep + b' ' * (len(bridge_slot) - len(keep))
+    print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 backlight=2')
 else:
-    print('cmdline: 未修改 cpufreq_gov/brightness_bridge（基底可能已包含或格式不同）')
+    print('cmdline: 未修改 cpufreq_gov/brightness_bridge/backlight（基底可能已包含或格式不同）')
 
 open(out, 'wb').write(blob)
 print('基底 kernel 条目：%d 字节；新内核：%d 字节；payload 条目重排后 kernel 段：%d 字节' %
