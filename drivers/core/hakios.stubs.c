@@ -255,6 +255,10 @@ int hakios_s6e3ha8_power(__unused bool on) { return ENODEV; }    /* no panel dri
 void hakios_s6e3ha9_init(void) {}
 int hakios_s6e3ha9_power(bool on);
 int hakios_s6e3ha9_power(__unused bool on) { return ENODEV; }    /* no S10 panel driver */
+bool hakios_s6e3ha9_get_panel_info(int32_t *brightness_out, int32_t *aor_ratio_out);
+bool hakios_s6e3ha9_get_panel_info(__unused int32_t *brightness_out, __unused int32_t *aor_ratio_out) { return false; }
+void hakios_s6e3ha9_als_update(uint32_t lux);
+void hakios_s6e3ha9_als_update(__unused uint32_t lux) {}
 #endif
 
 #ifndef HAKIOS_EXYNOS_POWEROFF

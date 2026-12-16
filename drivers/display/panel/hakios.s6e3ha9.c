@@ -99,13 +99,26 @@ static int panel_smooth = 1;
 #define HA9_RAMP_PERIOD_NS  (16ULL * NSEC_PER_MSEC)     /* ~62.5 Hz, matches 60 Hz panel refresh */
 #define HA9_RAMP_MIN_STEP   50                          /* >= 0.50 level / frame so the tail finishes crisply */
 #define HA9_RAMP_MAX_STEP   2400                        /* <= 24 levels / frame (~300 ms full-range sweep) */
+#define HA9_AUTO_MIN_STEP   18                          /* gentler auto-brightness ramp (~0.8-1.5 s glide) */
+#define HA9_AUTO_MAX_STEP   450
+#define HA9_V_TOTAL         3064u                       /* s6e3ha9_beyond1_a3_s0_panel_dimming.h .vtotal */
 
 static thread_call_t ramp_call;
 static int cur_fine = -1;                               /* current hardware brightness in [0..25500], -1 unknown */
 static int target_fine = -1;                            /* requested target in [0..25500] */
 static bool ramp_active;
+static bool ramp_is_auto;
 static int last_sent_row = -1;
 static uint32_t last_sent_aor = UINT32_MAX;
+
+static int auto_brightness = 1;
+static uint32_t als_filt_x16;
+static uint32_t als_anchor_lux;
+static bool als_have_sample;
+static bool als_have_anchor;
+static int auto_bias;
+static uint64_t manual_hold_until;
+static uint64_t als_log_at;
 
 static struct ha9_work gamma_work;
 static uint8_t gamma_rows[HA9_ROWS][HA9_CA];
@@ -535,23 +548,25 @@ panel_ramp_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 		lck_mtx_unlock(panel_lock);
 		return;
 	}
-	int step = diff / 3;            /* ease-out: 33% of remaining distance per 16 ms frame (~180-300 ms) */
+	int min_step = ramp_is_auto ? HA9_AUTO_MIN_STEP : HA9_RAMP_MIN_STEP;
+	int max_step = ramp_is_auto ? HA9_AUTO_MAX_STEP : HA9_RAMP_MAX_STEP;
+	int step = ramp_is_auto ? (diff / 12) : (diff / 3);
 	if (diff > 0) {
-		if (step < HA9_RAMP_MIN_STEP) {
-			step = HA9_RAMP_MIN_STEP;
+		if (step < min_step) {
+			step = min_step;
 		}
-		if (step > HA9_RAMP_MAX_STEP) {
-			step = HA9_RAMP_MAX_STEP;
+		if (step > max_step) {
+			step = max_step;
 		}
 		if (step > diff) {
 			step = diff;
 		}
 	} else {
-		if (step > -HA9_RAMP_MIN_STEP) {
-			step = -HA9_RAMP_MIN_STEP;
+		if (step > -min_step) {
+			step = -min_step;
 		}
-		if (step < -HA9_RAMP_MAX_STEP) {
-			step = -HA9_RAMP_MAX_STEP;
+		if (step < -max_step) {
+			step = -max_step;
 		}
 		if (step < diff) {
 			step = diff;
@@ -594,6 +609,174 @@ panel_set_now(int level, bool force)
 	return ok ? 0 : EIO;
 }
 
+/* Piecewise-linear log-like ambient lux -> UI brightness [0..255] curve. */
+static int
+ha9_auto_curve(uint32_t lux)
+{
+	static const struct {
+		uint32_t lux;
+		int level;
+	} pts[] = {
+		{    0,  12 },
+		{    2,  18 },
+		{   10,  45 },
+		{   50,  92 },
+		{  200, 138 },
+		{  600, 180 },
+		{ 2000, 225 },
+		{ 5000, 255 },
+	};
+	const int n = (int)(sizeof(pts) / sizeof(pts[0]));
+
+	if (lux <= pts[0].lux) {
+		return pts[0].level;
+	}
+	for (int i = 1; i < n; i++) {
+		if (lux <= pts[i].lux) {
+			uint32_t dx = pts[i].lux - pts[i - 1].lux;
+			int dy = pts[i].level - pts[i - 1].level;
+
+			return pts[i - 1].level + (int)((uint64_t)(lux - pts[i - 1].lux) * (uint64_t)dy / dx);
+		}
+	}
+	return pts[n - 1].level;
+}
+
+bool hakios_s6e3ha9_get_panel_info(int32_t *brightness_out, int32_t *aor_ratio_out);
+
+/*
+ * Report current panel luminance to BCM4775 SSP (MSG2SSP_PANEL_INFORMATION, 0x91) so the under-display
+ * TMD4910 ambient light sensor can subtract AMOLED light leakage. Matches Samsung's panel_bl_event_data:
+ *   brightness = 0..25500 (cur_fine)
+ *   aor_ratio  = AOR_TO_RATIO(aor, 3064) = ((aor * 100000 / 3064) + 5) / 10 (0..10000)
+ */
+bool
+hakios_s6e3ha9_get_panel_info(int32_t *brightness_out, int32_t *aor_ratio_out)
+{
+	int fine;
+	uint32_t aor;
+
+	if (dsim == 0 || panel_lock == NULL || brightness_out == NULL || aor_ratio_out == NULL) {
+		return false;
+	}
+	lck_mtx_lock(panel_lock);
+	fine = cur_fine;
+	if (fine < 0) {
+		lck_mtx_unlock(panel_lock);
+		return false;
+	}
+	if (last_sent_aor != UINT32_MAX) {
+		aor = last_sent_aor;
+	} else if (gamma_ready) {
+		int row = 0;
+
+		ha9_fine_to_row_aor(fine, &row, &aor);
+	} else {
+		uint64_t lit = (uint64_t)fine * (uint64_t)fine;
+
+		aor = AOR_DIMMEST - (uint32_t)((uint64_t)(AOR_DIMMEST - AOR_BRIGHTEST) * lit /
+		    ((uint64_t)HA9_FINE_MAX * (uint64_t)HA9_FINE_MAX));
+	}
+	lck_mtx_unlock(panel_lock);
+	*brightness_out = (int32_t)fine;
+	*aor_ratio_out = (int32_t)(((uint64_t)aor * 100000ULL / HA9_V_TOTAL + 5ULL) / 10ULL);
+	return true;
+}
+
+void hakios_s6e3ha9_als_update(uint32_t lux);
+
+/* Ambient light sample from BCM4775 SSP TMD4910 -> filtered, hysteretic auto-brightness ramp. */
+void
+hakios_s6e3ha9_als_update(uint32_t lux)
+{
+	uint32_t clux = lux > 100000u ? 100000u : lux;
+	uint32_t in_x16 = clux << 4;
+	uint32_t filt, aor = 0;
+	int level = 0, bias_snap = 0;
+	bool kick = false, do_log = false, did_immediate = false, ok = true;
+
+	if (dsim == 0 || panel_lock == NULL) {
+		return;
+	}
+	lck_mtx_lock(panel_lock);
+	if (!als_have_sample) {
+		als_filt_x16 = in_x16;
+		als_have_sample = true;
+	} else if (in_x16 > als_filt_x16) {
+		uint32_t d = in_x16 - als_filt_x16;
+
+		als_filt_x16 += (d + 3u) / 4u;          /* faster brighten (~0.8 s at 5 Hz) */
+	} else if (in_x16 < als_filt_x16) {
+		uint32_t d = als_filt_x16 - in_x16;
+
+		als_filt_x16 -= (d + 9u) / 10u;         /* slower dim (~2 s) to ignore brief shadows */
+	}
+	filt = (als_filt_x16 + 8u) >> 4;
+	if (!auto_brightness || !panel_write || panel_asleep || cur_fine < 0) {
+		lck_mtx_unlock(panel_lock);
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	if (manual_hold_until != 0 && now < manual_hold_until) {
+		lck_mtx_unlock(panel_lock);
+		return;
+	}
+	if (als_have_anchor) {
+		uint32_t diff = filt > als_anchor_lux ? filt - als_anchor_lux : als_anchor_lux - filt;
+		uint32_t thresh = als_anchor_lux / 5u;  /* 20% relative hysteresis */
+		bool dark_drop = (filt <= 1u && als_anchor_lux >= 3u);
+
+		if (thresh < 3u) {
+			thresh = 3u;
+		}
+		if (diff < thresh && !dark_drop) {
+			lck_mtx_unlock(panel_lock);
+			return;
+		}
+	}
+	level = ha9_auto_curve(filt) + auto_bias;
+	if (level < 6) {
+		level = 6;
+	}
+	if (level > 255) {
+		level = 255;
+	}
+	als_anchor_lux = filt;
+	als_have_anchor = true;
+	int want_fine = level * 100;
+	if (want_fine != target_fine) {
+		uint64_t second;
+
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+		if (als_log_at == 0 || now - als_log_at >= second) {
+			als_log_at = now;
+			bias_snap = auto_bias;
+			do_log = true;
+		}
+		target_fine = want_fine;
+		ramp_is_auto = true;
+		if (!panel_smooth || ramp_call == NULL) {
+			ramp_active = false;
+			ok = panel_write_fine_locked(target_fine, false, &aor);
+			did_immediate = true;
+		} else if (!ramp_active && cur_fine != target_fine) {
+			ramp_active = true;
+			kick = true;
+		}
+	}
+	lck_mtx_unlock(panel_lock);
+
+	if (do_log) {
+		say("s6e3ha9: auto-brightness: lux=%u (filt=%u) -> level=%d (bias=%d)\n", lux, filt, level, bias_snap);
+	}
+	if (did_immediate) {
+		panel_log_result(level, aor, ok);
+	}
+	if (kick) {
+		thread_call_enter(ramp_call);
+	}
+}
+
 static int
 panel_set(int level)
 {
@@ -615,9 +798,43 @@ panel_set(int level)
 		return 0;
 	}
 	if (!panel_smooth || ramp_call == NULL) {
+		lck_mtx_lock(panel_lock);
+		ramp_is_auto = false;
+		manual_hold_until = deadline_us(5000000ULL);
+		if (als_have_sample) {
+			uint32_t filt = (als_filt_x16 + 8u) >> 4;
+			int b = level - ha9_auto_curve(filt);
+
+			if (b < -100) {
+				b = -100;
+			}
+			if (b > 100) {
+				b = 100;
+			}
+			auto_bias = b;
+			als_anchor_lux = filt;
+			als_have_anchor = true;
+		}
+		lck_mtx_unlock(panel_lock);
 		return panel_set_now(level, false);
 	}
 	lck_mtx_lock(panel_lock);
+	ramp_is_auto = false;
+	manual_hold_until = deadline_us(5000000ULL);
+	if (als_have_sample) {
+		uint32_t filt = (als_filt_x16 + 8u) >> 4;
+		int b = level - ha9_auto_curve(filt);
+
+		if (b < -100) {
+			b = -100;
+		}
+		if (b > 100) {
+			b = 100;
+		}
+		auto_bias = b;
+		als_anchor_lux = filt;
+		als_have_anchor = true;
+	}
 	if (cur_fine < 0) {
 		/* First set with unknown initial panel brightness: apply immediately as baseline. */
 		uint32_t aor = 0;
@@ -683,6 +900,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_write, CTLTYPE_INT | CTLFLAG_RW | CTLF
     NULL, 0, panel_sysctl_write, "I", "allow S6E3HA9 brightness packets (defaults on; set 0 for read-only diagnostics)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, panel_smooth, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_smooth, 0,
     "S6E3HA9 60 Hz smooth brightness ramp with sub-level AOR interpolation (1 on, 0 immediate)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, auto_brightness, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_brightness, 0,
+    "S6E3HA9 automatic brightness from BCM4775 TMD4910 ambient light sensor (1 on, 0 off)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_id, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_id, 0,
     "S6E3HA9 panel ID read at startup");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_failures, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_failures, 0,
@@ -771,8 +990,15 @@ hakios_s6e3ha9_init(void)
 	if (PE_parse_boot_argn("panel_write", &write_arg, sizeof(write_arg))) {
 		panel_write = write_arg != 0;
 	}
-	say("s6e3ha9: DSIM0 @0x%lx: FIFOCTRL %x, INTSRC %x; panel_gamma=%u; panel_write=%d; kern.hakios.brightness sets brightness\n",
-	    DSIM_PA, rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC), mode, panel_write);
+	{
+		uint32_t ab_arg = 1;
+
+		if (PE_parse_boot_argn("auto_brightness", &ab_arg, sizeof(ab_arg))) {
+			auto_brightness = ab_arg != 0;
+		}
+	}
+	say("s6e3ha9: DSIM0 @0x%lx: FIFOCTRL %x, INTSRC %x; panel_gamma=%u; panel_write=%d; auto_brightness=%d; kern.hakios.brightness sets brightness\n",
+	    DSIM_PA, rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC), mode, panel_write, auto_brightness);
 	if (mode >= 1) {
 		panel_gamma_init(mode);
 	}

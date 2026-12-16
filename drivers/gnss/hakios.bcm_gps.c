@@ -503,6 +503,11 @@ static struct {
 	bool synced;
 	bool rel_acked;
 	uint8_t rel_acked_id;
+	bool rx_rel_any;
+	uint8_t rx_rel;
+	bool owed_ack;
+	uint16_t owed_flags;
+	uint8_t owed_rel;
 	uint32_t packets, garbage;
 } tlstate;
 
@@ -510,6 +515,81 @@ static struct {
 	bool seen;
 	uint32_t asic, rom, patch;
 } hubver;
+
+/* ---- S10 SSP Ambient Light Sensor (AMS TMD4910 behind BCM4775 B0) -------------------------------- */
+extern bool hakios_s6e3ha9_get_panel_info(int32_t *brightness_out, int32_t *aor_ratio_out);
+extern void hakios_s6e3ha9_als_update(uint32_t lux);
+
+#define SSP_AP_INFORMATION      0xB6    /* write 2: { ap_type=0 (EXYNOS), ap_rev=1 (beyond1) } */
+#define SSP_AP_GLASS_TYPE       0xEC    /* write 1: { 0 } */
+#define SSP_PANEL_INFORMATION   0x91    /* write 8: { s32 brightness (0..25500), s32 aor_ratio (0..10000) } */
+#define SSP_REC_VDIS_SAMPLE     0x38    /* MSG2AP_INST_VDIS_DATA */
+#define SSP_REC_RESET           0x07    /* MSG2AP_INST_RESET */
+#define SSP_REC_MAG_CAL         0x09    /* MSG2AP_INST_MAG_CAL */
+#define SSP_REC_COLLECT_BIGDATA 0x0B    /* MSG2AP_INST_COLLECT_BIGDATA */
+
+/*
+ * S10 (beyond1lte) sensor sample byte sizes (from exynos9820-src drivers/sensorhub/brcm/ssp_data.c):
+ * CONFIG_SENSORS_SSP_LIGHT_REPORT_LUX=y + MAX_GAIN_2BYTE=y + MAX_ATIME_2BYTE=y + ADDING_LUMINANCE=y
+ * => LIGHT_SENSOR (9) and LIGHT_CCT_SENSOR (31) are 21 bytes (u32 lux, s32 cct, u16 r/g/b/w, u16 a_gain,
+ * u16 a_time, u8 brightness), NOT S9's 18 bytes.
+ */
+static const uint8_t ssp_s10_sample_size[SSP_SENSORS] = {
+	[0]  = 6,       /* accelerometer */
+	[1]  = 12,      /* gyroscope */
+	[2]  = 13,      /* magnetometer uncal */
+	[3]  = 6,       /* magnetometer raw */
+	[4]  = 8,       /* magnetometer */
+	[5]  = 6,       /* pressure */
+	[6]  = 20,      /* gesture */
+	[7]  = 3,       /* proximity */
+	[8]  = 5,       /* temp/humidity */
+	[9]  = 21,      /* light (S10 TMD4910: lux4 + cct4 + rgbw8 + gain2 + atime2 + brt1) */
+	[10] = 2,       /* proximity raw */
+	[13] = 1,       /* step detector */
+	[14] = 1,       /* significant motion */
+	[15] = 24,      /* gyro uncal */
+	[16] = 17,      /* game rotation */
+	[17] = 17,      /* rotation */
+	[18] = 4,       /* step counter */
+	[24] = 12,      /* light IR */
+	[25] = 12,      /* interrupt gyro */
+	[26] = 1,       /* tilt */
+	[27] = 1,       /* pick-up */
+	[29] = 3,       /* proximity alert */
+	[30] = 2,       /* light flicker */
+	[31] = 21,      /* light CCT */
+	[33] = 12,      /* accel uncal */
+	[35] = 3,       /* proximity pocket */
+	[36] = 1,       /* wake-up motion */
+};
+
+static struct shub_ssp_rx ssprx;
+static struct {
+	bool answered;
+	uint16_t answer_opts;
+	uint16_t answer_len;
+	uint8_t answer[64];
+	uint64_t found;
+	uint32_t init_done;
+	uint32_t frames;
+	uint32_t frame_errors;
+	uint32_t debug_logged;
+	bool als_enabled;
+	bool panel_sent;
+	int32_t last_panel_brt;
+	int32_t last_panel_aor;
+} ssp_st;
+
+static uint32_t als_enable = 1;
+static uint32_t als_lux;
+static int32_t als_cct;
+static uint32_t als_samples;
+static uint32_t als_raw_logged;
+static uint64_t als_say_at;
+static uint32_t als_say_lux;
+
+static void ssp_rx_rpc(const uint8_t *d, uint16_t len);
 
 /* A few of the application's RPCs, in hex and text, then quiet (it streams data). */
 static uint32_t rpc_logged;
@@ -593,6 +673,12 @@ nmea_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, nmea, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     nmea_sysctl, "A", "the on-chip GNSS engine's ONCHIP_NMEA sentences since the last read");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, als_lux, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &als_lux, 0,
+    "ambient light in lux (Galaxy S10 BCM4775 SSP TMD4910)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, als_cct, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &als_cct, 0,
+    "ambient color temperature in K (Galaxy S10 BCM4775 SSP TMD4910)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, als_samples, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &als_samples, 0,
+    "ambient light sample count (Galaxy S10 BCM4775 SSP TMD4910)");
 
 static const char *
 tl_find(const char *text, const char *needle)
@@ -718,6 +804,16 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 			say("gps: app: RPC 18 ASSERT, %u bytes:%s |%s|\n", len, len ? hex : " (none)", text);
 			continue;
 		}
+		if (id == SHUB_RPC_SENSOR_RSP) {
+			ssp_rx_rpc(d, len);
+			if (rpc_logged < 8) {
+				rpc_logged++;
+				tl_hex(hex, sizeof(hex), d, len < 80 ? len : 80);
+				tl_ascii(text, sizeof(text), d, len < 60 ? len : 60);
+				say("gps: app: RPC %x, %u bytes:%s |%s|\n", id, len, len ? hex : " (none)", text);
+			}
+			continue;
+		}
 		if (id != 0x1c && id != 0x1e && id != 0x1f && id != 0x38 && rpc_logged >= 40) {
 			continue;
 		}
@@ -767,6 +863,21 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 			continue;
 		}
 		tlstate.rx_seq = p.seq;
+		if (p.flags & SHUB_F_RELIABLE) {
+			uint8_t rel = p.detail[1];
+
+			if (tlstate.rx_rel_any && rel == tlstate.rx_rel) {
+				tlstate.owed_ack = true;
+				tlstate.owed_flags = SHUB_F_RELIABLE_ACK;
+				tlstate.owed_rel = rel;
+				continue;
+			}
+			tlstate.rx_rel = rel;
+			tlstate.rx_rel_any = true;
+			tlstate.owed_ack = true;
+			tlstate.owed_flags = SHUB_F_RELIABLE_ACK;
+			tlstate.owed_rel = rel;
+		}
 		tl_rpcs(p.payload, p.size);
 		if (p.size > 0) {
 			if (log_all || tlstate.packets <= 100) {
@@ -782,9 +893,202 @@ tl_feed(const char *what, const uint8_t *d, size_t n)
 	return packets;
 }
 
+static void
+tl_pay_ack(void)
+{
+	struct shub_pkt p = { 0 };
+	uint8_t b[32];
+	size_t n;
+
+	if (!tlstate.owed_ack) {
+		return;
+	}
+	tlstate.owed_ack = false;
+	p.seq = tlstate.tx_seq;
+	p.flags = (uint16_t)(SHUB_F_ACK | tlstate.owed_flags);
+	p.detail[0] = tlstate.rx_seq;
+	p.detail[2] = tlstate.owed_rel;
+	p.detail[3] = tlstate.owed_rel;
+	n = shub_tl_build(b, sizeof(b), &p);
+	if (n != 0 && ssi_stream_write(b, n)) {
+		tlstate.tx_seq++;
+	}
+}
+
+/* Parse an S10 HUB2AP SSP data frame (21-byte LIGHT_SENSOR samples). */
+static void
+ssp_parse_s10_frame(const uint8_t *p, size_t len)
+{
+	size_t at = 0;
+
+	ssp_st.frames++;
+	while (at < len) {
+		size_t rec_at = at;
+		uint8_t rec = p[at++];
+
+		switch (rec) {
+		case SSP_REC_SENSOR_INIT:
+			ssp_st.init_done++;
+			break;
+		case SSP_REC_TIME_SYNC:
+		case SSP_REC_RESET:
+			break;
+		case SSP_REC_TIMESTAMP_OFF:
+			if (at + 8 > len) {
+				goto bad;
+			}
+			at += 8;
+			break;
+		case SSP_REC_META:
+			if (at + 2 > len) {
+				goto bad;
+			}
+			at += 2;
+			break;
+		case SSP_REC_GYRO_CAL:
+			if (at + 12 > len) {
+				goto bad;
+			}
+			at += 12;
+			break;
+		case SSP_REC_SCONTEXT:
+			if (at + 72 > len) {
+				goto bad;
+			}
+			at += 72;
+			break;
+		case SSP_REC_DEBUG: {
+			size_t n;
+
+			if (at + 2 > len) {
+				goto bad;
+			}
+			n = shub_le16(p + at);
+			at += 2;
+			if (at + n > len) {
+				goto bad;
+			}
+			if (ssp_st.debug_logged < 16) {
+				char txt[160];
+
+				tl_ascii(txt, sizeof(txt), p + at, (uint16_t)(n < 150 ? n : 150));
+				if (ssp_st.debug_logged < 4 || tl_has(txt, "LIGHT") || tl_has(txt, "Light") ||
+				    tl_has(txt, "ALS") || tl_has(txt, "TMD") || tl_has(txt, "4910") ||
+				    tl_has(txt, "PANEL") || tl_has(txt, "Panel") || tl_has(txt, "Brt")) {
+					say("gps: SSP: dbg: %s\n", txt);
+					ssp_st.debug_logged++;
+				}
+			}
+			at += n;
+			break;
+		}
+		case SSP_REC_SAMPLE:
+		case SSP_REC_VDIS_SAMPLE: {
+			uint8_t sensor, sz;
+
+			if (at >= len) {
+				goto bad;
+			}
+			sensor = p[at++];
+			sz = sensor < SSP_SENSORS ? ssp_s10_sample_size[sensor] : 0;
+			if (sz == 0 || at + sz + 8 > len) {
+				goto bad;
+			}
+			if (sensor == SSP_LIGHT) {
+				const uint8_t *d = p + at;
+				uint32_t lux = shub_le32(d);
+				int32_t cct = (int32_t)shub_le32(d + 4);
+				uint16_t r = shub_le16(d + 8);
+				uint16_t g = shub_le16(d + 10);
+				uint16_t b = shub_le16(d + 12);
+				uint16_t w = shub_le16(d + 14);
+				uint16_t gain = shub_le16(d + 16);
+				uint16_t atime = shub_le16(d + 18);
+				uint8_t brt = d[20];
+				uint64_t now = mach_absolute_time(), five_s;
+
+				if (als_raw_logged < 5) {
+					char rhex[3 * 24 + 1];
+
+					tl_hex(rhex, sizeof(rhex), d, sz);
+					say("gps: ALS: raw[%u] (%u bytes):%s\n", als_raw_logged, sz, rhex);
+					als_raw_logged++;
+				}
+				als_lux = lux;
+				als_cct = cct;
+				als_samples++;
+				nanoseconds_to_absolutetime(5ULL * NSEC_PER_SEC, &five_s);
+				uint32_t diff = lux > als_say_lux ? lux - als_say_lux : als_say_lux - lux;
+				if (als_samples <= 10 || als_say_at == 0 || now - als_say_at >= five_s ||
+				    (diff >= 5u && diff * 4u >= als_say_lux)) {
+					say("gps: ALS: lux=%u cct=%d rgbw=%u/%u/%u/%u gain=%u atime=%u brt=%u (samples=%u)\n",
+					    lux, cct, r, g, b, w, gain, atime, brt, als_samples);
+					als_say_at = now;
+					als_say_lux = lux;
+				}
+				hakios_s6e3ha9_als_update(lux);
+			}
+			at += sz + 8;
+			break;
+		}
+		default:
+			goto bad;
+		}
+		continue;
+bad:
+		if (ssp_st.frame_errors++ < 8) {
+			char fhex[3 * 36 + 1];
+
+			tl_hex(fhex, sizeof(fhex), p + rec_at, (uint16_t)((len - rec_at) < 36 ? (len - rec_at) : 36));
+			say("gps: SSP: frame (%zu bytes) stopped at %zu (rec 0x%02x):%s\n", len, rec_at, rec, fhex);
+		}
+		return;
+	}
+}
+
+static void
+ssp_drain_rx(void)
+{
+	uint16_t opts;
+	const uint8_t *d;
+	size_t n, used;
+	int k;
+
+	while ((k = shub_ssp_rx_peek(&ssprx, &opts, &d, &n, &used)) != SSP_RX_NONE) {
+		if (k == SSP_RX_DATA) {
+			ssp_parse_s10_frame(d, n);
+		} else {
+			ssp_st.answered = true;
+			ssp_st.answer_opts = opts;
+			ssp_st.answer_len = (uint16_t)(n < sizeof(ssp_st.answer) ? n : sizeof(ssp_st.answer));
+			memcpy(ssp_st.answer, d, ssp_st.answer_len);
+			ssprx.want_read = 0;
+		}
+		shub_ssp_rx_consume(&ssprx, used);
+	}
+}
+
+static void
+ssp_rx_rpc(const uint8_t *d, uint16_t len)
+{
+	uint16_t plen;
+	size_t take;
+
+	if (len < 2) {
+		return;
+	}
+	plen = shub_le16(d);
+	take = plen <= (uint16_t)(len - 2) ? (size_t)plen : (size_t)(len - 2);
+	if (take == 0) {
+		return;
+	}
+	shub_ssp_rx_add(&ssprx, d + 2, take);
+	ssp_drain_rx();
+}
+
 /* Read SSI stream frames for `ms`, both read commands, and hand every byte to the TL receiver. */
 static int
-ssi_tl_read(const char *what, int ms)
+ssi_tl_read_ex(const char *what, int ms, bool quiet)
 {
 	static uint8_t d[4096];
 	uint8_t status = 0;
@@ -819,6 +1123,7 @@ ssi_tl_read(const char *what, int ms)
 			/* a packet may continue in the next frame */
 			reads++;
 			got = tl_feed(what, d, n);
+			tl_pay_ack();
 			packets += got;
 			if (got == 0) {
 				/* gl744: with the log facilities on, the hub kept HOST_REQ high and
@@ -828,7 +1133,7 @@ ssi_tl_read(const char *what, int ms)
 				 * window in seconds, so ff01 and the engine's lines were never read.
 				 * Pace them like idle reads, and show what it was the first three times. */
 				empty++;
-				if (rawonly < 3) {
+				if (!quiet && rawonly < 3) {
 					char hex[3 * 24 + 1];
 					size_t k = 0, m = n < 24 ? n : 24;
 
@@ -845,17 +1150,23 @@ ssi_tl_read(const char *what, int ms)
 			empty++;
 			delay(10000);
 		}
-		if ((i % 1000) == 999) {
+		if (!quiet && (i % 1000) == 999) {
 			say("gps: ROM: %s: %d s: %d packets, %u reads, %u empty, last status %02x len %u, "
 			    "HOST_REQ %u MCU_RESP %u\n", what, (i + 1) / 100, packets, reads, empty, status, len,
 			    pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN), pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN));
 		}
 	}
-	if (packets == 0) {
+	if (!quiet && packets == 0) {
 		say("gps: ROM: %s: nothing (last status %02x, length %u, HOST_REQ %u, MCU_RESP %u)\n", what, status, len,
 		    pin_get(alive, HOST_REQ_BANK, HOST_REQ_PIN), pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN));
 	}
 	return packets;
+}
+
+static int
+ssi_tl_read(const char *what, int ms)
+{
+	return ssi_tl_read_ex(what, ms, false);
 }
 
 /* One reliable packet, resent until the hub's RELIABLE_ACK names this reliable sequence number (the S9 driver's
@@ -903,6 +1214,7 @@ tl_send_reliable_ms(const uint8_t *payload, uint16_t size, int ack_ms)
 			}
 			if (got != 0) {
 				(void)tl_feed("reliable", d, got);
+				tl_pay_ack();
 				if (tlstate.rel_acked && tlstate.rel_acked_id == tlstate.tx_rel) {
 					tlstate.tx_rel++;
 					tlstate.tx_seq++;
@@ -1079,6 +1391,202 @@ mcu_ready(uint32_t ms)
 		delay(1000);
 	}
 	return pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN);
+}
+
+/* Send raw SSP bytes inside RPC 0x20 [u16 len][bytes] on the shared BCM4775 TL stream. */
+static bool
+ssp_send_raw(const uint8_t *buf, uint16_t len)
+{
+	uint8_t body[2 + 64], pay[16 + 2 + 64], pkt[128];
+	struct shub_pkt p = { 0 };
+	size_t k, n;
+
+	if (len > 64) {
+		return false;
+	}
+	(void)mcu_ready(1000);
+	body[0] = (uint8_t)len;
+	body[1] = (uint8_t)(len >> 8);
+	memcpy(body + 2, buf, len);
+	k = shub_rpc_put(pay, SHUB_RPC_SENSOR_REQ, body, (uint16_t)(len + 2));
+	p.seq = tlstate.tx_seq;
+	p.flags = 0;
+	if (tlstate.owed_ack) {
+		p.flags = (uint16_t)(SHUB_F_ACK | tlstate.owed_flags);
+		p.detail[0] = tlstate.rx_seq;
+		p.detail[2] = tlstate.owed_rel;
+		p.detail[3] = tlstate.owed_rel;
+		tlstate.owed_ack = false;
+	}
+	p.payload = pay;
+	p.size = (uint16_t)k;
+	n = shub_tl_build(pkt, sizeof(pkt), &p);
+	if (n == 0 || !ssi_stream_write(pkt, n)) {
+		return false;
+	}
+	tlstate.tx_seq++;
+	return true;
+}
+
+static bool
+ssp_wait_answer(int ms)
+{
+	static uint8_t d[2048];
+	uint8_t status = 0;
+	uint32_t len = 0;
+
+	for (int i = 0; i < ms / 10 && !ssp_st.answered; i++) {
+		size_t got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
+
+		if (got == 0) {
+			got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
+		}
+		if (got != 0 && bytes_zero(d, got)) {
+			uint8_t status2 = 0;
+			uint32_t len2 = 0;
+			size_t got2 = ssi_stream_read_cmd(0x30, d, sizeof(d), &status2, &len2);
+
+			if (got2 != 0 && !bytes_zero(d, got2)) {
+				got = got2;
+			}
+		}
+		if (got != 0) {
+			(void)tl_feed("ssp", d, got);
+			tl_pay_ack();
+			if (ssp_st.answered) {
+				return true;
+			}
+		} else {
+			delay(10000);
+		}
+	}
+	return ssp_st.answered;
+}
+
+static bool
+ssp_cmd(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len)
+{
+	uint8_t h[9];
+
+	shub_ssp_header(h, cmd, len, type, arg);
+	ssp_st.answered = false;
+	ssprx.want_read = (type == SSP_AP2HUB_READ) ? len : 0;
+	if (!ssp_send_raw(h, sizeof(h))) {
+		ssprx.want_read = 0;
+		return false;
+	}
+	if (len == 0) {
+		return true;
+	}
+	if (!ssp_wait_answer(1000) || SSP_TYPE(ssp_st.answer_opts) != SSP_TYPE(type)) {
+		say("gps: SSP: cmd 0x%02x (type %u len %u): %s (opts 0x%x)\n", cmd, type, len,
+		    ssp_st.answered ? "unexpected answer" : "no answer", ssp_st.answered ? ssp_st.answer_opts : 0);
+		ssprx.want_read = 0;
+		return false;
+	}
+	if (type == SSP_AP2HUB_READ) {
+		uint16_t copy = len < ssp_st.answer_len ? len : ssp_st.answer_len;
+
+		memcpy(buf, ssp_st.answer, copy);
+		return true;
+	}
+	return ssp_send_raw(buf, len);
+}
+
+static void
+ssp_send_timestamp(void)
+{
+	uint8_t m[9 + 8];
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	shub_ssp_header(m, SSP_CURRENT_TIMESTAMP, 8, SSP_AP2HUB_WRITE, 0);
+	for (int i = 0; i < 8; i++) {
+		m[9 + i] = (uint8_t)(ns >> (8 * i));
+	}
+	(void)ssp_send_raw(m, sizeof(m));
+}
+
+static void
+ssp_send_panel_info(bool force)
+{
+	int32_t brt = 0, aor = 0;
+	uint8_t b[8];
+
+	if (!hakios_s6e3ha9_get_panel_info(&brt, &aor)) {
+		return;
+	}
+	if (!force && ssp_st.panel_sent && brt == ssp_st.last_panel_brt && aor == ssp_st.last_panel_aor) {
+		return;
+	}
+	shub_put32(b, (uint32_t)brt);
+	shub_put32(b + 4, (uint32_t)aor);
+	if (ssp_cmd(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, 0, b, sizeof(b))) {
+		if (force || !ssp_st.panel_sent) {
+			say("gps: SSP: PANEL_INFORMATION (0x91) sent: brightness=%d aor_ratio=%d\n", brt, aor);
+		}
+		ssp_st.last_panel_brt = brt;
+		ssp_st.last_panel_aor = aor;
+		ssp_st.panel_sent = true;
+	}
+}
+
+static void
+ssp_als_init(void)
+{
+	uint8_t b[10];
+	bool who_ok = false;
+
+	if (!als_enable || ssp_st.als_enabled) {
+		return;
+	}
+	for (int w = 0; w < 10 && ssp_st.init_done == 0; w++) {
+		(void)ssi_tl_read_ex("ssp", 100, true);
+	}
+	say("gps: SSP: init_done=%u frames=%u; probing WHOAMI\n", ssp_st.init_done, ssp_st.frames);
+	for (int t = 0; t < 3 && !who_ok; t++) {
+		if (t != 0) {
+			(void)ssi_tl_read_ex("ssp", 150, true);
+		}
+		b[0] = 0;
+		if (ssp_cmd(SSP_WHOAMI, SSP_AP2HUB_READ, 0, b, 1) && b[0] == SSP_WHOAMI_ANSWER) {
+			who_ok = true;
+		}
+	}
+	if (!who_ok) {
+		say("gps: SSP: WHOAMI failed (got 0x%02x, want 0x55); ALS not started\n", b[0]);
+		return;
+	}
+	/* Samsung S10 ssp_dev.c init sequence: AP info, glass type, wakeup/resume, timestamp, scan, panel info, add light */
+	b[0] = 0;       /* AP_TYPE_EXYNOS */
+	b[1] = 1;       /* beyond1lte ssp-ap-rev = <0x01> */
+	(void)ssp_cmd(SSP_AP_INFORMATION, SSP_AP2HUB_WRITE, 0, b, 2);
+	b[0] = 0;       /* beyond1lte ssp-glass-type = <0x00> */
+	(void)ssp_cmd(SSP_AP_GLASS_TYPE, SSP_AP2HUB_WRITE, 0, b, 1);
+	(void)ssp_cmd(SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, 0, NULL, 0);
+	(void)ssp_cmd(SSP_AP_STATUS_RESUME, SSP_AP2HUB_WRITE, 0, NULL, 0);
+	ssp_send_timestamp();
+
+	memset(b, 0, 8);
+	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, 0, b, 8)) {
+		ssp_st.found = (uint64_t)shub_le32(b) | ((uint64_t)shub_le32(b + 4) << 32);
+	}
+	say("gps: SSP: WHOAMI 0x55; sensors found %016llx (LIGHT bit9=%u)\n",
+	    ssp_st.found, (unsigned)((ssp_st.found >> SSP_LIGHT) & 1ULL));
+
+	ssp_send_panel_info(true);
+
+	/* MSG2SSP_INST_BYPASS_SENSOR_ADD (0xA1): [sensor=9][delay_ms=200][batch_ms=0][flags=0] */
+	b[0] = SSP_LIGHT;
+	shub_put32(b + 1, 200u);
+	shub_put32(b + 5, 0u);
+	b[9] = 0;
+	if (ssp_cmd(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, 0, b, 10)) {
+		ssp_st.als_enabled = true;
+		say("gps: ALS: TMD4910 light sensor enabled (200 ms, panel compensation active)\n");
+	} else {
+		say("gps: ALS: failed to enable TMD4910 light sensor (0xA1)\n");
+	}
 }
 
 static bool
@@ -1988,18 +2496,29 @@ rom_gnss_start(void)
 				 * gnssd reads them from kern.hakios.nmea. The read must not stop after
 				 * the first window (gl750 ended after 300 s, leaving gnssd with nothing
 				 * new). Keep serving the hub until the thread is gone. */
+				if (!ssp_st.als_enabled || als_samples == 0) {
+					ssp_st.als_enabled = false;
+					ssp_als_init();
+				}
 				{
-					unsigned total = 0;
+					unsigned total = 0, ticks = 0;
 
 					/* gl767: no PEX 0x8181 UTC time aiding. gl763 (which never sent it) got a valid
 					 * GlMicroNavFixStatusUtc(T)/GGA time once ephemeris decoded; gl765/766 sent 0x8181
 					 * (flags 0) after NTP and Utc stayed F, so the hand-built aiding is removed until the
 					 * chip's own GPS time can be observed cleanly. */
 					for (;;) {
-						int chunk = ssi_tl_read("meif", 60000);
+						int chunk = ssi_tl_read_ex("meif", 250, true);
 
 						total += (unsigned)chunk;
-						say("gps: GNSS: %u packets after gnss_start in total\n", total);
+						if (ssp_st.als_enabled) {
+							ssp_send_panel_info(false);
+						}
+						if (++ticks >= 240) {
+							ticks = 0;
+							say("gps: GNSS: %u packets after gnss_start in total "
+							    "(ALS samples=%u lux=%u)\n", total, als_samples, als_lux);
+						}
 					}
 				}
 			}
@@ -2032,6 +2551,8 @@ rom_start(void)
 
 	memset(&tlrx, 0, sizeof(tlrx));
 	memset(&tlstate, 0, sizeof(tlstate));
+	memset(&ssprx, 0, sizeof(ssprx));
+	memset(&ssp_st, 0, sizeof(ssp_st));
 	tlstate.tx_seq = next_seq;      /* the app saw the 0x2E packet; keep counting from its seq */
 	memset(&hubver, 0, sizeof(hubver));
 	/* The app is not the ROM: it does not answer the TL's SEQ_REQUEST, it streams its own frames. It takes a moment
@@ -2051,7 +2572,16 @@ rom_start(void)
 		}
 	}
 	say("gps: ROM: the application's RPCs above: %u packets, %u RPCs logged\n", tlstate.packets, rpc_logged);
+	ssp_als_init();
 	rom_gnss_start();
+	/* Fallback service loop if GNSS init exited early while SSP ALS is active. */
+	if (ssp_st.als_enabled) {
+		say("gps: ALS: GNSS init ended early; keeping SSP service loop running\n");
+		for (;;) {
+			(void)ssi_tl_read_ex("ssp", 250, true);
+			ssp_send_panel_info(false);
+		}
+	}
 }
 
 static void
@@ -2266,6 +2796,13 @@ bcm_gps_init(void)
 		div_ratio = 0xF;
 	}
 	(void)PE_parse_boot_argn("gps_log_all", &log_all, sizeof(log_all));
+	{
+		uint32_t als_arg = 1;
+
+		if (PE_parse_boot_argn("als", &als_arg, sizeof(als_arg))) {
+			als_enable = als_arg != 0;
+		}
+	}
 	if (kernel_thread_start(gps_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
