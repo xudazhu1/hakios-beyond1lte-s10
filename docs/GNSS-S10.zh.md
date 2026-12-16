@@ -1728,3 +1728,15 @@ HakiosGPS[214] 也在跑，receiver on (the app)
      同时修复 `0x8183`/`0x818e` 重试循环内误递增 `bri_serial++` 的问题（3 次重试固定同一 serial）；
   2. 在 `rom_download()` 写完 486 条补丁后、启动 `0x00800161` 前，发一条 `RPC 0x05` 往 `0x00831744` 写入 8 字节
      `ff ff 00 00 ff ff 00 00` 截断 mode 1 旧 AR 表，让 4 段 ESW `@394878` 保留自身射频参数（与原厂 `gpsd` 一致）。
+- **gl771 实测结果（`logs/usb-console-gps771.txt`，300 秒，已打 `bootable-gl771` tag：主 `38e56d0` / XNU `662cf91`）**：
+  - 系统稳定开机（`SIGSEGV 0`、`SIGBUS 3`、shared cache 0、Wi-Fi 关联、`gnssd` 正常）。
+  - L4038 `AR table cut applied at 00831744 (mode 1 -> 0 writes, matching stock gpsd)` ACK；`GPS_GAL` AAGC 24.12 dB、DAGC 25.21（正常）。
+  - L13819 `Set GLONASS constellation.`、L13820 `0x8183 (flags 0x00100011)` ACK、L13950 `0x818e` ACK，彻底消除 `gl770` 的 `status 56` / MCU 复位。
+  - **GLONASS 首次真正入池、跟踪并解星历**：L14230 起全程 `SIGAID(46): 32 GPS, 0 SBAS, 14 GLNS, 0 QZSS 0 GAL`；
+    `AddSatCarr` 233 次，首次出现 GLONASS 通道 `Sat 32/34/36/37/39`；`SetPeMeas` 的 `MeMeas` 峰值升至 **8 颗**（L26264，末期稳定 6–8 颗）；
+    L30775 首次出现 GLONASS 星历解码 `Ephemeris Decode Parity Fail Rate=40.0% (2 out of 5) sv37 ss=27`。
+  - 仍为 `0 PeMeas` / `fix 0D`，且 `ONCHIP_NMEA` 只输出 `$GPGSV`（未输出 `$GLGSV`），导致 `gnssd` 仅显示 GPS 可见星。
+- **阶段暂停备忘（2026-12-16，暂转屏幕亮度控制开发，日后继续 GPS 时的入口）**：
+  1. 室外/窗边实测 `gl771` 纯冷启动 2–3 分钟，验证强信号解完 4 颗广播星历后能否直接 `fix 3D`；
+  2. 反汇编 S10 `gpsd.bin` 的 `UpdateSensorHubConfig()`（`0x4e81d0..0x4e82c4`）补齐 `0x8183` 剩余位（`bit 1/2/3/9/21`），并查 `bcm_sensorhub_a1` 中 `$GLGSV` 输出与 BDS 开关；
+  3. 反汇编 S10 `gpsd.bin` 的 `SendAsstTime`（`0x4516dc`）/ `SendUtcTimeAiding`（`0x450ffc`）/ `SendAsstPos`（`0x4519d0`）/ `SendMicroNavLto`（`0x4510f8`），以原厂精确格式注入时间/位置/LTO 辅助解决室内冷启动难解星历问题。

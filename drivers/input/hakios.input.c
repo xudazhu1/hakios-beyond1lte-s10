@@ -327,6 +327,7 @@ hakios_input_init(void)
 	hakios_exynos_keys_init();
 	hakios_s6sy761_init();
 	hakios_s6e3ha8_init();
+	hakios_s6e3ha9_init();
 	hakios_exynos_abox_init();
 	hakios_exynos_mfc_init();
 	hakios_battery_init();

@@ -251,6 +251,11 @@ bool hakios_s6e3ha8_blank(__unused int (*say)(const char *, ...)) { return false
 int hakios_s6e3ha8_power(bool on);
 int hakios_s6e3ha8_power(__unused bool on) { return ENODEV; }    /* no panel driver: the screen as iOS draws it */
 #endif
+#ifndef HAKIOS_S6E3HA9
+void hakios_s6e3ha9_init(void) {}
+int hakios_s6e3ha9_power(bool on);
+int hakios_s6e3ha9_power(__unused bool on) { return ENODEV; }    /* no S10 panel driver */
+#endif
 
 #ifndef HAKIOS_EXYNOS_POWEROFF
 void hakios_exynos_halt_off(__unused boolean_t reboot) {}  /* a halt hands the phone to the loader, as it always did */
