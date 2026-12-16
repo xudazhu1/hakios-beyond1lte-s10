@@ -1679,3 +1679,28 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   两段 ESW 且缺 0x8183/0x818e，从未与四段 ESW 一起测过。
 - gl769：`meif_config_set_full` 恢复 7 项与原厂字节一致（item5 +6→07，item 10 插在 item5 与 item8 之间）；
   其余保持 gl768（四段 ESW、0x8183/0x818e、MEIF 0x17、无 0x8181）。验证是否提升搜星/星历/UTC/fix。
+
+## 155. gl769b 抓取结果与 gl770：回退 item 10 + 开启 MicroNav 多星座（0x8183 flags 0x00580011）
+
+- **gl769b 实测结果（`logs/usb-console-gps769b.txt`，300 秒）**：
+  - 系统正常开机（`SIGSEGV 0`、`SIGBUS 2`、shared cache 崩溃 0、SpringBoard 稳定、Wi-Fi 关联、locinfo 正常），
+    已补打 `bootable-gl769` tag（主 `d149b64` / XNU `c9ba910`）。
+  - 确认生效：第 7068 行 `CONFIG_SET (seven items, item10 49.152MHz/300ppb present) sent (serial 2)`、
+    第 7498 行 `MEIF 0x17 ... acknowledged`、四段 ESW 与 0x8183 均 ACK（第 14501 行 0x818e 单次发送 NACK）。
+  - **但 item 10 严重恶化搜星**：对比 gl768b（6 项无 item 10），`AddSatCarr` 从 **200 次**（2 秒内起跟）暴跌至 **17 次**
+    （前 206 秒 0 次跟踪），`MeMeas` 均值从 **4.6（最高 6）** 暴跌至 **0.81（最高 2）**，`$GPGSV` 去重仅 **2 颗 GPS**
+    （PRN 6 / 17，对比 gl768b 7 颗），无星历解码、无 fix。实证 HakiOS 未启 Exynos CP/基带时确实无 49.152 MHz CNTIN
+    外部参考钟，宣告 `item 10 present=1 / 300 ppb` 会严重拖垮捕获。
+- **反汇编 `bcm_sensorhub_a1` 固件（`patch_glpe_onchip_pex_decoder.cpp`，SRAM `0x0082644e..0x00826512`）查明始终只有 GPS 单星座的根因**：
+  - `0x8183`（`SendMicroNavConfig`）的 `u32 flags`（`[r5, #0x8]`）：
+    - `bit 17`（`0x00020000`）：置 1 时强制纯 GPS（跳过其他星座）；
+    - `bit 20`（`0x00100000`）：`lsls r1, r0, #0xb` → 开启 **GLONASS**（constellation 1，打印 `Set GLONASS constellation`）；
+      若 bit 20 为 0，仅在 `flags == 0` 时走 `0x8264a2 cbnz` 的默认 GLONASS 分支；之前发 `flags = 17`（非零且 bit 20=0）
+      直接把 GLONASS 关掉了；
+    - `bit 19`（`0x00080000`）：`lsls r0, r0, #0xc` → 开启 **GALILEO**（constellation 2，打印 `Set GALILEO constellation`）；
+    - `bit 22`（`0x00400000`）：`lsls r0, r0, #0x9` → 置位 **BDS** 标志（打印 `Set BDS constellation`）。
+- **gl770 改动**：
+  1. 回退 `gl769` 的 `item 10`，`meif_config_set_full` 恢复 6 项（item5 +6 改回 `06 00`）；
+  2. `0x8183` 的 `flags` 由 `17` 改为 **`0x00580011`**（`17 | (1u<<19) | (1u<<20) | (1u<<22)`），同时为 `0x8183` 与 `0x818e`
+     增加最多 3 次重试与读包排空，避免日志流淹没 ACK；
+  3. hub log 过滤补充 `constellation` / `GLONASS` / `GALILEO` / `Pike`，便于直接观察固件打印的星座启用日志。
