@@ -176,6 +176,10 @@ void hakios_warm_console(__unused const char *arg) { loader_log_line("usb: warm:
 void hakios_ssp_init(void) {}
 void hakios_ssp_console(__unused const char *arg) {}  /* the USB console's "sensors": no hub driver */
 #endif
+#ifndef HAKIOS_BCM_GPS
+void hakios_bcm_gps_sensors_init(void);
+void hakios_bcm_gps_sensors_init(void) {}
+#endif
 #ifndef HAKIOS_EXYNOS_PCIE
 void hakios_exynos_pcie_init(void) {}
 #endif

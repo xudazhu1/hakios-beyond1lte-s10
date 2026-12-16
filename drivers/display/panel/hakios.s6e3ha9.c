@@ -111,7 +111,7 @@ static bool ramp_is_auto;
 static int last_sent_row = -1;
 static uint32_t last_sent_aor = UINT32_MAX;
 
-static int auto_brightness = 1;
+static int auto_brightness = 0;         /* 0: defer to iOS CoreBrightness via /dev/hakios-sensors; 1: kernel loop */
 static uint32_t als_filt_x16;
 static uint32_t als_anchor_lux;
 static bool als_have_sample;
@@ -991,7 +991,7 @@ hakios_s6e3ha9_init(void)
 		panel_write = write_arg != 0;
 	}
 	{
-		uint32_t ab_arg = 1;
+		uint32_t ab_arg = 0;
 
 		if (PE_parse_boot_argn("auto_brightness", &ab_arg, sizeof(ab_arg))) {
 			auto_brightness = ab_arg != 0;

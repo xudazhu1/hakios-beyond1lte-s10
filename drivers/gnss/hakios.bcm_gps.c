@@ -48,17 +48,23 @@
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_spi.h>
 #include <sys/hakios.exynos9820_soc.h>
 #include <sys/hakios.log.h>
+#include <sys/hakios.sensors.h>
 #include <sys/hakios.xnu.h>
 #include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
 #include "hakios.bcm_shub.h"
+#include "hakios.dev_strict.h"
 #include "hakios.bcm_gps_patch.h"       /* bcm4775_patch[]: the <Blob> of Samsung's r_os/bbd_patch_file_beyond.h */
 #include "hakios.bcm_gps_esw.h"         /* the 4 ESW segments from gpsd's a4775_B0_ImageSegments */
 
@@ -589,6 +595,154 @@ static uint32_t als_raw_logged;
 static uint64_t als_say_at;
 static uint32_t als_say_lux;
 
+/*
+ * /dev/hakios-sensors character device (same wire protocol as S9's hakios.ssp.c):
+ * Feeds TMD4910 ambient light samples to backboardd's inject.c (sensors_start ->
+ * IOHIDEventCreateAmbientLightSensorEvent -> Apple CoreBrightness), so iOS native
+ * auto-brightness drives both the panel and the Control Center / Settings sliders.
+ * Created synchronously from hakios_input_init() (bsd_init.c, after devfs is up and
+ * before launchd/backboardd starts) to avoid the async-thread devfs panic seen in gl736-738.
+ */
+#define S10_SENSORS_QUEUE       256
+static LCK_GRP_DECLARE(s10_sens_lck_grp, "hakios_s10_sensors");
+static LCK_MTX_DECLARE(s10_sens_lock, &s10_sens_lck_grp);
+static struct hakios_sensor_sample s10_sens_q[S10_SENSORS_QUEUE];
+static uint32_t s10_q_head, s10_q_tail, s10_q_readers, s10_q_lost;
+static bool s10_q_waiting;
+static bool s10_sens_dev_made;
+
+static void
+s10_sensors_post_light(uint32_t lux, int32_t cct, uint64_t hub_ns)
+{
+	struct hakios_sensor_sample o;
+
+	memset(&o, 0, sizeof(o));
+	o.time = mach_absolute_time();
+	o.hub_ns = hub_ns;
+	o.type = HAKIOS_SENSOR_LIGHT;
+	o.scale = 0;
+	o.v[0] = (int32_t)lux;
+	o.v[1] = cct;
+
+	lck_mtx_lock(&s10_sens_lock);
+	if (s10_q_readers > 0) {
+		if (s10_q_head - s10_q_tail >= S10_SENSORS_QUEUE) {
+			s10_q_tail++;
+			s10_q_lost++;
+		}
+		s10_sens_q[s10_q_head++ % S10_SENSORS_QUEUE] = o;
+		if (s10_q_waiting) {
+			s10_q_waiting = false;
+			wakeup(&s10_q_head);
+		}
+	}
+	lck_mtx_unlock(&s10_sens_lock);
+}
+
+static const char *const s10_sensors_programs[] = { "/usr/libexec/backboardd", NULL };
+
+static int
+s10_sensors_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	if (hakios_dev_open_check(HAKIOS_SENSORS_DEVICE, s10_sensors_programs) != 0) {
+		return EPERM;
+	}
+	lck_mtx_lock(&s10_sens_lock);
+	s10_q_readers++;
+	s10_q_tail = s10_q_head;
+	lck_mtx_unlock(&s10_sens_lock);
+	say("gps: sensors: %s opened (readers=%u)\n", HAKIOS_SENSORS_DEVICE, s10_q_readers);
+	return 0;
+}
+
+static int
+s10_sensors_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	lck_mtx_lock(&s10_sens_lock);
+	if (s10_q_readers > 0) {
+		s10_q_readers--;
+	}
+	lck_mtx_unlock(&s10_sens_lock);
+	return 0;
+}
+
+static int
+s10_sensors_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	int error = 0;
+
+	lck_mtx_lock(&s10_sens_lock);
+	while (s10_q_head == s10_q_tail) {
+		s10_q_waiting = true;
+		error = msleep(&s10_q_head, &s10_sens_lock, PZERO | PCATCH, HAKIOS_SENSORS_NAME, NULL);
+		if (error != 0) {
+			lck_mtx_unlock(&s10_sens_lock);
+			return error;
+		}
+	}
+	while (s10_q_head != s10_q_tail && uio_resid(uio) >= (user_ssize_t)sizeof(struct hakios_sensor_sample)) {
+		struct hakios_sensor_sample o = s10_sens_q[s10_q_tail++ % S10_SENSORS_QUEUE];
+
+		lck_mtx_unlock(&s10_sens_lock);
+		error = uiomove((caddr_t)&o, sizeof(o), uio);
+		lck_mtx_lock(&s10_sens_lock);
+		if (error != 0) {
+			break;
+		}
+	}
+	lck_mtx_unlock(&s10_sens_lock);
+	return error;
+}
+
+/* Accept inject.c's struct hakios_sensor_rate writes cleanly so backboardd does not log rate-refusal warnings. */
+static int
+s10_sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uio_setresid(uio, 0);
+	return 0;
+}
+
+static const struct cdevsw s10_sensors_cdevsw = {
+	.d_open = s10_sensors_open,
+	.d_close = s10_sensors_close,
+	.d_read = s10_sensors_read,
+	.d_write = s10_sensors_write,
+	.d_ioctl = eno_ioctl,
+	.d_stop = eno_stop,
+	.d_reset = eno_reset,
+	.d_select = eno_select,
+	.d_mmap = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type = 0,
+};
+
+void hakios_bcm_gps_sensors_init(void);
+
+void
+hakios_bcm_gps_sensors_init(void)
+{
+	uint32_t g = 0, a = 1;
+	int major;
+
+	if (s10_sens_dev_made) {
+		return;
+	}
+	if (!PE_parse_boot_argn("gps", &g, sizeof(g)) || g == 0) {
+		return;
+	}
+	if (PE_parse_boot_argn("als", &a, sizeof(a)) && a == 0) {
+		return;
+	}
+	major = cdevsw_add(-1, &s10_sensors_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+	    HAKIOS_SENSORS_NAME) == NULL) {
+		say("gps: sensors: /dev/%s could not be made\n", HAKIOS_SENSORS_NAME);
+		return;
+	}
+	s10_sens_dev_made = true;
+	say("gps: sensors: /dev/%s made (for backboardd CoreBrightness ALS)\n", HAKIOS_SENSORS_NAME);
+}
+
 static void ssp_rx_rpc(const uint8_t *d, uint16_t len);
 
 /* A few of the application's RPCs, in hex and text, then quiet (it streams data). */
@@ -1007,6 +1161,8 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				uint8_t brt = d[20];
 				uint64_t now = mach_absolute_time(), five_s;
 
+				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
+
 				if (als_raw_logged < 5) {
 					char rhex[3 * 24 + 1];
 
@@ -1017,12 +1173,13 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				als_lux = lux;
 				als_cct = cct;
 				als_samples++;
+				s10_sensors_post_light(lux, cct, hub_ns);
 				nanoseconds_to_absolutetime(5ULL * NSEC_PER_SEC, &five_s);
 				uint32_t diff = lux > als_say_lux ? lux - als_say_lux : als_say_lux - lux;
 				if (als_samples <= 10 || als_say_at == 0 || now - als_say_at >= five_s ||
 				    (diff >= 5u && diff * 4u >= als_say_lux)) {
-					say("gps: ALS: lux=%u cct=%d rgbw=%u/%u/%u/%u gain=%u atime=%u brt=%u (samples=%u)\n",
-					    lux, cct, r, g, b, w, gain, atime, brt, als_samples);
+					say("gps: ALS: lux=%u cct=%d rgbw=%u/%u/%u/%u gain=%u atime=%u brt=%u (samples=%u readers=%u)\n",
+					    lux, cct, r, g, b, w, gain, atime, brt, als_samples, s10_q_readers);
 					als_say_at = now;
 					als_say_lux = lux;
 				}

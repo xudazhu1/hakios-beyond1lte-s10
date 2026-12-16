@@ -363,6 +363,12 @@ hakios_input_init(void)
 #endif
 	hakios_bcm4361_bt_init();
 	hakios_ssp_init();
+#ifndef HAKIOS_SSP
+	{
+		extern void hakios_bcm_gps_sensors_init(void);
+		hakios_bcm_gps_sensors_init();
+	}
+#endif
 	hakios_wifi_init();
 	hakios_adsp_init();
 	hakios_mpss_init();
