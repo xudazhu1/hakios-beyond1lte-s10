@@ -29,6 +29,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
@@ -92,10 +93,25 @@ static lck_mtx_t *panel_lock;
 static int panel_level = -1;
 static uint32_t panel_failures, read_failures, panel_id;
 static int panel_write = 1;
+static int panel_smooth = 1;
+
+#define HA9_FINE_MAX        25500
+#define HA9_RAMP_PERIOD_NS  (16ULL * NSEC_PER_MSEC)     /* ~62.5 Hz, matches 60 Hz panel refresh */
+#define HA9_RAMP_MIN_STEP   50                          /* >= 0.50 level / frame so the tail finishes crisply */
+#define HA9_RAMP_MAX_STEP   2400                        /* <= 24 levels / frame (~300 ms full-range sweep) */
+
+static thread_call_t ramp_call;
+static int cur_fine = -1;                               /* current hardware brightness in [0..25500], -1 unknown */
+static int target_fine = -1;                            /* requested target in [0..25500] */
+static bool ramp_active;
+static int last_sent_row = -1;
+static uint32_t last_sent_aor = UINT32_MAX;
 
 static struct ha9_work gamma_work;
 static uint8_t gamma_rows[HA9_ROWS][HA9_CA];
 static bool gamma_ready;
+static uint32_t panel_sleep;
+static bool panel_asleep;
 
 static uint64_t
 deadline_us(uint64_t us)
@@ -331,6 +347,25 @@ panel_gamma_init(uint32_t mode)
 	}
 	if (refused != NULL) {
 		say("s6e3ha9: no MTP (%s): brightness by the AOR alone\n", refused);
+		if (have_aor) {
+			uint32_t boot_aor = ((uint32_t)aor[0] << 8) | aor[1];
+			int best = 128;
+			uint32_t best_diff = UINT32_MAX;
+
+			for (int lv = 0; lv <= 255; lv++) {
+				uint32_t lit = (uint32_t)(lv * lv);
+				uint32_t cand = AOR_DIMMEST - (AOR_DIMMEST - AOR_BRIGHTEST) * lit / (255u * 255u);
+				uint32_t diff = cand > boot_aor ? cand - boot_aor : boot_aor - cand;
+
+				if (diff < best_diff) {
+					best_diff = diff;
+					best = lv;
+				}
+			}
+			cur_fine = best * 100;
+			target_fine = cur_fine;
+			panel_level = best;
+		}
 		return;
 	}
 	clamped = ha9_gamma(&gamma_work, mtp[0], gamma_rows);
@@ -343,9 +378,48 @@ panel_gamma_init(uint32_t mode)
 		match = equal ? r : -1;
 	}
 	if (match >= 0) {
-		say("s6e3ha9: gamma worked out for the 74 luminances (%u clamped); the boot loader's is the row of %u nits: "
-		    "the calculation agrees with Samsung's\n", clamped, (unsigned)ha9_rows[match].nits);
+		int init_lv = ha9_row_level[match];
+
+		if (have_aor) {
+			uint32_t boot_aor = ((uint32_t)aor[0] << 8) | aor[1];
+			int lo = match > 0 ? ha9_row_level[match - 1] + 1 : 0;
+			int hi = ha9_row_level[match];
+			uint32_t best_diff = UINT32_MAX;
+
+			for (int lv = lo; lv <= hi; lv++) {
+				uint32_t cand = ha9_aor[lv];
+				uint32_t diff = cand > boot_aor ? cand - boot_aor : boot_aor - cand;
+
+				if (diff < best_diff) {
+					best_diff = diff;
+					init_lv = lv;
+				}
+			}
+		}
+		cur_fine = init_lv * 100;
+		target_fine = cur_fine;
+		panel_level = init_lv;
+		say("s6e3ha9: gamma worked out for the 74 luminances (%u clamped); the boot loader's is the row of %u nits "
+		    "(init level %d): the calculation agrees with Samsung's\n", clamped, (unsigned)ha9_rows[match].nits, init_lv);
 	} else {
+		if (have_aor) {
+			uint32_t boot_aor = ((uint32_t)aor[0] << 8) | aor[1];
+			int best = 128;
+			uint32_t best_diff = UINT32_MAX;
+
+			for (int lv = 0; lv <= 255; lv++) {
+				uint32_t cand = ha9_aor[lv];
+				uint32_t diff = cand > boot_aor ? cand - boot_aor : boot_aor - cand;
+
+				if (diff < best_diff) {
+					best_diff = diff;
+					best = lv;
+				}
+			}
+			cur_fine = best * 100;
+			target_fine = cur_fine;
+			panel_level = best;
+		}
 		say("s6e3ha9: gamma worked out for the 74 luminances (%u clamped); the boot loader's is %s\n",
 		    clamped, have_ca ? "none of them" : "not known");
 	}
@@ -364,13 +438,166 @@ panel_gamma_init(uint32_t mode)
 	    "the AOR alone (panel_gamma=1: worked out, not sent)");
 }
 
-static int
-panel_set(int level)
+/* Send a sub-level brightness [0..25500] to the panel. Caller holds panel_lock. */
+static bool
+panel_write_fine_locked(int fine, bool force, uint32_t *aor_out)
 {
 	static const uint8_t key_on[] = { 0xF0, 0x5A, 0x5A }, take[] = { 0xF7, 0x03 }, key_off[] = { 0xF0, 0xA5, 0xA5 };
 	uint8_t gamma[1 + HA9_CA] = { REG_GAMMA };
+	int row = -1;
 	uint32_t aor;
 	bool ok;
+
+	if (fine < 0) {
+		fine = 0;
+	}
+	if (fine > HA9_FINE_MAX) {
+		fine = HA9_FINE_MAX;
+	}
+	if (gamma_ready) {
+		ha9_fine_to_row_aor(fine, &row, &aor);
+		for (int i = 0; i < HA9_CA; i++) {
+			gamma[1 + i] = gamma_rows[row][i];
+		}
+	} else {
+		uint64_t lit = (uint64_t)fine * (uint64_t)fine;
+
+		aor = AOR_DIMMEST - (uint32_t)((uint64_t)(AOR_DIMMEST - AOR_BRIGHTEST) * lit /
+		    ((uint64_t)HA9_FINE_MAX * (uint64_t)HA9_FINE_MAX));
+	}
+	if (aor_out != NULL) {
+		*aor_out = aor;
+	}
+	if (!force && row == last_sent_row && aor == last_sent_aor) {
+		cur_fine = fine;
+		panel_level = (fine + 50) / 100;
+		return true;
+	}
+	uint8_t aor_packet[] = { REG_AOR, (uint8_t)(aor >> 8), (uint8_t)aor };
+
+	ok = dsim_send(key_on, sizeof(key_on));
+	ok = ok && (!gamma_ready || dsim_send(gamma, sizeof(gamma)));
+	ok = ok && dsim_send(aor_packet, sizeof(aor_packet)) && dsim_send(take, sizeof(take));
+	ok = dsim_send(key_off, sizeof(key_off)) && ok;
+	if (ok) {
+		cur_fine = fine;
+		panel_level = (fine + 50) / 100;
+		last_sent_row = row;
+		last_sent_aor = aor;
+	} else {
+		panel_failures++;
+	}
+	return ok;
+}
+
+static void
+panel_log_result(int level, uint32_t aor, bool ok)
+{
+	if (!ok && panel_failures <= 3) {
+		say("s6e3ha9: brightness %d (%s, AOR 0x%x) not sent: the DSIM's FIFO did not take it "
+		    "(FIFOCTRL %x, INTSRC %x)\n", level, gamma_ready ? "gamma row and AOR" : "AOR alone", aor,
+		    rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC));
+	} else if (ok) {
+		static uint64_t said_at;
+		static uint32_t unsaid;
+		uint64_t now = mach_absolute_time(), second;
+
+		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+		if (said_at == 0 || now - said_at >= second) {
+			say("s6e3ha9: brightness %d sent (%s, AOR 0x%04x, smooth=%d; the DSIM took every packet; %u sets not "
+			    "logged since the last line)\n", level, gamma_ready ? "gamma row and AOR" : "AOR alone", aor,
+			    panel_smooth, unsaid);
+			said_at = now;
+			unsaid = 0;
+		} else {
+			unsaid++;
+		}
+	}
+}
+
+/* 60 Hz ease-out ramp worker: moves cur_fine toward target_fine smoothly without stalling SpringBoard. */
+static void
+panel_ramp_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint32_t aor = 0;
+	int next_fine, log_level = 0;
+	bool ok = true, did_write = false, rearm = false;
+
+	lck_mtx_lock(panel_lock);
+	if (dsim == 0 || panel_asleep || !panel_write || target_fine < 0 || cur_fine < 0) {
+		ramp_active = false;
+		lck_mtx_unlock(panel_lock);
+		return;
+	}
+	int diff = target_fine - cur_fine;
+	if (diff == 0) {
+		ramp_active = false;
+		lck_mtx_unlock(panel_lock);
+		return;
+	}
+	int step = diff / 3;            /* ease-out: 33% of remaining distance per 16 ms frame (~180-300 ms) */
+	if (diff > 0) {
+		if (step < HA9_RAMP_MIN_STEP) {
+			step = HA9_RAMP_MIN_STEP;
+		}
+		if (step > HA9_RAMP_MAX_STEP) {
+			step = HA9_RAMP_MAX_STEP;
+		}
+		if (step > diff) {
+			step = diff;
+		}
+	} else {
+		if (step > -HA9_RAMP_MIN_STEP) {
+			step = -HA9_RAMP_MIN_STEP;
+		}
+		if (step < -HA9_RAMP_MAX_STEP) {
+			step = -HA9_RAMP_MAX_STEP;
+		}
+		if (step < diff) {
+			step = diff;
+		}
+	}
+	next_fine = cur_fine + step;
+	ok = panel_write_fine_locked(next_fine, false, &aor);
+	did_write = true;
+	log_level = (next_fine + 50) / 100;
+	if (ok && cur_fine != target_fine && panel_smooth) {
+		rearm = true;
+	} else {
+		ramp_active = false;
+	}
+	lck_mtx_unlock(panel_lock);
+
+	if (did_write) {
+		panel_log_result(log_level, aor, ok);
+	}
+	if (rearm) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(HA9_RAMP_PERIOD_NS, 1, &deadline);
+		thread_call_enter_delayed(ramp_call, deadline);
+	}
+}
+
+static int
+panel_set_now(int level, bool force)
+{
+	uint32_t aor = 0;
+	bool ok;
+
+	lck_mtx_lock(panel_lock);
+	target_fine = level * 100;
+	ramp_active = false;
+	ok = panel_write_fine_locked(target_fine, force, &aor);
+	lck_mtx_unlock(panel_lock);
+	panel_log_result(level, aor, ok);
+	return ok ? 0 : EIO;
+}
+
+static int
+panel_set(int level)
+{
+	bool kick = false;
 
 	if (dsim == 0 || level < 0 || level > 255) {
 		return EINVAL;
@@ -387,51 +614,32 @@ panel_set(int level)
 		}
 		return 0;
 	}
-	if (gamma_ready) {
-		int row = ha9_row_of_level(level);
-
-		aor = ha9_aor[level];
-		for (int i = 0; i < HA9_CA; i++) {
-			gamma[1 + i] = gamma_rows[row][i];
-		}
-	} else {
-		uint32_t lit = (uint32_t)(level * level);
-
-		aor = AOR_DIMMEST - (AOR_DIMMEST - AOR_BRIGHTEST) * lit / (255u * 255u);
+	if (!panel_smooth || ramp_call == NULL) {
+		return panel_set_now(level, false);
 	}
-	uint8_t aor_packet[] = { REG_AOR, (uint8_t)(aor >> 8), (uint8_t)aor };
-
 	lck_mtx_lock(panel_lock);
-	ok = dsim_send(key_on, sizeof(key_on));
-	ok = ok && (!gamma_ready || dsim_send(gamma, sizeof(gamma)));
-	ok = ok && dsim_send(aor_packet, sizeof(aor_packet)) && dsim_send(take, sizeof(take));
-	ok = dsim_send(key_off, sizeof(key_off)) && ok;
-	if (ok) {
-		panel_level = level;
-	} else {
-		panel_failures++;
+	if (cur_fine < 0) {
+		/* First set with unknown initial panel brightness: apply immediately as baseline. */
+		uint32_t aor = 0;
+		bool ok;
+
+		target_fine = level * 100;
+		ramp_active = false;
+		ok = panel_write_fine_locked(target_fine, false, &aor);
+		lck_mtx_unlock(panel_lock);
+		panel_log_result(level, aor, ok);
+		return ok ? 0 : EIO;
+	}
+	target_fine = level * 100;
+	if (!panel_asleep && !ramp_active && cur_fine != target_fine) {
+		ramp_active = true;
+		kick = true;
 	}
 	lck_mtx_unlock(panel_lock);
-	if (!ok && panel_failures <= 3) {
-		say("s6e3ha9: brightness %d (%s, AOR 0x%x) not sent: the DSIM's FIFO did not take it "
-		    "(FIFOCTRL %x, INTSRC %x)\n", level, gamma_ready ? "gamma row and AOR" : "AOR alone", aor,
-		    rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC));
-	} else if (ok) {
-		static uint64_t said_at;
-		static uint32_t unsaid;
-		uint64_t now = mach_absolute_time(), second;
-
-		nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
-		if (said_at == 0 || now - said_at >= second) {
-			say("s6e3ha9: brightness %d sent (%s, AOR 0x%04x; the DSIM took every packet; %u sets not logged "
-			    "since the last line)\n", level, gamma_ready ? "gamma row and AOR" : "AOR alone", aor, unsaid);
-			said_at = now;
-			unsaid = 0;
-		} else {
-			unsaid++;
-		}
+	if (kick) {
+		thread_call_enter(ramp_call);
 	}
-	return ok ? 0 : EIO;
+	return 0;
 }
 
 static const char *const brightness_programs[] = { "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
@@ -473,15 +681,14 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     panel_sysctl_brightness, "I", "the panel's brightness, 0-255 (-1: never set); writing sets it (Galaxy S10, panel=1)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_write, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
     NULL, 0, panel_sysctl_write, "I", "allow S6E3HA9 brightness packets (defaults on; set 0 for read-only diagnostics)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, panel_smooth, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_smooth, 0,
+    "S6E3HA9 60 Hz smooth brightness ramp with sub-level AOR interpolation (1 on, 0 immediate)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_id, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_id, 0,
     "S6E3HA9 panel ID read at startup");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_failures, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_failures, 0,
     "S6E3HA9 brightness packet failures");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_read_failures, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &read_failures, 0,
     "S6E3HA9 read failures");
-
-static uint32_t panel_sleep;
-static bool panel_asleep;
 
 int hakios_s6e3ha9_power(bool on);
 
@@ -502,6 +709,7 @@ hakios_s6e3ha9_power(bool on)
 		return 0;
 	}
 	if (!on) {
+		ramp_active = false;
 		first = dsim_send(key1_on, sizeof(key1_on)) && dsim_send(display_off, sizeof(display_off));
 		first = dsim_send(key1_off, sizeof(key1_off)) && first;
 		delay(20 * 1000);
@@ -509,19 +717,26 @@ hakios_s6e3ha9_power(bool on)
 		second = dsim_send(key1_off, sizeof(key1_off)) && second;
 		delay(100 * 1000);
 		panel_asleep = true;
-		level = panel_level;
+		last_sent_row = -1;
+		last_sent_aor = UINT32_MAX;
+		level = target_fine >= 0 ? (target_fine + 50) / 100 : panel_level;
 	} else {
 		first = dsim_send(key1_on, sizeof(key1_on)) && dsim_send(sleep_out, sizeof(sleep_out));
 		first = dsim_send(key1_off, sizeof(key1_off)) && first;
 		delay(30 * 1000);
 		panel_asleep = false;
-		level = panel_level;
+		last_sent_row = -1;
+		last_sent_aor = UINT32_MAX;
+		level = target_fine >= 0 ? (target_fine + 50) / 100 : panel_level;
 		second = true;
 	}
 	lck_mtx_unlock(panel_lock);
+	if (!on && ramp_call != NULL) {
+		(void)thread_call_cancel(ramp_call);
+	}
 	if (on) {
 		if (level >= 0) {
-			(void)panel_set(level);
+			(void)panel_set_now(level, true);
 		}
 		lck_mtx_lock(panel_lock);
 		delay(20 * 1000);
@@ -544,6 +759,8 @@ hakios_s6e3ha9_init(void)
 		return;
 	}
 	panel_lock = lck_mtx_alloc_init(lck_grp_alloc_init("s6e3ha9", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+	ramp_call = thread_call_allocate_with_options(panel_ramp_tick, NULL, THREAD_CALL_PRIORITY_KERNEL,
+	    THREAD_CALL_OPTIONS_ONCE);
 	dsim = ml_io_map(DSIM_PA, 0x1000);
 	if (dsim == 0) {
 		say("s6e3ha9: cannot map the DSIM at 0x%lx\n", DSIM_PA);

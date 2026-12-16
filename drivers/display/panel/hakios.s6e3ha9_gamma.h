@@ -247,6 +247,62 @@ ha9_row_of_level(int level)
 	return HA9_ROWS - 1;
 }
 
+/*
+ * Map a sub-level brightness value `fine` in [0..25500] (level * 100) to (gamma row, 16-bit AOR)
+ * without ever interpolating AOR across two different gamma rows (which have different base luminances
+ * and therefore intentionally sawtooth AOR at row boundaries).
+ */
+static inline void
+ha9_fine_to_row_aor(int fine, int *row_out, uint32_t *aor_out)
+{
+	int lv0, lv1, frac, row0, row1;
+	int32_t aor;
+
+	if (fine <= 0) {
+		*row_out = ha9_row_of_level(0);
+		*aor_out = ha9_aor[0];
+		return;
+	}
+	if (fine >= 25500) {
+		*row_out = ha9_row_of_level(255);
+		*aor_out = ha9_aor[255];
+		return;
+	}
+	lv0 = fine / 100;
+	frac = fine % 100;
+	row0 = ha9_row_of_level(lv0);
+	if (frac == 0 || lv0 >= 255) {
+		*row_out = row0;
+		*aor_out = ha9_aor[lv0];
+		return;
+	}
+	lv1 = lv0 + 1;
+	row1 = ha9_row_of_level(lv1);
+	if (row0 == row1) {
+		aor = (int32_t)ha9_aor[lv0] + ((int32_t)ha9_aor[lv1] - (int32_t)ha9_aor[lv0]) * frac / 100;
+		*row_out = row0;
+	} else if (lv1 < 255 && ha9_row_of_level(lv1 + 1) == row1 && ha9_aor[lv1] >= ha9_aor[lv1 + 1]) {
+		/* Crossing into row1: extrapolate backwards along row1's own slope so effective luminance stays continuous. */
+		int32_t slope = (int32_t)ha9_aor[lv1] - (int32_t)ha9_aor[lv1 + 1];
+
+		aor = (int32_t)ha9_aor[lv1] + slope * (100 - frac) / 100;
+		*row_out = row1;
+	} else if (frac < 50) {
+		aor = (int32_t)ha9_aor[lv0];
+		*row_out = row0;
+	} else {
+		aor = (int32_t)ha9_aor[lv1];
+		*row_out = row1;
+	}
+	if (aor < (int32_t)ha9_aor[255]) {
+		aor = (int32_t)ha9_aor[255];
+	}
+	if (aor > (int32_t)ha9_aor[0]) {
+		aor = (int32_t)ha9_aor[0];
+	}
+	*aor_out = (uint32_t)aor;
+}
+
 struct ha9_work {
 	int32_t offset[HA9_TP][3];
 	int64_t point[HA9_TP][3];
