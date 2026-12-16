@@ -1704,3 +1704,27 @@ HakiosGPS[214] 也在跑，receiver on (the app)
   2. `0x8183` 的 `flags` 由 `17` 改为 **`0x00580011`**（`17 | (1u<<19) | (1u<<20) | (1u<<22)`），同时为 `0x8183` 与 `0x818e`
      增加最多 3 次重试与读包排空，避免日志流淹没 ACK；
   3. hub log 过滤补充 `constellation` / `GLONASS` / `GALILEO` / `Pike`，便于直接观察固件打印的星座启用日志。
+
+## 156. gl770 抓取结果与 gl771：去掉崩溃的 GALILEO 位（0x8183 = 0x00100011）并截断旧 AR 表
+
+- **gl770 实测结果（`logs/usb-console-gps770.txt`，300 秒）**：
+  - 系统正常开机（`SIGSEGV 0`、`SIGBUS 0`、SpringBoard 稳定），已补打 `bootable-gl770` tag（主 `1eb543b` / XNU `57f1f7c`）。
+  - 前半段启动与 `gl768b` 一致：4 段 ESW、6 项 `CONFIG_SET`（L7646）、`MEIF 0x17`（L7904）、`IDLE`/`ON`、
+    `RPC 0x2B` 四个 log facilities 全 ACK（L14062）。
+  - 发出 `0x8183 (flags = 0x00580011)` 后 MCU 立即死机：L14538–L15148 全部变为 `status 56, len 128` 全 `00` 字节，
+    L14850 `0x8183 not acknowledged`，无 hub log；约 10 秒后看门狗复位（L15336 `HOST_REQ 0, MCU_RESP 0`，
+    L15369 `MEIF 0x818e: MCU_RESP stayed low for 3 s`），全程 0 条 NMEA。
+- **反汇编根因与射频 AR 表发现**：
+  1. **GALILEO (`bit 19`) 导致 ROM 越界/崩溃**：对比 `bcm_sensorhub_a1` 的 MicroNav 构造函数（`0x008162f4`）与
+     `0x8183` 处理函数（`0x0082644e..0x00826512`），构造函数仅调用 `ROM 0x000360f9(0x91e228, id)` 的 `id=0`（GPS）
+     与 `id=1`（GLONASS），从未调用 `id=2`（GALILEO）。`gl770` 置位 `bit 19` 触发 `id=2` 导致 MCU 卡死并看门狗复位。
+  2. **2017 年 104 项旧 AR 表覆写新 ESW 射频配置**：反汇编 S10 原厂 `gpsd.bin` 的
+     `GlMeSrdRfInit4755::ProgramArRegs()`（`0x35ac78..0x35acc0`），在 RF version 4、`rf_mode=1`（mask `0x26` 含 mode 1/2/5）
+     下原厂 **0 条 AR 寄存器写入**，完全保留 4 段 ESW `@394878` 自身的模拟射频配置；而 2017 年 `bcm_sensorhub_a1` 的
+     `ProgramArRegs`（`0x008626a0`）在 mode 1 下仍通过 ROM 加载器 `0x000d5a61` 写入 `0x00831744` 的 104 项旧 AR 表
+     （终止符 `0x0000ffff, 0x0000ffff` @ `0x00831a84`）。
+- **gl771 改动**：
+  1. `0x8183` `flags` 改为 **`0x00100011`**（`17 | (1u<<20)`，仅开 GPS + GLONASS，去掉崩溃的 GALILEO 位），
+     同时修复 `0x8183`/`0x818e` 重试循环内误递增 `bri_serial++` 的问题（3 次重试固定同一 serial）；
+  2. 在 `rom_download()` 写完 486 条补丁后、启动 `0x00800161` 前，发一条 `RPC 0x05` 往 `0x00831744` 写入 8 字节
+     `ff ff 00 00 ff ff 00 00` 截断 mode 1 旧 AR 表，让 4 段 ESW `@394878` 保留自身射频参数（与原厂 `gpsd` 一致）。

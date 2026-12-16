@@ -1014,6 +1014,28 @@ rom_download(void)
 			say("gps: ROM: %u of %u written\n", sent, info.records);
 		}
 	}
+	/* gl771: S10 stock gpsd's GlMeSrdRfInit4755::ProgramArRegs() (0x35ac78) skips all AR register writes
+	 * for RF rev 4 modes 1, 2, 5 (mask 0x26), letting the 4-seg ESW (@394878) keep its own analog radio
+	 * configuration. The 2017 bcm_sensorhub_a1 patch's ProgramArRegs (0x008626a0) still writes a 104-entry
+	 * legacy AR table at 0x00831744 (mode 1) via ROM loader 0x000d5a61, which stops at reg == 0xFFFF
+	 * (native terminator at 0x00831a84 is u32 0x0000ffff, u32 0x0000ffff). Overwrite the first entry at
+	 * 0x00831744 with that terminator before starting the hub so mode 1 matches stock gpsd. */
+	{
+		static const uint8_t ar_term[8] = { 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00 };
+		uint8_t body[6 + sizeof(ar_term)];
+		size_t k;
+
+		shub_put32(body, 0x00831744u);
+		body[4] = (uint8_t)sizeof(ar_term);
+		body[5] = 0;
+		memcpy(body + 6, ar_term, sizeof(ar_term));
+		k = shub_rpc_put(pay, SHUB_RPC_WRITE_MEM, body, (uint16_t)sizeof(body));
+		if (tl_send_reliable(pay, (uint16_t)k)) {
+			say("gps: ROM: AR table cut applied at 00831744 (mode 1 -> 0 writes, matching stock gpsd)\n");
+		} else {
+			say("gps: ROM: AR table cut at 00831744 not acknowledged\n");
+		}
+	}
 	say("gps: ROM: all %u writes sent; starting it at 00800161\n", sent);
 	return true;
 }
@@ -1914,19 +1936,17 @@ rom_gnss_start(void)
 
 								say("gps: GNSS: RPC 0x2B log facilities 0e/16/4f/97: %d of 4 acknowledged\n", ok);
 							}
-							/* gl770: bcm_sensorhub_a1 Thumb-2 disassembly of patch_glpe_onchip_pex_decoder.cpp
-							 * (0x0082644e..0x00826512) decodes 0x8183 flags (u32 at payload+2):
-							 *   bit 17 (0x00020000): GPS-only override (must be 0)
-							 *   bit 19 (0x00080000): Enable GALILEO ("Set GALILEO constellation", id 2)
-							 *   bit 20 (0x00100000): Enable GLONASS ("Set GLONASS constellation", id 1)
-							 *   bit 22 (0x00400000): BDS flag ("Set BDS constellation")
-							 * Previously flags=17 (non-zero, bits 19/20/22=0) bypassed the flags==0 GLONASS
-							 * default (0x8264a2 cbnz) and locked MicroNav to GPS-only (32 GPS, 0 GLNS, 0 GAL).
-							 * Set flags=0x00580011 (17 | GLONASS | GALILEO | BDS) and retry 0x8183/0x818e up
-							 * to 3 times against the hub log stream (gl769b had 0x818e NACK on single try). */
+							/* gl771: gl770 sent 0x00580011 (17 | GALILEO | GLONASS | BDS), which crashed the hub
+							 * MCU immediately (status 56, len 128 all zeros -> 10 s watchdog reset). Disassembly of
+							 * the MicroNav constructor (0x008162f4) vs 0x8183 handler (0x0082644e..0x00826512) shows
+							 * the constructor only invokes ROM 0x000360f9(0x91e228, id) for id=0 (GPS) and id=1
+							 * (GLONASS), never id=2 (GALILEO, bit 19). Use flags=0x00100011 (17 | bit20 GLONASS)
+							 * and keep the MEIF serial fixed across retries (gl770 incremented bri_serial per retry). */
 							{
 								uint8_t cfg[10] = { 0 }, req[22] = { 0 };
-								uint32_t mnav_flags = 17u | (1u << 19) | (1u << 20) | (1u << 22);
+								uint32_t mnav_flags = 17u | (1u << 20);
+								uint8_t cfg_serial = bri_serial++;
+								uint8_t req_serial = bri_serial++;
 								bool ok = false;
 
 								shub_put32(cfg + 2, mnav_flags);
@@ -1934,7 +1954,7 @@ rom_gnss_start(void)
 									if (t != 0) {
 										(void)ssi_tl_read("pex", 300);
 									}
-									ok = meif_send_ms(0x8183, cfg, sizeof(cfg), bri_serial++, 1500);
+									ok = meif_send_ms(0x8183, cfg, sizeof(cfg), cfg_serial, 1500);
 								}
 								if (ok) {
 									say("gps: GNSS: PEX MicroNav config (0x8183, flags 0x%08x) acknowledged\n",
@@ -1951,7 +1971,7 @@ rom_gnss_start(void)
 									if (t != 0) {
 										(void)ssi_tl_read("pex", 300);
 									}
-									ok = meif_send_ms(0x818e, req, sizeof(req), bri_serial++, 1500);
+									ok = meif_send_ms(0x818e, req, sizeof(req), req_serial, 1500);
 								}
 								if (ok) {
 									say("gps: GNSS: PEX batching request (0x818e, id 1, 1 s) acknowledged\n");
