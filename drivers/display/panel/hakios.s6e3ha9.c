@@ -111,7 +111,9 @@ static bool ramp_is_auto;
 static int last_sent_row = -1;
 static uint32_t last_sent_aor = UINT32_MAX;
 
-static int auto_brightness = 0;         /* 0: defer to iOS CoreBrightness via /dev/hakios-sensors; 1: kernel loop */
+static int auto_brightness = 1;         /* 1: kernel ALS auto-brightness (synced back to iOS UI via auto_seq/auto_target) */
+static int auto_target = -1;            /* latest auto-brightness target [0..255], -1 none yet */
+static uint32_t auto_seq;               /* increments each time auto_target updates */
 static uint32_t als_filt_x16;
 static uint32_t als_anchor_lux;
 static bool als_have_sample;
@@ -282,6 +284,8 @@ panel_read(uint8_t reg, uint8_t *buf, uint32_t len)
 		if (dsim_read(reg, buf, len)) {
 			return true;
 		}
+		/* Wait past one 60 Hz frame (~16.6 ms) so BTA does not collide repeatedly with DECON scan-out. */
+		delay(20000);
 	}
 	return false;
 }
@@ -324,16 +328,27 @@ panel_gamma_init(uint32_t mode)
 	const char *refused = NULL;
 	int match = -1;
 
-	lck_mtx_lock(panel_lock);
-	have_id = panel_read(REG_ID, id, sizeof(id));
-	keys = panel_keys(true);
-	if (keys) {
-		have_mtp = panel_read(REG_MTP, mtp[0], HA9_CA) && panel_read(REG_MTP, mtp[1], HA9_CA);
-		have_ca = panel_read(REG_GAMMA, ca, HA9_CA);
-		have_aor = panel_read(REG_AOR, aor, sizeof(aor));
+	for (int round = 0; round < 3; round++) {
+		if (round != 0) {
+			delay(25000);
+		}
+		lck_mtx_lock(panel_lock);
+		have_id = panel_read(REG_ID, id, sizeof(id));
+		keys = panel_keys(true);
+		have_mtp = false;
+		have_ca = false;
+		have_aor = false;
+		if (keys) {
+			have_mtp = panel_read(REG_MTP, mtp[0], HA9_CA) && panel_read(REG_MTP, mtp[1], HA9_CA);
+			have_ca = panel_read(REG_GAMMA, ca, HA9_CA);
+			have_aor = panel_read(REG_AOR, aor, sizeof(aor));
+		}
+		keys = panel_keys(false) && keys;
+		lck_mtx_unlock(panel_lock);
+		if (have_mtp) {
+			break;
+		}
 	}
-	keys = panel_keys(false) && keys;
-	lck_mtx_unlock(panel_lock);
 
 	panel_id = (uint32_t)id[0] << 16 | (uint32_t)id[1] << 8 | id[2];
 	say("s6e3ha9: ID %06x%s: beyond1_a3_s0; keys %s; DSIM CONFIG %x (per-frame read %s)\n",
@@ -754,6 +769,8 @@ hakios_s6e3ha9_als_update(uint32_t lux)
 			do_log = true;
 		}
 		target_fine = want_fine;
+		auto_target = level;
+		auto_seq++;
 		ramp_is_auto = true;
 		if (!panel_smooth || ramp_call == NULL) {
 			ramp_active = false;
@@ -901,7 +918,11 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_write, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_INT(_kern_hakios, OID_AUTO, panel_smooth, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_smooth, 0,
     "S6E3HA9 60 Hz smooth brightness ramp with sub-level AOR interpolation (1 on, 0 immediate)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, auto_brightness, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_brightness, 0,
-    "S6E3HA9 automatic brightness from BCM4775 TMD4910 ambient light sensor (1 on, 0 off)");
+    "S6E3HA9 automatic brightness from BCM4775 ALS (1 on, 0 off)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, auto_target, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_target, 0,
+    "S6E3HA9 latest auto-brightness target 0-255 (-1 none yet), for SpringBoard slider sync");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, auto_seq, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_seq, 0,
+    "S6E3HA9 auto-brightness update sequence counter, for SpringBoard slider sync");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_id, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_id, 0,
     "S6E3HA9 panel ID read at startup");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, panel_failures, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_failures, 0,
@@ -991,7 +1012,7 @@ hakios_s6e3ha9_init(void)
 		panel_write = write_arg != 0;
 	}
 	{
-		uint32_t ab_arg = 0;
+		uint32_t ab_arg = 1;
 
 		if (PE_parse_boot_argn("auto_brightness", &ab_arg, sizeof(ab_arg))) {
 			auto_brightness = ab_arg != 0;

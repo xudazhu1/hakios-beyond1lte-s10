@@ -53,6 +53,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -2577,16 +2578,20 @@ caenv(void)
 
 static float (*bks_brightness_get)(void);
 static void (*bks_brightness_set)(float level, long unknown);
+static void *(*bks_brightness_tx_create)(CFAllocatorRef allocator);
 static id brightness_client;            /* a BrightnessSystemClient, when BackBoardServices has not the function */
 static dispatch_queue_t brightness_queue;
 static int brightness_blanked_token = NOTIFY_TOKEN_INVALID;
 /* on brightness_queue only: */
 static int brightness_written = -2, brightness_said = -2, brightness_writes, brightness_calls;
 static float brightness_value = -1, brightness_polled = -2;
+static uint32_t brightness_auto_seq;
+static uint64_t brightness_auto_said_at;
 static const char *brightness_source = "";
 static uint64_t brightness_said_at;
 /* what the user set through a hook (-1: nothing yet), for Control Center's slider when it asks */
 static volatile float brightness_user = -1;
+static volatile bool brightness_dragging;
 
 static bool
 brightness_read(float *value)
@@ -2668,17 +2673,76 @@ brightness_push(void)
 	}
 }
 
+static bool
+brightness_read_u32(const char *name, uint32_t *out)
+{
+	uint32_t v = 0;
+	size_t n = sizeof(v);
+
+	if (sysctlbyname(name, &v, &n, NULL, 0) != 0 || n != sizeof(v)) {
+		return false;
+	}
+	*out = v;
+	return true;
+}
+
 static void
 brightness_tick(void)
 {
 	float value;
+	bool manual_changed = false;
 
 	if (brightness_read(&value)) {
 		value = brightness_clamp(value);
-		if (value != brightness_polled) {       /* (taken only when it changes: see above) */
+		if (brightness_polled < -1.0f || fabsf(value - brightness_polled) > 0.002f) {
 			brightness_polled = value;
 			brightness_value = value;
 			brightness_source = bks_brightness_get ? "BKSDisplayBrightnessGetCurrent" : "BrightnessSystemClient";
+			manual_changed = true;
+		}
+	}
+	if (manual_changed) {
+		uint32_t seq = 0;
+
+		if (brightness_read_u32("kern.hakios.auto_seq", &seq)) {
+			brightness_auto_seq = seq;
+		}
+		brightness_push();
+		return;
+	}
+	/* Sync kernel ALS auto-brightness back to iOS (Control Center & Settings sliders) via BackBoardServices. */
+	if (!brightness_dragging && bks_brightness_set != NULL && brightness_polled >= 0.0f) {
+		uint32_t seq = 0;
+		uint64_t state = 0;
+		bool blanked = (brightness_blanked_token != NOTIFY_TOKEN_INVALID &&
+		    notify_get_state(brightness_blanked_token, &state) == NOTIFY_STATUS_OK && state != 0);
+
+		if (!blanked && brightness_read_u32("kern.hakios.auto_seq", &seq) && seq != 0 &&
+		    seq != brightness_auto_seq) {
+			int target = sysctl_int("kern.hakios.auto_target");
+
+			brightness_auto_seq = seq;
+			if (target >= 0 && target <= 255) {
+				float b = target <= BRIGHTNESS_FLOOR ? 0.0f :
+				    sqrtf((float)(target - BRIGHTNESS_FLOOR) / (float)(255 - BRIGHTNESS_FLOOR));
+
+				b = brightness_clamp(b);
+				brightness_polled = b;
+				brightness_value = b;
+				brightness_written = target;
+				brightness_user = b;
+				void *tx = bks_brightness_tx_create ? bks_brightness_tx_create(kCFAllocatorDefault) : NULL;
+				bks_brightness_set(b, 1);
+				if (tx != NULL) {
+					CFRelease(tx);
+				}
+				uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+				if (brightness_auto_said_at == 0 || now - brightness_auto_said_at >= 1000000) {
+					say("hakios: brightness: auto -> iOS slider %.3f (kern auto_target=%d, seq=%u)\n",
+					    b, target, seq);
+					brightness_auto_said_at = now;
+				}
+			}
 		}
 	}
 	brightness_push();
@@ -3103,6 +3167,7 @@ cc_presentation_changed(id self, SEL selector, id slider)
 static void
 cc_editing_began(id self, SEL selector, id slider)
 {
+	brightness_dragging = true;
 	original_cc_editing_began(self, selector, slider);
 	brightness_from_slider(slider, "-[CCUIDisplayModuleViewController _sliderEditingDidBegin:]", &said_cc_began);
 }
@@ -3110,6 +3175,7 @@ cc_editing_began(id self, SEL selector, id slider)
 static void
 cc_editing_ended(id self, SEL selector, id slider)
 {
+	brightness_dragging = false;
 	brightness_from_slider(slider, "-[CCUIDisplayModuleViewController _sliderEditingDidEnd:]", &said_cc_ended);
 	original_cc_editing_ended(self, selector, slider);
 }
@@ -3472,6 +3538,7 @@ brightness_bridge(const char *arguments)
 	library = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
 	bks_brightness_get = library ? (float (*)(void))dlsym(library, "BKSDisplayBrightnessGetCurrent") : NULL;
 	bks_brightness_set = library ? (void (*)(float, long))dlsym(library, "BKSDisplayBrightnessSet") : NULL;
+	bks_brightness_tx_create = library ? (void *(*)(CFAllocatorRef))dlsym(library, "BKSDisplayBrightnessTransactionCreate") : NULL;
 	dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY);
 	if (bks_brightness_get == NULL) {
 		Class cls = objc_getClass("BrightnessSystemClient");

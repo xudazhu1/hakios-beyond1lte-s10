@@ -585,6 +585,8 @@ static struct {
 	bool panel_sent;
 	int32_t last_panel_brt;
 	int32_t last_panel_aor;
+	uint64_t panel_retry_at;
+	uint32_t panel_fails;
 } ssp_st;
 
 static uint32_t als_enable = 1;
@@ -1621,7 +1623,7 @@ ssp_wait_answer(int ms)
 }
 
 static bool
-ssp_cmd(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len)
+ssp_cmd_ms(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len, int timeout_ms, bool quiet)
 {
 	uint8_t h[9];
 
@@ -1635,9 +1637,11 @@ ssp_cmd(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len)
 	if (len == 0) {
 		return true;
 	}
-	if (!ssp_wait_answer(1000) || SSP_TYPE(ssp_st.answer_opts) != SSP_TYPE(type)) {
-		say("gps: SSP: cmd 0x%02x (type %u len %u): %s (opts 0x%x)\n", cmd, type, len,
-		    ssp_st.answered ? "unexpected answer" : "no answer", ssp_st.answered ? ssp_st.answer_opts : 0);
+	if (!ssp_wait_answer(timeout_ms) || SSP_TYPE(ssp_st.answer_opts) != SSP_TYPE(type)) {
+		if (!quiet) {
+			say("gps: SSP: cmd 0x%02x (type %u len %u): %s (opts 0x%x)\n", cmd, type, len,
+			    ssp_st.answered ? "unexpected answer" : "no answer", ssp_st.answered ? ssp_st.answer_opts : 0);
+		}
 		ssprx.want_read = 0;
 		return false;
 	}
@@ -1648,6 +1652,12 @@ ssp_cmd(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len)
 		return true;
 	}
 	return ssp_send_raw(buf, len);
+}
+
+static bool
+ssp_cmd(uint8_t cmd, uint16_t type, uint32_t arg, uint8_t *buf, uint16_t len)
+{
+	return ssp_cmd_ms(cmd, type, arg, buf, len, 1000, false);
 }
 
 static void
@@ -1669,6 +1679,7 @@ ssp_send_panel_info(bool force)
 {
 	int32_t brt = 0, aor = 0;
 	uint8_t b[8];
+	uint64_t now = mach_absolute_time();
 
 	if (!hakios_s6e3ha9_get_panel_info(&brt, &aor)) {
 		return;
@@ -1676,15 +1687,27 @@ ssp_send_panel_info(bool force)
 	if (!force && ssp_st.panel_sent && brt == ssp_st.last_panel_brt && aor == ssp_st.last_panel_aor) {
 		return;
 	}
+	if (!force && ssp_st.panel_retry_at != 0 && now < ssp_st.panel_retry_at) {
+		return;
+	}
 	shub_put32(b, (uint32_t)brt);
 	shub_put32(b + 4, (uint32_t)aor);
-	if (ssp_cmd(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, 0, b, sizeof(b))) {
+	if (ssp_cmd_ms(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, 0, b, sizeof(b), force ? 1000 : 300,
+	    ssp_st.panel_fails >= 3)) {
 		if (force || !ssp_st.panel_sent) {
 			say("gps: SSP: PANEL_INFORMATION (0x91) sent: brightness=%d aor_ratio=%d\n", brt, aor);
 		}
 		ssp_st.last_panel_brt = brt;
 		ssp_st.last_panel_aor = aor;
 		ssp_st.panel_sent = true;
+		ssp_st.panel_fails = 0;
+		ssp_st.panel_retry_at = 0;
+	} else {
+		uint64_t backoff;
+
+		ssp_st.panel_fails++;
+		nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &backoff);
+		ssp_st.panel_retry_at = now + backoff;
 	}
 }
 
