@@ -40,8 +40,8 @@ void hakios_backlight_publish(IOService * display);
 }
 
 #define BACKLIGHT_MAX   65536                   /* the range "brightness" is published with: 0-65536 */
-#define SAID_SETS       128                     /* how many keys set are said in the log */
-#define SAID_ASKED      128                     /* ... and properties asked for and missing */
+#define SAID_SETS       96                      /* how many keys set are said in the log */
+#define SAID_ASKED      48                      /* ... and properties asked for and missing */
 
 static const char * gPanelName;
 static int (*gPanelSet)(int level);
@@ -285,10 +285,8 @@ hakios_backlight_publish(IOService * display)
 		IOLog("AppleARMBacklight: not made\n");
 		return;
 	}
-	/* (until something is set, the panel's level if it was set at start, else half range 32768) */
-	value = gPanelLevel >= 0 ? (uint32_t) ((gPanelLevel * BACKLIGHT_MAX + 127) / 255) : (BACKLIGHT_MAX / 2);
-	backlight->setProperty("backlight-control", kOSBooleanTrue);
-	display->setProperty("backlight-control", kOSBooleanTrue);
+	/* (until something is set, the panel's level if it was set at start, else the top of the range) */
+	value = gPanelLevel >= 0 ? (uint32_t) ((gPanelLevel * BACKLIGHT_MAX + 127) / 255) : BACKLIGHT_MAX;
 	backlight->publishParameters(value);
 	if (!backlight->attach(display)) {
 		backlight->release();

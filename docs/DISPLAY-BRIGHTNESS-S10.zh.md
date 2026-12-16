@@ -44,3 +44,13 @@
   - `kern.hakios.panel_write` / `panel_id` / `panel_failures` / `panel_read_failures`
 - 串口命令：
   - `bl` / `bl N`（通过 `hakios_panel_brightness()` 实时读/写面板亮度）
+
+## 4. 光感与自动亮度（gl775 → gl780）
+
+- **光感硬件**：实机日志 usb-console-bl776.txt 显示屏下光感为 AMS **TCS3407**（Sensor_Light_TCS3407-...），经 BCM4775 SSP 传出，S10 的 LIGHT_SENSOR(9) 样本为 21 字节（lux/cct/r/g/b/w/gain/atime/brightness）。内核在 hakios.bcm_gps.c 里解析，并通过 /dev/hakios-sensors 交给 backboardd（inject.c 的 sensors_thread），同时用 PANEL_INFORMATION (0x91) 把屏幕亮度告诉光感做漏光补偿。
+- **gl778 现状（可开机、联动可用但不够流畅）**：内核自己做自动亮度（kern.hakios.auto_brightness=1），把目标写到 kern.hakios.auto_target/auto_seq，SpringBoard 每 250 ms 轮询后用 BKSDisplayBrightnessSet 推给 iOS 滑条，所以滑条是跳着走的。
+- **gl779 实验失败（已回退为 gl780）**：开机参数加 acklight=2（发布模拟的 AppleARMBacklight），想让 iOS 原生 CoreBrightness 接管。结果 ackboardd 每次启动约 0.35 秒后 SIGSEGV，反复崩溃（usb-console-bl779.txt）。
+  - 内核打印：hakios: signal 11 at 0x1c8, pc 0x1af0a2030, lr 0x1af03a060。
+  - 用 	mp-analysis-brightness/dscaddr.py + capstone 反汇编本机 iOS 16.5（20F66）缓存：崩溃在 CoreBrightness +0x128030，指令是 ldr x0, [x8, #0x1c8]，x8 是 nil（调用者 +0xc0060 先从 self 的一个成员取对象再传入）。也就是 CoreBrightness 找到 AppleARMBacklight 之后，要用的某个成员对象是 nil，苹果代码没判空。
+  - 推测（未证实）：CBDisplayContaineriOS 同时需要 AppleARMBacklight 下的 IOHIDDevice（CBDisplayModuleHID，字符串里有 DisplayBrightness2Available、DISABLE_HID_INTERFACE），我们没有发布这个 HID 设备。
+  - 结论：只发布 AppleARMBacklight 不够，反而会崩；要走这条路，得先看清 CBDisplayContaineriOS 到底要哪些子服务/属性，再补齐。gl780 回到 gl778 的行为（不带 acklight=2，内核自动亮度开）。
