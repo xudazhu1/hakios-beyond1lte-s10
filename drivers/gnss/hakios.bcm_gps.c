@@ -577,10 +577,14 @@ static struct {
 	uint16_t answer_len;
 	uint8_t answer[64];
 	uint64_t found;
+	uint64_t enabled;
+	int32_t accel_range;
 	uint32_t init_done;
 	uint32_t frames;
 	uint32_t frame_errors;
 	uint32_t debug_logged;
+	uint32_t accel_samples;
+	uint32_t gyro_samples;
 	bool als_enabled;
 	bool panel_sent;
 	int32_t last_panel_brt;
@@ -588,6 +592,11 @@ static struct {
 	uint64_t panel_retry_at;
 	uint32_t panel_fails;
 } ssp_st;
+
+#define S10_ACC_POSITION        4       /* beyond1lte_kor_26.dts: ssp-acc-position = <0x4> */
+#define S10_MAG_POSITION        7       /* beyond1lte_kor_26.dts: ssp-mag-position = <0x7> */
+#define S10_RATE_MS_LEAST       5
+#define S10_RATE_MS_MOST        1000
 
 static uint32_t als_enable = 1;
 static uint32_t als_lux;
@@ -599,9 +608,8 @@ static uint32_t als_say_lux;
 
 /*
  * /dev/hakios-sensors character device (same wire protocol as S9's hakios.ssp.c):
- * Feeds TMD4910 ambient light samples to backboardd's inject.c (sensors_start ->
- * IOHIDEventCreateAmbientLightSensorEvent -> Apple CoreBrightness), so iOS native
- * auto-brightness drives both the panel and the Control Center / Settings sliders.
+ * Feeds TMD4910 ambient light, LSM6DSO/LSM6DSL accelerometer and gyroscope samples
+ * to backboardd's inject.c (auto-rotation, CoreMotion, CoreBrightness ALS).
  * Created synchronously from hakios_input_init() (bsd_init.c, after devfs is up and
  * before launchd/backboardd starts) to avoid the async-thread devfs panic seen in gl736-738.
  */
@@ -612,6 +620,36 @@ static struct hakios_sensor_sample s10_sens_q[S10_SENSORS_QUEUE];
 static uint32_t s10_q_head, s10_q_tail, s10_q_readers, s10_q_lost;
 static bool s10_q_waiting;
 static bool s10_sens_dev_made;
+static uint32_t s10_rate_ms[SSP_SENSORS];
+static uint64_t s10_rate_pending;
+
+static int
+s10_ssp_id_of(uint32_t type)
+{
+	switch (type) {
+	case HAKIOS_SENSOR_ACCEL: return SSP_ACCEL;
+	case HAKIOS_SENSOR_GYRO:  return SSP_GYRO;
+	default:                  return -1;
+	}
+}
+
+static void
+s10_sensors_post(const struct hakios_sensor_sample *o)
+{
+	lck_mtx_lock(&s10_sens_lock);
+	if (s10_q_readers > 0) {
+		if (s10_q_head - s10_q_tail >= S10_SENSORS_QUEUE) {
+			s10_q_tail++;
+			s10_q_lost++;
+		}
+		s10_sens_q[s10_q_head++ % S10_SENSORS_QUEUE] = *o;
+		if (s10_q_waiting) {
+			s10_q_waiting = false;
+			wakeup(&s10_q_head);
+		}
+	}
+	lck_mtx_unlock(&s10_sens_lock);
+}
 
 static void
 s10_sensors_post_light(uint32_t lux, int32_t cct, uint64_t hub_ns)
@@ -625,20 +663,39 @@ s10_sensors_post_light(uint32_t lux, int32_t cct, uint64_t hub_ns)
 	o.scale = 0;
 	o.v[0] = (int32_t)lux;
 	o.v[1] = cct;
+	s10_sensors_post(&o);
+}
 
-	lck_mtx_lock(&s10_sens_lock);
-	if (s10_q_readers > 0) {
-		if (s10_q_head - s10_q_tail >= S10_SENSORS_QUEUE) {
-			s10_q_tail++;
-			s10_q_lost++;
-		}
-		s10_sens_q[s10_q_head++ % S10_SENSORS_QUEUE] = o;
-		if (s10_q_waiting) {
-			s10_q_waiting = false;
-			wakeup(&s10_q_head);
-		}
-	}
-	lck_mtx_unlock(&s10_sens_lock);
+static void
+s10_sensors_post_accel(int16_t x, int16_t y, int16_t z, uint64_t hub_ns)
+{
+	struct hakios_sensor_sample o;
+
+	memset(&o, 0, sizeof(o));
+	o.time = mach_absolute_time();
+	o.hub_ns = hub_ns;
+	o.type = HAKIOS_SENSOR_ACCEL;
+	o.scale = ssp_st.accel_range > 0 ? ssp_st.accel_range : 8;
+	o.v[0] = x;
+	o.v[1] = y;
+	o.v[2] = z;
+	s10_sensors_post(&o);
+}
+
+static void
+s10_sensors_post_gyro(int32_t x, int32_t y, int32_t z, uint64_t hub_ns)
+{
+	struct hakios_sensor_sample o;
+
+	memset(&o, 0, sizeof(o));
+	o.time = mach_absolute_time();
+	o.hub_ns = hub_ns;
+	o.type = HAKIOS_SENSOR_GYRO;
+	o.scale = 0;
+	o.v[0] = x;
+	o.v[1] = y;
+	o.v[2] = z;
+	s10_sensors_post(&o);
 }
 
 static const char *const s10_sensors_programs[] = { "/usr/libexec/backboardd", NULL };
@@ -663,6 +720,11 @@ s10_sensors_close(__unused dev_t dev, __unused int flags, __unused int devtype, 
 	lck_mtx_lock(&s10_sens_lock);
 	if (s10_q_readers > 0) {
 		s10_q_readers--;
+	}
+	if (s10_q_readers == 0) {
+		s10_rate_ms[SSP_ACCEL] = HAKIOS_SENSOR_RATE_OFF;
+		s10_rate_ms[SSP_GYRO] = HAKIOS_SENSOR_RATE_OFF;
+		s10_rate_pending |= (1ull << SSP_ACCEL) | (1ull << SSP_GYRO);
 	}
 	lck_mtx_unlock(&s10_sens_lock);
 	return 0;
@@ -696,10 +758,38 @@ s10_sensors_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return error;
 }
 
-/* Accept inject.c's struct hakios_sensor_rate writes cleanly so backboardd does not log rate-refusal warnings. */
+/* Accept inject.c's struct hakios_sensor_rate writes and schedule BCM4775 SSP enable/delay/disable. */
 static int
 s10_sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
+	size_t n = (size_t)uio_resid(uio);
+
+	if (n >= sizeof(struct hakios_sensor_rate) && (n % sizeof(struct hakios_sensor_rate)) == 0) {
+		while (uio_resid(uio) >= (user_ssize_t)sizeof(struct hakios_sensor_rate)) {
+			struct hakios_sensor_rate r;
+			int error = uiomove((caddr_t)&r, sizeof(r), uio);
+			int id;
+
+			if (error != 0) {
+				return error;
+			}
+			id = s10_ssp_id_of(r.type);
+			if (id < 0) {
+				continue;
+			}
+			if (r.period_ms != HAKIOS_SENSOR_RATE_OFF && r.period_ms != HAKIOS_SENSOR_RATE_BOOT &&
+			    (r.period_ms < S10_RATE_MS_LEAST || r.period_ms > S10_RATE_MS_MOST)) {
+				continue;
+			}
+			lck_mtx_lock(&s10_sens_lock);
+			if (s10_rate_ms[id] != r.period_ms) {
+				s10_rate_ms[id] = r.period_ms;
+				s10_rate_pending |= (1ull << id);
+			}
+			lck_mtx_unlock(&s10_sens_lock);
+		}
+		return 0;
+	}
 	uio_setresid(uio, 0);
 	return 0;
 }
@@ -1150,7 +1240,32 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 			if (sz == 0 || at + sz + 8 > len) {
 				goto bad;
 			}
-			if (sensor == SSP_LIGHT) {
+			if (sensor == SSP_ACCEL) {
+				const uint8_t *d = p + at;
+				int16_t x = (int16_t)shub_le16(d);
+				int16_t y = (int16_t)shub_le16(d + 2);
+				int16_t z = (int16_t)shub_le16(d + 4);
+				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
+
+				if (ssp_st.accel_samples < 3) {
+					say("gps: ACCEL: raw[%u] x=%d y=%d z=%d (range=%dg)\n",
+					    ssp_st.accel_samples, x, y, z, ssp_st.accel_range > 0 ? ssp_st.accel_range : 8);
+				}
+				ssp_st.accel_samples++;
+				s10_sensors_post_accel(x, y, z, hub_ns);
+			} else if (sensor == SSP_GYRO) {
+				const uint8_t *d = p + at;
+				int32_t x = (int32_t)shub_le32(d);
+				int32_t y = (int32_t)shub_le32(d + 4);
+				int32_t z = (int32_t)shub_le32(d + 8);
+				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
+
+				if (ssp_st.gyro_samples < 3) {
+					say("gps: GYRO: raw[%u] x=%d y=%d z=%d\n", ssp_st.gyro_samples, x, y, z);
+				}
+				ssp_st.gyro_samples++;
+				s10_sensors_post_gyro(x, y, z, hub_ns);
+			} else if (sensor == SSP_LIGHT) {
 				const uint8_t *d = p + at;
 				uint32_t lux = shub_le32(d);
 				int32_t cct = (int32_t)shub_le32(d + 4);
@@ -1711,14 +1826,86 @@ ssp_send_panel_info(bool force)
 	}
 }
 
+static bool
+ssp_sensor_on(uint8_t id, uint32_t ms)
+{
+	uint8_t b[10];
+
+	memset(b, 0, sizeof(b));
+	b[0] = id;
+	shub_put32(b + 1, ms);
+	shub_put32(b + 5, 0u);
+	b[9] = 0;
+	if (ssp_cmd_ms(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, 0, b, sizeof(b), 500, false)) {
+		ssp_st.enabled |= (1ull << id);
+		return true;
+	}
+	return false;
+}
+
+static void
+ssp_apply_rates(void)
+{
+	uint64_t pending;
+	uint32_t want[SSP_SENSORS];
+
+	lck_mtx_lock(&s10_sens_lock);
+	pending = s10_rate_pending;
+	s10_rate_pending = 0;
+	memcpy(want, s10_rate_ms, sizeof(want));
+	lck_mtx_unlock(&s10_sens_lock);
+
+	for (uint8_t id = 0; pending != 0 && id < SSP_SENSORS; id++) {
+		uint32_t ms;
+		uint8_t b[10];
+
+		if (!(pending & (1ull << id))) {
+			continue;
+		}
+		pending &= ~(1ull << id);
+		if (!(ssp_st.found & (1ull << id))) {
+			continue;
+		}
+		ms = want[id] == HAKIOS_SENSOR_RATE_BOOT ? (id == SSP_ACCEL ? 40u : 0u) : want[id];
+		memset(b, 0, sizeof(b));
+		b[0] = id;
+		if (ms == 0) {
+			if ((ssp_st.enabled & (1ull << id)) &&
+			    ssp_cmd_ms(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, b, 5, 500, false)) {
+				ssp_st.enabled &= ~(1ull << id);
+			}
+			say("gps: SSP: sensor %u off (asked by user space)%s\n", id,
+			    (ssp_st.enabled & (1ull << id)) ? ": NOT taken" : "");
+			continue;
+		}
+		if (ssp_st.enabled & (1ull << id)) {
+			shub_put32(b + 1, ms);
+			if (ssp_cmd_ms(SSP_CHANGE_DELAY, SSP_AP2HUB_WRITE, 0, b, sizeof(b), 500, false)) {
+				say("gps: SSP: sensor %u every %u ms (asked by user space)\n", id, ms);
+				continue;
+			}
+			if (ssp_cmd_ms(SSP_SENSOR_REMOVE, SSP_AP2HUB_WRITE, 0, b, 5, 500, false)) {
+				ssp_st.enabled &= ~(1ull << id);
+			}
+		}
+		say("gps: SSP: sensor %u every %u ms (asked by user space): %s\n", id, ms,
+		    ssp_sensor_on(id, ms) ? "on" : "NOT taken");
+	}
+}
+
 static void
 ssp_als_init(void)
 {
 	uint8_t b[10];
 	bool who_ok = false;
+	uint32_t acc_pos = S10_ACC_POSITION;
 
 	if (!als_enable || ssp_st.als_enabled) {
 		return;
+	}
+	PE_parse_boot_argn("shub_acc_pos", &acc_pos, sizeof(acc_pos));
+	if (acc_pos > 7) {
+		acc_pos = S10_ACC_POSITION;
 	}
 	for (int w = 0; w < 10 && ssp_st.init_done == 0; w++) {
 		(void)ssi_tl_read_ex("ssp", 100, true);
@@ -1737,12 +1924,18 @@ ssp_als_init(void)
 		say("gps: SSP: WHOAMI failed (got 0x%02x, want 0x55); ALS not started\n", b[0]);
 		return;
 	}
-	/* Samsung S10 ssp_dev.c init sequence: AP info, glass type, wakeup/resume, timestamp, scan, panel info, add light */
+	/* Samsung S10 ssp_dev.c init sequence: AP info, glass type, sensor formation, wakeup/resume, timestamp, scan, range, panel info, add light */
 	b[0] = 0;       /* AP_TYPE_EXYNOS */
 	b[1] = 1;       /* beyond1lte ssp-ap-rev = <0x01> */
 	(void)ssp_cmd(SSP_AP_INFORMATION, SSP_AP2HUB_WRITE, 0, b, 2);
 	b[0] = 0;       /* beyond1lte ssp-glass-type = <0x00> */
 	(void)ssp_cmd(SSP_AP_GLASS_TYPE, SSP_AP2HUB_WRITE, 0, b, 1);
+	b[0] = (uint8_t)acc_pos;
+	b[1] = (uint8_t)acc_pos;
+	b[2] = S10_MAG_POSITION;
+	if (ssp_cmd(SSP_SENSOR_FORMATION, SSP_AP2HUB_WRITE, 0, b, 3)) {
+		say("gps: SSP: formation A=%u G=%u M=%u\n", acc_pos, acc_pos, S10_MAG_POSITION);
+	}
 	(void)ssp_cmd(SSP_AP_STATUS_WAKEUP, SSP_AP2HUB_WRITE, 0, NULL, 0);
 	(void)ssp_cmd(SSP_AP_STATUS_RESUME, SSP_AP2HUB_WRITE, 0, NULL, 0);
 	ssp_send_timestamp();
@@ -1751,22 +1944,27 @@ ssp_als_init(void)
 	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, 0, b, 8)) {
 		ssp_st.found = (uint64_t)shub_le32(b) | ((uint64_t)shub_le32(b + 4) << 32);
 	}
-	say("gps: SSP: WHOAMI 0x55; sensors found %016llx (LIGHT bit9=%u)\n",
-	    ssp_st.found, (unsigned)((ssp_st.found >> SSP_LIGHT) & 1ULL));
+	ssp_st.accel_range = 8;
+	b[0] = 0;
+	if (ssp_cmd(SSP_GET_ACCEL_RANGE, SSP_AP2HUB_READ, 0, b, 1) &&
+	    (b[0] == 2 || b[0] == 4 || b[0] == 8 || b[0] == 16)) {
+		ssp_st.accel_range = (int32_t)b[0];
+	}
+	say("gps: SSP: WHOAMI 0x55; sensors found %016llx (ACC=%u GYRO=%u LIGHT=%u, accel_range=%dg)\n",
+	    ssp_st.found, (unsigned)((ssp_st.found >> SSP_ACCEL) & 1ULL),
+	    (unsigned)((ssp_st.found >> SSP_GYRO) & 1ULL),
+	    (unsigned)((ssp_st.found >> SSP_LIGHT) & 1ULL), ssp_st.accel_range);
 
 	ssp_send_panel_info(true);
 
 	/* MSG2SSP_INST_BYPASS_SENSOR_ADD (0xA1): [sensor=9][delay_ms=200][batch_ms=0][flags=0] */
-	b[0] = SSP_LIGHT;
-	shub_put32(b + 1, 200u);
-	shub_put32(b + 5, 0u);
-	b[9] = 0;
-	if (ssp_cmd(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, 0, b, 10)) {
+	if (ssp_sensor_on(SSP_LIGHT, 200u)) {
 		ssp_st.als_enabled = true;
 		say("gps: ALS: TMD4910 light sensor enabled (200 ms, panel compensation active)\n");
 	} else {
 		say("gps: ALS: failed to enable TMD4910 light sensor (0xA1)\n");
 	}
+	ssp_apply_rates();
 }
 
 static bool
@@ -2688,16 +2886,19 @@ rom_gnss_start(void)
 					 * (flags 0) after NTP and Utc stayed F, so the hand-built aiding is removed until the
 					 * chip's own GPS time can be observed cleanly. */
 					for (;;) {
-						int chunk = ssi_tl_read_ex("meif", 250, true);
+						int chunk = ssi_tl_read_ex("meif", 50, true);
 
 						total += (unsigned)chunk;
 						if (ssp_st.als_enabled) {
+							ssp_apply_rates();
 							ssp_send_panel_info(false);
 						}
-						if (++ticks >= 240) {
+						if (++ticks >= 1200) {
 							ticks = 0;
 							say("gps: GNSS: %u packets after gnss_start in total "
-							    "(ALS samples=%u lux=%u)\n", total, als_samples, als_lux);
+							    "(ALS=%u lux=%u ACC=%u GYRO=%u)\n",
+							    total, als_samples, als_lux, ssp_st.accel_samples,
+							    ssp_st.gyro_samples);
 						}
 					}
 				}
@@ -2758,7 +2959,8 @@ rom_start(void)
 	if (ssp_st.als_enabled) {
 		say("gps: ALS: GNSS init ended early; keeping SSP service loop running\n");
 		for (;;) {
-			(void)ssi_tl_read_ex("ssp", 250, true);
+			(void)ssi_tl_read_ex("ssp", 50, true);
+			ssp_apply_rates();
 			ssp_send_panel_info(false);
 		}
 	}
