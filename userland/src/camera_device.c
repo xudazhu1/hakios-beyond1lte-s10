@@ -913,16 +913,48 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	}
 	if (key_is(key, "AEWindowParams")) {
 		say_value("stream: ae:", key, value);
-		bool has_win = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0;
-		if (has_win) {
-			float saved[4];
-			memcpy(saved, s->af_window, sizeof(saved));
-			af_window(s, value);
-			memcpy(s->ae_window, s->af_window, sizeof(s->ae_window));
-			memcpy(s->af_window, saved, sizeof(saved));
-			s->ae_spot = true;
+		CFDictionaryRef w = NULL;
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			w = value;
+		} else if (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0) {
+			CFTypeRef first = CFArrayGetValueAtIndex(value, 0);
+			if (first != NULL && CFGetTypeID(first) == CFDictionaryGetTypeID()) {
+				w = first;
+			}
+		}
+		if (w != NULL) {
+			double x0 = dict_number(w, "hStart", 0);
+			double y0 = dict_number(w, "vStart", 0);
+			double ww = dict_number(w, "width", 1000);
+			double hh = dict_number(w, "height", 1000);
+			if (ww <= 0 || hh <= 0 || (ww >= 850 && hh >= 850)) {
+				s->ae_spot = false;
+				s->ae_bias_ev = 0;
+				s->af_locked = false;
+			} else {
+				x0 /= 1000.0;
+				y0 /= 1000.0;
+				ww /= 1000.0;
+				hh /= 1000.0;
+				if (ww < 0.1) { x0 -= (0.1 - ww) / 2; ww = 0.1; }
+				if (hh < 0.1) { y0 -= (0.1 - hh) / 2; hh = 0.1; }
+				x0 = x0 < 0 ? 0 : x0 + ww > 1 ? 1 - ww : x0;
+				y0 = y0 < 0 ? 0 : y0 + hh > 1 ? 1 - hh : y0;
+				s->ae_window[0] = (float)x0;
+				s->ae_window[1] = (float)y0;
+				s->ae_window[2] = (float)(x0 + ww);
+				s->ae_window[3] = (float)(y0 + hh);
+				s->ae_spot = true;
+				/* Sync tap-to-focus window & trigger one-shot focus on the tapped region */
+				memcpy(s->af_window, s->ae_window, sizeof(s->af_window));
+				s->af_locked = false;
+				s->af_one_shot = true;
+				s->af_now = true;
+			}
 		} else {
 			s->ae_spot = false;
+			s->ae_bias_ev = 0;
+			s->af_locked = false;
 		}
 		return 0;
 	}
