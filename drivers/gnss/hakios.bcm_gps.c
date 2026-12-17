@@ -471,8 +471,16 @@ ssi_stream_read_cmd(uint8_t cmd, uint8_t *out, size_t max, uint8_t *status, uint
 	*status = ssi_rxbuf[0];
 	len = (uint32_t)ssi_rxbuf[1] | (uint32_t)ssi_rxbuf[2] << 8;
 	*len_out = len;
-	if (len == 0 || len + 3 > sizeof(ssi_rxbuf) || len > max) {
+	if (len == 0) {
 		return 0;
+	}
+	/* Clamp to buffer capacity instead of returning 0: if the hub's TX FIFO exceeds max (e.g. during
+	 * 200 Hz gyro + 50 Hz accel + GNSS logs), refusing to read leaves the FIFO permanently wedged. */
+	if (len > max) {
+		len = (uint32_t)max;
+	}
+	if (len + 3 > sizeof(ssi_rxbuf)) {
+		len = (uint32_t)(sizeof(ssi_rxbuf) - 3);
 	}
 	memset(ssi_txbuf, 0, len + 3);
 	ssi_txbuf[0] = cmd;
@@ -1636,22 +1644,26 @@ rom_download(void)
 static bool
 mcu_ready(uint32_t ms)
 {
+	if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
+		return true;
+	}
 	for (uint32_t i = 0; i < ms; i++) {
-		uint8_t d[256];
+		static uint8_t d[2048];
 		uint8_t status = 0;
 		uint32_t len = 0;
 		size_t got;
 
+		if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
+			return true;
+		}
 		got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
 		if (got == 0) {
 			got = ssi_stream_read_cmd(0x30, d, sizeof(d), &status, &len);
 		}
 		if (got != 0) {
 			(void)tl_feed("mcu", d, got);
+			tl_pay_ack();
 			continue;
-		}
-		if (pin_get(peric0, MCU_RESP_BANK, MCU_RESP_PIN)) {
-			return true;
 		}
 		/* Samsung's bcm477x_hello() (bcm_gps_spi.c): while the chip has not answered,
 		 * pulse MCU_REQ low for 1 ms and high again every 20 ms. A level held high since
@@ -1705,7 +1717,7 @@ ssp_send_raw(const uint8_t *buf, uint16_t len)
 static bool
 ssp_wait_answer(int ms)
 {
-	static uint8_t d[2048];
+	static uint8_t d[4096];
 	uint8_t status = 0;
 	uint32_t len = 0;
 	uint64_t deadline, dur;
@@ -1810,8 +1822,10 @@ ssp_send_panel_info(bool force)
 	}
 	shub_put32(b, (uint32_t)brt);
 	shub_put32(b + 4, (uint32_t)aor);
-	if (ssp_cmd_ms(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, 0, b, sizeof(b), force ? 1000 : 300,
+	if (ssp_cmd_ms(SSP_PANEL_INFORMATION, SSP_AP2HUB_WRITE, 0, b, sizeof(b), force ? 1000 : 800,
 	    ssp_st.panel_fails >= 3)) {
+		uint64_t pace;
+
 		if (force || !ssp_st.panel_sent) {
 			say("gps: SSP: PANEL_INFORMATION (0x91) sent: brightness=%d aor_ratio=%d\n", brt, aor);
 		}
@@ -1819,7 +1833,8 @@ ssp_send_panel_info(bool force)
 		ssp_st.last_panel_aor = aor;
 		ssp_st.panel_sent = true;
 		ssp_st.panel_fails = 0;
-		ssp_st.panel_retry_at = 0;
+		nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &pace);
+		ssp_st.panel_retry_at = now + pace;
 	} else {
 		uint64_t backoff;
 
