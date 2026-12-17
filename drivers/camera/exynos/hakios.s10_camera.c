@@ -328,19 +328,41 @@ sensor_write16(uint16_t reg, uint16_t val)
 static int
 sensor_apply_table(const char *label, const struct s10_cis_op *ops, size_t n)
 {
-	for (size_t i = 0; i < n; i++) {
-		if (ops[i].size == 0xFFFF) {
+	uint8_t burst[2 + 30 * 2];
+
+	for (size_t i = 0; i < n; ) {
+		if (ops[i].size == 0xFFFE) {
+			delay((uint32_t)ops[i].val);
+			i++;
+		} else if (ops[i].size == 0xFFFF) {
 			delay((uint32_t)ops[i].val * 1000u);
+			i++;
+		} else if (ops[i].size == 2 && ops[i].reg == 0x6F12) {
+			size_t cnt = 0;
+			burst[0] = 0x6F;
+			burst[1] = 0x12;
+			while (i + cnt < n && cnt < 30 && ops[i + cnt].size == 2 && ops[i + cnt].reg == 0x6F12) {
+				burst[2 + cnt * 2] = (uint8_t)(ops[i + cnt].val >> 8);
+				burst[2 + cnt * 2 + 1] = (uint8_t)(ops[i + cnt].val & 0xFF);
+				cnt++;
+			}
+			if (hakios_hsi2c_message(&cam0_bus, S5K2L4_ADDR, false, burst, (uint32_t)(2 + cnt * 2), true) != 0) {
+				say("cam_s10: %s burst failed at [%zu] (err=%#x)\n", label, i, cam0_bus.last_error);
+				return -1;
+			}
+			i += cnt;
 		} else if (ops[i].size == 1) {
 			if (sensor_write8(ops[i].reg, (uint8_t)ops[i].val) != 0) {
 				say("cam_s10: %s failed at [%zu] reg=%#x (err=%#x)\n", label, i, ops[i].reg, cam0_bus.last_error);
 				return -1;
 			}
+			i++;
 		} else {
 			if (sensor_write16(ops[i].reg, ops[i].val) != 0) {
 				say("cam_s10: %s failed at [%zu] reg=%#x (err=%#x)\n", label, i, ops[i].reg, cam0_bus.last_error);
 				return -1;
 			}
+			i++;
 		}
 	}
 	return 0;
@@ -623,6 +645,10 @@ camera_hw_up(bool verbose)
 	wr(g_csis0, 0x0018, 0x0000FFFFu);
 	wr(g_csis0, 0x0040, (0x2Bu << 2) | (1u << 12));
 	wr(g_csis0, 0x0044, (CAM_H << 16) | CAM_W);
+	for (uint32_t ch = 1; ch <= 3; ch++) {
+		wr(g_csis0, 0x0040u + ch * 0x10u, (0x12u << 2) | (1u << 12) | ch);
+		wr(g_csis0, 0x0044u + ch * 0x10u, 0u);
+	}
 	upd(g_csis0, 0x0004, 8, 2, CAM_LANES - 1u);
 	upd(g_csis0, 0x0004, 10, 2, 2u);
 	wr(g_csis0, 0x0704, (0xFu << 1) | 1u);
@@ -640,6 +666,7 @@ camera_hw_up(bool verbose)
 
 	wr(g_wdma0, 0x0004, 0u);
 	wr(g_wdma0, 0x00A4, CAM_W);
+	wr(g_wdma0, 0x00B0, 0u); /* DMA0_FCNTSEQ = 0 */
 	wdma_set_slot(0);
 	wr(g_wdma0, 0x0000, 1u);
 
@@ -650,7 +677,9 @@ camera_hw_up(bool verbose)
 	upd(g_csis0, 0x0004, 0, 1, 1u);
 	g_csis_on = true;
 
-	/* 11. Program S5K2L4 Global + 2016x1512@30fps and start streaming */
+	/* 11. Program S5K2L4 Reset_TnP + Global + 2016x1512@30fps and start streaming */
+	if (sensor_apply_table("Reset_TnP", sensor_2l4_setfile_A_Reset_TnP,
+	    sizeof(sensor_2l4_setfile_A_Reset_TnP) / sizeof(sensor_2l4_setfile_A_Reset_TnP[0])) != 0) goto fail;
 	if (sensor_apply_table("Global", sensor_2l4_setfile_A_Global,
 	    sizeof(sensor_2l4_setfile_A_Global) / sizeof(sensor_2l4_setfile_A_Global[0])) != 0) goto fail;
 	if (sensor_apply_table("2016x1512", sensor_2l4_setfile_A_2016x1512_30fps,
@@ -658,7 +687,7 @@ camera_hw_up(bool verbose)
 
 	sensor_apply_exposure(cur_exp_lines, cur_gain);
 	(void)sensor_write8(0x0104, 0x01);
-	(void)sensor_write16(0x0100, 0x0100); /* stream ON, unflipped (GRBG) */
+	(void)sensor_write16(0x0100, 0x0103); /* stream ON, 180-deg H+V flip (fimc-is-cis-2l4.c, GRBG) */
 	(void)sensor_write8(0x0104, 0x00);
 	g_sensor_streaming = true;
 	return true;
@@ -1003,8 +1032,10 @@ hakios_s10_camera_probe(void)
 		uint32_t w_int = rd(g_wdma0, 0x0408);
 		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
-		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x mid_px=%u %u %u %u\n",
-		    fcnt, c_fcnt, c_int0, w_int, p[mid] & 0x3FFu, p[mid + 1] & 0x3FFu, p[mid + 2] & 0x3FFu, p[mid + 3] & 0x3FFu);
+		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x mid_px=%u %u %u %u %u %u %u %u\n",
+		    fcnt, c_fcnt, c_int0, w_int,
+		    p[mid] & 0x3FFu, p[mid + 1] & 0x3FFu, p[mid + 2] & 0x3FFu, p[mid + 3] & 0x3FFu,
+		    p[mid + 4] & 0x3FFu, p[mid + 5] & 0x3FFu, p[mid + 6] & 0x3FFu, p[mid + 7] & 0x3FFu);
 	}
 	camera_hw_down();
 
