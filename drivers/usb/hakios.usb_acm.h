@@ -151,8 +151,8 @@ usbacm_apple_config_desc(uint8_t *out, bool high_speed, uint8_t type, uint8_t cf
 	const uint8_t d[USBACM_APPLE_CONFIG_LEN] = {
 		/* Configuration descriptor (9) */
 		9, type, USBACM_APPLE_CONFIG_LEN, 0, 4, cfg_val, 0, 0xc0, 250,
-		/* Interface 0 (MI_00): vendor placeholder (keeps Apple USBMux on MI_01 without MTP driver error) */
-		9, 4, 0, 0, 0, 0xff, 0x00, 0x00, 5,
+		/* Interface 0 (MI_00): PTP Still Image (keeps AppleLowerFilter in normal iPhone mode, MI_01 = USBMux) */
+		9, 4, 0, 0, 0, 0x06, 0x01, 0x01, 5,
 		/* Interface 1 (MI_01): Apple USBMux (9 + 7 + 7 = 23) */
 		9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 6,
 		7, 5, USBACM_EP_MUX_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
@@ -426,12 +426,6 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			} else if (!in && length == 0) {
 				r->action = USBACM_STATUS;
 			}
-			return r->action;
-		}
-		if (req == 0x45 && in && length > 0) {
-			/* AppleLowerFilter mode capability query (c0 45 0000 0000 0001) */
-			s->buf[0] = 0x01;
-			usbacm_in(r, s->buf, 1, length);
 			return r->action;
 		}
 		if (req == 0x40 && !in && length == 0) {
