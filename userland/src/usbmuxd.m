@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -366,6 +367,18 @@ svc_diagnostics_relay(void *arg)
 	return NULL;
 }
 
+typedef int (*mi_install_fn)(CFStringRef path, CFDictionaryRef opts, void (*cb)(CFDictionaryRef, void *), void *ctx);
+typedef int (*mi_uninstall_fn)(CFStringRef bid, CFDictionaryRef opts, void (*cb)(CFDictionaryRef, void *), void *ctx);
+
+static void
+mi_progress_cb(CFDictionaryRef status, void *ctx)
+{
+	struct ld_conn *c = (struct ld_conn *)ctx;
+	if (status != NULL && c != NULL) {
+		ld_send_plist(c, (__bridge NSDictionary *)status);
+	}
+}
+
 static void *
 svc_installation_proxy(void *arg)
 {
@@ -380,7 +393,9 @@ svc_installation_proxy(void *arg)
 		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
 		NSDictionary *req;
 		while ((req = ld_recv_plist(&c)) != nil) {
-			NSString *cmd = req[@"Command"];
+			NSString *cmd = req[@"Command"] ?: @"";
+			fprintf(stderr, "usbmuxd: install_proxy cmd=%s path=%s\n",
+			    cmd.UTF8String, req[@"PackagePath"] ? [req[@"PackagePath"] UTF8String] : "-");
 			if ([cmd isEqualToString:@"Browse"]) {
 				NSMutableArray *apps = [NSMutableArray array];
 				NSFileManager *fm = [NSFileManager defaultManager];
@@ -406,8 +421,128 @@ svc_installation_proxy(void *arg)
 				ld_send_plist(&c, @{ @"Status": @"Complete" });
 			} else if ([cmd isEqualToString:@"Lookup"]) {
 				ld_send_plist(&c, @{ @"Status": @"Complete", @"LookupResult": @{} });
+			} else if ([cmd isEqualToString:@"Install"] || [cmd isEqualToString:@"Upgrade"] ||
+			           [cmd isEqualToString:@"InstallForLaunchServices"]) {
+				NSString *rel = req[@"PackagePath"] ?: @"";
+				NSString *full = [rel hasPrefix:@"/"] ? rel :
+				    [@"/private/var/mobile/Media" stringByAppendingPathComponent:rel];
+				NSDictionary *opts = req[@"ClientOptions"] ?: @{ @"PackageType": @"User" };
+				void *h = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
+				mi_install_fn fn = h ? (mi_install_fn)dlsym(h, "MobileInstallationInstallForLaunchServices") : NULL;
+				if (fn == NULL && h != NULL) {
+					fn = (mi_install_fn)dlsym(h, "MobileInstallationInstall");
+				}
+				if (fn == NULL) {
+					fprintf(stderr, "usbmuxd: MobileInstallationInstall symbol not found (%s)\n", dlerror() ?: "?");
+					ld_send_plist(&c, @{ @"Error": @"APIInternalError", @"ErrorDescription": @"MobileInstallation unavailable" });
+				} else {
+					ld_send_plist(&c, @{ @"Status": @"CreatingStagingDirectory", @"PercentComplete": @10 });
+					int r = fn((__bridge CFStringRef)full, (__bridge CFDictionaryRef)opts, mi_progress_cb, &c);
+					fprintf(stderr, "usbmuxd: MobileInstallationInstall(%s) -> %d\n", full.UTF8String, r);
+					if (r == 0) {
+						ld_send_plist(&c, @{ @"Status": @"Complete" });
+					} else {
+						ld_send_plist(&c, @{
+							@"Error": @"InstallFailed",
+							@"ErrorDescription": [NSString stringWithFormat:@"MobileInstallation returned %d", r],
+						});
+					}
+				}
+			} else if ([cmd isEqualToString:@"Uninstall"]) {
+				NSString *bid = req[@"ApplicationIdentifier"] ?: @"";
+				void *h = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
+				mi_uninstall_fn fn = h ? (mi_uninstall_fn)dlsym(h, "MobileInstallationUninstallForLaunchServices") : NULL;
+				if (fn == NULL && h != NULL) {
+					fn = (mi_uninstall_fn)dlsym(h, "MobileInstallationUninstall");
+				}
+				int r = fn ? fn((__bridge CFStringRef)bid, NULL, mi_progress_cb, &c) : -1;
+				if (r == 0) {
+					ld_send_plist(&c, @{ @"Status": @"Complete" });
+				} else {
+					ld_send_plist(&c, @{ @"Error": @"UninstallFailed" });
+				}
 			} else {
 				ld_send_plist(&c, @{ @"Status": @"Complete" });
+			}
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
+svc_misagent(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			NSString *msg = req[@"MessageType"] ?: @"";
+			if ([msg isEqualToString:@"Copy"] || [msg isEqualToString:@"CopyAll"]) {
+				ld_send_plist(&c, @{ @"Status": @0, @"Payload": @[] });
+			} else {
+				ld_send_plist(&c, @{ @"Status": @0 });
+			}
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
+svc_image_mounter(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			NSString *cmd = req[@"Command"] ?: @"";
+			if ([cmd isEqualToString:@"LookupImage"]) {
+				ld_send_plist(&c, @{ @"ImageSignature": @[] });
+			} else {
+				ld_send_plist(&c, @{ @"Status": @"Complete" });
+			}
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
+svc_springboard(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			NSString *cmd = req[@"command"] ?: @"";
+			if ([cmd isEqualToString:@"getInterfaceOrientation"]) {
+				ld_send_plist(&c, @{ @"interfaceOrientation": @1 });
+			} else if ([cmd isEqualToString:@"getIconState"]) {
+				ld_send_plist(&c, @{ @"iconState": @[] });
+			} else {
+				ld_send_plist(&c, @{});
 			}
 		}
 	}
@@ -703,6 +838,12 @@ lockdown_client_thread(void *arg)
 					port = start_simple_service(svc_installation_proxy);
 				} else if ([svc isEqualToString:@"com.apple.mobile.house_arrest"]) {
 					port = start_simple_service(svc_house_arrest);
+				} else if ([svc isEqualToString:@"com.apple.misagent"]) {
+					port = start_simple_service(svc_misagent);
+				} else if ([svc isEqualToString:@"com.apple.mobile.mobile_image_mounter"]) {
+					port = start_simple_service(svc_image_mounter);
+				} else if ([svc isEqualToString:@"com.apple.springboardservices"]) {
+					port = start_simple_service(svc_springboard);
 				}
 				if (port != 0) {
 					fprintf(stderr, "usbmuxd: StartService %s -> port %u\n", svc.UTF8String, port);
@@ -713,6 +854,7 @@ lockdown_client_thread(void *arg)
 						@"EnableServiceSSL": @NO,
 					});
 				} else {
+					fprintf(stderr, "usbmuxd: StartService UNSUPPORTED: %s\n", svc.UTF8String);
 					ld_send_plist(&c, @{
 						@"Request": @"StartService",
 						@"Service": svc,
