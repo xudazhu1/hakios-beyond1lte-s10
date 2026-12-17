@@ -643,7 +643,7 @@ camera_hw_up(bool verbose)
 	wr(g_csis0, 0x001C, 0xFFFFFFFFu);
 	wr(g_csis0, 0x0010, 0x0FFFFFFFu);
 	wr(g_csis0, 0x0018, 0x0000FFFFu);
-	wr(g_csis0, 0x0040, (0x2Bu << 2) | (1u << 12));
+	wr(g_csis0, 0x0040, (0x2Bu << 2) | (0u << 12)); /* RAW10, VC=0, PIXEL_MODE=0 (SINGLE) */
 	wr(g_csis0, 0x0044, (CAM_H << 16) | CAM_W);
 	for (uint32_t ch = 1; ch <= 3; ch++) {
 		wr(g_csis0, 0x0040u + ch * 0x10u, (0x12u << 2) | (1u << 12) | ch);
