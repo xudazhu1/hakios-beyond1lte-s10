@@ -787,7 +787,6 @@ upgrade_to_tls(struct ld_conn *c, NSString *hostID)
 	}
 	c->ssl = ssl;
 	c->use_ssl = true;
-	fprintf(stderr, "usbmuxd: lockdown TLS session established\n");
 	return true;
 }
 
@@ -804,11 +803,6 @@ lockdown_client_thread(void *arg)
 			if (cmd == nil) {
 				break;
 			}
-			fprintf(stderr, "usbmuxd: lockdown req=%s domain=%s key=%s ssl=%d\n",
-			    cmd.UTF8String,
-			    req[@"Domain"] ? [req[@"Domain"] UTF8String] : "-",
-			    req[@"Key"] ? [req[@"Key"] UTF8String] : "-",
-			    c.use_ssl ? 1 : 0);
 			if ([cmd isEqualToString:@"QueryType"]) {
 				ld_send_plist(&c, @{ @"Request": @"QueryType", @"Type": @"com.apple.mobile.lockdown" });
 			} else if ([cmd isEqualToString:@"GetValue"]) {
@@ -909,7 +903,6 @@ lockdown_client_thread(void *arg)
 					port = start_simple_service(svc_springboard);
 				}
 				if (port != 0) {
-					fprintf(stderr, "usbmuxd: StartService %s -> port %u\n", svc.UTF8String, port);
 					ld_send_plist(&c, @{
 						@"Request": @"StartService",
 						@"Service": svc,

@@ -27,7 +27,7 @@
 #define MUX_MAX_PKT       16384
 #define MUX_RX_MAX_PKT    (256u * 1024u)
 #define MUX_MAX_PAYLOAD   14336   /* leaves room for 16B mux + 20B tcp header within 16KB */
-#define DEV_WIN_BYTES     (64u * 1024u)
+#define DEV_WIN_BYTES     (256u * 1024u)
 
 #define TH_FIN_BIT 0x01
 #define TH_SYN_BIT 0x02
@@ -394,69 +394,60 @@ usb_rx_thread(void *arg)
 			continue;
 		}
 		acc += (size_t)n;
-		if (acc < 8) {
-			continue;
-		}
-		uint32_t proto = ntohl(*(uint32_t *)(buf + 0));
-		uint32_t pkt_len = ntohl(*(uint32_t *)(buf + 4));
-		if (pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT) {
-			fprintf(stderr, "usbmuxd: drop invalid mux pkt proto=%u len=%u (acc=%zu)\n", proto, pkt_len, acc);
-			acc = 0;
-			continue;
-		}
-		if (acc < pkt_len) {
-			/* Reassemble multi-chunk USB transfer (> 16 KB) */
-			continue;
-		}
-		size_t cur_len = pkt_len;
-		if (cur_len > MUX_MAX_PKT) {
-			static unsigned big_log;
-			if (big_log < 8) {
-				big_log++;
-				fprintf(stderr, "usbmuxd: reassembled big mux pkt %zu B\n", cur_len);
+		while (acc >= 8) {
+			uint32_t proto = ntohl(*(uint32_t *)(buf + 0));
+			uint32_t pkt_len = ntohl(*(uint32_t *)(buf + 4));
+			if (pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT) {
+				fprintf(stderr, "usbmuxd: drop invalid mux pkt proto=%u len=%u (acc=%zu)\n", proto, pkt_len, acc);
+				acc = 0;
+				break;
 			}
-		}
+			if (acc < pkt_len) {
+				/* Reassemble multi-chunk USB transfer (> 16 KB) */
+				break;
+			}
+			size_t cur_len = pkt_len;
 
-		if (proto == MUX_PROTO_VERSION) {
-			uint32_t major = 1, minor = 0;
-			if (cur_len >= 28) {
-				const struct mux_ver_body *vb = (const struct mux_ver_body *)(buf + 16);
-				major = ntohl(vb->major);
-				minor = ntohl(vb->minor);
-			} else if (cur_len >= 16) {
-				major = ntohl(*(uint32_t *)(buf + 8));
-				minor = ntohl(*(uint32_t *)(buf + 12));
-			}
-			pthread_mutex_lock(&mux_lock);
-			reset_all_conns();
-			mux_ver = (major >= 2) ? 2 : 1;
-			mux_tx_seq = 0;
-			mux_rx_seq = 0;
-			fprintf(stderr, "usbmuxd: host version %u.%u (len=%zu) -> negotiated v%d\n", major, minor, cur_len, mux_ver);
-			send_version_reply((uint32_t)mux_ver, 0, (uint32_t)cur_len);
-			pthread_mutex_unlock(&mux_lock);
-			wake_tx_thread();
-		} else {
-			size_t hdr_len = 8;
-			if (mux_ver >= 2 && cur_len >= sizeof(struct mux_v2_hdr)) {
-				const struct mux_v2_hdr *mh = (const struct mux_v2_hdr *)buf;
-				if (ntohl(mh->magic) == MUX_V2_MAGIC) {
-					pthread_mutex_lock(&mux_lock);
-					mux_rx_seq = ntohs(mh->tx_seq);
-					pthread_mutex_unlock(&mux_lock);
-					hdr_len = sizeof(struct mux_v2_hdr);
+			if (proto == MUX_PROTO_VERSION) {
+				uint32_t major = 1, minor = 0;
+				if (cur_len >= 28) {
+					const struct mux_ver_body *vb = (const struct mux_ver_body *)(buf + 16);
+					major = ntohl(vb->major);
+					minor = ntohl(vb->minor);
+				} else if (cur_len >= 16) {
+					major = ntohl(*(uint32_t *)(buf + 8));
+					minor = ntohl(*(uint32_t *)(buf + 12));
+				}
+				pthread_mutex_lock(&mux_lock);
+				reset_all_conns();
+				mux_ver = (major >= 2) ? 2 : 1;
+				mux_tx_seq = 0;
+				mux_rx_seq = 0;
+				send_version_reply((uint32_t)mux_ver, 0, (uint32_t)cur_len);
+				pthread_mutex_unlock(&mux_lock);
+				wake_tx_thread();
+			} else {
+				size_t hdr_len = 8;
+				if (mux_ver >= 2 && cur_len >= sizeof(struct mux_v2_hdr)) {
+					const struct mux_v2_hdr *mh = (const struct mux_v2_hdr *)buf;
+					if (ntohl(mh->magic) == MUX_V2_MAGIC) {
+						pthread_mutex_lock(&mux_lock);
+						mux_rx_seq = ntohs(mh->tx_seq);
+						pthread_mutex_unlock(&mux_lock);
+						hdr_len = sizeof(struct mux_v2_hdr);
+					}
+				}
+				if (proto == MUX_PROTO_TCP && cur_len > hdr_len) {
+					handle_tcp(buf + hdr_len, cur_len - hdr_len);
 				}
 			}
-			if (proto == MUX_PROTO_TCP && cur_len > hdr_len) {
-				handle_tcp(buf + hdr_len, cur_len - hdr_len);
-			}
-		}
 
-		if (acc > cur_len) {
-			memmove(buf, buf + cur_len, acc - cur_len);
-			acc -= cur_len;
-		} else {
-			acc = 0;
+			if (acc > cur_len) {
+				memmove(buf, buf + cur_len, acc - cur_len);
+				acc -= cur_len;
+			} else {
+				acc = 0;
+			}
 		}
 	}
 	free(buf);
