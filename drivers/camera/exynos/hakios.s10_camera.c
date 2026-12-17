@@ -486,7 +486,7 @@ dcache_invalidate_range(vm_offset_t start, size_t len)
 static void
 sensor_apply_exposure(uint32_t lines, uint32_t gain)
 {
-	if (lines < 8u) lines = 8u;
+	if (lines < 4u) lines = 4u;
 	if (lines > CAM_FRAME_LINES - CAM_EXP_MARGIN) lines = CAM_FRAME_LINES - CAM_EXP_MARGIN;
 	if (gain < CAM_GAIN_UNITY) gain = CAM_GAIN_UNITY;
 	if (gain > CAM_GAIN_MAX) gain = CAM_GAIN_MAX;

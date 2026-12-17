@@ -26,6 +26,8 @@ struct isp_stats {
 	 */
 	double          grey[2], neutral[2];
 	uint32_t        grey_cells, neutral_cells;
+	double          spot_mean;      /* green mean inside ae_window when ae_spot is on */
+	uint32_t        spot_cells;
 };
 
 /*
@@ -79,6 +81,10 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
+	uint32_t        asked_wait;             /* frames waited for asked exposure; unlock after timeout */
+	bool            ae_spot;                /* spot metering on ae_window */
+	float           ae_window[4];           /* x0, y0, x1, y1 in [0, 1] */
+	float           ae_bias_ev;             /* ExposureBias in EV */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };

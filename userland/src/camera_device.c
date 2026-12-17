@@ -481,6 +481,9 @@ struct stream {
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
+	bool            ae_spot;        /* spot metering linked to tap/AEWindowParams */
+	float           ae_window[4];   /* x0, y0, x1, y1 in [0, 1] */
+	float           ae_bias_ev;     /* ExposureBias in EV (256 = +1 EV) */
 	struct output   out[OUTPUTS];
 	CFMutableDictionaryRef other_configs;   /* configurations of outputs not drawn (Depth ...), given back as set */
 	pthread_mutex_t lock;
@@ -835,13 +838,61 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			say_value("stream: focus:", key, value);        /* (an empty window, the middle: often, unsaid) */
 		}
 		if (key_is(key, "AFWindowParams")) {
+			bool has_win = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0;
 			af_window(s, value);
+			if (has_win) {
+				memcpy(s->ae_window, s->af_window, sizeof(s->ae_window));
+				s->ae_spot = true;
+			} else {
+				s->ae_spot = false;
+			}
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
 			s->af_now = true;
+		}
+		return 0;
+	}
+	if (key_is(key, "AEMeteringMode")) {
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			s->ae_spot = CFStringCompare(value, CFSTR("MeteringModeSpot"), 0) == kCFCompareEqualTo;
+			if (s->ae_spot) {
+				memcpy(s->ae_window, s->af_window, sizeof(s->ae_window));
+			}
+		} else {
+			s->ae_spot = false;
+		}
+		return 0;
+	}
+	if (key_is(key, "AEWindowParams")) {
+		bool has_win = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0;
+		if (has_win) {
+			float saved[4];
+			memcpy(saved, s->af_window, sizeof(saved));
+			af_window(s, value);
+			memcpy(s->ae_window, s->af_window, sizeof(s->ae_window));
+			memcpy(s->af_window, saved, sizeof(saved));
+			s->ae_spot = true;
+		} else {
+			s->ae_spot = false;
+		}
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			if (CFNumberIsFloatType(value)) {
+				float ev = 0;
+				CFNumberGetValue(value, kCFNumberFloatType, &ev);
+				s->ae_bias_ev = ev;
+			} else {
+				int32_t q8 = 0;
+				CFNumberGetValue(value, kCFNumberSInt32Type, &q8);
+				s->ae_bias_ev = (float)q8 / 256.0f;
+			}
+		} else {
+			s->ae_bias_ev = 0;
 		}
 		return 0;
 	}
@@ -985,7 +1036,8 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
+frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
+    int af_status, int focusing_method, bool af_locked)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1007,13 +1059,13 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
-	md_put(m, MD_FOCUSING, number_i(0));
+	md_put(m, MD_AF_STATUS, number_i(af_status));
+	md_put(m, MD_FOCUSING, number_i(focusing_method));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AF_LOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -1181,10 +1233,10 @@ colour_temperature(const struct isp *isp)
  * of the curve.
  */
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
-#define AF_NEAR         16              /* (off the stop at 0) */
+#define AF_NEAR         48              /* (off the stop at 0) */
 #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
-#define AF_STEP         48
-#define AF_FINE         12
+#define AF_STEP         36
+#define AF_FINE         8
 
 struct af {
 	int             state;
@@ -1531,6 +1583,9 @@ worker(void *context)
 			continue;
 		}
 
+		isp.ae_spot = s->ae_spot;
+		memcpy(isp.ae_window, s->ae_window, sizeof(isp.ae_window));
+		isp.ae_bias_ev = s->ae_bias_ev;
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
@@ -1568,7 +1623,12 @@ worker(void *context)
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
+		int af_status = 0, focusing_method = 0;
+		if (f->focus != HAKIOS_CAMERA_NO_FOCUS) {
+			focusing_method = 1; /* contrast AF */
+			af_status = (af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH || af.state == AF_SETTLE) ? 2 : 4;
+		}
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, af_status, focusing_method, s->af_locked);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer

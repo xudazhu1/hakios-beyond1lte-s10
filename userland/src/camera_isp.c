@@ -139,7 +139,7 @@ void
 isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
-	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
+	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, spot_sum = 0;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
@@ -204,11 +204,20 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 			}
 			s->hist[g < 0 ? 0 : g >> 4 > 63 ? 63 : g >> 4]++;
 			s->cells++;
+			if (isp != NULL && isp->ae_spot) {
+				float u_pos = cells_w > 1 ? (float)cx / (cells_w - 1) : 0;
+				if (u_pos >= isp->ae_window[0] && u_pos <= isp->ae_window[2] &&
+				    v_pos >= isp->ae_window[1] && v_pos <= isp->ae_window[3]) {
+					spot_sum += g > 0 ? g : 0;
+					s->spot_cells++;
+				}
+			}
 		}
 	}
 	for (int c = 0; c < 3; c++) {
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
 	}
+	s->spot_mean = s->spot_cells ? spot_sum / s->spot_cells : s->mean[1];
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
 		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
@@ -231,18 +240,31 @@ bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double bias_ev = isp->ae_bias_ev < -3.0f ? -3.0 : isp->ae_bias_ev > 3.0f ? 3.0 : (double)isp->ae_bias_ev;
+	double target = 0.15 * WHITE * pow(2.0, bias_ev);
+	double metered = (isp->ae_spot && s->spot_cells > 0) ? (0.75 * s->spot_mean + 0.25 * s->mean[1]) : s->mean[1];
+	double mean = metered * isp->digital > 0.5 ? metered * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t fast = f->frame_lines_min - f->margin;
+	uint32_t max_fl = f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines : max_fl;
+	if (longest > max_fl) {
+		longest = max_fl;
+	}
+	if (target < 0.02 * WHITE) target = 0.02 * WHITE;
+	if (target > 0.85 * WHITE) target = 0.85 * WHITE;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
 	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
-		return false;                   /* (the last change not in the frames yet) */
+		if (++isp->asked_wait < 6) {
+			return false;           /* (the last change not in the frames yet) */
+		}
 	}
+	isp->asked_wait = 0;
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
+	if (!isp->ae_spot && fabs(bias_ev) < 0.05 && bright * ratio > 0.9 * WHITE && bright > 0) {
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
