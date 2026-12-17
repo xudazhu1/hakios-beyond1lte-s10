@@ -42,13 +42,10 @@
 #define USBACM_EP_MUX_OUT       0x02
 #define USBACM_EP_MUX_IN        0x82
 #define USBACM_EP_NOTIFY_APPLE  0x83
-#define USBACM_EP_PTP_OUT       0x04
-#define USBACM_EP_PTP_IN        0x84
-#define USBACM_EP_PTP_INT       0x85
 #define USBACM_HS_BULK          512
 #define USBACM_FS_BULK          64
 #define USBACM_CONFIG_LEN       67
-#define USBACM_APPLE_CONFIG_LEN 128
+#define USBACM_APPLE_CONFIG_LEN 107
 #define USBACM_STRINGS          7
 
 /* what the controller is to do with a setup packet */
@@ -154,11 +151,8 @@ usbacm_apple_config_desc(uint8_t *out, bool high_speed, uint8_t type, uint8_t cf
 	const uint8_t d[USBACM_APPLE_CONFIG_LEN] = {
 		/* Configuration descriptor (9) */
 		9, type, USBACM_APPLE_CONFIG_LEN, 0, 4, cfg_val, 0, 0xc0, 250,
-		/* Interface 0 (MI_00): PTP Still Image (9 + 7 + 7 + 7 = 30) */
-		9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 5,
-		7, 5, USBACM_EP_PTP_IN,  2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
-		7, 5, USBACM_EP_PTP_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
-		7, 5, USBACM_EP_PTP_INT, 3, 64, 0, (uint8_t)(high_speed ? 10 : 32),
+		/* Interface 0 (MI_00): PTP Still Image (keeps AppleLowerFilter in normal iPhone mode, MI_01 = USBMux) */
+		9, 4, 0, 0, 0, 0x06, 0x01, 0x01, 5,
 		/* Interface 1 (MI_01): Apple USBMux (9 + 7 + 7 = 23) */
 		9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 6,
 		7, 5, USBACM_EP_MUX_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
@@ -237,15 +231,6 @@ usbacm_ep_bit(const struct usbacm *s, uint8_t ep)
 		}
 		if (ep == USBACM_EP_MUX_IN) {
 			return 16;
-		}
-		if (ep == USBACM_EP_PTP_OUT) {
-			return 32;
-		}
-		if (ep == USBACM_EP_PTP_IN) {
-			return 64;
-		}
-		if (ep == USBACM_EP_PTP_INT) {
-			return 128;
 		}
 		return 0;
 	}
@@ -445,22 +430,6 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 		}
 		if (req == 0x40 && !in && length == 0) {
 			/* Apple charge current notification (40 40 ...) */
-			r->action = USBACM_STATUS;
-			return r->action;
-		}
-	}
-
-	if (s->apple_mux && (type & 0x60) == 0x20 && recipient == 1 && index == 0) {
-		/* PTP Still Image class requests on MI_00 */
-		if (req == 0x67 && in && length >= 4) {         /* GET_DEVICE_STATUS -> OK (0x2001) */
-			s->buf[0] = 0x04;
-			s->buf[1] = 0x00;
-			s->buf[2] = 0x01;
-			s->buf[3] = 0x20;
-			usbacm_in(r, s->buf, 4, length);
-			return r->action;
-		}
-		if ((req == 0x66 || req == 0x64) && !in && length == 0) {       /* DEVICE_RESET / CANCEL */
 			r->action = USBACM_STATUS;
 			return r->action;
 		}
