@@ -439,6 +439,13 @@ svc_installation_proxy(void *arg)
 					ld_send_plist(&c, @{ @"Error": @"APIInternalError", @"ErrorDescription": @"InstallCoordination unavailable" });
 				} else {
 					id miOpts = (optCls != Nil) ? [(HakiMIInstallOptions *)[optCls alloc] initWithLegacyOptionsDictionary:opts] : nil;
+					if (miOpts != nil && [miOpts respondsToSelector:@selector(setValue:forKey:)]) {
+						@try {
+							[miOpts setValue:@NO forKey:@"performAPFSClone"];
+						} @catch (NSException *ex) {
+							(void)ex;
+						}
+					}
 					NSURL *url = [NSURL fileURLWithPath:full];
 					dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 					__block NSError *instErr = nil;
@@ -446,7 +453,7 @@ svc_installation_proxy(void *arg)
 					struct ld_conn *cp = &c;
 					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator installing %s\n", full.UTF8String);
 					[(Class)ixCls installApplication:url
-					                   consumeSource:NO
+					                   consumeSource:YES
 					                         options:miOpts
 					             legacyProgressBlock:^(NSDictionary *status) {
 						if (status != nil) {
@@ -468,6 +475,19 @@ svc_installation_proxy(void *arg)
 						dispatch_semaphore_signal(sem);
 					}];
 					dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+					if (gotErrDict || instErr != nil) {
+						NSString *mlog = [NSString stringWithContentsOfFile:@"/private/var/installd/Library/Logs/MobileInstallation/mobile_installation.log.0"
+						                                           encoding:NSUTF8StringEncoding error:nil];
+						if (mlog != nil) {
+							NSArray *lines = [mlog componentsSeparatedByString:@"\n"];
+							NSUInteger start = lines.count > 12 ? lines.count - 12 : 0;
+							for (NSUInteger i = start; i < lines.count; i++) {
+								if ([lines[i] length] > 0) {
+									fprintf(stderr, "usbmuxd: installd.log: %s\n", [lines[i] UTF8String]);
+								}
+							}
+						}
+					}
 					if (instErr == nil && !gotErrDict) {
 						fprintf(stderr, "usbmuxd: install SUCCESS: %s\n", full.UTF8String);
 						ld_send_plist(&c, @{ @"Status": @"Complete" });
@@ -897,6 +917,9 @@ lockdown_client_thread(void *arg)
 					port = start_afc_listener("/private/var/mobile/Media");
 				} else if ([svc isEqualToString:@"com.apple.afc2"] || [svc isEqualToString:@"com.apple.afc2d"]) {
 					port = start_afc_listener("/");
+				} else if ([svc isEqualToString:@"com.apple.crashreportcopymobile"]) {
+					mkdir("/private/var/mobile/Library/Logs/CrashReporter", 0755);
+					port = start_afc_listener("/private/var/mobile/Library/Logs/CrashReporter");
 				} else if ([svc isEqualToString:@"com.apple.mobile.notification_proxy"] ||
 				           [svc isEqualToString:@"com.apple.mobile.insecure_notification_proxy"]) {
 					port = start_simple_service(svc_notification_proxy);
