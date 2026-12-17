@@ -1291,7 +1291,12 @@ bulk_complete(int p)
 		}
 		pump_mux_out();
 	} else if (apple_mux && p == PEP_MUX_IN) {
+		static unsigned mux_tx_log;
 		n_mux_tx += done;
+		if (mux_tx_log < 12) {
+			mux_tx_log++;
+			say("usb: usbmux tx complete: %u bytes (total %llu)\n", done, n_mux_tx);
+		}
 		pump_mux_in();
 	}
 }

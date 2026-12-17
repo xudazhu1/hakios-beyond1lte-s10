@@ -102,20 +102,44 @@ mux_write_raw(const void *buf, size_t len)
 }
 
 static void
-send_version_reply(uint32_t major, uint32_t minor)
+send_version_reply(uint32_t major, uint32_t minor, uint32_t req_len)
 {
-	struct {
-		uint32_t protocol;
-		uint32_t length;
-		struct mux_ver_body v;
-	} __attribute__((packed)) pkt;
-
-	pkt.protocol = htonl(MUX_PROTO_VERSION);
-	pkt.length = htonl((uint32_t)sizeof(pkt));
-	pkt.v.major = htonl(major);
-	pkt.v.minor = htonl(minor);
-	pkt.v.padding = 0;
-	mux_write_raw(&pkt, sizeof(pkt));
+	if (req_len >= 28) {
+		struct {
+			struct mux_v2_hdr mh;
+			struct mux_ver_body v;
+		} __attribute__((packed)) pkt;
+		memset(&pkt, 0, sizeof(pkt));
+		pkt.mh.protocol = htonl(MUX_PROTO_VERSION);
+		pkt.mh.length = htonl((uint32_t)sizeof(pkt));
+		pkt.v.major = htonl(major);
+		pkt.v.minor = htonl(minor);
+		mux_write_raw(&pkt, sizeof(pkt));
+	} else if (req_len == 16) {
+		struct {
+			uint32_t protocol;
+			uint32_t length;
+			uint32_t major;
+			uint32_t minor;
+		} __attribute__((packed)) pkt;
+		pkt.protocol = htonl(MUX_PROTO_VERSION);
+		pkt.length = htonl((uint32_t)sizeof(pkt));
+		pkt.major = htonl(major);
+		pkt.minor = htonl(minor);
+		mux_write_raw(&pkt, sizeof(pkt));
+	} else {
+		struct {
+			uint32_t protocol;
+			uint32_t length;
+			struct mux_ver_body v;
+		} __attribute__((packed)) pkt;
+		pkt.protocol = htonl(MUX_PROTO_VERSION);
+		pkt.length = htonl((uint32_t)sizeof(pkt));
+		pkt.v.major = htonl(major);
+		pkt.v.minor = htonl(minor);
+		pkt.v.padding = 0;
+		mux_write_raw(&pkt, sizeof(pkt));
+	}
 }
 
 /* Caller holds mux_lock */
@@ -339,6 +363,7 @@ usb_rx_thread(void *arg)
 	(void)arg;
 	uint8_t buf[MUX_MAX_PKT];
 
+	static unsigned rx_dbg = 0;
 	for (;;) {
 		if (mux_fd < 0) {
 			mux_fd = open("/dev/hakios-usbmux", O_RDWR);
@@ -356,6 +381,15 @@ usb_rx_thread(void *arg)
 			usleep(10000);
 			continue;
 		}
+		if (rx_dbg < 16) {
+			rx_dbg++;
+			char hex[128];
+			size_t p = 0, show = (size_t)n > 32 ? 32 : (size_t)n;
+			for (size_t i = 0; i < show && p + 3 < sizeof(hex); i++) {
+				p += (size_t)snprintf(hex + p, sizeof(hex) - p, "%02x ", buf[i]);
+			}
+			fprintf(stderr, "usbmuxd: rx #%u (%zd B): %s\n", rx_dbg, n, hex);
+		}
 		if (n < 8) {
 			continue;
 		}
@@ -367,18 +401,21 @@ usb_rx_thread(void *arg)
 
 		if (proto == MUX_PROTO_VERSION) {
 			uint32_t major = 1, minor = 0;
-			if (pkt_len >= 20) {
-				const struct mux_ver_body *vb = (const struct mux_ver_body *)(buf + 8);
+			if (pkt_len >= 28) {
+				const struct mux_ver_body *vb = (const struct mux_ver_body *)(buf + 16);
 				major = ntohl(vb->major);
 				minor = ntohl(vb->minor);
+			} else if (pkt_len >= 16) {
+				major = ntohl(*(uint32_t *)(buf + 8));
+				minor = ntohl(*(uint32_t *)(buf + 12));
 			}
 			pthread_mutex_lock(&mux_lock);
 			reset_all_conns();
 			mux_ver = (major >= 2) ? 2 : 1;
 			mux_tx_seq = 0;
 			mux_rx_seq = 0;
-			fprintf(stderr, "usbmuxd: host version %u.%u -> negotiated v%d\n", major, minor, mux_ver);
-			send_version_reply((uint32_t)mux_ver, 0);
+			fprintf(stderr, "usbmuxd: host version %u.%u (len=%u) -> negotiated v%d\n", major, minor, pkt_len, mux_ver);
+			send_version_reply((uint32_t)mux_ver, 0, pkt_len);
 			pthread_mutex_unlock(&mux_lock);
 			wake_tx_thread();
 			continue;
