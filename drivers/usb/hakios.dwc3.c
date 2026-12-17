@@ -2652,14 +2652,25 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		events();
 		pump_in();
 		if (apple_mux) {
-			/* Reap completed TRBs even if a DWC3 XferComplete event was missed (HWO cleared by HW) */
+			/* Reap completed TRBs ONLY if HWO stayed 0 for >=50 consecutive ticks (~25-100ms) with no event */
+			static uint32_t ep4_stale_ticks, ep5_stale_ticks;
 			if (pep[PEP_MUX_OUT].active && !(trb_of(PEP_MUX_OUT)->ctrl & TRB_CTRL_HWO)) {
-				pep[PEP_MUX_OUT].active = false;
-				bulk_complete(PEP_MUX_OUT);
+				if (++ep4_stale_ticks >= 50) {
+					ep4_stale_ticks = 0;
+					pep[PEP_MUX_OUT].active = false;
+					bulk_complete(PEP_MUX_OUT);
+				}
+			} else {
+				ep4_stale_ticks = 0;
 			}
 			if (pep[PEP_MUX_IN].active && !(trb_of(PEP_MUX_IN)->ctrl & TRB_CTRL_HWO)) {
-				pep[PEP_MUX_IN].active = false;
-				bulk_complete(PEP_MUX_IN);
+				if (++ep5_stale_ticks >= 50) {
+					ep5_stale_ticks = 0;
+					pep[PEP_MUX_IN].active = false;
+					bulk_complete(PEP_MUX_IN);
+				}
+			} else {
+				ep5_stale_ticks = 0;
 			}
 			if (pep[PEP_MUX_IN].active && mux_in_started_at != 0) {
 				uint64_t elapsed_ns = 0;
