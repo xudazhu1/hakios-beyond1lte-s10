@@ -666,7 +666,7 @@ camera_hw_up(bool verbose)
 
 	wr(g_wdma0, 0x0004, 0u);
 	wr(g_wdma0, 0x00A4, CAM_W);
-	wr(g_wdma0, 0x00B0, 0u); /* DMA0_FCNTSEQ = 0 */
+	wr(g_wdma0, 0x00B0, 0xFFFFFFFFu); /* DMA0_FCNTSEQ: enable all 32 slots */
 	wdma_set_slot(0);
 	wr(g_wdma0, 0x0000, 1u);
 
