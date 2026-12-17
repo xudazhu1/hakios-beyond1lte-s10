@@ -79,39 +79,20 @@ der_pubkey_to_pem(NSData *der)
 static void
 init_device_keys(void)
 {
-	[[NSFileManager defaultManager] createDirectoryAtPath:STORE_DIR withIntermediateDirectories:YES attributes:nil error:nil];
+	NSFileManager *fm = [NSFileManager defaultManager];
+	[fm removeItemAtPath:STORE_DIR error:nil];
+	[fm createDirectoryAtPath:STORE_DIR withIntermediateDirectories:YES attributes:nil error:nil];
 
-	NSData *keyData = [NSData dataWithContentsOfFile:KEY_PATH];
-	if (keyData != nil) {
-		NSDictionary *attrs = @{
-			(__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA,
-			(__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
-			(__bridge id)kSecAttrKeySizeInBits: @2048,
-		};
-		CFErrorRef err = NULL;
-		g_priv_key = SecKeyCreateWithData((__bridge CFDataRef)keyData, (__bridge CFDictionaryRef)attrs, &err);
-		if (err != NULL) {
-			CFRelease(err);
-		}
-	}
-	if (g_priv_key == NULL) {
-		NSDictionary *params = @{
-			(__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA,
-			(__bridge id)kSecAttrKeySizeInBits: @2048,
-		};
-		CFErrorRef err = NULL;
-		g_priv_key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)params, &err);
-		if (err != NULL) {
-			fprintf(stderr, "usbmuxd: SecKeyCreateRandomKey failed\n");
-			CFRelease(err);
-		}
-		if (g_priv_key != NULL) {
-			CFDataRef ext = SecKeyCopyExternalRepresentation(g_priv_key, NULL);
-			if (ext != NULL) {
-				[(__bridge NSData *)ext writeToFile:KEY_PATH atomically:YES];
-				CFRelease(ext);
-			}
-		}
+	/* Always use SecKeyCreateRandomKey: SecKeyCreateWithData keys fail SecureTransport SSLHandshake with -50 on iOS 16.5 */
+	NSDictionary *params = @{
+		(__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA,
+		(__bridge id)kSecAttrKeySizeInBits: @2048,
+	};
+	CFErrorRef err = NULL;
+	g_priv_key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)params, &err);
+	if (err != NULL) {
+		fprintf(stderr, "usbmuxd: SecKeyCreateRandomKey failed\n");
+		CFRelease(err);
 	}
 	if (g_priv_key != NULL) {
 		SecKeyRef pub = SecKeyCopyPublicKey(g_priv_key);
