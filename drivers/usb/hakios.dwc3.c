@@ -310,10 +310,7 @@ SYSCTL_DECL(_kern_hakios);
 #define PEP_MUX_IN              5
 #define PEP_NOTIFY              5
 #define PEP_NOTIFY_APPLE        7
-#define PEP_PTP_OUT             8
-#define PEP_PTP_IN              9
-#define PEP_PTP_INT             11
-#define NPEPS                   12
+#define NPEPS                   8
 #define PEP_ACM_NOTIFY          (apple_mux ? PEP_NOTIFY_APPLE : PEP_NOTIFY)
 
 /* memory the controller reaches: one 64 KB block, mapped uncached (see dma_alloc()) */
@@ -323,15 +320,11 @@ SYSCTL_DECL(_kern_hakios);
 #define TRB_OFF(slot)           (0x1000u + (slot) * 64u)       /* one TRB per cache line */
 #define EP0_OFF                 0x2000u         /* 512 bytes */
 #define OUT_OFF                 0x2400u         /* 512 bytes */
-#define PTP_OUT_OFF             0x2800u         /* 512 bytes */
-#define PTP_IN_OFF              0x2C00u         /* 512 bytes */
 #define IN_OFF                  0x4000u
 #define IN_CHUNK                16384u
 #define MUX_OUT_OFF             0x8000u
 #define MUX_IN_OFF              0xC000u
 #define MUX_CHUNK               16384u
-static uint8_t ptp_pending_resp[12];
-static bool ptp_has_pending_resp;
 
 /* /dev/hakios-usbmux packet queues (16 slots x 16 KB each direction) */
 #define MUX_SLOTS               16u
@@ -646,15 +639,6 @@ ep_to_pep(uint8_t ep)
 		if (ep == USBACM_EP_NOTIFY_APPLE) {
 			return PEP_NOTIFY_APPLE;
 		}
-		if (ep == USBACM_EP_PTP_OUT) {
-			return PEP_PTP_OUT;
-		}
-		if (ep == USBACM_EP_PTP_IN) {
-			return PEP_PTP_IN;
-		}
-		if (ep == USBACM_EP_PTP_INT) {
-			return PEP_PTP_INT;
-		}
 	}
 	return PEP_ACM_NOTIFY;
 }
@@ -867,14 +851,9 @@ bulk_down(void)
 	if (apple_mux) {
 		end_xfer(PEP_MUX_OUT);
 		end_xfer(PEP_MUX_IN);
-		end_xfer(PEP_PTP_OUT);
-		end_xfer(PEP_PTP_IN);
-		end_xfer(PEP_PTP_INT);
 		mux_tx_need_zlp = false;
-		ptp_has_pending_resp = false;
 		wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
-		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE) | (1u << PEP_PTP_OUT) | (1u << PEP_PTP_IN) |
-		    (1u << PEP_PTP_INT)));
+		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE)));
 		lck_mtx_lock(&mux_mtx);
 		wakeup(&mux_rx_wait);
 		wakeup(&mux_tx_wait);
@@ -896,16 +875,12 @@ bulk_up(void)
 	}
 	if (apple_mux) {
 		if (ep_config(PEP_MUX_OUT, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
-		    ep_config(PEP_MUX_IN, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
-		    ep_config(PEP_PTP_OUT, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
-		    ep_config(PEP_PTP_IN, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
-		    ep_config(PEP_PTP_INT, 3, 64, DEPCFG_ACTION_INIT, high_speed ? 9 : 0) != 0) {
-			say("usb: the Apple USBMux/PTP endpoints could not be configured\n");
+		    ep_config(PEP_MUX_IN, 2, mps, DEPCFG_ACTION_INIT, 0) != 0) {
+			say("usb: the Apple USBMux endpoints could not be configured\n");
 			return;
 		}
 		wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
-		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE) | (1u << PEP_PTP_OUT) | (1u << PEP_PTP_IN) |
-		    (1u << PEP_PTP_INT));
+		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE));
 	} else {
 		wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY));
 	}
@@ -915,7 +890,6 @@ bulk_up(void)
 		if (apple_mux) {
 			pump_mux_out();
 			pump_mux_in();
-			(void)start_xfer(PEP_PTP_OUT, dma_pa + PTP_OUT_OFF, mps, TRBCTL_NORMAL);
 		}
 	}
 }
@@ -1324,81 +1298,6 @@ bulk_complete(int p)
 			say("usb: usbmux tx complete: %u bytes (total %llu)\n", done, n_mux_tx);
 		}
 		pump_mux_in();
-	} else if (apple_mux && p == PEP_PTP_OUT) {
-		/* Minimal PTP 1.1 responder so Windows WPD/MTP driver starts cleanly without yellow bang */
-		if (done >= 12 && !pep[PEP_PTP_IN].active) {
-			uint16_t type = (uint16_t)(dma[PTP_OUT_OFF + 4] | (dma[PTP_OUT_OFF + 5] << 8));
-			uint16_t code = (uint16_t)(dma[PTP_OUT_OFF + 6] | (dma[PTP_OUT_OFF + 7] << 8));
-			uint32_t txid = (uint32_t)dma[PTP_OUT_OFF + 8] | ((uint32_t)dma[PTP_OUT_OFF + 9] << 8) |
-			    ((uint32_t)dma[PTP_OUT_OFF + 10] << 16) | ((uint32_t)dma[PTP_OUT_OFF + 11] << 24);
-			if (type == 1) {
-				/* Prepare 12-byte OK response (0x2001) */
-				uint8_t ok_resp[12] = {
-					12, 0, 0, 0, 3, 0, 0x01, 0x20,
-					(uint8_t)txid, (uint8_t)(txid >> 8), (uint8_t)(txid >> 16), (uint8_t)(txid >> 24)
-				};
-				if (code == 0x1001) {
-					/* GetDeviceInfo data phase (minimal valid PTP 1.0 DeviceInfo) */
-					static const uint8_t devinfo_body[] = {
-						0x64, 0x00,             /* StandardVersion 100 */
-						0x06, 0x00, 0x00, 0x00, /* VendorExtensionID 6 */
-						0x64, 0x00,             /* VendorExtensionVersion 100 */
-						0x00,                   /* VendorExtensionDesc "" */
-						0x00, 0x00,             /* FunctionalMode 0 */
-						0x04, 0x00, 0x00, 0x00, /* 4 OperationsSupported */
-						0x01, 0x10, 0x02, 0x10, 0x03, 0x10, 0x04, 0x10,
-						0x00, 0x00, 0x00, 0x00, /* 0 EventsSupported */
-						0x00, 0x00, 0x00, 0x00, /* 0 DevicePropertiesSupported */
-						0x00, 0x00, 0x00, 0x00, /* 0 CaptureFormats */
-						0x00, 0x00, 0x00, 0x00, /* 0 ImageFormats */
-						0x00, 0x00, 0x00, 0x00  /* Manufacturer, Model, Version, Serial "" */
-					};
-					uint32_t dlen = 12u + (uint32_t)sizeof(devinfo_body);
-					uint8_t dhdr[12] = {
-						(uint8_t)dlen, (uint8_t)(dlen >> 8), 0, 0, 2, 0, 0x01, 0x10,
-						(uint8_t)txid, (uint8_t)(txid >> 8), (uint8_t)(txid >> 16), (uint8_t)(txid >> 24)
-					};
-					for (uint32_t i = 0; i < 12; i++) {
-						dma[PTP_IN_OFF + i] = dhdr[i];
-					}
-					for (uint32_t i = 0; i < sizeof(devinfo_body); i++) {
-						dma[PTP_IN_OFF + 12 + i] = devinfo_body[i];
-					}
-					memcpy(ptp_pending_resp, ok_resp, 12);
-					ptp_has_pending_resp = true;
-					(void)start_xfer(PEP_PTP_IN, dma_pa + PTP_IN_OFF, dlen, TRBCTL_NORMAL);
-				} else if (code == 0x1004) {
-					/* GetStorageIDs: empty array (0 storages) */
-					uint8_t d[16] = {
-						16, 0, 0, 0, 2, 0, 0x04, 0x10,
-						(uint8_t)txid, (uint8_t)(txid >> 8), (uint8_t)(txid >> 16), (uint8_t)(txid >> 24),
-						0, 0, 0, 0
-					};
-					for (uint32_t i = 0; i < 16; i++) {
-						dma[PTP_IN_OFF + i] = d[i];
-					}
-					memcpy(ptp_pending_resp, ok_resp, 12);
-					ptp_has_pending_resp = true;
-					(void)start_xfer(PEP_PTP_IN, dma_pa + PTP_IN_OFF, 16, TRBCTL_NORMAL);
-				} else {
-					for (uint32_t i = 0; i < 12; i++) {
-						dma[PTP_IN_OFF + i] = ok_resp[i];
-					}
-					(void)start_xfer(PEP_PTP_IN, dma_pa + PTP_IN_OFF, 12, TRBCTL_NORMAL);
-				}
-			}
-		}
-		if (acm.config != 0 && !(acm.halted & 32)) {
-			(void)start_xfer(PEP_PTP_OUT, dma_pa + PTP_OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
-		}
-	} else if (apple_mux && p == PEP_PTP_IN) {
-		if (ptp_has_pending_resp) {
-			ptp_has_pending_resp = false;
-			for (uint32_t i = 0; i < 12; i++) {
-				dma[PTP_IN_OFF + i] = ptp_pending_resp[i];
-			}
-			(void)start_xfer(PEP_PTP_IN, dma_pa + PTP_IN_OFF, 12, TRBCTL_NORMAL);
-		}
 	}
 }
 
@@ -1429,8 +1328,7 @@ on_reset(void)
 	}
 	bulk_down();
 	for (int p = 2; p < NPEPS; p++) {
-		if (p == PEP_OUT || p == PEP_IN || p == PEP_ACM_NOTIFY ||
-		    (apple_mux && (p == PEP_MUX_OUT || p == PEP_MUX_IN || p == PEP_PTP_OUT || p == PEP_PTP_IN || p == PEP_PTP_INT))) {
+		if (p == PEP_OUT || p == PEP_IN || p == PEP_ACM_NOTIFY || (apple_mux && (p == PEP_MUX_OUT || p == PEP_MUX_IN))) {
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
 		}
 	}
