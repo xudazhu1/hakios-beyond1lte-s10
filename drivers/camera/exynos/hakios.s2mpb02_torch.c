@@ -127,6 +127,11 @@ static LCK_MTX_DECLARE(s2mpb02_bus_mtx, &s2mpb02_bus_grp);
 
 void hakios_s2mpb02_bus_lock(void);
 void hakios_s2mpb02_bus_unlock(void);
+int hakios_s2mpb02_reg_get(uint8_t reg, uint8_t *val);
+int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
+#ifdef HAKIOS_S10_CAMERA
+void hakios_s10_camera_probe(void);
+#endif
 
 void
 hakios_s2mpb02_bus_lock(void)
@@ -155,6 +160,51 @@ get(uint8_t reg, uint8_t *value)
 	error = get_locked(reg, value);
 	hakios_s2mpb02_bus_unlock();
 	return error;
+}
+
+int
+hakios_s2mpb02_reg_get(uint8_t reg, uint8_t *val)
+{
+	if (!bus.regs || val == NULL) {
+		return -1;
+	}
+	return get(reg, val) == 0 ? 0 : -1;
+}
+
+/* Camera rails on S2MPB02 (0x16..0x2F: BUCK1/2 and LDOs). Every write is read back. */
+int
+hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val)
+{
+	uint8_t cur = 0, want, back = 0;
+	uint8_t msg[2];
+	uint32_t r;
+
+	if (!bus.regs || reg < 0x16 || reg > 0x2F) {
+		return -1;
+	}
+	hakios_s2mpb02_bus_lock();
+	r = get_locked(reg, &cur);
+	if (r != 0) {
+		hakios_s2mpb02_bus_unlock();
+		return -1;
+	}
+	want = (uint8_t)((cur & ~mask) | (val & mask));
+	if (want == cur) {
+		hakios_s2mpb02_bus_unlock();
+		return 0;
+	}
+	msg[0] = reg;
+	msg[1] = want;
+	r = hakios_hsi2c_message(&bus, CHIP, false, msg, 2, true);
+	if (r == 0) {
+		r = get_locked(reg, &back);
+	}
+	hakios_s2mpb02_bus_unlock();
+	if (r != 0 || back != want) {
+		say("s2mpb02: rail reg %#x write %#x read back %#x (r=%#x)\n", reg, want, back, r);
+		return -1;
+	}
+	return 0;
 }
 
 /* the flash block's registers only, every write read back */
@@ -413,6 +463,9 @@ torch_thread(void *arg, __unused wait_result_t result)
 	lck_mtx_unlock(torch_lock);
 	say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, %u s at a time at most (code_max=%u)\n",
 	    max_secs, torch_code_max);
+#ifdef HAKIOS_S10_CAMERA
+	hakios_s10_camera_probe();
+#endif
 	for (;;) {
 		delay_for_interval(100, NSEC_PER_MSEC);
 		lck_mtx_lock(torch_lock);

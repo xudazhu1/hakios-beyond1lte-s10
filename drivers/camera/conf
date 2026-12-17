@@ -17,6 +17,12 @@ driver S2MPB02_TORCH
 	help    the Galaxy S9's flashlight: the S2MPB02's flash block on PERIC1's HSI2C, lit by a pin (torch=N there, the same
 	help    steps as the POCO's: 1 a look, 2 once, 3 for iOS through /dev/hakios-torch)
 
+driver S10_CAMERA
+	file    bsd/dev/hakios.s10_camera.c
+	requires EXYNOS_HSI2C S2MPB02_TORCH
+	default n
+	help    the Galaxy S10's cameras (beyond1lte, Exynos 9820): S2MPB03/S2MPB02 rails, I2C_CAM0, S5K2L4/3M3/3P9/3J1
+
 driver EXYNOS_CAMERA
 	file    bsd/dev/hakios.exynos_camera.c
 	file    bsd/dev/hakios.ak737x.c
