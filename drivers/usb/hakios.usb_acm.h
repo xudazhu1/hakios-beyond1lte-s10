@@ -33,14 +33,20 @@
 
 #define USBACM_VID              0x1209  /* pid.codes */
 #define USBACM_PID              0x0001  /* pid.codes' test PID: development only */
+#define USBACM_APPLE_VID        0x05AC  /* Apple Inc. */
+#define USBACM_APPLE_PID        0x12A8  /* iPhone */
 #define USBACM_EP0_MPS          64
 #define USBACM_EP_OUT           0x01
 #define USBACM_EP_IN            0x81
 #define USBACM_EP_NOTIFY        0x82
+#define USBACM_EP_MUX_OUT       0x02
+#define USBACM_EP_MUX_IN        0x82
+#define USBACM_EP_NOTIFY_APPLE  0x83
 #define USBACM_HS_BULK          512
 #define USBACM_FS_BULK          64
 #define USBACM_CONFIG_LEN       67
-#define USBACM_STRINGS          5
+#define USBACM_APPLE_CONFIG_LEN 107
+#define USBACM_STRINGS          7
 
 /* what the controller is to do with a setup packet */
 enum usbacm_action {
@@ -70,13 +76,14 @@ struct usbacm_reply {
 
 struct usbacm {
 	bool            high_speed;     /* the controller says which, at connect-done */
+	bool            apple_mux;      /* Apple iPhone composite: MI_00 PTP + MI_01 USBMux + MI_02 CDC-ACM */
 	uint8_t         address;
 	uint8_t         config;
 	uint16_t        lines;          /* DTR bit 0, RTS bit 1 */
 	uint8_t         line_coding[7]; /* dwDTERate (LE), bCharFormat, bParityType, bDataBits */
-	uint8_t         halted;         /* bit 0: 0x01, bit 1: 0x81, bit 2: 0x82 */
+	uint8_t         halted;         /* bit 0: 0x01, bit 1: 0x81, bit 2: notify, bit 3: 0x02, bit 4: 0x82(mux) */
 	uint8_t         out_request;    /* the request whose OUT data stage is under way, 0 if none */
-	const char      *strings[USBACM_STRINGS];      /* 1-4 used; ASCII */
+	const char      *strings[USBACM_STRINGS];      /* 1-6 used; ASCII */
 	uint8_t         buf[256];       /* answers are built here */
 };
 
@@ -89,8 +96,22 @@ static const uint8_t usbacm_device_desc[18] = {
 	1, 2, 3, 1                      /* iManufacturer, iProduct, iSerialNumber, bNumConfigurations */
 };
 
+static const uint8_t usbacm_apple_device_desc[18] = {
+	18, 1, 0x00, 0x02,              /* bLength, DEVICE, bcdUSB 2.00 */
+	0x00, 0x00, 0x00,               /* class defined at interface level (composite) */
+	USBACM_EP0_MPS,
+	USBACM_APPLE_VID & 0xff, USBACM_APPLE_VID >> 8,
+	USBACM_APPLE_PID & 0xff, USBACM_APPLE_PID >> 8,
+	0x01, 0x15,                     /* bcdDevice 15.01 */
+	1, 2, 3, 2                      /* iManufacturer, iProduct, iSerialNumber, bNumConfigurations = 2 */
+};
+
 static const uint8_t usbacm_qualifier_desc[10] = {
 	10, 6, 0x00, 0x02, 0x02, 0x00, 0x00, USBACM_EP0_MPS, 1, 0
+};
+
+static const uint8_t usbacm_apple_qualifier_desc[10] = {
+	10, 6, 0x00, 0x02, 0x00, 0x00, 0x00, USBACM_EP0_MPS, 2, 0
 };
 
 static const uint8_t usbacm_lang_desc[4] = { 4, 3, 0x09, 0x04 };   /* English (United States) */
@@ -107,6 +128,52 @@ usbacm_init(struct usbacm *s)
 	s->strings[2] = "HakiOS kernel log and console";
 	s->strings[3] = "0";
 	s->strings[4] = "log";
+}
+
+static inline void
+usbacm_init_apple(struct usbacm *s, const char *udid)
+{
+	usbacm_init(s);
+	s->apple_mux = true;
+	s->strings[1] = "Apple Inc.";
+	s->strings[2] = "iPhone";
+	s->strings[3] = (udid != NULL && udid[0] != 0) ? udid : "00008020001A2B3C4D5E6F7A8B9C0D1E2F3A4B5C";
+	s->strings[4] = "HakiOS Console";
+	s->strings[5] = "PTP";
+	s->strings[6] = "Apple USBMux";
+}
+
+/* Apple composite config descriptor: MI_00 PTP (placeholder), MI_01 Apple USBMux, MI_02 CDC-ACM (IAD ifaces 2-3). */
+static inline size_t
+usbacm_apple_config_desc(uint8_t *out, bool high_speed, uint8_t type, uint8_t cfg_val)
+{
+	uint16_t bulk = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
+	const uint8_t d[USBACM_APPLE_CONFIG_LEN] = {
+		/* Configuration descriptor (9) */
+		9, type, USBACM_APPLE_CONFIG_LEN, 0, 4, cfg_val, 0, 0xc0, 250,
+		/* Interface 0 (MI_00): PTP Still Image placeholder (9) */
+		9, 4, 0, 0, 0, 0x06, 0x01, 0x01, 5,
+		/* Interface 1 (MI_01): Apple USBMux (9 + 7 + 7 = 23) */
+		9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 6,
+		7, 5, USBACM_EP_MUX_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
+		7, 5, USBACM_EP_MUX_IN,  2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
+		/* IAD for CDC-ACM (8): interfaces 2 and 3 */
+		8, 11, 2, 2, 0x02, 0x02, 0x00, 4,
+		/* Interface 2: CDC Control (9 + 5 + 5 + 4 + 5 + 7 = 35) */
+		9, 4, 2, 0, 1, 0x02, 0x02, 0x00, 4,
+		5, 0x24, 0x00, 0x10, 0x01,
+		5, 0x24, 0x01, 0x00, 3,
+		4, 0x24, 0x02, 0x02,
+		5, 0x24, 0x06, 2, 3,
+		7, 5, USBACM_EP_NOTIFY_APPLE, 3, 16, 0, (uint8_t)(high_speed ? 9 : 32),
+		/* Interface 3: CDC Data (9 + 7 + 7 = 23) */
+		9, 4, 3, 0, 2, 0x0a, 0x00, 0x00, 0,
+		7, 5, USBACM_EP_OUT, 2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
+		7, 5, USBACM_EP_IN,  2, (uint8_t)(bulk & 0xff), (uint8_t)(bulk >> 8), 0,
+	};
+
+	memcpy(out, d, sizeof(d));
+	return sizeof(d);
 }
 
 /* the configuration descriptor at a speed (type 2, or 7 for "other speed"); USBACM_CONFIG_LEN bytes into out */
@@ -147,9 +214,27 @@ usbacm_string_desc(uint8_t *out, size_t cap, const char *ascii)
 }
 
 static inline uint8_t
-usbacm_ep_bit(uint8_t ep)
+usbacm_ep_bit(const struct usbacm *s, uint8_t ep)
 {
-	return ep == USBACM_EP_OUT ? 1 : ep == USBACM_EP_IN ? 2 : ep == USBACM_EP_NOTIFY ? 4 : 0;
+	if (ep == USBACM_EP_OUT) {
+		return 1;
+	}
+	if (ep == USBACM_EP_IN) {
+		return 2;
+	}
+	if (s->apple_mux) {
+		if (ep == USBACM_EP_NOTIFY_APPLE) {
+			return 4;
+		}
+		if (ep == USBACM_EP_MUX_OUT) {
+			return 8;
+		}
+		if (ep == USBACM_EP_MUX_IN) {
+			return 16;
+		}
+		return 0;
+	}
+	return ep == USBACM_EP_NOTIFY ? 4 : 0;
 }
 
 static inline void
@@ -188,11 +273,11 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			if (recipient == 0) {
 				s->buf[0] = 1;  /* self-powered */
 			} else if (recipient == 1) {
-				if (s->config == 0 || index > 1) {
+				if (s->config == 0 || index > (s->apple_mux ? 3u : 1u)) {
 					break;
 				}
 			} else if (recipient == 2) {
-				uint8_t bit = usbacm_ep_bit((uint8_t)index);
+				uint8_t bit = usbacm_ep_bit(s, (uint8_t)index);
 
 				if ((index & 0x7f) != 0 && (bit == 0 || s->config == 0)) {
 					break;
@@ -211,7 +296,7 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			if (recipient == 0 && value == 1) {     /* DEVICE_REMOTE_WAKEUP: not offered, accepted as no-op */
 				r->action = USBACM_STATUS;
 			} else if (recipient == 2 && value == 0) {  /* ENDPOINT_HALT */
-				uint8_t bit = usbacm_ep_bit((uint8_t)index);
+				uint8_t bit = usbacm_ep_bit(s, (uint8_t)index);
 
 				if ((index & 0x7f) == 0) {
 					r->action = USBACM_STATUS;      /* ep0's halt clears itself */
@@ -249,15 +334,27 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			}
 			switch (dtype) {
 			case 1:
-				usbacm_in(r, usbacm_device_desc, sizeof(usbacm_device_desc), length);
+				if (s->apple_mux) {
+					usbacm_in(r, usbacm_apple_device_desc, sizeof(usbacm_apple_device_desc), length);
+				} else {
+					usbacm_in(r, usbacm_device_desc, sizeof(usbacm_device_desc), length);
+				}
 				break;
 			case 2:
 			case 7:
-				if (dindex != 0) {
-					break;
+				if (s->apple_mux) {
+					if (dindex > 1) {
+						break;
+					}
+					n = usbacm_apple_config_desc(s->buf, dtype == 2 ? s->high_speed : !s->high_speed, dtype,
+					    (uint8_t)(dindex + 1));
+				} else {
+					if (dindex != 0) {
+						break;
+					}
+					/* 7, other speed: the configuration at the speed this is not running at */
+					n = usbacm_config_desc(s->buf, dtype == 2 ? s->high_speed : !s->high_speed, dtype);
 				}
-				/* 7, other speed: the configuration at the speed this is not running at */
-				n = usbacm_config_desc(s->buf, dtype == 2 ? s->high_speed : !s->high_speed, dtype);
 				usbacm_in(r, s->buf, n, length);
 				break;
 			case 3:
@@ -270,7 +367,11 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 				break;
 			case 6:
 				/* a high-speed capable device answers it at either speed */
-				usbacm_in(r, usbacm_qualifier_desc, sizeof(usbacm_qualifier_desc), length);
+				if (s->apple_mux) {
+					usbacm_in(r, usbacm_apple_qualifier_desc, sizeof(usbacm_apple_qualifier_desc), length);
+				} else {
+					usbacm_in(r, usbacm_qualifier_desc, sizeof(usbacm_qualifier_desc), length);
+				}
 				break;
 			default:                        /* BOS (15) and the rest: not had */
 				break;
@@ -285,7 +386,7 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			usbacm_in(r, s->buf, 1, length);
 			break;
 		case 0x09:                      /* SET_CONFIGURATION */
-			if (in || recipient != 0 || length != 0 || value > 1 || s->address == 0) {
+			if (in || recipient != 0 || length != 0 || value > (s->apple_mux ? 2u : 1u) || s->address == 0) {
 				break;
 			}
 			s->config = (uint8_t)value;
@@ -295,14 +396,14 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 			r->action = USBACM_STATUS;
 			break;
 		case 0x0a:                      /* GET_INTERFACE */
-			if (!in || recipient != 1 || s->config == 0 || index > 1 || length < 1) {
+			if (!in || recipient != 1 || s->config == 0 || index > (s->apple_mux ? 3u : 1u) || length < 1) {
 				break;
 			}
 			s->buf[0] = 0;
 			usbacm_in(r, s->buf, 1, length);
 			break;
 		case 0x0b:                      /* SET_INTERFACE: alternate 0 only */
-			if (in || recipient != 1 || s->config == 0 || index > 1 || value != 0 || length != 0) {
+			if (in || recipient != 1 || s->config == 0 || index > (s->apple_mux ? 3u : 1u) || value != 0 || length != 0) {
 				break;
 			}
 			r->action = USBACM_STATUS;
@@ -313,7 +414,21 @@ usbacm_setup(struct usbacm *s, const uint8_t p[8], struct usbacm_reply *r)
 		return r->action;
 	}
 
-	if ((type & 0x60) == 0x20 && recipient == 1 && index == 0) {    /* class, to the ACM interface */
+	if (s->apple_mux && (type & 0x60) == 0x40 && recipient == 0 && req == 0x52) {
+		/* Apple USB mode query/switch (0xC0/0x52 IN or 0x40/0x52 OUT) */
+		if (in && length > 0) {
+			s->buf[0] = 0x00;
+			s->buf[1] = 0x00;
+			s->buf[2] = 0x00;
+			s->buf[3] = 0x01;
+			usbacm_in(r, s->buf, 4, length);
+		} else if (!in && length == 0) {
+			r->action = USBACM_STATUS;
+		}
+		return r->action;
+	}
+
+	if ((type & 0x60) == 0x20 && recipient == 1 && index == (s->apple_mux ? 2u : 0u)) {    /* class, to the ACM interface */
 		switch (req) {
 		case 0x20:                      /* SET_LINE_CODING */
 			if (in || length != 7) {

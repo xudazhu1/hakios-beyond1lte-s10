@@ -137,9 +137,15 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/conf.h>
+#include <sys/fcntl.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <miscfs/devfs/devfs.h>
+#include <kern/locks.h>
 #include <vm/vm_kern.h>
 #if __has_include(<vm/vm_kern_xnu.h>)	/* xnu-12377 (ios-27): kmem_alloc and its flags are declared here */
 #include <vm/vm_kern_xnu.h>
@@ -296,14 +302,19 @@ SYSCTL_DECL(_kern_hakios);
 #define DEVT_CONNECT_DONE       2u
 #define DEVT_LINK_STATUS_CHANGE 3u
 
-/* physical endpoints: 0 ep0 OUT, 1 ep0 IN, 2 EP1 OUT, 3 EP1 IN, 5 EP2 IN */
+/* physical endpoints: 0 ep0 OUT, 1 ep0 IN, 2 EP1 OUT (ACM), 3 EP1 IN (ACM),
+ * 4 EP2 OUT (USBMux), 5 EP2 IN (USBMux, or ACM Notify in plain ACM), 7 EP3 IN (ACM Notify in Apple mode) */
 #define PEP_OUT                 2
 #define PEP_IN                  3
+#define PEP_MUX_OUT             4
+#define PEP_MUX_IN              5
 #define PEP_NOTIFY              5
-#define NPEPS                   6
+#define PEP_NOTIFY_APPLE        7
+#define NPEPS                   8
+#define PEP_ACM_NOTIFY          (apple_mux ? PEP_NOTIFY_APPLE : PEP_NOTIFY)
 
-/* memory the controller reaches: one 32 KB block, mapped uncached (see dma_alloc()) */
-#define DMA_SIZE                (32 * 1024)
+/* memory the controller reaches: one 64 KB block, mapped uncached (see dma_alloc()) */
+#define DMA_SIZE                (64 * 1024)
 #define EVT_OFF                 0x0000u
 #define EVT_SIZE                4096u
 #define TRB_OFF(slot)           (0x1000u + (slot) * 64u)       /* one TRB per cache line */
@@ -311,6 +322,25 @@ SYSCTL_DECL(_kern_hakios);
 #define OUT_OFF                 0x2400u         /* 512 bytes */
 #define IN_OFF                  0x4000u
 #define IN_CHUNK                16384u
+#define MUX_OUT_OFF             0x8000u
+#define MUX_IN_OFF              0xC000u
+#define MUX_CHUNK               16384u
+
+/* /dev/hakios-usbmux packet queues (16 slots x 16 KB each direction) */
+#define MUX_SLOTS               16u
+struct mux_pkt {
+	uint32_t len;
+	uint8_t  data[MUX_CHUNK];
+};
+static uint32_t apple_mux;              /* usb_gadget_apple=0/1 (default 1 on exynos9820) */
+static struct mux_pkt *mux_rx_q, *mux_tx_q;
+static uint32_t mux_rx_head, mux_rx_tail, mux_tx_head, mux_tx_tail;
+static bool mux_tx_need_zlp;
+static uint64_t n_mux_rx, n_mux_tx, n_mux_rx_drop;
+static LCK_GRP_DECLARE(mux_grp, "hakios_usbmux");
+static LCK_MTX_DECLARE(mux_mtx, &mux_grp);
+static int mux_rx_wait, mux_tx_wait;
+static bool mux_dev_made;
 
 #define RING_SIZE               (1024u * 1024u)        /* the log on its way out; a power of two */
 
@@ -587,6 +617,31 @@ ep0_try_status(void)
 static void bulk_down(void);
 static void bulk_up(void);
 static void pump_in(void);
+static void pump_mux_out(void);
+static void pump_mux_in(void);
+
+static int
+ep_to_pep(uint8_t ep)
+{
+	if (ep == USBACM_EP_OUT) {
+		return PEP_OUT;
+	}
+	if (ep == USBACM_EP_IN) {
+		return PEP_IN;
+	}
+	if (apple_mux) {
+		if (ep == USBACM_EP_MUX_OUT) {
+			return PEP_MUX_OUT;
+		}
+		if (ep == USBACM_EP_MUX_IN) {
+			return PEP_MUX_IN;
+		}
+		if (ep == USBACM_EP_NOTIFY_APPLE) {
+			return PEP_NOTIFY_APPLE;
+		}
+	}
+	return PEP_ACM_NOTIFY;
+}
 
 static void
 apply(const struct usbacm_reply *r)
@@ -616,7 +671,7 @@ apply(const struct usbacm_reply *r)
 		}
 	}
 	if (r->effects & (USBACM_EFF_HALT | USBACM_EFF_CLEAR_HALT)) {
-		int p = r->ep == USBACM_EP_OUT ? PEP_OUT : r->ep == USBACM_EP_IN ? PEP_IN : PEP_NOTIFY;
+		int p = ep_to_pep(r->ep);
 
 		if (r->effects & USBACM_EFF_HALT) {
 			end_xfer(p);
@@ -624,7 +679,11 @@ apply(const struct usbacm_reply *r)
 		} else {
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
 			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
-				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, 512, TRBCTL_NORMAL);
+				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
+			} else if (apple_mux && p == PEP_MUX_OUT && steps >= 5) {
+				pump_mux_out();
+			} else if (apple_mux && p == PEP_MUX_IN && steps >= 5) {
+				pump_mux_in();
 			}
 		}
 	}
@@ -731,12 +790,77 @@ ep0_notready(int p, uint32_t status)
 /* Bulk endpoints. */
 
 static void
+pump_mux_out(void)
+{
+	if (!apple_mux || steps < 5 || acm.config == 0 || pep[PEP_MUX_OUT].active || (acm.halted & 8)) {
+		return;
+	}
+	if (mux_rx_q == NULL) {
+		return;
+	}
+	lck_mtx_lock(&mux_mtx);
+	bool room = (mux_rx_head - mux_rx_tail) < MUX_SLOTS;
+	lck_mtx_unlock(&mux_mtx);
+	if (room) {
+		(void)start_xfer(PEP_MUX_OUT, dma_pa + MUX_OUT_OFF, MUX_CHUNK, TRBCTL_NORMAL);
+	}
+}
+
+static void
+pump_mux_in(void)
+{
+	if (!apple_mux || steps < 5 || acm.config == 0 || pep[PEP_MUX_IN].active || (acm.halted & 16)) {
+		return;
+	}
+	if (mux_tx_need_zlp) {
+		mux_tx_need_zlp = false;
+		(void)start_xfer(PEP_MUX_IN, dma_pa + MUX_IN_OFF, 0, TRBCTL_NORMAL);
+		return;
+	}
+	if (mux_tx_q == NULL) {
+		return;
+	}
+	uint32_t len = 0;
+	lck_mtx_lock(&mux_mtx);
+	if (mux_tx_head != mux_tx_tail) {
+		struct mux_pkt *pkt = &mux_tx_q[mux_tx_tail % MUX_SLOTS];
+		len = pkt->len;
+		if (len > MUX_CHUNK) {
+			len = MUX_CHUNK;
+		}
+		for (uint32_t i = 0; i < len; i++) {
+			dma[MUX_IN_OFF + i] = pkt->data[i];
+		}
+		mux_tx_tail++;
+		wakeup(&mux_tx_wait);
+	}
+	lck_mtx_unlock(&mux_mtx);
+	if (len != 0) {
+		uint32_t mps = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
+		mux_tx_need_zlp = (len % mps) == 0;
+		(void)start_xfer(PEP_MUX_IN, dma_pa + MUX_IN_OFF, len, TRBCTL_NORMAL);
+	}
+}
+
+static void
 bulk_down(void)
 {
 	end_xfer(PEP_OUT);
 	end_xfer(PEP_IN);
-	end_xfer(PEP_NOTIFY);
-	wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY)));
+	end_xfer(PEP_ACM_NOTIFY);
+	if (apple_mux) {
+		end_xfer(PEP_MUX_OUT);
+		end_xfer(PEP_MUX_IN);
+		mux_tx_need_zlp = false;
+		wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
+		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE)));
+		lck_mtx_lock(&mux_mtx);
+		wakeup(&mux_rx_wait);
+		wakeup(&mux_tx_wait);
+		lck_mtx_unlock(&mux_mtx);
+	} else {
+		wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY)));
+	}
 }
 
 static void
@@ -745,14 +869,28 @@ bulk_up(void)
 	uint32_t mps = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
 
 	if (ep_config(PEP_OUT, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 || ep_config(PEP_IN, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
-	    ep_config(PEP_NOTIFY, 3, 16, DEPCFG_ACTION_INIT, high_speed ? 8 : 0) != 0) {
+	    ep_config(PEP_ACM_NOTIFY, 3, 16, DEPCFG_ACTION_INIT, high_speed ? 8 : 0) != 0) {
 		say("usb: the bulk endpoints could not be configured\n");
 		return;
 	}
-	wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY));
+	if (apple_mux) {
+		if (ep_config(PEP_MUX_OUT, 2, mps, DEPCFG_ACTION_INIT, 0) != 0 ||
+		    ep_config(PEP_MUX_IN, 2, mps, DEPCFG_ACTION_INIT, 0) != 0) {
+			say("usb: the Apple USBMux endpoints could not be configured\n");
+			return;
+		}
+		wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
+		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE));
+	} else {
+		wr(DALEPENA, rd(DALEPENA) | (1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_NOTIFY));
+	}
 	if (steps >= 5) {
 		(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, mps, TRBCTL_NORMAL);
 		pump_in();
+		if (apple_mux) {
+			pump_mux_out();
+			pump_mux_in();
+		}
 	}
 }
 
@@ -1134,6 +1272,27 @@ bulk_complete(int p)
 		if (acm.config != 0 && !(acm.halted & 1)) {
 			(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
 		}
+	} else if (apple_mux && p == PEP_MUX_OUT) {
+		if (done > 0 && mux_rx_q != NULL) {
+			lck_mtx_lock(&mux_mtx);
+			if ((mux_rx_head - mux_rx_tail) < MUX_SLOTS) {
+				struct mux_pkt *pkt = &mux_rx_q[mux_rx_head % MUX_SLOTS];
+				pkt->len = done > MUX_CHUNK ? MUX_CHUNK : done;
+				for (uint32_t i = 0; i < pkt->len; i++) {
+					pkt->data[i] = dma[MUX_OUT_OFF + i];
+				}
+				mux_rx_head++;
+				n_mux_rx += pkt->len;
+				wakeup(&mux_rx_wait);
+			} else {
+				n_mux_rx_drop++;
+			}
+			lck_mtx_unlock(&mux_mtx);
+		}
+		pump_mux_out();
+	} else if (apple_mux && p == PEP_MUX_IN) {
+		n_mux_tx += done;
+		pump_mux_in();
 	}
 }
 
@@ -1164,7 +1323,7 @@ on_reset(void)
 	}
 	bulk_down();
 	for (int p = 2; p < NPEPS; p++) {
-		if (p != 4) {
+		if (p == PEP_OUT || p == PEP_IN || p == PEP_ACM_NOTIFY || (apple_mux && (p == PEP_MUX_OUT || p == PEP_MUX_IN))) {
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
 		}
 	}
@@ -2124,7 +2283,11 @@ core_init(void)
 		return EIO;
 	}
 	wr(DALEPENA, 3);
-	usbacm_init(&acm);
+	if (apple_mux) {
+		usbacm_init_apple(&acm, NULL);
+	} else {
+		usbacm_init(&acm);
+	}
 	ep0_setup_start();
 	if (ep0_state != EP0_SETUP) {
 		return EIO;
@@ -2402,6 +2565,10 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (!link_stopped) {
 		events();
 		pump_in();
+		if (apple_mux) {
+			pump_mux_out();
+			pump_mux_in();
+		}
 	}
 	if (!connected && !link_stopped && glue->phy_state != NULL) {
 		uint64_t now = mach_absolute_time(), ns;
@@ -2493,7 +2660,9 @@ usb_gadget_init(void)
 		glue = hakios_usb_glue_exynos9810();
 	} else if (strcmp(soc, "exynos9820") == 0) {
 		glue = hakios_usb_glue_exynos9820();
+		apple_mux = 1;
 	}
+	(void)PE_parse_boot_argn("usb_gadget_apple", &apple_mux, sizeof(apple_mux));
 	if (glue == NULL) {
 		say("usb: usb_gadget=%u, but no glue for \"%s\" in this kernel; off\n", steps, soc);
 		return;
@@ -2510,3 +2679,148 @@ usb_gadget_init(void)
 	thread_call_enter(call);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, usb_gadget_init);
+
+/* ---- /dev/hakios-usbmux: userspace bridge to Apple USBMux bulk endpoints (MI_01, EP2 OUT/IN) ---- */
+
+static int
+mux_cdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+mux_cdev_read(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	struct mux_pkt *tmp;
+	uint32_t len = 0;
+	int err = 0;
+
+	if (!apple_mux || mux_rx_q == NULL) {
+		return ENODEV;
+	}
+	tmp = kalloc_data(sizeof(*tmp), Z_WAITOK);
+	if (tmp == NULL) {
+		return ENOMEM;
+	}
+	lck_mtx_lock(&mux_mtx);
+	while (mux_rx_head == mux_rx_tail) {
+		if (ioflag & IO_NDELAY) {
+			lck_mtx_unlock(&mux_mtx);
+			kfree_data(tmp, sizeof(*tmp));
+			return EWOULDBLOCK;
+		}
+		err = msleep(&mux_rx_wait, &mux_mtx, PCATCH | PZERO, "usbmux_rx", NULL);
+		if (err != 0) {
+			lck_mtx_unlock(&mux_mtx);
+			kfree_data(tmp, sizeof(*tmp));
+			return err;
+		}
+	}
+	{
+		struct mux_pkt *pkt = &mux_rx_q[mux_rx_tail % MUX_SLOTS];
+		len = pkt->len;
+		memcpy(tmp->data, pkt->data, len);
+		mux_rx_tail++;
+	}
+	lck_mtx_unlock(&mux_mtx);
+	if ((user_ssize_t)len > uio_resid(uio)) {
+		len = (uint32_t)uio_resid(uio);
+	}
+	err = uiomove((caddr_t)tmp->data, (int)len, uio);
+	kfree_data(tmp, sizeof(*tmp));
+	return err;
+}
+
+static int
+mux_cdev_write(__unused dev_t dev, struct uio *uio, int ioflag)
+{
+	user_ssize_t resid = uio_resid(uio);
+	uint32_t len;
+	int err = 0;
+
+	if (!apple_mux || mux_tx_q == NULL) {
+		return ENODEV;
+	}
+	if (resid <= 0) {
+		return 0;
+	}
+	len = resid > (user_ssize_t)MUX_CHUNK ? MUX_CHUNK : (uint32_t)resid;
+	uint8_t *buf = kalloc_data(len, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	err = uiomove((caddr_t)buf, (int)len, uio);
+	if (err != 0) {
+		kfree_data(buf, len);
+		return err;
+	}
+	lck_mtx_lock(&mux_mtx);
+	while ((mux_tx_head - mux_tx_tail) >= MUX_SLOTS) {
+		if (ioflag & IO_NDELAY) {
+			lck_mtx_unlock(&mux_mtx);
+			kfree_data(buf, len);
+			return EWOULDBLOCK;
+		}
+		err = msleep(&mux_tx_wait, &mux_mtx, PCATCH | PZERO, "usbmux_tx", NULL);
+		if (err != 0) {
+			lck_mtx_unlock(&mux_mtx);
+			kfree_data(buf, len);
+			return err;
+		}
+	}
+	{
+		struct mux_pkt *pkt = &mux_tx_q[mux_tx_head % MUX_SLOTS];
+		pkt->len = len;
+		memcpy(pkt->data, buf, len);
+		mux_tx_head++;
+	}
+	lck_mtx_unlock(&mux_mtx);
+	kfree_data(buf, len);
+	return 0;
+}
+
+static int
+mux_cdev_select(__unused dev_t dev, int which, __unused void *wql, __unused struct proc *p)
+{
+	int ready = 0;
+
+	if (!apple_mux || mux_rx_q == NULL || mux_tx_q == NULL) {
+		return 0;
+	}
+	lck_mtx_lock(&mux_mtx);
+	if (which == FREAD) {
+		ready = mux_rx_head != mux_rx_tail;
+	} else if (which == FWRITE) {
+		ready = (mux_tx_head - mux_tx_tail) < MUX_SLOTS;
+	}
+	lck_mtx_unlock(&mux_mtx);
+	return ready;
+}
+
+static const struct cdevsw mux_cdevsw = {
+	.d_open = mux_cdev_open, .d_close = mux_cdev_open, .d_read = mux_cdev_read, .d_write = mux_cdev_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = mux_cdev_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+void hakios_usb_mux_dev_init(void);
+
+void
+hakios_usb_mux_dev_init(void)
+{
+	int major;
+
+	if (!apple_mux || steps < 5) {
+		return;
+	}
+	mux_rx_q = kalloc_data(sizeof(struct mux_pkt) * MUX_SLOTS, Z_WAITOK | Z_ZERO);
+	mux_tx_q = kalloc_data(sizeof(struct mux_pkt) * MUX_SLOTS, Z_WAITOK | Z_ZERO);
+	if (mux_rx_q == NULL || mux_tx_q == NULL) {
+		say("usb: usbmux: queue alloc failed\n");
+		return;
+	}
+	major = cdevsw_add(-1, &mux_cdevsw);
+	mux_dev_made = major >= 0 &&
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-usbmux") != NULL;
+	say("usb: Apple USBMux device /dev/hakios-usbmux %s\n", mux_dev_made ? "ready" : "failed");
+}
