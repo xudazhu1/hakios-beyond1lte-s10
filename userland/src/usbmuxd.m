@@ -416,8 +416,15 @@ svc_installation_proxy(void *arg)
 			} else if ([cmd isEqualToString:@"Install"] || [cmd isEqualToString:@"Upgrade"] ||
 			           [cmd isEqualToString:@"InstallForLaunchServices"]) {
 				NSString *rel = req[@"PackagePath"] ?: @"";
-				NSString *full = [rel hasPrefix:@"/"] ? rel :
-				    [@"/private/var/mobile/Media" stringByAppendingPathComponent:rel];
+				NSString *full;
+				if ([rel hasPrefix:@"/private/var/"] || [rel hasPrefix:@"/var/"]) {
+					full = rel;
+				} else {
+					while ([rel hasPrefix:@"/"]) {
+						rel = [rel substringFromIndex:1];
+					}
+					full = [@"/private/var/mobile/Media" stringByAppendingPathComponent:rel];
+				}
 				NSDictionary *opts = req[@"ClientOptions"] ?: @{ @"PackageType": @"User" };
 				(void)chown(full.UTF8String, 501, 501);
 				(void)chmod(full.UTF8String, 0666);
@@ -435,17 +442,24 @@ svc_installation_proxy(void *arg)
 					NSURL *url = [NSURL fileURLWithPath:full];
 					dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 					__block NSError *instErr = nil;
+					__block BOOL gotErrDict = NO;
 					struct ld_conn *cp = &c;
-					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator installing %s (opts=%s)\n",
-					    full.UTF8String, miOpts ? "MIInstallOptions" : "nil");
+					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator installing %s\n", full.UTF8String);
 					[(Class)ixCls installApplication:url
 					                   consumeSource:NO
 					                         options:miOpts
 					             legacyProgressBlock:^(NSDictionary *status) {
 						if (status != nil) {
-							fprintf(stderr, "usbmuxd: install progress: %s (%d%%)\n",
-							    status[@"Status"] ? [status[@"Status"] UTF8String] : "-",
-							    status[@"PercentComplete"] ? [status[@"PercentComplete"] intValue] : -1);
+							if (status[@"Error"] != nil) {
+								gotErrDict = YES;
+								fprintf(stderr, "usbmuxd: install error dict: %s (%s)\n",
+								    [status[@"Error"] UTF8String] ?: "-",
+								    status[@"ErrorDescription"] ? [status[@"ErrorDescription"] UTF8String] : "-");
+							} else {
+								fprintf(stderr, "usbmuxd: install progress: %s (%d%%)\n",
+								    status[@"Status"] ? [status[@"Status"] UTF8String] : "-",
+								    status[@"PercentComplete"] ? [status[@"PercentComplete"] intValue] : -1);
+							}
 							ld_send_plist(cp, status);
 						}
 					}
@@ -454,10 +468,10 @@ svc_installation_proxy(void *arg)
 						dispatch_semaphore_signal(sem);
 					}];
 					dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-					if (instErr == nil) {
+					if (instErr == nil && !gotErrDict) {
 						fprintf(stderr, "usbmuxd: install SUCCESS: %s\n", full.UTF8String);
 						ld_send_plist(&c, @{ @"Status": @"Complete" });
-					} else {
+					} else if (instErr != nil && !gotErrDict) {
 						NSString *desc = [NSString stringWithFormat:@"%@ (%ld): %@",
 						    instErr.domain ?: @"Error", (long)instErr.code,
 						    instErr.localizedDescription ?: @""];
