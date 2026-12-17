@@ -159,6 +159,9 @@
 #include "hakios.ext4ro.h"
 #endif
 #include <sys/hakios.log.h>
+#undef say
+static inline int __printflike(1, 2) hakios_noop_say(const char *fmt __unused, ...) { return 0; }
+#define say hakios_noop_say
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
 

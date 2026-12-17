@@ -59,17 +59,7 @@
 static void
 say(const char *format, ...)
 {
-	char line[256];
-	va_list ap;
-	int n;
-
-	va_start(ap, format);
-	n = vsnprintf(line, sizeof(line), format, ap);
-	va_end(ap);
-	if (n > (int)sizeof(line) - 1) {
-		n = sizeof(line) - 1;
-	}
-	write(2, line, (size_t)n);
+	(void)format;
 }
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);

@@ -41,7 +41,9 @@
 extern int hakios_s2mpb02_reg_get(uint8_t reg, uint8_t *val);
 extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 
-#define say hakios_say
+#undef say
+static inline int __printflike(1, 2) hakios_noop_say(const char *fmt __unused, ...) { return 0; }
+#define say hakios_noop_say
 
 /* S2MPB03 on CMGP hsi2c_42 (0x15D30000, I2C_CMGP1) */
 #define PB03_ADDR               0x56

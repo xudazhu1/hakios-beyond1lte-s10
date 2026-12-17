@@ -74,17 +74,7 @@ static int say_fd = 2;
 static void
 say(const char *format, ...)
 {
-	char line[1280];
-	va_list ap;
-	int n;
-
-	va_start(ap, format);
-	n = vsnprintf(line, sizeof(line), format, ap);
-	va_end(ap);
-	if (n > (int)sizeof(line) - 1) {
-		n = sizeof(line) - 1;
-	}
-	write(say_fd, line, (size_t)n);
+	(void)format;
 }
 
 /*

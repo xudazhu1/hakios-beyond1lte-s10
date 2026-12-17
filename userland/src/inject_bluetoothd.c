@@ -51,16 +51,7 @@ extern xpc_connection_t xpc_connection_create_mach_service(const char *name, dis
 static void
 say(const char *format, ...)
 {
-	char line[300];
-	va_list ap;
-	int n;
-
-	va_start(ap, format);
-	n = vsnprintf(line, sizeof(line), format, ap);
-	va_end(ap);
-	if (n > 0) {
-		write(2, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
-	}
+	(void)format;
 }
 
 static const char *

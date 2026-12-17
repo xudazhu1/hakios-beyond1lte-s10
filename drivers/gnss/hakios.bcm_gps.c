@@ -56,6 +56,9 @@
 #include <sys/hakios.exynos_spi.h>
 #include <sys/hakios.exynos9820_soc.h>
 #include <sys/hakios.log.h>
+#undef say
+static inline int __printflike(1, 2) hakios_noop_say(const char *fmt __unused, ...) { return 0; }
+#define say hakios_noop_say
 #include <sys/hakios.sensors.h>
 #include <sys/hakios.xnu.h>
 #include <sys/param.h>

@@ -29,33 +29,7 @@ int hakios_camera_trace;
 void
 hakios_camera_say(const char *format, ...)
 {
-	char line[400];
-	va_list ap;
-	int n = snprintf(line, sizeof(line), "hakios: camera: ");
-
-	va_start(ap, format);
-	n += vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
-	va_end(ap);
-	if (n > (int)sizeof(line) - 2) {
-		n = sizeof(line) - 2;
-	}
-	line[n++] = '\n';
-#ifdef HAKIOS_CAMERA_CONSOLE
-	/*
-	 * iOS 27 (tools/ios27/camera): cameracaptured's standard error goes nowhere, so the lines go to the console, which
-	 * the kernel keeps in its log (as the status bar's c.dylib does in SpringBoard)
-	 */
-	static int console = -1;
-
-	if (console < 0) {
-		console = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-	}
-	if (console >= 0) {
-		(void)write(console, line, (size_t)n);
-		return;
-	}
-#endif
-	write(2, line, (size_t)n);
+	(void)format;
 }
 
 /* ---- what is asked and not answered: said once per name (in the trace: every time) ------------------------------ */
