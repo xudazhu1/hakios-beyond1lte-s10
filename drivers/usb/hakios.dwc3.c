@@ -466,15 +466,13 @@ wr(uint32_t off, uint32_t value)
 static inline volatile struct trb *
 trb_of(int p)
 {
-	int slot = p == PEP_NOTIFY ? 4 : p;
-
-	return (volatile struct trb *)(dma + TRB_OFF(slot));
+	return (volatile struct trb *)(dma + TRB_OFF(p));
 }
 
 static inline uint64_t
 trb_pa(int p)
 {
-	return dma_pa + TRB_OFF(p == PEP_NOTIFY ? 4 : p);
+	return dma_pa + TRB_OFF(p);
 }
 
 /* The log's way out: a ring the log fills (under its lock) and the poll empties. */
