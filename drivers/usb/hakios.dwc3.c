@@ -688,6 +688,7 @@ apply(const struct usbacm_reply *r)
 			end_xfer(p);
 			(void)depcmd(p, CMD_SETSTALL, 0, 0, 0, NULL);
 		} else {
+			end_xfer(p);
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
 			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
 				(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
@@ -939,6 +940,21 @@ bulk_up(void)
 		if (apple_mux) {
 			pump_mux_out();
 			pump_mux_in();
+			{
+				static uint64_t last_mux_diag;
+				uint64_t now_m = mach_absolute_time(), ns_m = 0;
+				if (last_mux_diag == 0) {
+					last_mux_diag = now_m;
+				}
+				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
+				if (ns_m >= 5ULL * NSEC_PER_SEC) {
+					last_mux_diag = now_m;
+					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d halt=%#x cfg=%u\n",
+					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
+					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
+					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active, acm.halted, acm.config);
+				}
+			}
 		}
 	}
 }
@@ -2627,6 +2643,21 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			}
 			pump_mux_out();
 			pump_mux_in();
+			{
+				static uint64_t last_mux_diag;
+				uint64_t now_m = mach_absolute_time(), ns_m = 0;
+				if (last_mux_diag == 0) {
+					last_mux_diag = now_m;
+				}
+				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
+				if (ns_m >= 5ULL * NSEC_PER_SEC) {
+					last_mux_diag = now_m;
+					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d halt=%#x cfg=%u\n",
+					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
+					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
+					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active, acm.halted, acm.config);
+				}
+			}
 		}
 	}
 	if (!connected && !link_stopped && glue->phy_state != NULL) {
