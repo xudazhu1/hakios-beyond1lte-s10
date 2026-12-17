@@ -428,16 +428,44 @@ svc_installation_proxy(void *arg)
 			fprintf(stderr, "usbmuxd: install_proxy cmd=%s path=%s\n",
 			    cmd.UTF8String, req[@"PackagePath"] ? [req[@"PackagePath"] UTF8String] : "-");
 			if ([cmd isEqualToString:@"Browse"]) {
-				NSArray *apps = collect_all_apps();
+				NSString *wantType = req[@"ClientOptions"][@"ApplicationType"];
+				NSArray *allApps = collect_all_apps();
+				NSMutableArray *apps = [NSMutableArray array];
+				for (NSDictionary *a in allApps) {
+					if (wantType == nil || [wantType isEqualToString:@"Any"] ||
+					    [wantType isEqualToString:a[@"ApplicationType"]]) {
+						[apps addObject:a];
+					}
+				}
 				ld_send_plist(&c, @{ @"Status": @"BrowsingApplications", @"CurrentAmount": @(apps.count), @"CurrentIndex": @0, @"CurrentList": apps });
 				ld_send_plist(&c, @{ @"Status": @"Complete" });
 			} else if ([cmd isEqualToString:@"Lookup"]) {
+				NSDictionary *copts = req[@"ClientOptions"];
+				static unsigned lk_log;
+				if (lk_log < 3) {
+					lk_log++;
+					fprintf(stderr, "usbmuxd: Lookup opts=%s\n", copts ? [[copts description] UTF8String] : "nil");
+				}
+				NSString *wantType = copts[@"ApplicationType"];
+				id rawBids = copts[@"BundleIDs"];
+				NSArray *wantBids = nil;
+				if ([rawBids isKindOfClass:[NSArray class]]) {
+					wantBids = (NSArray *)rawBids;
+				} else if ([rawBids isKindOfClass:[NSString class]]) {
+					wantBids = @[rawBids];
+				}
 				NSArray *apps = collect_all_apps();
-				NSArray *wantBids = req[@"ClientOptions"][@"BundleIDs"];
 				NSMutableDictionary *res = [NSMutableDictionary dictionary];
 				for (NSDictionary *a in apps) {
 					NSString *bid = a[@"CFBundleIdentifier"];
-					if (bid != nil && (wantBids == nil || [wantBids containsObject:bid])) {
+					if (bid == nil) {
+						continue;
+					}
+					if (wantType != nil && ![wantType isEqualToString:@"Any"] &&
+					    ![wantType isEqualToString:a[@"ApplicationType"]]) {
+						continue;
+					}
+					if (wantBids == nil || [wantBids containsObject:bid]) {
 						res[bid] = a;
 					}
 				}

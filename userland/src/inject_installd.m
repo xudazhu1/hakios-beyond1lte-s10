@@ -62,7 +62,7 @@ hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSErro
 		d[(__bridge NSString *)kMISValidationInfoTeamID] = @"0000000000";
 	}
 	if (kMISValidationInfoSignerType != NULL) {
-		d[(__bridge NSString *)kMISValidationInfoSignerType] = @3; /* MISSignerTypeAppStore */
+		d[(__bridge NSString *)kMISValidationInfoSignerType] = @2; /* AppStore/valid without profile */
 	}
 	if (kMISValidationInfoEntitlements != NULL) {
 		d[(__bridge NSString *)kMISValidationInfoEntitlements] = @{};
@@ -85,6 +85,14 @@ hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSErro
 	return d;
 }
 
+static BOOL
+hakios_allow_adhoc(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
 __attribute__((constructor)) static void
 hakios_installd_init(void)
 {
@@ -96,5 +104,9 @@ hakios_installd_init(void)
 	Method m = class_getClassMethod(cls, sel);
 	if (m != NULL) {
 		orig_validate = (validate_imp_t)method_setImplementation(m, (IMP)hakios_validate_sig);
+	}
+	Method mAdhoc = class_getInstanceMethod(cls, @selector(allowAdhocSigning));
+	if (mAdhoc != NULL) {
+		method_setImplementation(mAdhoc, (IMP)hakios_allow_adhoc);
 	}
 }
