@@ -130,14 +130,16 @@ static CFStringRef port_tele;           /* kFigCapturePortType_BackFacingTelepho
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AF_STABLE, MD_FOCUS_MOVING, MD_FOCUS_POS,
+	MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
 	"kFigCaptureStreamMetadata_sensorDGain", "kFigCaptureStreamMetadata_ISOBase", "kFigCaptureStreamMetadata_CurrentFrameRate",
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
-	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable",
+	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusActuatorMoving",
+	"kFigCaptureStreamMetadata_CurrentFocusPosition", "kFigCaptureStreamMetadata_AEStable",
 	"kFigCaptureStreamMetadata_AELocked", "kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked",
 	"kFigCaptureStreamMetadata_AFLocked", "kFigCaptureStreamMetadata_ZoomFactor",
 };
@@ -249,6 +251,8 @@ static const struct prop stream_props[] = {
 	{ "ChromaNoiseReductionEnabled", "Boolean", "ReadWrite" }, { "TemporalNoiseReductionEnabled", "Boolean", "ReadWrite" },
 	{ "MultipleOutputSupportEnabled", "Boolean", "ReadWrite" }, { "VideoOutputsColorInfo", "Collection", "ReadWrite" },
 	{ "RegionOfInterestForCameraControls", "Collection", "ReadWrite" }, { "AEMeteringMode", "Number", "ReadWrite" },
+	{ "AEWindowParams", "Collection", "ReadWrite" }, { "Apply3AWindowSettings", "Boolean", "WriteOnly" },
+	{ "AutoAENow", "Collection", "WriteOnly" },
 	{ "MaxFrameCoalescingDuration", "Number", "ReadWrite" }, { "LimitAERange", "Boolean", "ReadWrite" },
 	{ "TimeMachineSuspendNow", "Boolean", "WriteOnly" }, { "TimeMachineResumeNow", "Boolean", "WriteOnly" },
 	/* focus (the wide camera's lens motor; see af_frame()) */
@@ -479,7 +483,8 @@ struct stream {
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
-	bool            af_locked;      /* LockAFNow: no search but one asked for */
+	bool            af_one_shot;    /* AutoFocusNow (tap): lock AF once settled so yellow box stops blinking */
+	bool            af_locked;      /* LockAFNow / settled one-shot: no continuous re-search until next ask */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	bool            ae_spot;        /* spot metering linked to tap/AEWindowParams */
 	float           ae_window[4];   /* x0, y0, x1, y1 in [0, 1] */
@@ -848,11 +853,19 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
-		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
-		    key_is(key, "PeakTrackingFocusNow")) {
+		} else if (key_is(key, "AutoFocusNow") || key_is(key, "FocusNow")) {
 			s->af_locked = false;
+			s->af_one_shot = true;
+			s->af_now = true;
+		} else if (key_is(key, "ContinuousAutoFocusNow") || key_is(key, "PeakTrackingFocusNow")) {
+			s->af_locked = false;
+			s->af_one_shot = false;
 			s->af_now = true;
 		}
+		return 0;
+	}
+	if (key_is(key, "Apply3AWindowSettings") || key_is(key, "AutoAENow") ||
+	    key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
 		return 0;
 	}
 	if (key_is(key, "RegionOfInterestForCameraControls")) {
@@ -899,6 +912,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "AEWindowParams")) {
+		say_value("stream: ae:", key, value);
 		bool has_win = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) > 0;
 		if (has_win) {
 			float saved[4];
@@ -1093,6 +1107,11 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
 	md_put(m, MD_AF_STATUS, number_i(af_status));
 	md_put(m, MD_FOCUSING, number_i(focusing_method));
+	md_put(m, MD_AF_STABLE, CFRetain(af_status == 2 ? kCFBooleanFalse : kCFBooleanTrue));
+	md_put(m, MD_FOCUS_MOVING, CFRetain(af_status == 2 ? kCFBooleanTrue : kCFBooleanFalse));
+	if (f->focus != HAKIOS_CAMERA_NO_FOCUS) {
+		md_put(m, MD_FOCUS_POS, number_i((int64_t)f->focus));
+	}
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
@@ -1265,10 +1284,11 @@ colour_temperature(const struct isp *isp)
  * of the curve.
  */
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
-#define AF_NEAR         64              /* (off the stop at 0) */
-#define AF_FAR          576             /* (S5K2L4 AK7374 focus peak sits within 150..500) */
-#define AF_STEP         36
-#define AF_FINE         8
+#define AF_NEAR         100             /* (S5K2L4 AK7374 infinity side) */
+#define AF_FAR          540             /* (S5K2L4 AK7374 macro side) */
+#define AF_STEP         44
+#define AF_WALK_STEP    96
+#define AF_FINE         10
 
 struct af {
 	int             state;
@@ -1292,10 +1312,11 @@ static void
 af_go(int device, struct af *af, uint32_t target)
 {
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS };
+	uint32_t step = (af->state == AF_SWEEP && af->steps == 0) ? AF_WALK_STEP : AF_STEP;
 
 	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
-	c.a = af->at < af->target ? (af->target - af->at > AF_STEP ? af->at + AF_STEP : af->target) :
-	    (af->at - af->target > AF_STEP ? af->at - AF_STEP : af->target);
+	c.a = af->at < af->target ? (af->target - af->at > step ? af->at + step : af->target) :
+	    (af->at - af->target > step ? af->at - step : af->target);
 	af->at = c.a;
 	/*
 	 * The lens settles in a few milliseconds; what is spoilt is the frame being exposed while it moved
@@ -1653,6 +1674,10 @@ worker(void *context)
 			af.sweep = true;
 		}
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		if (s->af_one_shot && af.state == AF_WATCH) {
+			s->af_one_shot = false;
+			s->af_locked = true;
+		}
 		s->frames++;
 
 		int af_status = 0, focusing_method = 0;
