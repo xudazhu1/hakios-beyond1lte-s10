@@ -1020,31 +1020,10 @@ tl_rpcs(const uint8_t *p, uint16_t n)
 				tl_ascii(ltext, sizeof(ltext), d + 2, tn);
 				nmea_take(ltext);
 				if (tl_has(ltext, "ONCHIP_NMEA")) {
-					say("gps: NMEA: %s\n", ltext);
-				} else if (log_all || hub_log_shown < 200 ||
-				    tl_has(ltext, "LoadMeasEngine") || tl_has(ltext, "INIT_STAGE") ||
-				    tl_has(ltext, "Asic") || tl_has(ltext, "PvtTask") ||
-				    tl_has(ltext, "Indoor") || tl_has(ltext, "FixStatus") ||
-				    tl_has(ltext, "SIGAID") || tl_has(ltext, "assert") ||
-				    tl_has(ltext, "Assert") || tl_has(ltext, "COMMAND NOT RECOGNIZED") ||
-				    tl_has(ltext, "GPS BB") || tl_has(ltext, "SetRefClockParams") ||
-				    tl_has(ltext, "IsExtOsc") || tl_has(ltext, "MeasCNTIN") ||
-				    tl_has(ltext, "SetCntinMeas") || tl_has(ltext, "GetOscOffset") ||
-				    tl_has(ltext, "ME Loaded") || tl_has(ltext, "SetPike") ||
-				    tl_has(ltext, "SetRfType") || tl_has(ltext, "GlMeSrd") ||
-				    tl_has(ltext, "SetRetainEsw") || tl_has(ltext, "SetLoadEsw") ||
-				    tl_has(ltext, "LnaConf") || tl_has(ltext, "RfLoss") ||
-				    tl_has(ltext, "Osc") || tl_has(ltext, "INIT_STAGE") ||
-				    tl_has(ltext, "Asst") || tl_has(ltext, "Eph") || tl_has(ltext, "Alm") ||
-				    tl_has(ltext, "Week") || tl_has(ltext, "Tow") || tl_has(ltext, "Subframe") ||
-				    tl_has(ltext, "BitSync") || tl_has(ltext, "Decode") || tl_has(ltext, "Pex") ||
-				    tl_has(ltext, "PEX") || tl_has(ltext, "Gll") || tl_has(ltext, "GLL") ||
-				    tl_has(ltext, "MicroNav") || tl_has(ltext, "Constellation") ||
-				    tl_has(ltext, "constellation") || tl_has(ltext, "GLONASS") ||
-				    tl_has(ltext, "GALILEO") || tl_has(ltext, "Pike") ||
-				    tl_has(ltext, "Selection") || tl_has(ltext, "Meas") || tl_has(ltext, "SatTrack") ||
-				    tl_has(ltext, "SetTime") || tl_has(ltext, "Utc") || tl_has(ltext, "UTC") ||
-				    tl_has(ltext, "TimeInject")) {
+					if (log_all) {
+						say("gps: NMEA: %s\n", ltext);
+					}
+				} else if (log_all || hub_log_shown < 16) {
 					say("gps: GNSS: hub log: %s\n", ltext);
 					hub_log_shown++;
 				}

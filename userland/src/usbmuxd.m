@@ -5,6 +5,9 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <Security/SecureTransport.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -348,17 +351,25 @@ svc_diagnostics_relay(void *arg)
 	return NULL;
 }
 
-typedef int (*mi_install_fn)(CFStringRef path, CFDictionaryRef opts, void (*cb)(CFDictionaryRef, void *), void *ctx);
-typedef int (*mi_uninstall_fn)(CFStringRef bid, CFDictionaryRef opts, void (*cb)(CFDictionaryRef, void *), void *ctx);
+@interface HakiMIInstallOptions : NSObject
+- (instancetype)initWithLegacyOptionsDictionary:(NSDictionary *)dict;
+@end
 
-static void
-mi_progress_cb(CFDictionaryRef status, void *ctx)
-{
-	struct ld_conn *c = (struct ld_conn *)ctx;
-	if (status != NULL && c != NULL) {
-		ld_send_plist(c, (__bridge NSDictionary *)status);
-	}
-}
+@interface HakiIXUninstallOptions : NSObject
+@end
+
+@interface HakiIXAppInstallCoordinator : NSObject
++ (void)installApplication:(NSURL *)url
+             consumeSource:(BOOL)consume
+                   options:(id)options
+       legacyProgressBlock:(void (^)(NSDictionary *status))progress
+                completion:(void (^)(NSError *error))completion;
++ (BOOL)uninstallAppWithBundleID:(NSString *)bundleID
+                         options:(id)options
+                     disposition:(NSUInteger *)disposition
+                           error:(NSError **)error
+             legacyProgressBlock:(void (^)(NSDictionary *status))progress;
+@end
 
 static void *
 svc_installation_proxy(void *arg)
@@ -408,37 +419,83 @@ svc_installation_proxy(void *arg)
 				NSString *full = [rel hasPrefix:@"/"] ? rel :
 				    [@"/private/var/mobile/Media" stringByAppendingPathComponent:rel];
 				NSDictionary *opts = req[@"ClientOptions"] ?: @{ @"PackageType": @"User" };
-				void *h = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
-				mi_install_fn fn = h ? (mi_install_fn)dlsym(h, "MobileInstallationInstallForLaunchServices") : NULL;
-				if (fn == NULL && h != NULL) {
-					fn = (mi_install_fn)dlsym(h, "MobileInstallationInstall");
-				}
-				if (fn == NULL) {
-					fprintf(stderr, "usbmuxd: MobileInstallationInstall symbol not found (%s)\n", dlerror() ?: "?");
-					ld_send_plist(&c, @{ @"Error": @"APIInternalError", @"ErrorDescription": @"MobileInstallation unavailable" });
+				(void)chown(full.UTF8String, 501, 501);
+				(void)chmod(full.UTF8String, 0666);
+
+				(void)dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
+				(void)dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
+				Class ixCls = NSClassFromString(@"IXAppInstallCoordinator");
+				Class optCls = NSClassFromString(@"MIInstallOptions");
+				SEL installSel = @selector(installApplication:consumeSource:options:legacyProgressBlock:completion:);
+				if (ixCls == Nil || ![ixCls respondsToSelector:installSel]) {
+					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator unavailable (cls=%p)\n", (__bridge void *)ixCls);
+					ld_send_plist(&c, @{ @"Error": @"APIInternalError", @"ErrorDescription": @"InstallCoordination unavailable" });
 				} else {
-					ld_send_plist(&c, @{ @"Status": @"CreatingStagingDirectory", @"PercentComplete": @10 });
-					int r = fn((__bridge CFStringRef)full, (__bridge CFDictionaryRef)opts, mi_progress_cb, &c);
-					fprintf(stderr, "usbmuxd: MobileInstallationInstall(%s) -> %d\n", full.UTF8String, r);
-					if (r == 0) {
+					id miOpts = (optCls != Nil) ? [(HakiMIInstallOptions *)[optCls alloc] initWithLegacyOptionsDictionary:opts] : nil;
+					NSURL *url = [NSURL fileURLWithPath:full];
+					dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+					__block NSError *instErr = nil;
+					struct ld_conn *cp = &c;
+					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator installing %s (opts=%s)\n",
+					    full.UTF8String, miOpts ? "MIInstallOptions" : "nil");
+					[(Class)ixCls installApplication:url
+					                   consumeSource:NO
+					                         options:miOpts
+					             legacyProgressBlock:^(NSDictionary *status) {
+						if (status != nil) {
+							fprintf(stderr, "usbmuxd: install progress: %s (%d%%)\n",
+							    status[@"Status"] ? [status[@"Status"] UTF8String] : "-",
+							    status[@"PercentComplete"] ? [status[@"PercentComplete"] intValue] : -1);
+							ld_send_plist(cp, status);
+						}
+					}
+					                      completion:^(NSError *error) {
+						instErr = error;
+						dispatch_semaphore_signal(sem);
+					}];
+					dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+					if (instErr == nil) {
+						fprintf(stderr, "usbmuxd: install SUCCESS: %s\n", full.UTF8String);
 						ld_send_plist(&c, @{ @"Status": @"Complete" });
 					} else {
+						NSString *desc = [NSString stringWithFormat:@"%@ (%ld): %@",
+						    instErr.domain ?: @"Error", (long)instErr.code,
+						    instErr.localizedDescription ?: @""];
+						fprintf(stderr, "usbmuxd: install FAILED: %s\n", desc.UTF8String);
 						ld_send_plist(&c, @{
 							@"Error": @"InstallFailed",
-							@"ErrorDescription": [NSString stringWithFormat:@"MobileInstallation returned %d", r],
+							@"ErrorDescription": desc,
 						});
 					}
 				}
 			} else if ([cmd isEqualToString:@"Uninstall"]) {
 				NSString *bid = req[@"ApplicationIdentifier"] ?: @"";
-				void *h = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_NOW);
-				mi_uninstall_fn fn = h ? (mi_uninstall_fn)dlsym(h, "MobileInstallationUninstallForLaunchServices") : NULL;
-				if (fn == NULL && h != NULL) {
-					fn = (mi_uninstall_fn)dlsym(h, "MobileInstallationUninstall");
-				}
-				int r = fn ? fn((__bridge CFStringRef)bid, NULL, mi_progress_cb, &c) : -1;
-				if (r == 0) {
-					ld_send_plist(&c, @{ @"Status": @"Complete" });
+				(void)dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW);
+				Class ixCls = NSClassFromString(@"IXAppInstallCoordinator");
+				Class uoptCls = NSClassFromString(@"IXUninstallOptions");
+				SEL unSel = @selector(uninstallAppWithBundleID:options:disposition:error:legacyProgressBlock:);
+				if (ixCls != Nil && [ixCls respondsToSelector:unSel]) {
+					id uopts = (uoptCls != Nil) ? [[uoptCls alloc] init] : nil;
+					NSUInteger disp = 0;
+					NSError *uerr = nil;
+					struct ld_conn *cp = &c;
+					BOOL ok = [(Class)ixCls uninstallAppWithBundleID:bid
+					                                         options:uopts
+					                                     disposition:&disp
+					                                           error:&uerr
+					                             legacyProgressBlock:^(NSDictionary *status) {
+						if (status != nil) {
+							ld_send_plist(cp, status);
+						}
+					}];
+					if (ok) {
+						ld_send_plist(&c, @{ @"Status": @"Complete" });
+					} else {
+						ld_send_plist(&c, @{
+							@"Error": @"UninstallFailed",
+							@"ErrorDescription": uerr.localizedDescription ?: @"Uninstall failed",
+						});
+					}
 				} else {
 					ld_send_plist(&c, @{ @"Error": @"UninstallFailed" });
 				}
@@ -885,6 +942,7 @@ lockdown_client_thread(void *arg)
 int
 main(void)
 {
+	setvbuf(stderr, NULL, _IOLBF, 0);
 	signal(SIGPIPE, SIG_IGN);
 	@autoreleasepool {
 		init_device_keys();

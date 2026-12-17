@@ -855,6 +855,8 @@ bulk_down(void)
 		wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
 		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE)));
 		lck_mtx_lock(&mux_mtx);
+		mux_rx_head = mux_rx_tail = 0;
+		mux_tx_head = mux_tx_tail = 0;
 		wakeup(&mux_rx_wait);
 		wakeup(&mux_tx_wait);
 		lck_mtx_unlock(&mux_mtx);
@@ -2761,17 +2763,23 @@ mux_cdev_write(__unused dev_t dev, struct uio *uio, int ioflag)
 	}
 	lck_mtx_lock(&mux_mtx);
 	while ((mux_tx_head - mux_tx_tail) >= MUX_SLOTS) {
-		if (ioflag & IO_NDELAY) {
+		if (acm.config == 0 || (ioflag & IO_NDELAY)) {
 			lck_mtx_unlock(&mux_mtx);
 			kfree_data(buf, len);
-			return EWOULDBLOCK;
+			return (ioflag & IO_NDELAY) ? EWOULDBLOCK : 0;
 		}
-		err = msleep(&mux_tx_wait, &mux_mtx, PCATCH | PZERO, "usbmux_tx", NULL);
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000 };
+		err = msleep(&mux_tx_wait, &mux_mtx, PCATCH | PZERO, "usbmux_tx", &ts);
 		if (err != 0) {
 			lck_mtx_unlock(&mux_mtx);
 			kfree_data(buf, len);
-			return err;
+			return (err == EWOULDBLOCK) ? 0 : err;
 		}
+	}
+	if (acm.config == 0) {
+		lck_mtx_unlock(&mux_mtx);
+		kfree_data(buf, len);
+		return 0;
 	}
 	{
 		struct mux_pkt *pkt = &mux_tx_q[mux_tx_head % MUX_SLOTS];
