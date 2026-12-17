@@ -679,6 +679,48 @@ svc_springboard(void *arg)
 }
 
 static void *
+svc_heartbeat(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			ld_send_plist(&c, @{ @"Command": @"Polo" });
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
+svc_assertion_agent(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			ld_send_plist(&c, @{ @"Status": @"Success" });
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
 svc_house_arrest(void *arg)
 {
 	int lfd = *(int *)arg;
@@ -721,11 +763,13 @@ build_default_values(void)
 		@"DeviceColor": @"1",
 		@"DeviceName": @"HakiOS S10",
 		@"DevicePublicKey": g_pub_pem ?: [NSData data],
+		@"DieID": @0x0000109820001234ULL,
 		@"FirmwareVersion": @"iBoot-8422.121.1",
 		@"HardwareModel": @"D22AP",
 		@"HardwarePlatform": @"t8015",
 		@"HasSiDP": @YES,
 		@"HostAttached": @YES,
+		@"InternationalMobileEquipmentIdentity": @"356938035643809",
 		@"ModelNumber": @"MQA52",
 		@"PairRecordProtectionClass": @4,
 		@"PartitionType": @"GUID_partition_scheme",
@@ -736,6 +780,9 @@ build_default_values(void)
 		@"ProtocolVersion": @"2",
 		@"RegionInfo": @"CH/A",
 		@"SerialNumber": DEVICE_SERIAL,
+		@"SoftwareBehavior": [NSData dataWithBytes:"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" length:16],
+		@"SupportedDeviceFamilies": @[@1],
+		@"TelephonyCapability": @YES,
 		@"TimeIntervalSince1970": @((double)time(NULL)),
 		@"TimeZone": @"Asia/Shanghai",
 		@"TimeZoneOffsetFromUTC": @28800.0,
@@ -799,6 +846,12 @@ build_domain_values(NSString *domain)
 	}
 	if ([domain isEqualToString:@"com.apple.mobile.backup"]) {
 		return @{ @"WillEncrypt": @NO, @"CloudBackupEnabled": @NO };
+	}
+	if ([domain isEqualToString:@"com.apple.mobile.restriction"]) {
+		return @{ @"ProhibitAppInstall": @NO, @"ProhibitAppRemove": @NO };
+	}
+	if ([domain isEqualToString:@"com.apple.mobile.user_preferences"]) {
+		return @{ @"DiagnosticsSubmissionEnabled": @NO };
 	}
 	return @{};
 }
@@ -888,6 +941,12 @@ lockdown_client_thread(void *arg)
 					if (v != nil) {
 						resp[@"Value"] = v;
 					} else {
+						static unsigned miss_log;
+						if (miss_log < 15) {
+							miss_log++;
+							fprintf(stderr, "usbmuxd: GetValue missing domain=%s key=%s\n",
+							    domain ? domain.UTF8String : "-", key.UTF8String);
+						}
 						resp[@"Error"] = @"MissingValue";
 					}
 				} else {
@@ -973,6 +1032,10 @@ lockdown_client_thread(void *arg)
 					port = start_simple_service(svc_image_mounter);
 				} else if ([svc isEqualToString:@"com.apple.springboardservices"]) {
 					port = start_simple_service(svc_springboard);
+				} else if ([svc isEqualToString:@"com.apple.mobile.heartbeat"]) {
+					port = start_simple_service(svc_heartbeat);
+				} else if ([svc isEqualToString:@"com.apple.mobile.assertion_agent"]) {
+					port = start_simple_service(svc_assertion_agent);
 				}
 				if (port != 0) {
 					ld_send_plist(&c, @{
