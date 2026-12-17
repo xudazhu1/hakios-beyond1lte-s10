@@ -651,6 +651,7 @@ camera_hw_up(bool verbose)
 	}
 	upd(g_csis0, 0x0004, 8, 2, CAM_LANES - 1u);
 	upd(g_csis0, 0x0004, 10, 2, 2u);
+	wr(g_csis0, 0x0500, 0x1u); /* DEBUG_OPTION_SUITE: ENABLE_PIXEL_ALIGN_MODE (Exynos 9820 CSIS v5.2) */
 	wr(g_csis0, 0x0704, (0xFu << 1) | 1u);
 
 	/* 9. Configure COMMON_DMA & WDMA0 VC0 */
@@ -1032,10 +1033,12 @@ hakios_s10_camera_probe(void)
 		uint32_t w_int = rd(g_wdma0, 0x0408);
 		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
-		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x act_fmt=%#x mid_raw=%04x %04x %04x %04x %04x %04x %04x %04x\n",
-		    fcnt, c_fcnt, c_int0, w_int, rd(g_wdma0, 0x0098),
+		uint32_t mid1 = (CAM_H / 2u + 1u) * CAM_W + (CAM_W / 2u);
+		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x dbg_opt=%#x act_fmt=%#x\n",
+		    fcnt, c_fcnt, c_int0, w_int, rd(g_csis0, 0x0500), rd(g_wdma0, 0x0098));
+		say("cam_s10: mid_even=%04x %04x %04x %04x  mid_odd=%04x %04x %04x %04x\n",
 		    p[mid], p[mid + 1], p[mid + 2], p[mid + 3],
-		    p[mid + 4], p[mid + 5], p[mid + 6], p[mid + 7]);
+		    p[mid1], p[mid1 + 1], p[mid1 + 2], p[mid1 + 3]);
 	}
 	camera_hw_down();
 
