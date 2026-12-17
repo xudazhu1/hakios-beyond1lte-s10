@@ -117,6 +117,19 @@
 #define EXYNOS_GPIO_PERIC1_GPH0               0x0E0u         /* the bank of SCL (pin 6) and SDA (pin 7) */
 #define EXYNOS_GPIO_PERIC1_GPH1               0x100u         /* the bank of the two reset lines (pins 1, 2) */
 
+/* PERIC1's USI10 (hsi2c_24, hsi2c@10920000): the camera/flash sub-PMIC S2MPB02 at 0x59
+ * (beyond1lte_kor_26.dts fragment@74 -> hsi2c_24; dt-exynos9820.dts: usi_10 = /usi@10821038,
+ * hsi2c24-bus = gpp6-0/1 func 2; cmucal-sfr.c: RSTNSYNC +0x2078, IPCLK +0x20E8, PCLK +0x20EC,
+ * QCH +0x3060, DIV +0x1828, MUX +0x0260). */
+#define EXYNOS_PERIC1_USI10_MODE_PA           0x10821038UL
+#define EXYNOS_PERIC1_USI10_HSI2C0_PA         0x10920000UL
+#define EXYNOS_PERIC1_USI10_GATE0             0x2078u
+#define EXYNOS_PERIC1_USI10_GATE1             0x20E8u
+#define EXYNOS_PERIC1_USI10_GATE2             0x20ECu
+#define EXYNOS_PERIC1_USI10_QCH               0x3060u
+#define EXYNOS_PERIC1_USI10_DIV               0x1828u
+#define EXYNOS_PERIC1_USI10_MUX               0x0260u
+
 /* PERIC1's USI16: the GNSS hub's SPI (spi@10970000), and the chip's handshake pins on ALIVE and PERIC0.
  *   the bus     the S10's device tree (beyond1lte_kor_26.dts, fragment@2: target spi_17, BCM4773@0 with
  *               spi-max-frequency 25 MHz, spi-cpol, spi-cpha; spi17-bus gph0-0..2 and spi17-cs-func gph0-3,

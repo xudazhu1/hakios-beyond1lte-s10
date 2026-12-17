@@ -71,17 +71,26 @@
 #define GPIO_PERIC0_PA  EXYNOS_GPIO_PERIC0_PA
 #define GPIO_PERIC1_PA  EXYNOS_GPIO_PERIC1_PA
 #define GPG2            0x0C0           /* in PERIC0's: torch1 is pin 4 */
-#define GPG3            0x0C0           /* in PERIC1's: flash1 is pin 5 */
+#define GPG3            0x0C0           /* in PERIC1's: flash1 is pin 5 (S9) or pin 6 (S10) */
 #define TORCH_PIN       4
-#define FLASH_PIN       5
+#ifdef EXYNOS_GPIO_CMGP_PA
+#define FLASH_PIN       6               /* S10 (beyond1lte_kor_26.dts): flash1-gpio = <&gpg3 6 1> */
+#else
+#define FLASH_PIN       5               /* S9 (starlte): flash1-gpio = <&gpg3 5 1> */
+#endif
 
 static struct hakios_hsi2c bus = {
 	.name = "s2mpb02",
 	.regs_pa = EXYNOS_PERIC1_USI10_HSI2C0_PA,                  /* hsi2c@10920000: USI10 of PERIC1 */
 	.usi_mode_pa = EXYNOS_PERIC1_USI10_MODE_PA,              /* its mode word */
 	.cmu_pa = EXYNOS_CMU_PERIC1_PA, .cmu_size = 0x4000,       /* CMU_PERIC1 */
+#ifdef EXYNOS_GPIO_CMGP_PA
+	.gates = { EXYNOS_PERIC1_USI10_GATE0, EXYNOS_PERIC1_USI10_GATE1, EXYNOS_PERIC1_USI10_GATE2 }, .ngates = 3,
+	.qch = EXYNOS_PERIC1_USI10_QCH, .div = EXYNOS_PERIC1_USI10_DIV, .mux = EXYNOS_PERIC1_USI10_MUX,
+#else
 	.gates = { 0x2048, 0x20AC, 0x2114, 0x2118 }, .ngates = 4,
 	.qch = 0x3050, .div = 0x1828, .mux = 0x0120,       /* DIV_CLK_PERIC1_USI10_USI; MUX_CLKCMU_PERIC1_IP_USER */
+#endif
 	.pins_pa = EXYNOS_GPIO_PERIC1_PA + 0x40,                  /* PERIC1's GPIO, bank gpp6: SCL pin 0, SDA pin 1 */
 	.pins_mask = 0xffu, .pins_want = 0x22u,
 	.ipclk_mhz = 200, .bus_hz = 400000,
@@ -93,6 +102,8 @@ static uint64_t lit_since;
 static uint32_t max_secs = 30;
 static uint32_t torch_code_max = TORCH_CODE_MAX;   /* torch_code_max: the brightest torch code iOS's 1000 maps to (1-9) */
 static bool broken;                     /* a write did not read back, or the bus failed: no more writing */
+static bool s2mpb02_ready;              /* true once torch_thread has mapped and configured the chip */
+static bool torch_dev_made;             /* true once /dev/hakios-torch was created synchronously */
 static lck_mtx_t *torch_lock;
 
 static inline uint32_t
@@ -288,7 +299,9 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		level = 1000;
 	}
 	lck_mtx_lock(torch_lock);
-	if (level != 0 && too_hot()) {
+	if (!s2mpb02_ready) {
+		error = EAGAIN;
+	} else if (level != 0 && too_hot()) {
 		say("s2mpb02: the battery is above %d C: the light stays off\n", HOT_C);
 		dark();
 		error = EBUSY;
@@ -346,9 +359,9 @@ torch_thread(void *arg, __unused wait_result_t result)
 	if (peric0 == 0 || peric1 == 0 || !hakios_hsi2c_map(&bus, say)) {
 		goto out;
 	}
-	say("s2mpb02: 1: torch1 (gpg2-4): CON %x DAT %x; flash1 (gpg3-5): CON %x DAT %x\n",
-	    (rd(peric0 + GPG2, 0) >> (4 * TORCH_PIN)) & 0xf, (rd(peric0 + GPG2, 4) >> TORCH_PIN) & 1,
-	    (rd(peric1 + GPG3, 0) >> (4 * FLASH_PIN)) & 0xf, (rd(peric1 + GPG3, 4) >> FLASH_PIN) & 1);
+	say("s2mpb02: 1: torch1 (gpg2-%u): CON %x DAT %x; flash1 (gpg3-%u): CON %x DAT %x\n",
+	    TORCH_PIN, (rd(peric0 + GPG2, 0) >> (4 * TORCH_PIN)) & 0xf, (rd(peric0 + GPG2, 4) >> TORCH_PIN) & 1,
+	    FLASH_PIN, (rd(peric1 + GPG3, 0) >> (4 * FLASH_PIN)) & 0xf, (rd(peric1 + GPG3, 4) >> FLASH_PIN) & 1);
 	hakios_s2mpb02_bus_lock();
 	hakios_hsi2c_power(&bus);
 	hakios_hsi2c_reset(&bus);
@@ -386,15 +399,20 @@ torch_thread(void *arg, __unused wait_result_t result)
 	PE_parse_boot_argn("torch_code_max", &torch_code_max, sizeof(torch_code_max));
 	torch_code_max = torch_code_max == 0 ? TORCH_CODE_MAX : torch_code_max > TORCH_CODE_CAP ? TORCH_CODE_CAP : torch_code_max;
 	max_secs = max_secs == 0 ? 30 : max_secs > 120 ? 120 : max_secs;
-	{
+	if (!torch_dev_made) {
 		int major = cdevsw_add(-1, &torch_cdevsw);
 
 		if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch") == NULL) {
 			say("s2mpb02: 3: /dev/hakios-torch cannot be made\n");
 			goto out;
 		}
+		torch_dev_made = true;
 	}
-	say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, %u s at a time at most\n", max_secs);
+	lck_mtx_lock(torch_lock);
+	s2mpb02_ready = true;
+	lck_mtx_unlock(torch_lock);
+	say("s2mpb02: 3: /dev/hakios-torch: the flashlight for iOS, %u s at a time at most (code_max=%u)\n",
+	    max_secs, torch_code_max);
 	for (;;) {
 		delay_for_interval(100, NSEC_PER_MSEC);
 		lck_mtx_lock(torch_lock);
@@ -423,16 +441,31 @@ hakios_s2mpb02_torch_init(void)
 	thread_t thread;
 	kern_return_t result;
 
+#ifdef EXYNOS_GPIO_CMGP_PA
+	steps = 3;      /* S10: default to iOS flashlight service (/dev/hakios-torch); torch=0 disables */
+	(void)PE_parse_boot_argn("torch", &steps, sizeof(steps));
+	if (steps == 0) {
+		return;
+	}
+#else
 	if (!PE_parse_boot_argn("torch", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
+#endif
 	if (pe_arm_get_soc_base_phys() != EXYNOS_SOC_BASE_PA) {
-		return;                 /* not the Exynos 9810's (the POCO's torch=N is its own driver's) */
+		return;                 /* not the Exynos 9810/9820's (the POCO's torch=N is its own driver's) */
 	}
 	if (PE_parse_boot_argn("cam_s9", &camera, sizeof(camera)) && camera != 0) {
 		say("s2mpb02: cam_s9=%u shares this controller; camera discovery was started first\n", camera);
 	}
 	torch_lock = lck_mtx_alloc_init(lck_grp_alloc_init("s2mpb02", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+	if (steps >= 3 && !torch_dev_made) {
+		int major = cdevsw_add(-1, &torch_cdevsw);
+
+		if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch") != NULL) {
+			torch_dev_made = true;
+		}
+	}
 	result = kernel_thread_start(torch_thread, (void *)(uintptr_t)steps, &thread);
 	if (result == KERN_SUCCESS) {
 		thread_deallocate(thread);
