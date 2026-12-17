@@ -42,8 +42,9 @@ extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 #define PB03_ON                 0x80u
 #define PB03_VSEL               0x3Fu
 
-/* S2MPB02 rails used by S5K2L4 */
-#define PB02_BUCK1_CTRL1        0x16    /* bit 7 enable */
+/* S2MPB02 rails used by S5K2L4 (from s2mpb02-regulator.h) */
+#define PB02_BUCK1_CTRL1        0x0B    /* S2MPB02_REG_B1CTRL1: bit 7 enable (1.3V feed for S2MPB03) */
+#define PB02_BUCK2_CTRL1        0x0D    /* S2MPB02_REG_B2CTRL1: bit 7 enable (VDD_EXT_1P3_PB02) */
 #define PB02_LDO10_CTRL         0x27    /* VDDD_1.8V_OIS: bit 7 enable, [6:0] vsel (600 + 25*n -> 48 = 1.8V) */
 #define PB02_LDO14_CTRL         0x2B    /* VDDAF_COMMON_CAM: 3.3V -> 108 (0x6C) */
 
@@ -188,10 +189,10 @@ hakios_s10_camera_probe(void)
 {
 	uint32_t enable = 1;
 	vm_offset_t peric0 = 0, peric1 = 0, cmgp_gpio = 0, cmu_top = 0, cmu_apm = 0;
-	uint8_t pb02_b1 = 0, pb02_l10 = 0, pb02_l14 = 0;
+	uint8_t pb02_b1 = 0, pb02_b2 = 0, pb02_l10 = 0, pb02_l14 = 0;
 	uint8_t pb03_id = 0, pb03_st = 0, pb03_orig[7] = { 0 };
 	bool pb03_mine[7] = { false };
-	bool pb02_b1_mine = false, pb02_l10_mine = false, pb02_l14_mine = false;
+	bool pb02_b1_mine = false, pb02_b2_mine = false, pb02_l10_mine = false, pb02_l14_mine = false;
 	uint32_t mux_orig = 0, div_orig = 0, gate_orig = 0, qch_orig = 0;
 	bool clk_on = false;
 	uint16_t model_id = 0, rev_id = 0;
@@ -220,11 +221,12 @@ hakios_s10_camera_probe(void)
 		}
 	}
 
-	/* Check S2MPB02 BUCK1 / LDO10 / LDO14 */
+	/* Check S2MPB02 BUCK1 / BUCK2 / LDO10 / LDO14 */
 	if (hakios_s2mpb02_reg_get(PB02_BUCK1_CTRL1, &pb02_b1) == 0 &&
+	    hakios_s2mpb02_reg_get(PB02_BUCK2_CTRL1, &pb02_b2) == 0 &&
 	    hakios_s2mpb02_reg_get(PB02_LDO10_CTRL, &pb02_l10) == 0 &&
 	    hakios_s2mpb02_reg_get(PB02_LDO14_CTRL, &pb02_l14) == 0) {
-		say("cam_s10: pb02 found: BUCK1=%#x LDO10=%#x LDO14=%#x\n", pb02_b1, pb02_l10, pb02_l14);
+		say("cam_s10: pb02 found: B1=%#x B2=%#x LDO10=%#x LDO14=%#x\n", pb02_b1, pb02_b2, pb02_l10, pb02_l14);
 	} else {
 		say("cam_s10: pb02 read failed\n");
 		return;
@@ -281,6 +283,13 @@ hakios_s10_camera_probe(void)
 		pb02_b1_mine = true;
 		delay(500);
 	}
+	if (!(pb02_b2 & 0x80)) {
+		if (hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, 0x80, 0x80) != 0) {
+			goto power_down;
+		}
+		pb02_b2_mine = true;
+		delay(500);
+	}
 	{
 		static const uint8_t order[] = { 3, 5, 4, 0, 2, 1 }; /* LDO4, LDO6, LDO5, LDO1, LDO3, LDO2 */
 		for (size_t k = 0; k < sizeof(order); k++) {
@@ -315,8 +324,10 @@ hakios_s10_camera_probe(void)
 	}
 	delay(1000);
 
-	/* Enable I2C_CAM0 bus and MCLK0 pin */
+	/* Enable I2C_CAM0 bus (with internal pull-ups on gpc0-0/1) and MCLK0 pin */
 	hakios_hsi2c_power(&cam0_bus);
+	pin_set(peric1 + GPC0_OFF, 0, 2, 3, -1);
+	pin_set(peric1 + GPC0_OFF, 1, 2, 3, -1);
 	hakios_hsi2c_reset(&cam0_bus);
 	pin_set(peric1 + GPC1_OFF, MCLK_PIN, 2, 0, -1);
 	delay(2000);
@@ -354,6 +365,9 @@ power_down:
 				(void)pb03_put_ldo(idx, false);
 			}
 		}
+	}
+	if (pb02_b2_mine) {
+		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, 0x80, 0x00);
 	}
 	if (pb02_b1_mine) {
 		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL1, 0x80, 0x00);

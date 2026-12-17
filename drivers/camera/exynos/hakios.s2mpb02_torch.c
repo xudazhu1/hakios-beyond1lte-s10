@@ -171,7 +171,7 @@ hakios_s2mpb02_reg_get(uint8_t reg, uint8_t *val)
 	return get(reg, val) == 0 ? 0 : -1;
 }
 
-/* Camera rails on S2MPB02 (0x16..0x2F: BUCK1/2 and LDOs). Every write is read back. */
+/* Camera rails on S2MPB02 (0x0B..0x10 BUCK1/2/BB, 0x1E..0x2F LDO1..18; never touches FLED 0x12..0x1B). */
 int
 hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val)
 {
@@ -179,7 +179,7 @@ hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val)
 	uint8_t msg[2];
 	uint32_t r;
 
-	if (!bus.regs || reg < 0x16 || reg > 0x2F) {
+	if (!bus.regs || !((reg >= 0x0B && reg <= 0x10) || (reg >= 0x1E && reg <= 0x2F))) {
 		return -1;
 	}
 	hakios_s2mpb02_bus_lock();
