@@ -864,6 +864,7 @@ lockdown_client_thread(void *arg)
 			} else if ([cmd isEqualToString:@"StartSession"]) {
 				NSString *hostID = req[@"HostID"] ?: @"default";
 				if (![[NSFileManager defaultManager] fileExistsAtPath:pair_path(hostID)]) {
+					fprintf(stderr, "usbmuxd: StartSession InvalidHostID=%s\n", hostID.UTF8String);
 					ld_send_plist(&c, @{ @"Request": @"StartSession", @"Error": @"InvalidHostID" });
 					continue;
 				}

@@ -472,6 +472,9 @@ afc_serve_client(int fd, const char *root_dir)
 				ok = send_afc_status(fd, h.packet_num, errno_to_afc(errno));
 				break;
 			}
+			if (mode >= 3) {
+				fprintf(stderr, "usbmuxd: afc open-write %s\n", full);
+			}
 			handles[slot] = f;
 			uint64_t handle = (uint64_t)slot;
 			ok = send_afc_packet(fd, h.packet_num, AFC_OP_FILE_OPEN_RES, &handle, sizeof(handle), NULL, 0);

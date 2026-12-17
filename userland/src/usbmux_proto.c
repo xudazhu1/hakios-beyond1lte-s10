@@ -25,8 +25,9 @@
 
 #define MAX_CONNS         64
 #define MUX_MAX_PKT       16384
+#define MUX_RX_MAX_PKT    (256u * 1024u)
 #define MUX_MAX_PAYLOAD   14336   /* leaves room for 16B mux + 20B tcp header within 16KB */
-#define DEV_WIN_BYTES     (128u * 1024u)
+#define DEV_WIN_BYTES     (64u * 1024u)
 
 #define TH_FIN_BIT 0x01
 #define TH_SYN_BIT 0x02
@@ -235,6 +236,8 @@ connect_local(uint16_t port)
 	}
 	int one = 1;
 	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -361,9 +364,12 @@ static void *
 usb_rx_thread(void *arg)
 {
 	(void)arg;
-	uint8_t buf[MUX_MAX_PKT];
+	uint8_t *buf = malloc(MUX_RX_MAX_PKT);
+	if (buf == NULL) {
+		return NULL;
+	}
+	size_t acc = 0;
 
-	static unsigned rx_dbg = 0;
 	for (;;) {
 		if (mux_fd < 0) {
 			mux_fd = open("/dev/hakios-usbmux", O_RDWR);
@@ -371,9 +377,15 @@ usb_rx_thread(void *arg)
 				sleep(1);
 				continue;
 			}
+			acc = 0;
 			fprintf(stderr, "usbmuxd: opened /dev/hakios-usbmux\n");
 		}
-		ssize_t n = read(mux_fd, buf, sizeof(buf));
+		size_t space = MUX_RX_MAX_PKT - acc;
+		if (space == 0) {
+			acc = 0;
+			space = MUX_RX_MAX_PKT;
+		}
+		ssize_t n = read(mux_fd, buf + acc, space > MUX_MAX_PKT ? MUX_MAX_PKT : space);
 		if (n <= 0) {
 			if (n < 0 && errno == EINTR) {
 				continue;
@@ -381,31 +393,37 @@ usb_rx_thread(void *arg)
 			usleep(10000);
 			continue;
 		}
-		if (rx_dbg < 16) {
-			rx_dbg++;
-			char hex[128];
-			size_t p = 0, show = (size_t)n > 32 ? 32 : (size_t)n;
-			for (size_t i = 0; i < show && p + 3 < sizeof(hex); i++) {
-				p += (size_t)snprintf(hex + p, sizeof(hex) - p, "%02x ", buf[i]);
-			}
-			fprintf(stderr, "usbmuxd: rx #%u (%zd B): %s\n", rx_dbg, n, hex);
-		}
-		if (n < 8) {
+		acc += (size_t)n;
+		if (acc < 8) {
 			continue;
 		}
 		uint32_t proto = ntohl(*(uint32_t *)(buf + 0));
 		uint32_t pkt_len = ntohl(*(uint32_t *)(buf + 4));
-		if (pkt_len > (uint32_t)n) {
-			pkt_len = (uint32_t)n;
+		if (pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT) {
+			fprintf(stderr, "usbmuxd: drop invalid mux pkt proto=%u len=%u (acc=%zu)\n", proto, pkt_len, acc);
+			acc = 0;
+			continue;
+		}
+		if (acc < pkt_len) {
+			/* Reassemble multi-chunk USB transfer (> 16 KB) */
+			continue;
+		}
+		size_t cur_len = pkt_len;
+		if (cur_len > MUX_MAX_PKT) {
+			static unsigned big_log;
+			if (big_log < 8) {
+				big_log++;
+				fprintf(stderr, "usbmuxd: reassembled big mux pkt %zu B\n", cur_len);
+			}
 		}
 
 		if (proto == MUX_PROTO_VERSION) {
 			uint32_t major = 1, minor = 0;
-			if (pkt_len >= 28) {
+			if (cur_len >= 28) {
 				const struct mux_ver_body *vb = (const struct mux_ver_body *)(buf + 16);
 				major = ntohl(vb->major);
 				minor = ntohl(vb->minor);
-			} else if (pkt_len >= 16) {
+			} else if (cur_len >= 16) {
 				major = ntohl(*(uint32_t *)(buf + 8));
 				minor = ntohl(*(uint32_t *)(buf + 12));
 			}
@@ -414,28 +432,34 @@ usb_rx_thread(void *arg)
 			mux_ver = (major >= 2) ? 2 : 1;
 			mux_tx_seq = 0;
 			mux_rx_seq = 0;
-			fprintf(stderr, "usbmuxd: host version %u.%u (len=%u) -> negotiated v%d\n", major, minor, pkt_len, mux_ver);
-			send_version_reply((uint32_t)mux_ver, 0, pkt_len);
+			fprintf(stderr, "usbmuxd: host version %u.%u (len=%zu) -> negotiated v%d\n", major, minor, cur_len, mux_ver);
+			send_version_reply((uint32_t)mux_ver, 0, (uint32_t)cur_len);
 			pthread_mutex_unlock(&mux_lock);
 			wake_tx_thread();
-			continue;
-		}
-
-		size_t hdr_len = 8;
-		if (mux_ver >= 2 && pkt_len >= sizeof(struct mux_v2_hdr)) {
-			const struct mux_v2_hdr *mh = (const struct mux_v2_hdr *)buf;
-			if (ntohl(mh->magic) == MUX_V2_MAGIC) {
-				pthread_mutex_lock(&mux_lock);
-				mux_rx_seq = ntohs(mh->tx_seq);
-				pthread_mutex_unlock(&mux_lock);
-				hdr_len = sizeof(struct mux_v2_hdr);
+		} else {
+			size_t hdr_len = 8;
+			if (mux_ver >= 2 && cur_len >= sizeof(struct mux_v2_hdr)) {
+				const struct mux_v2_hdr *mh = (const struct mux_v2_hdr *)buf;
+				if (ntohl(mh->magic) == MUX_V2_MAGIC) {
+					pthread_mutex_lock(&mux_lock);
+					mux_rx_seq = ntohs(mh->tx_seq);
+					pthread_mutex_unlock(&mux_lock);
+					hdr_len = sizeof(struct mux_v2_hdr);
+				}
+			}
+			if (proto == MUX_PROTO_TCP && cur_len > hdr_len) {
+				handle_tcp(buf + hdr_len, cur_len - hdr_len);
 			}
 		}
 
-		if (proto == MUX_PROTO_TCP && pkt_len > hdr_len) {
-			handle_tcp(buf + hdr_len, pkt_len - hdr_len);
+		if (acc > cur_len) {
+			memmove(buf, buf + cur_len, acc - cur_len);
+			acc -= cur_len;
+		} else {
+			acc = 0;
 		}
 	}
+	free(buf);
 	return NULL;
 }
 
