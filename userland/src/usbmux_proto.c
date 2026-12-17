@@ -543,9 +543,21 @@ tcp_tx_thread(void *arg)
 				continue;
 			}
 			if (got > 0) {
-				send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
-				    TH_ACK_BIT, data, (size_t)got);
-				conns[idx].my_seq += (uint32_t)got;
+				size_t hdr_sz = (mux_ver >= 2 ? sizeof(struct mux_v2_hdr) : 8) + sizeof(struct mux_tcp_hdr);
+				if (((hdr_sz + (size_t)got) & 511u) == 0 && got > 1) {
+					/* Split 1 byte off so USB Bulk IN never lands on a 512B MPS boundary (no ZLP needed) */
+					size_t first = (size_t)got - 1;
+					send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
+					    TH_ACK_BIT, data, first);
+					conns[idx].my_seq += (uint32_t)first;
+					send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
+					    TH_ACK_BIT, data + first, 1);
+					conns[idx].my_seq += 1;
+				} else {
+					send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
+					    TH_ACK_BIT, data, (size_t)got);
+					conns[idx].my_seq += (uint32_t)got;
+				}
 			} else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
 				send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
 				    TH_FIN_BIT | TH_ACK_BIT, NULL, 0);

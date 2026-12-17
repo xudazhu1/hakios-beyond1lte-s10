@@ -337,7 +337,7 @@ static struct mux_pkt *mux_rx_q, *mux_tx_q;
 static uint32_t mux_rx_head, mux_rx_tail, mux_tx_head, mux_tx_tail;
 static bool mux_tx_need_zlp;
 static uint64_t n_mux_rx, n_mux_tx, n_mux_rx_drop;
-static uint64_t mux_fast_until;
+static uint64_t mux_fast_until, mux_in_started_at;
 static LCK_GRP_DECLARE(mux_grp, "hakios_usbmux");
 static LCK_MTX_DECLARE(mux_mtx, &mux_grp);
 static int mux_rx_wait, mux_tx_wait;
@@ -861,6 +861,7 @@ pump_mux_in(void)
 	}
 	if (mux_tx_need_zlp) {
 		mux_tx_need_zlp = false;
+		mux_in_started_at = mach_absolute_time();
 		(void)start_xfer(PEP_MUX_IN, dma_pa + MUX_IN_OFF, 0, TRBCTL_NORMAL);
 		return;
 	}
@@ -883,6 +884,7 @@ pump_mux_in(void)
 	if (len != 0) {
 		uint32_t mps = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
 		mux_tx_need_zlp = (len % mps) == 0;
+		mux_in_started_at = mach_absolute_time();
 		(void)start_xfer(PEP_MUX_IN, dma_pa + MUX_IN_OFF, len, TRBCTL_NORMAL);
 	}
 }
@@ -2613,6 +2615,16 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		events();
 		pump_in();
 		if (apple_mux) {
+			if (pep[PEP_MUX_IN].active && mux_in_started_at != 0) {
+				uint64_t elapsed_ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - mux_in_started_at, &elapsed_ns);
+				if (elapsed_ns > 2ULL * NSEC_PER_SEC) {
+					say("usb: usbmux IN stuck >2s (len=%u), resetting ep\n", pep[PEP_MUX_IN].len);
+					end_xfer(PEP_MUX_IN);
+					mux_tx_need_zlp = false;
+					mux_in_started_at = 0;
+				}
+			}
 			pump_mux_out();
 			pump_mux_in();
 		}
