@@ -199,6 +199,8 @@
 #define EXYNOS_PERIC1_UART_BT_DIV             0x1814u        /* B: CLK_CON_DIV_DIV_CLK_PERIC1_UART_BT */
 #define EXYNOS_PERIC1_UART_BT_MUX             0x1C0u         /* B: PLL_CON0_MUX_CLKCMU_PERIC1_UART_BT_USER */
 #define EXYNOS_PWM_PA                         0x10510000UL   /* B: pwm@10510000 (the haptic motor) */
+#define EXYNOS_PWM_GATE                       0x2020u        /* B: CLK_CON_GAT_GOUT_BLK_PERIC0_UID_PWM_IPCLKPORT_I_PCLK_S0 */
+#define EXYNOS_PWM_QCH                        0x3014u        /* B: QCH_CON_PWM_QCH */
 
 /*
  * PCIe (Wi-Fi): the Exynos 9820's controller, channel 0, and the BCM4375 behind it (exynos9820.dts

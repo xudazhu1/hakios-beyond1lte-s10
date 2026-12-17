@@ -632,15 +632,37 @@ hakios_max77705_usb_console(const char *arg)
 #define TCON1_INVERT            (1u << 10)
 #define TCON1_RELOAD            (1u << 11)
 #define PWM_PERIOD_NS           48828u
-#define PWM_MAX_DUTY_NS         34179u
+#define PWM_MAX_DUTY_NS         34179u          /* S9: 70% */
+#define PWM_MAX_DUTY_NS_S10     36621u          /* S10 beyond1lte LINEAR_1040: 75% (0x8f0d in beyond1lte_kor_26.dts) */
 #define OSC_HZ                  26000000u
 #define CMU_PERIC0_PA           EXYNOS_CMU_PERIC0_PA
 #define GPIO_PERIC0_PA          EXYNOS_GPIO_PERIC0_PA
+#ifndef EXYNOS_PWM_GATE
+#define EXYNOS_PWM_GATE         0x2044u         /* Exynos 9810 CMU_PERIC0 PWM gate */
+#endif
+#ifndef EXYNOS_PWM_QCH
+#define EXYNOS_PWM_QCH          0x3010u         /* Exynos 9810 CMU_PERIC0 PWM Q-channel */
+#endif
 #define GPP3                    0x060           /* pin 1: the PWM's output (function 2) */
 #define GPG1                    0x0A0           /* pin 7: the motor's boost, an output held high */
 #define HAPTIC_ACTIVE_US        30000
 #define HAPTIC_SILENT_BELOW     256
 #define HAPTIC_MAX_MS           1000
+
+static bool
+is_beyond1lte(void)
+{
+	return board->platform != NULL && strcmp(board->platform, "beyond1lte") == 0;
+}
+
+static bool
+haptic_enabled(void)
+{
+	uint32_t haptic = is_beyond1lte() ? 1 : 0;
+
+	(void)PE_parse_boot_argn("max77705_haptic", &haptic, sizeof(haptic));
+	return haptic != 0;
+}
 
 static vm_offset_t pwm, peric0_gpio, peric0_cmu;
 static uint32_t pwm_count;                      /* the period in the PWM's ticks */
@@ -687,9 +709,10 @@ motor_bits(uint8_t reg, uint8_t mask, uint8_t value)
 }
 
 static void
-pwm_duty(uint32_t strength)                     /* 0 (50 %, still) to 10000 (70 %) */
+pwm_duty(uint32_t strength)                     /* 0 (50 %, still) to 10000 (70 % S9 / 75 % S10) */
 {
-	uint32_t duty_ns = PWM_PERIOD_NS / 2 + (PWM_MAX_DUTY_NS - PWM_PERIOD_NS / 2) * strength / 10000;
+	uint32_t max_duty_ns = is_beyond1lte() ? PWM_MAX_DUTY_NS_S10 : PWM_MAX_DUTY_NS;
+	uint32_t duty_ns = PWM_PERIOD_NS / 2 + (max_duty_ns - PWM_PERIOD_NS / 2) * strength / 10000;
 	uint32_t duty = (uint32_t)(((uint64_t)duty_ns * pwm_count + PWM_PERIOD_NS / 2) / PWM_PERIOD_NS);
 
 	*(volatile uint32_t *)(pwm + PWM_TCNTB1) = pwm_count - 1;
@@ -827,8 +850,17 @@ haptic_start(void)
 		say("max77705: haptic: the PWM or its pins could not be mapped\n");
 		return;
 	}
-	*(volatile uint32_t *)(peric0_cmu + 0x2044) |= (1u << 20) | (1u << 21);
-	*(volatile uint32_t *)(peric0_cmu + 0x3010) |= 3u;
+	{
+		volatile uint32_t *gate = (volatile uint32_t *)(peric0_cmu + EXYNOS_PWM_GATE);
+		volatile uint32_t *qch = (volatile uint32_t *)(peric0_cmu + EXYNOS_PWM_QCH);
+		uint32_t g0 = *gate, q0 = *qch;
+
+		*gate = (g0 & ~(1u << 28)) | (1u << 20) | (1u << 21);
+		*qch = q0 | 3u;
+		__builtin_arm_dsb(0xF);
+		say("max77705: haptic: CMU_PERIC0 gate +%#x %08x->%08x, qch +%#x %08x->%08x\n",
+		    EXYNOS_PWM_GATE, g0, *gate, EXYNOS_PWM_QCH, q0, *qch);
+	}
 	{
 		volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + GPP3);
 
@@ -863,6 +895,13 @@ haptic_start(void)
 	(void)major;
 	say("max77705: haptic: the motor for iOS (/dev/hakios-haptic): PWM %u ticks of %u Hz a period, up to %u ms a run\n",
 	    pwm_count, tick_hz, HAPTIC_MAX_MS);
+	if (is_beyond1lte()) {
+		/* brief boot self-test pulse so hardware readiness is felt and logged */
+		motor_go(6000);
+		delay_for_interval(35, NSEC_PER_MSEC);
+		motor_still();
+		say("max77705: haptic: boot self-test pulse done (broken=%d)\n", motor_broken ? 1 : 0);
+	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
@@ -1094,12 +1133,8 @@ battery_thread(void *arg, __unused wait_result_t result)
 	if (++step >= steps) {
 		goto out;
 	}
-	{
-		uint32_t haptic = 0;
-
-		if (PE_parse_boot_argn("max77705_haptic", &haptic, sizeof(haptic)) && haptic != 0) {
-			haptic_start();
-		}
+	if (haptic_enabled()) {
+		haptic_start();
 	}
 	say("max77705: step 5: reporting every %u s\n", POLL_MS / 1000);
 	{
@@ -1341,9 +1376,7 @@ hakios_max77705_init(void)
 		/* /dev/hakios-haptic made now, before user space starts: the audio server opens it once, at its first sound,
 		 * and keeps "not there" for good if it was not there yet (seen on the phone: the motor came up later, in the
 		 * battery's thread). Writes before the motor is ready are only listened to. */
-		uint32_t haptic = 0;
-
-		if (PE_parse_boot_argn("max77705_haptic", &haptic, sizeof(haptic)) && haptic != 0) {
+		if (haptic_enabled()) {
 			int major = cdevsw_add(-1, &haptic_cdevsw);
 
 			haptic_node_made = major >= 0 &&
