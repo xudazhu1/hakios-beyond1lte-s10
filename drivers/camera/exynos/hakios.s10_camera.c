@@ -43,8 +43,12 @@ extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 #define PB03_VSEL               0x3Fu
 
 /* S2MPB02 rails used by S5K2L4 (from s2mpb02-regulator.h) */
-#define PB02_BUCK1_CTRL1        0x0B    /* S2MPB02_REG_B1CTRL1: bit 7 enable (1.3V feed for S2MPB03) */
-#define PB02_BUCK2_CTRL1        0x0D    /* S2MPB02_REG_B2CTRL1: bit 7 enable (VDD_EXT_1P3_PB02) */
+#define PB02_BUCK1_CTRL1        0x0B    /* S2MPB02_REG_B1CTRL1: [7:6] enable_mask=0xC0 (1.3V feed for S2MPB03) */
+#define PB02_BUCK1_CTRL2        0x0C    /* S2MPB02_REG_B1CTRL2: vsel (400mV + 6.25mV*n -> 0x90 = 1.30V) */
+#define PB02_BUCK2_CTRL1        0x0D    /* S2MPB02_REG_B2CTRL1: [7:6] enable_mask=0xC0 (VDD_EXT_1P3_PB02) */
+#define PB02_BUCK2_CTRL2        0x0E    /* S2MPB02_REG_B2CTRL2: vsel (0x90 = 1.30V) */
+#define PB02_BUCK_EN_MASK       0xC0u
+#define PB02_BUCK_V1P3          0x90u
 #define PB02_LDO10_CTRL         0x27    /* VDDD_1.8V_OIS: bit 7 enable, [6:0] vsel (600 + 25*n -> 48 = 1.8V) */
 #define PB02_LDO14_CTRL         0x2B    /* VDDAF_COMMON_CAM: 3.3V -> 108 (0x6C) */
 
@@ -222,14 +226,20 @@ hakios_s10_camera_probe(void)
 	}
 
 	/* Check S2MPB02 BUCK1 / BUCK2 / LDO10 / LDO14 */
-	if (hakios_s2mpb02_reg_get(PB02_BUCK1_CTRL1, &pb02_b1) == 0 &&
-	    hakios_s2mpb02_reg_get(PB02_BUCK2_CTRL1, &pb02_b2) == 0 &&
-	    hakios_s2mpb02_reg_get(PB02_LDO10_CTRL, &pb02_l10) == 0 &&
-	    hakios_s2mpb02_reg_get(PB02_LDO14_CTRL, &pb02_l14) == 0) {
-		say("cam_s10: pb02 found: B1=%#x B2=%#x LDO10=%#x LDO14=%#x\n", pb02_b1, pb02_b2, pb02_l10, pb02_l14);
-	} else {
-		say("cam_s10: pb02 read failed\n");
-		return;
+	{
+		uint8_t pb02_b1v = 0, pb02_b2v = 0;
+		if (hakios_s2mpb02_reg_get(PB02_BUCK1_CTRL1, &pb02_b1) == 0 &&
+		    hakios_s2mpb02_reg_get(PB02_BUCK1_CTRL2, &pb02_b1v) == 0 &&
+		    hakios_s2mpb02_reg_get(PB02_BUCK2_CTRL1, &pb02_b2) == 0 &&
+		    hakios_s2mpb02_reg_get(PB02_BUCK2_CTRL2, &pb02_b2v) == 0 &&
+		    hakios_s2mpb02_reg_get(PB02_LDO10_CTRL, &pb02_l10) == 0 &&
+		    hakios_s2mpb02_reg_get(PB02_LDO14_CTRL, &pb02_l14) == 0) {
+			say("cam_s10: pb02 found: B1=%#x(v=%#x) B2=%#x(v=%#x) LDO10=%#x LDO14=%#x\n",
+			    pb02_b1, pb02_b1v, pb02_b2, pb02_b2v, pb02_l10, pb02_l14);
+		} else {
+			say("cam_s10: pb02 read failed\n");
+			return;
+		}
 	}
 
 	/* Map S2MPB03 I2C bus (hsi2c_42, gpm6-0 & gpm7-0 func 3) */
@@ -276,15 +286,17 @@ hakios_s10_camera_probe(void)
 	clk_on = true;
 
 	/* Power-up sequence for S5K2L4 */
-	if (!(pb02_b1 & 0x80)) {
-		if (hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL1, 0x80, 0x80) != 0) {
+	if ((pb02_b1 & PB02_BUCK_EN_MASK) != PB02_BUCK_EN_MASK) {
+		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL2, 0xFF, PB02_BUCK_V1P3);
+		if (hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL1, PB02_BUCK_EN_MASK, PB02_BUCK_EN_MASK) != 0) {
 			goto power_down;
 		}
 		pb02_b1_mine = true;
 		delay(500);
 	}
-	if (!(pb02_b2 & 0x80)) {
-		if (hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, 0x80, 0x80) != 0) {
+	if ((pb02_b2 & PB02_BUCK_EN_MASK) != PB02_BUCK_EN_MASK) {
+		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL2, 0xFF, PB02_BUCK_V1P3);
+		if (hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, PB02_BUCK_EN_MASK, PB02_BUCK_EN_MASK) != 0) {
 			goto power_down;
 		}
 		pb02_b2_mine = true;
@@ -333,6 +345,7 @@ hakios_s10_camera_probe(void)
 	delay(2000);
 
 	/* Release reset and wait 10 ms */
+	say("cam_s10: rails & MCLK0 up, releasing reset (gpg2-6) and probing S5K2L4 @ 0x10\n");
 	pin_set(peric0 + GPG2_OFF, RESET_PIN, 1, 0, 1);
 	delay(10000);
 
@@ -340,7 +353,15 @@ hakios_s10_camera_probe(void)
 	if (sensor_read16(0x0000, &model_id) == 0 && sensor_read16(0x0002, &rev_id) == 0) {
 		say("cam_s10: S5K2L4 @ 0x10 FOUND! model_id=0x%04x rev=0x%04x\n", model_id, rev_id);
 	} else {
-		say("cam_s10: S5K2L4 @ 0x10 read failed (err=%#x)\n", cam0_bus.last_error);
+		static const uint8_t probe_addrs[] = { 0x10, 0x2d, 0x3c, 0x50, 0x58, 0x5a };
+		say("cam_s10: S5K2L4 @ 0x10 read failed (err=%#x), scanning cam0...\n", cam0_bus.last_error);
+		for (size_t i = 0; i < sizeof(probe_addrs); i++) {
+			uint8_t dummy = 0;
+			uint32_t r = hakios_hsi2c_message(&cam0_bus, probe_addrs[i], true, &dummy, 1, true);
+			if (r == 0) {
+				say("cam_s10: cam0 ACK at 0x%02x (val=%#x)\n", probe_addrs[i], dummy);
+			}
+		}
 	}
 
 power_down:
@@ -367,10 +388,10 @@ power_down:
 		}
 	}
 	if (pb02_b2_mine) {
-		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, 0x80, 0x00);
+		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK2_CTRL1, PB02_BUCK_EN_MASK, pb02_b2 & PB02_BUCK_EN_MASK);
 	}
 	if (pb02_b1_mine) {
-		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL1, 0x80, 0x00);
+		(void)hakios_s2mpb02_reg_put_bits(PB02_BUCK1_CTRL1, PB02_BUCK_EN_MASK, pb02_b1 & PB02_BUCK_EN_MASK);
 	}
 	if (clk_on) {
 		wr(cmu_top, CIS0_GATE, gate_orig);

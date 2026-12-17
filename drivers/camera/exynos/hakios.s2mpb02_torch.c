@@ -200,8 +200,8 @@ hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val)
 		r = get_locked(reg, &back);
 	}
 	hakios_s2mpb02_bus_unlock();
-	if (r != 0 || back != want) {
-		say("s2mpb02: rail reg %#x write %#x read back %#x (r=%#x)\n", reg, want, back, r);
+	if (r != 0 || (back & mask) != (want & mask)) {
+		say("s2mpb02: rail reg %#x write %#x (mask %#x) read back %#x (r=%#x)\n", reg, want, mask, back, r);
 		return -1;
 	}
 	return 0;
