@@ -571,7 +571,7 @@ end_xfer(int p)
 		return;
 	}
 	(void)depcmd(p, CMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_PARAM(pep[p].rsc), 0, 0, 0, NULL);
-	delay(100);             /* as gadget.c's dwc3_stop_active_transfer waits */
+	delay(500);             /* give DWC3 time to release transfer resource before next STARTTRANSFER */
 	pep[p].active = false;
 }
 
@@ -691,6 +691,9 @@ apply(const struct usbacm_reply *r)
 			end_xfer(p);
 			(void)depcmd(p, CMD_SETSTALL, 0, 0, 0, NULL);
 		} else {
+			if (apple_mux && (p == PEP_MUX_OUT || p == PEP_MUX_IN)) {
+				say("usb: CLEAR_HALT ep=%#x (p=%d active=%d)\n", r->ep, p, pep[p].active);
+			}
 			end_xfer(p);
 			(void)depcmd(p, CMD_CLEARSTALL, 0, 0, 0, NULL);
 			if (p == PEP_OUT && steps >= 5 && !pep[PEP_OUT].active) {
@@ -908,6 +911,7 @@ bulk_down(void)
 		end_xfer(PEP_MUX_OUT);
 		end_xfer(PEP_MUX_IN);
 		mux_tx_need_zlp = false;
+		mux_in_started_at = 0;
 		wr(DALEPENA, rd(DALEPENA) & ~((1u << PEP_OUT) | (1u << PEP_IN) | (1u << PEP_MUX_OUT) |
 		    (1u << PEP_MUX_IN) | (1u << PEP_NOTIFY_APPLE)));
 		lck_mtx_lock(&mux_mtx);
@@ -956,11 +960,13 @@ bulk_up(void)
 				}
 				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
 				if (ns_m >= 5ULL * NSEC_PER_SEC) {
+					volatile struct trb *t4 = trb_of(PEP_MUX_OUT);
 					last_mux_diag = now_m;
-					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d halt=%#x cfg=%u\n",
+					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d t4=(%x,%x) ena=%x cfg=%u\n",
 					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
 					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
-					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active, acm.halted, acm.config);
+					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active,
+					    t4->size, t4->ctrl, rd(DALEPENA), acm.config);
 				}
 			}
 		}
@@ -2666,11 +2672,13 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 				}
 				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
 				if (ns_m >= 5ULL * NSEC_PER_SEC) {
+					volatile struct trb *t4 = trb_of(PEP_MUX_OUT);
 					last_mux_diag = now_m;
-					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d halt=%#x cfg=%u\n",
+					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d t4=(%x,%x) ena=%x cfg=%u\n",
 					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
 					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
-					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active, acm.halted, acm.config);
+					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active,
+					    t4->size, t4->ctrl, rd(DALEPENA), acm.config);
 				}
 			}
 		}
@@ -2697,7 +2705,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 again:
 	if (connected && apple_mux && mach_absolute_time() < os_atomic_load(&mux_fast_until, relaxed)) {
-		clock_interval_to_deadline(100, NSEC_PER_USEC, &deadline);
+		clock_interval_to_deadline(500, NSEC_PER_USEC, &deadline);
 	} else {
 		clock_interval_to_deadline(connected ? poll_ms : 20, NSEC_PER_MSEC, &deadline);
 	}

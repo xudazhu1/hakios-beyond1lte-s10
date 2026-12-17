@@ -27,7 +27,7 @@
 #define MUX_MAX_PKT       16384
 #define MUX_RX_MAX_PKT    (256u * 1024u)
 #define MUX_MAX_PAYLOAD   14336   /* leaves room for 16B mux + 20B tcp header within 16KB */
-#define DEV_WIN_BYTES     (256u * 1024u)
+#define DEV_WIN_BYTES     (64u * 1024u)
 
 #define TH_FIN_BIT 0x01
 #define TH_SYN_BIT 0x02
