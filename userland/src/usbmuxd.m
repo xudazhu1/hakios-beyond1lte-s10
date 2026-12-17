@@ -523,6 +523,27 @@ svc_image_mounter(void *arg)
 }
 
 static void *
+svc_atc(void *arg)
+{
+	int lfd = *(int *)arg;
+	free(arg);
+	int cfd = accept(lfd, NULL, NULL);
+	close(lfd);
+	if (cfd < 0) {
+		return NULL;
+	}
+	@autoreleasepool {
+		struct ld_conn c = { .fd = cfd, .ssl = NULL, .use_ssl = false };
+		NSDictionary *req;
+		while ((req = ld_recv_plist(&c)) != nil) {
+			ld_send_plist(&c, @{ @"Status": @"Success" });
+		}
+	}
+	close(cfd);
+	return NULL;
+}
+
+static void *
 svc_springboard(void *arg)
 {
 	int lfd = *(int *)arg;
@@ -832,8 +853,11 @@ lockdown_client_thread(void *arg)
 				} else if ([svc isEqualToString:@"com.apple.mobile.notification_proxy"] ||
 				           [svc isEqualToString:@"com.apple.mobile.insecure_notification_proxy"]) {
 					port = start_simple_service(svc_notification_proxy);
-				} else if ([svc isEqualToString:@"com.apple.diagnostics_relay"]) {
+				} else if ([svc isEqualToString:@"com.apple.diagnostics_relay"] ||
+				           [svc isEqualToString:@"com.apple.mobile.diagnostics_relay"]) {
 					port = start_simple_service(svc_diagnostics_relay);
+				} else if ([svc isEqualToString:@"com.apple.atc"]) {
+					port = start_simple_service(svc_atc);
 				} else if ([svc isEqualToString:@"com.apple.mobile.installation_proxy"]) {
 					port = start_simple_service(svc_installation_proxy);
 				} else if ([svc isEqualToString:@"com.apple.mobile.house_arrest"]) {
