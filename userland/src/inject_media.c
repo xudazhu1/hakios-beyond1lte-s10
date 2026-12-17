@@ -647,6 +647,43 @@ flashlight_classes(void)
 	stream_class = make_class("HakiosFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
 }
 
+static IMP original_thumb_prepare, original_thumb_render;
+
+static bool
+thumb_filter_missing(id self)
+{
+	Ivar iv = class_getInstanceVariable(objc_getClass("BWMultiFilterThumbnailNode"), "_filter");
+	id filt = iv != NULL ? *(id *)((char *)self + ivar_getOffset(iv)) : nil;
+	if (filt == nil) {
+		return true;
+	}
+	void *desc = ((void *(*)(id, SEL))objc_msgSend)(filt, sel_registerName("filterDescriptor"));
+	return desc == NULL;
+}
+
+static void
+thumb_prepare(id self, SEL selector)
+{
+	if (thumb_filter_missing(self)) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("hakios: mediaserverd: BWMultiFilterThumbnailNode has no Metal filterDescriptor: skipping prepare\n");
+		}
+		return;
+	}
+	((void (*)(id, SEL))original_thumb_prepare)(self, selector);
+}
+
+static void
+thumb_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	if (thumb_filter_missing(self)) {
+		return;
+	}
+	((void (*)(id, SEL, void *, id))original_thumb_render)(self, selector, sample_buffer, input);
+}
+
 /*
  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
  * of the code in Darwin userland 16.5 (20F66): a method that is not what it was is left alone. `original`, where
@@ -678,6 +715,10 @@ static struct replacement {
 	{ "BWNodeOutput", "makeConfiguredFormatLive", 0x1a1ef402cUL,
 	  (IMP)make_format_live, &original_make_format_live, true, false },
 	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+	{ "BWMultiFilterThumbnailNode", "prepareForCurrentConfigurationToBecomeLive", 0UL,
+	  (IMP)thumb_prepare, &original_thumb_prepare, true, false },
+	{ "BWMultiFilterThumbnailNode", "renderSampleBuffer:forInput:", 0UL,
+	  (IMP)thumb_render, &original_thumb_render, true, false },
 };
 
 /* ---- the Metal device leaves this process before the capture stack asks for it -------------------- */
@@ -807,7 +848,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 		method = r->instance ? class_getInstanceMethod(cls, sel_registerName(r->selector)) :
 		    class_getClassMethod(cls, sel_registerName(r->selector));
 		original = method ? method_getImplementation(method) : NULL;
-		if (original == NULL || (uintptr_t)original != r->expected + slide) {
+		if (original == NULL || (r->expected != 0 && (uintptr_t)original != r->expected + slide)) {
 			say("hakios: %c[%s %s]: found %#lx, expected %#lx; left alone\n", r->instance ? '-' : '+', r->class_name,
 			    r->selector,
 			    original ? (uintptr_t)original - slide : 0, r->expected);

@@ -1032,10 +1032,10 @@ hakios_s10_camera_probe(void)
 		uint32_t w_int = rd(g_wdma0, 0x0408);
 		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
-		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x mid_px=%u %u %u %u %u %u %u %u\n",
+		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x mid_raw=%04x %04x %04x %04x %04x %04x %04x %04x\n",
 		    fcnt, c_fcnt, c_int0, w_int,
-		    p[mid] & 0x3FFu, p[mid + 1] & 0x3FFu, p[mid + 2] & 0x3FFu, p[mid + 3] & 0x3FFu,
-		    p[mid + 4] & 0x3FFu, p[mid + 5] & 0x3FFu, p[mid + 6] & 0x3FFu, p[mid + 7] & 0x3FFu);
+		    p[mid], p[mid + 1], p[mid + 2], p[mid + 3],
+		    p[mid + 4], p[mid + 5], p[mid + 6], p[mid + 7]);
 	}
 	camera_hw_down();
 
