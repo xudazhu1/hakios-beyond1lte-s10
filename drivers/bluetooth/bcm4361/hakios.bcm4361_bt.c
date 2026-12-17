@@ -919,7 +919,12 @@ static const uint8_t *
 module_patch(char *file, size_t room, uint64_t *size)
 {
 	static const char *const dirs[] = { "/firmware/", "/etc/bluetooth/" };
-	char module[16] = "", partition[24] = "VENDOR", path[96];
+	char module[16] = "", path[96];
+#ifdef EXYNOS_GPIO_CMGP_PA
+	char partition[24] = "vendor";
+#else
+	char partition[24] = "VENDOR";
+#endif
 	const char *modules[2] = { "murata", "semco" };
 	const uint8_t *data = NULL;
 	uint32_t enabled = 1;
@@ -963,8 +968,8 @@ module_patch(char *file, size_t room, uint64_t *size)
 				data = NULL;
 			}
 		}
-		say("bt: 6: no BCM4375 patch: none of the bcm4375B*.hcd names in fw/ nor in the phone's VENDOR%s\n",
-		    custom[0] != 0 ? " (bt_hcd= named one)" : "");
+		say("bt: 6: no BCM4375 patch: none of the bcm4375B*.hcd names in fw/ nor in the phone's %s%s\n",
+		    partition, custom[0] != 0 ? " (bt_hcd= named one)" : "");
 		return NULL;
 #else
 		char custom[64] = "";
@@ -2315,6 +2320,19 @@ set_own_address(void)
 		}
 		from = "the phone's EFS:/bluetooth/bt_addr (bt_addr_efs=1)";
 #else   /* xnu-8796: read address from EFS partition */
+#ifdef EXYNOS_GPIO_CMGP_PA
+		if (hakios_partition_file("efs", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+		    addr_parse((const char *)data, (size_t)size, want)) {
+			from = "the phone's efs:/bluetooth/bt_addr";
+		} else if (hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+		    addr_parse((const char *)data, (size_t)size, want)) {
+			from = "the phone's EFS:/bluetooth/bt_addr";
+		} else {
+			say("bt: 7: no address of the phone's own (efs:/bluetooth/bt_addr not read, or not an address): the chip keeps "
+			    "its default\n");
+			return;
+		}
+#else
 		if (hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
 		    addr_parse((const char *)data, (size_t)size, want)) {
 			from = "the phone's EFS:/bluetooth/bt_addr";
@@ -2323,6 +2341,7 @@ set_own_address(void)
 			    "its default\n");
 			return;
 		}
+#endif
 #endif   /* __has_include(<vm/vm_kern_xnu.h>) / EFS reader */
 	}
 	addr_text(want, a, sizeof(a));
