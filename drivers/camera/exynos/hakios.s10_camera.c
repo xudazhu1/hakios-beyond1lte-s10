@@ -643,7 +643,7 @@ camera_hw_up(bool verbose)
 	wr(g_csis0, 0x001C, 0xFFFFFFFFu);
 	wr(g_csis0, 0x0010, 0x0FFFFFFFu);
 	wr(g_csis0, 0x0018, 0x0000FFFFu);
-	wr(g_csis0, 0x0040, (0x2Bu << 2) | (0u << 12)); /* RAW10, VC=0, PIXEL_MODE=0 (SINGLE) */
+	wr(g_csis0, 0x0040, (0x2Bu << 2) | (1u << 12)); /* RAW10, VC=0, PIXEL_MODE=1 (DUAL) */
 	wr(g_csis0, 0x0044, (CAM_H << 16) | CAM_W);
 	for (uint32_t ch = 1; ch <= 3; ch++) {
 		wr(g_csis0, 0x0040u + ch * 0x10u, (0x12u << 2) | (1u << 12) | ch);
@@ -1032,8 +1032,8 @@ hakios_s10_camera_probe(void)
 		uint32_t w_int = rd(g_wdma0, 0x0408);
 		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
-		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x mid_raw=%04x %04x %04x %04x %04x %04x %04x %04x\n",
-		    fcnt, c_fcnt, c_int0, w_int,
+		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x act_fmt=%#x mid_raw=%04x %04x %04x %04x %04x %04x %04x %04x\n",
+		    fcnt, c_fcnt, c_int0, w_int, rd(g_wdma0, 0x0098),
 		    p[mid], p[mid + 1], p[mid + 2], p[mid + 3],
 		    p[mid + 4], p[mid + 5], p[mid + 6], p[mid + 7]);
 	}
