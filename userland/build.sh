@@ -230,7 +230,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.locationd.dylib locationd
-/redwood/lib/libhakios.installd.dylib installd MobileInstallationHelperService"}
+/redwood/lib/libhi.dylib installd"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bluetool.dylib BlueTool
 /redwood/lib/libhakios.bluetoothd.dylib bluetoothd"
@@ -494,9 +494,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			  echo "build.sh: no ldid: gnssd is unsigned, and locationd will refuse its fixes"; }
 		# Apple USBMux + Lockdown + AFC/AFC2 daemon (src/usbmuxd.m, src/usbmux_proto.c, src/usbmux_afc.c)
 		$DYN -fobjc-arc -framework Foundation -framework Security -o obj/usbmuxd src/usbmuxd.m src/usbmux_proto.c src/usbmux_afc.c
-		# AppSync-style signature bypass for installd (src/inject_installd.m)
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.installd.dylib -fobjc-arc -framework Foundation -lmis \
-			-o obj/libhakios.installd.dylib src/inject_installd.m
+		# AppSync-style signature bypass for installd (src/inject_installd.m; short name keeps inject.conf < 512B)
+		$DYN -dynamiclib -install_name /redwood/lib/libhi.dylib -fobjc-arc -framework Foundation -lmis \
+			-o obj/libhi.dylib src/inject_installd.m
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
