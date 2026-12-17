@@ -130,14 +130,14 @@ static CFStringRef port_tele;           /* kFigCapturePortType_BackFacingTelepho
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_FOCUS_POS, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
 	"kFigCaptureStreamMetadata_sensorDGain", "kFigCaptureStreamMetadata_ISOBase", "kFigCaptureStreamMetadata_CurrentFrameRate",
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
-	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_FocusPosition", "kFigCaptureStreamMetadata_AEStable",
+	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable",
 	"kFigCaptureStreamMetadata_AELocked", "kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked",
 	"kFigCaptureStreamMetadata_AFLocked", "kFigCaptureStreamMetadata_ZoomFactor",
 };
@@ -856,6 +856,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "RegionOfInterestForCameraControls")) {
+		say_value("stream: ae:", key, value);
 		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
 			double x0 = dict_number(value, "hStart", 0);
 			double y0 = dict_number(value, "vStart", 0);
@@ -886,6 +887,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "AEMeteringMode")) {
+		say_value("stream: ae:", key, value);
 		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
 			s->ae_spot = CFStringCompare(value, CFSTR("MeteringModeSpot"), 0) == kCFCompareEqualTo;
 			if (s->ae_spot) {
@@ -1091,9 +1093,6 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
 	md_put(m, MD_AF_STATUS, number_i(af_status));
 	md_put(m, MD_FOCUSING, number_i(focusing_method));
-	if (f->focus != HAKIOS_CAMERA_NO_FOCUS) {
-		md_put(m, MD_FOCUS_POS, number_i((int64_t)f->focus));
-	}
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
@@ -1266,8 +1265,8 @@ colour_temperature(const struct isp *isp)
  * of the curve.
  */
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
-#define AF_NEAR         48              /* (off the stop at 0) */
-#define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
+#define AF_NEAR         64              /* (off the stop at 0) */
+#define AF_FAR          576             /* (S5K2L4 AK7374 focus peak sits within 150..500) */
 #define AF_STEP         36
 #define AF_FINE         8
 

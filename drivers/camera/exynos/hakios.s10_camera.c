@@ -496,6 +496,8 @@ sensor_apply_exposure(uint32_t lines, uint32_t gain)
 	if (gain > CAM_GAIN_MAX) gain = CAM_GAIN_MAX;
 
 	(void)sensor_write8(0x0104, 0x01);
+	(void)sensor_write16(0xFCFC, 0x4000);
+	(void)sensor_write16(0x021E, 0x0000); /* disable staggered WDR (avoids 2x2 bright/dark checkerboard) */
 	(void)sensor_write16(0x0202, (uint16_t)lines);
 	(void)sensor_write16(0x0204, (uint16_t)gain);
 	(void)sensor_write8(0x0104, 0x00);
