@@ -41,6 +41,7 @@
 #include <mach/thread_act.h>
 #include <mach/arm/thread_status.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 
 typedef struct _xpc_connection_s *xpc_connection_t;
 typedef struct dispatch_queue_s *dispatch_queue_t;
@@ -204,13 +205,21 @@ __attribute__((constructor)) static void
 hello(void)
 {
 	struct sigaction sa;
-	const struct mach_header *hdr = _dyld_get_image_header(0);
+	const struct mach_header *hdr = NULL;
+	uint32_t i, count = _dyld_image_count();
 
+	for (i = 0; i < count; i++) {
+		const struct mach_header *h = _dyld_get_image_header(i);
+		if (h != NULL && h->filetype == MH_EXECUTE) {
+			hdr = h;
+			break;
+		}
+	}
 	if (hdr != NULL) {
 		stack_mutex = (pthread_mutex_t *)((uintptr_t)hdr + BLUETOOTHD_STACK_MUTEX_OFFSET);
 	}
-	say("libhakios.bluetoothd: in bluetoothd (pid %d): StackMutex %p reentrant guard active\n",
-	    getpid(), (void *)stack_mutex);
+	say("libhakios.bluetoothd: in bluetoothd (pid %d): exe %p -> StackMutex %p reentrant guard active\n",
+	    getpid(), (const void *)hdr, (void *)stack_mutex);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = crash_trace;
 	sigemptyset(&sa.sa_mask);
