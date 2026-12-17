@@ -62,7 +62,7 @@ hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSErro
 		d[(__bridge NSString *)kMISValidationInfoTeamID] = @"0000000000";
 	}
 	if (kMISValidationInfoSignerType != NULL) {
-		d[(__bridge NSString *)kMISValidationInfoSignerType] = @5; /* AdHoc */
+		d[(__bridge NSString *)kMISValidationInfoSignerType] = @3; /* MISSignerTypeAppStore */
 	}
 	if (kMISValidationInfoEntitlements != NULL) {
 		d[(__bridge NSString *)kMISValidationInfoEntitlements] = @{};

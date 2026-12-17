@@ -2652,6 +2652,15 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		events();
 		pump_in();
 		if (apple_mux) {
+			/* Reap completed TRBs even if a DWC3 XferComplete event was missed (HWO cleared by HW) */
+			if (pep[PEP_MUX_OUT].active && !(trb_of(PEP_MUX_OUT)->ctrl & TRB_CTRL_HWO)) {
+				pep[PEP_MUX_OUT].active = false;
+				bulk_complete(PEP_MUX_OUT);
+			}
+			if (pep[PEP_MUX_IN].active && !(trb_of(PEP_MUX_IN)->ctrl & TRB_CTRL_HWO)) {
+				pep[PEP_MUX_IN].active = false;
+				bulk_complete(PEP_MUX_IN);
+			}
 			if (pep[PEP_MUX_IN].active && mux_in_started_at != 0) {
 				uint64_t elapsed_ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time() - mux_in_started_at, &elapsed_ns);
