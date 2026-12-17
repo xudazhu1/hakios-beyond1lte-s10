@@ -130,16 +130,16 @@ static CFStringRef port_tele;           /* kFigCapturePortType_BackFacingTelepho
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_FOCUS_POS, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
 	"kFigCaptureStreamMetadata_sensorDGain", "kFigCaptureStreamMetadata_ISOBase", "kFigCaptureStreamMetadata_CurrentFrameRate",
 	"kFigCaptureStreamMetadata_LuxLevel", "kFigCaptureStreamMetadata_NormalizedSNR", "kFigCaptureStreamMetadata_AFStatus",
-	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
-	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
-	"kFigCaptureStreamMetadata_ZoomFactor",
+	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_FocusPosition", "kFigCaptureStreamMetadata_AEStable",
+	"kFigCaptureStreamMetadata_AELocked", "kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked",
+	"kFigCaptureStreamMetadata_AFLocked", "kFigCaptureStreamMetadata_ZoomFactor",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -855,6 +855,36 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		return 0;
 	}
+	if (key_is(key, "RegionOfInterestForCameraControls")) {
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			double x0 = dict_number(value, "hStart", 0);
+			double y0 = dict_number(value, "vStart", 0);
+			double w = dict_number(value, "width", 1000);
+			double h = dict_number(value, "height", 1000);
+			if (w <= 0 || h <= 0 || (w >= 900 && h >= 900)) {
+				s->ae_spot = false;
+				s->ae_bias_ev = 0;
+			} else {
+				x0 /= 1000.0;
+				y0 /= 1000.0;
+				w /= 1000.0;
+				h /= 1000.0;
+				if (w < 0.1) { x0 -= (0.1 - w) / 2; w = 0.1; }
+				if (h < 0.1) { y0 -= (0.1 - h) / 2; h = 0.1; }
+				x0 = x0 < 0 ? 0 : x0 + w > 1 ? 1 - w : x0;
+				y0 = y0 < 0 ? 0 : y0 + h > 1 ? 1 - h : y0;
+				s->ae_window[0] = (float)x0;
+				s->ae_window[1] = (float)y0;
+				s->ae_window[2] = (float)(x0 + w);
+				s->ae_window[3] = (float)(y0 + h);
+				s->ae_spot = true;
+			}
+		} else {
+			s->ae_spot = false;
+			s->ae_bias_ev = 0;
+		}
+		return 0;
+	}
 	if (key_is(key, "AEMeteringMode")) {
 		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
 			s->ae_spot = CFStringCompare(value, CFSTR("MeteringModeSpot"), 0) == kCFCompareEqualTo;
@@ -1061,6 +1091,9 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
 	md_put(m, MD_AF_STATUS, number_i(af_status));
 	md_put(m, MD_FOCUSING, number_i(focusing_method));
+	if (f->focus != HAKIOS_CAMERA_NO_FOCUS) {
+		md_put(m, MD_FOCUS_POS, number_i((int64_t)f->focus));
+	}
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
@@ -1314,7 +1347,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 45) {
 			return;
 		}
 		af->state = AF_STEADY;

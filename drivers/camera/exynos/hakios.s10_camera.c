@@ -101,11 +101,15 @@ extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 #define WDMA0_PA                0x170A0000UL
 #define COMMON_DMA_PA           0x170E0000UL
 
-/* Low-4GB physical ring buffer for 32-bit WDMA: 4 slots x 7 MB = 28 MB (unpacked 16-bit RAW10 is 6.096 MB) */
-#define CAM_BUF_PA              0xD8000000UL
-#define CAM_SLOT_BYTES          (7u * 1024u * 1024u)
-#define CAM_NUM_SLOTS           4u
-#define CAM_BUF_TOTAL           (CAM_SLOT_BYTES * CAM_NUM_SLOTS)
+/* Low-4GB physical ring buffers for 32-bit WDMA (12MP unpacked 16-bit RAW10 = 23.26 MB -> 24 MB/slot):
+ *   slot 0: 0xD8000000..0xD9800000 (inside 32 MB camera region 0xD8000000..0xDA000000)
+ *   slot 1: 0xDC000000..0xDD800000 (inside unused 44 MB region 0xDC000000..0xDEBFFFFF) */
+#define CAM_SLOT_BYTES          (24u * 1024u * 1024u)
+#define CAM_NUM_SLOTS           2u
+static const uint64_t g_slot_pa[CAM_NUM_SLOTS] = {
+	0xD8000000UL,
+	0xDC000000UL,
+};
 
 /* AK7374 AF VCM on hsi2c_3 (0x10890000, gpc0-6/7 func 2) */
 #define AK737X_ADDR             0x0Cu
@@ -120,18 +124,18 @@ extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 
 #define PACK_CHUNK_LINES        16u
 
-/* S5K2L4 2016x1512 @ 30fps RAW10 (4-lane, 1352 Mbps, settle=67) */
+/* S5K2L4 4032x3024 @ 30fps native 12MP RAW10 (4-lane, 2054 Mbps, 8nm-lpp settle=10) */
 #define S5K2L4_ADDR             0x10
-#define CAM_W                   2016u
-#define CAM_H                   1512u
+#define CAM_W                   4032u
+#define CAM_H                   3024u
 #define CAM_LANES               4u
-#define CAM_MIPI_MBPS           1352u
-#define CAM_SETTLE              67u
+#define CAM_MIPI_MBPS           2054u
+#define CAM_SETTLE              10u
 #define CAM_BAYER_GRBG          1u
 #define CAM_BLACK_LEVEL         64u
-#define CAM_FRAME_LINES         0x62C0u  /* 25280 lines -> 30 fps */
-#define CAM_LINE_NS             1318u    /* 0x0590 / 1080.444 MHz */
-#define CAM_EXP_MARGIN          16u
+#define CAM_FRAME_LINES         0x3160u  /* 12640 lines -> 30 fps */
+#define CAM_LINE_NS             2636u    /* 0x0B20 / 1080.444 MHz */
+#define CAM_EXP_MARGIN          24u      /* 0x18 per fimc-is-cis-2l4.c */
 #define CAM_GAIN_UNITY          32u
 #define CAM_GAIN_MAX            512u
 #define CAM_UNPACKED_LINE       (CAM_W * 2u)
@@ -191,7 +195,7 @@ static struct hakios_hsi2c af_bus = {
 /* Mapped hardware registers (mapped once at probe) */
 static vm_offset_t g_peric0, g_peric1, g_cmgp_gpio, g_cmu_top, g_cmu_apm;
 static vm_offset_t g_pmu, g_cmu_isppre, g_sysreg_isppre, g_dphy, g_csis0, g_wdma0, g_cmn_dma;
-static vm_offset_t g_buf_va;
+static vm_offset_t g_slot_va[CAM_NUM_SLOTS];
 
 /* Power-up saved state */
 static uint8_t g_pb02_b1, g_pb02_b2, g_pb02_l10, g_pb02_l14;
@@ -224,7 +228,7 @@ struct slot_meta {
 };
 static struct slot_meta g_slot_meta[CAM_NUM_SLOTS];
 
-static uint32_t cur_exp_lines = 8000u;
+static uint32_t cur_exp_lines = 4000u;
 static uint32_t cur_gain = 64u;
 static bool exp_pending;
 static uint32_t pending_exp_lines;
@@ -538,7 +542,7 @@ dphy_csis0_configure(vm_offset_t regs, uint32_t lanes, uint32_t speed_mbps, uint
 static void
 wdma_set_slot(uint32_t slot)
 {
-	uint32_t pa = (uint32_t)(CAM_BUF_PA + (uint64_t)slot * CAM_SLOT_BYTES);
+	uint32_t pa = (uint32_t)g_slot_pa[slot];
 	for (uint32_t i = 0; i < 32u; i++) {
 		wr(g_wdma0, 0x0010u + i * 4u, pa);
 	}
@@ -795,13 +799,13 @@ camera_hw_up(bool verbose)
 	upd(g_csis0, 0x0004, 0, 1, 1u);
 	g_csis_on = true;
 
-	/* 11. Program S5K2L4 Reset_TnP + Global + 2016x1512@30fps and start streaming */
+	/* 11. Program S5K2L4 Reset_TnP + Global + 4032x3024@30fps (native 12MP) and start streaming */
 	if (sensor_apply_table("Reset_TnP", sensor_2l4_setfile_A_Reset_TnP,
 	    sizeof(sensor_2l4_setfile_A_Reset_TnP) / sizeof(sensor_2l4_setfile_A_Reset_TnP[0])) != 0) goto fail;
 	if (sensor_apply_table("Global", sensor_2l4_setfile_A_Global,
 	    sizeof(sensor_2l4_setfile_A_Global) / sizeof(sensor_2l4_setfile_A_Global[0])) != 0) goto fail;
-	if (sensor_apply_table("2016x1512", sensor_2l4_setfile_A_2016x1512_30fps,
-	    sizeof(sensor_2l4_setfile_A_2016x1512_30fps) / sizeof(sensor_2l4_setfile_A_2016x1512_30fps[0])) != 0) goto fail;
+	if (sensor_apply_table("4032x3024", sensor_2l4_setfile_A_4032x3024_30fps,
+	    sizeof(sensor_2l4_setfile_A_4032x3024_30fps) / sizeof(sensor_2l4_setfile_A_4032x3024_30fps[0])) != 0) goto fail;
 
 	sensor_apply_exposure(cur_exp_lines, cur_gain);
 	(void)sensor_write8(0x0104, 0x01);
@@ -906,7 +910,7 @@ s10cam_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	/* Pack 16-bit unpacked WDMA RAW10 -> 10-bit MIPI RAW10 (4 pixels -> 5 bytes) from cached ring */
 	lck_mtx_lock(read_lock);
 	if (error == 0 && uio_resid(uio) > 0) {
-		vm_offset_t slot_va = g_buf_va + (uint64_t)slot * CAM_SLOT_BYTES;
+		vm_offset_t slot_va = g_slot_va[slot];
 		dcache_invalidate_range(slot_va, (size_t)CAM_H * CAM_UNPACKED_LINE);
 
 		for (uint32_t y0 = 0; error == 0 && y0 < CAM_H && uio_resid(uio) > 0; y0 += PACK_CHUNK_LINES) {
@@ -1009,7 +1013,7 @@ s10_cam_thread(__unused void *arg, __unused wait_result_t wr_res)
 		}
 		lck_mtx_unlock(cam_lock);
 
-		say("cam_s10: session starting (S5K2L4 2016x1512@30fps -> /dev/hakios-camera)\n");
+		say("cam_s10: session starting (S5K2L4 4032x3024@30fps 12MP -> /dev/hakios-camera)\n");
 		if (!camera_hw_up(false)) {
 			lck_mtx_lock(cam_lock);
 			stream_failed = true;
@@ -1056,13 +1060,12 @@ s10_cam_thread(__unused void *arg, __unused wait_result_t wr_res)
 				stream_newest_slot = (int32_t)write_slot;
 				stream_newest_seq = seq;
 
-				/* Advance WDMA to the next free slot in the 4-slot ring */
+				/* Switch WDMA to the other slot if not currently being read */
 				uint32_t next_slot = (write_slot + 1u) % CAM_NUM_SLOTS;
-				if (reader_slot == (int32_t)next_slot) {
-					next_slot = (next_slot + 1u) % CAM_NUM_SLOTS;
+				if (reader_slot != (int32_t)next_slot) {
+					write_slot = next_slot;
+					wdma_set_slot(write_slot);
 				}
-				write_slot = next_slot;
-				wdma_set_slot(write_slot);
 
 				bool do_exp = exp_pending;
 				uint32_t new_exp = pending_exp_lines;
@@ -1134,10 +1137,12 @@ hakios_s10_camera_probe(void)
 		return;
 	}
 
-	g_buf_va = hakios_physmap_cached(CAM_BUF_PA, CAM_BUF_TOTAL);
-	if (!g_buf_va) {
-		say("cam_s10: hakios_physmap_cached failed\n");
-		return;
+	for (uint32_t i = 0; i < CAM_NUM_SLOTS; i++) {
+		g_slot_va[i] = hakios_physmap_cached(g_slot_pa[i], CAM_SLOT_BYTES);
+		if (!g_slot_va[i]) {
+			say("cam_s10: hakios_physmap_cached slot %u (%#llx) failed\n", i, g_slot_pa[i]);
+			return;
+		}
 	}
 
 	{
@@ -1172,8 +1177,8 @@ hakios_s10_camera_probe(void)
 		uint32_t c_fcnt = rd(g_csis0, 0x0100);
 		uint32_t c_int0 = rd(g_csis0, 0x0014);
 		uint32_t w_int = rd(g_wdma0, 0x0408);
-		dcache_invalidate_range(g_buf_va, (size_t)CAM_H * CAM_UNPACKED_LINE);
-		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
+		dcache_invalidate_range(g_slot_va[0], (size_t)CAM_H * CAM_UNPACKED_LINE);
+		const volatile uint16_t *p = (const volatile uint16_t *)g_slot_va[0];
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
 		uint32_t mid1 = (CAM_H / 2u + 1u) * CAM_W + (CAM_W / 2u);
 		say("cam_s10: self-test: sens_fcnt=%#x csis_fcnt=%u int0=%#x wdma_int=%#x dbg_opt=%#x act_fmt=%#x\n",
@@ -1192,7 +1197,7 @@ hakios_s10_camera_probe(void)
 	int major = cdevsw_add(-1, &s10cam_cdevsw);
 	if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") != NULL) {
 		cam_dev_made = true;
-		say("cam_s10: /dev/hakios-camera registered (major %d, 2016x1512 RAW10 GRBG)\n", major);
+		say("cam_s10: /dev/hakios-camera registered (major %d, 4032x3024 RAW10 GRBG 12MP)\n", major);
 	} else {
 		say("cam_s10: /dev/hakios-camera creation failed\n");
 		return;
