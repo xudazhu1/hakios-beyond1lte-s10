@@ -853,13 +853,10 @@ haptic_start(void)
 	{
 		volatile uint32_t *gate = (volatile uint32_t *)(peric0_cmu + EXYNOS_PWM_GATE);
 		volatile uint32_t *qch = (volatile uint32_t *)(peric0_cmu + EXYNOS_PWM_QCH);
-		uint32_t g0 = *gate, q0 = *qch;
 
-		*gate = (g0 & ~(1u << 28)) | (1u << 20) | (1u << 21);
-		*qch = q0 | 3u;
+		*gate = (*gate & ~(1u << 28)) | (1u << 20) | (1u << 21);
+		*qch |= 3u;
 		__builtin_arm_dsb(0xF);
-		say("max77705: haptic: CMU_PERIC0 gate +%#x %08x->%08x, qch +%#x %08x->%08x\n",
-		    EXYNOS_PWM_GATE, g0, *gate, EXYNOS_PWM_QCH, q0, *qch);
 	}
 	{
 		volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + GPP3);
@@ -895,13 +892,6 @@ haptic_start(void)
 	(void)major;
 	say("max77705: haptic: the motor for iOS (/dev/hakios-haptic): PWM %u ticks of %u Hz a period, up to %u ms a run\n",
 	    pwm_count, tick_hz, HAPTIC_MAX_MS);
-	if (is_beyond1lte()) {
-		/* brief boot self-test pulse so hardware readiness is felt and logged */
-		motor_go(6000);
-		delay_for_interval(35, NSEC_PER_MSEC);
-		motor_still();
-		say("max77705: haptic: boot self-test pulse done (broken=%d)\n", motor_broken ? 1 : 0);
-	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

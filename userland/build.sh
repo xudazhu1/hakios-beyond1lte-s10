@@ -491,6 +491,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			{ ${LDID:-ldid} -Ssrc/gnssd.entitlements obj/gnssd 2>/dev/null ||
 			  python3 ../tools/machosign.py obj/gnssd src/gnssd.entitlements com.hakios.gnssd ||
 			  echo "build.sh: no ldid: gnssd is unsigned, and locationd will refuse its fixes"; }
+		# Apple USBMux + Lockdown + AFC/AFC2 daemon (src/usbmuxd.m, src/usbmux_proto.c, src/usbmux_afc.c)
+		$DYN -fobjc-arc -framework Foundation -framework Security -o obj/usbmuxd src/usbmuxd.m src/usbmux_proto.c src/usbmux_afc.c
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
@@ -717,6 +719,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/loctool ] && cp obj/loctool root/bin/
 	[ -f obj/gnsstool ] && cp obj/gnsstool root/bin/
 	[ -f obj/gnssd ] && cp obj/gnssd root/bin/
+	[ -f obj/usbmuxd ] && cp obj/usbmuxd root/bin/
 	[ -f obj/aes_test ] && cp obj/aes_test root/bin/
 	[ -f obj/sound_test ] && cp obj/sound_test root/bin/
 	[ -f obj/torch_test ] && cp obj/torch_test root/bin/
@@ -970,6 +973,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ ! -f root/bin/selftest ] || cp com.hakios.selftest.plist root/LaunchDaemons/
 	# the GNSS receiver's fixes to locationd (src/gnssd.m, docs/gnssd.md)
 	[ ! -f root/bin/gnssd ] || cp com.hakios.gnssd.plist root/LaunchDaemons/
+	[ ! -f root/bin/usbmuxd ] || cp com.hakios.usbmuxd.plist root/LaunchDaemons/
 	# CoreTelephony's server, saying "no SIM" (src/telephonyd.m, docs/telephonyd.md)
 	[ ! -f root/bin/telephonyd ] || cp com.hakios.telephonyd.plist root/LaunchDaemons/
 	[ -z "$JB_KEPT_ONLY" ] || : > root/etc/jb.kept-only     # init: no graft on a memory filesystem (src/init.c)
