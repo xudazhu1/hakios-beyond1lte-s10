@@ -541,7 +541,19 @@ start_xfer(int p, uint64_t buf_pa, uint32_t len, uint32_t trbctl)
 	t->ctrl = trbctl | TRB_CTRL_LST | TRB_CTRL_IOC | TRB_CTRL_ISP_IMI | TRB_CTRL_HWO;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (depcmd(p, CMD_STARTTRANSFER, (uint32_t)(tp >> 32), (uint32_t)tp, 0, &v) != 0) {
-		return EIO;
+		if (p >= 2) {
+			(void)depcmd(p, CMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_PARAM(pep[p].rsc ? pep[p].rsc : 1),
+			    0, 0, 0, NULL);
+			delay(100);
+			t->size = len & TRB_SIZE_MASK;
+			t->ctrl = trbctl | TRB_CTRL_LST | TRB_CTRL_IOC | TRB_CTRL_ISP_IMI | TRB_CTRL_HWO;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			if (depcmd(p, CMD_STARTTRANSFER, (uint32_t)(tp >> 32), (uint32_t)tp, 0, &v) != 0) {
+				return EIO;
+			}
+		} else {
+			return EIO;
+		}
 	}
 	pep[p].active = true;
 	pep[p].rsc = DEPCMD_RSC_IDX(v);
