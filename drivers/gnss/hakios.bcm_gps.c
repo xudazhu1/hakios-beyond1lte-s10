@@ -1708,8 +1708,11 @@ ssp_wait_answer(int ms)
 	static uint8_t d[2048];
 	uint8_t status = 0;
 	uint32_t len = 0;
+	uint64_t deadline, dur;
 
-	for (int i = 0; i < ms / 10 && !ssp_st.answered; i++) {
+	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &dur);
+	deadline = mach_absolute_time() + dur;
+	while (!ssp_st.answered && mach_absolute_time() < deadline) {
 		size_t got = ssi_stream_read_cmd(0x10, d, sizeof(d), &status, &len);
 
 		if (got == 0) {
@@ -1731,7 +1734,7 @@ ssp_wait_answer(int ms)
 				return true;
 			}
 		} else {
-			delay(10000);
+			delay(2000);
 		}
 	}
 	return ssp_st.answered;
@@ -1963,6 +1966,12 @@ ssp_als_init(void)
 		say("gps: ALS: TMD4910 light sensor enabled (200 ms, panel compensation active)\n");
 	} else {
 		say("gps: ALS: failed to enable TMD4910 light sensor (0xA1)\n");
+	}
+	/* Start accelerometer immediately (40 ms) so orientation works right away without waiting for GNSS ESW download. */
+	if ((ssp_st.found & (1ull << SSP_ACCEL)) && !(ssp_st.enabled & (1ull << SSP_ACCEL))) {
+		if (ssp_sensor_on(SSP_ACCEL, 40u)) {
+			say("gps: SSP: accelerometer enabled at boot (40 ms)\n");
+		}
 	}
 	ssp_apply_rates();
 }
