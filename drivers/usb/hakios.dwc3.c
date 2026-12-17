@@ -326,14 +326,17 @@ SYSCTL_DECL(_kern_hakios);
 #define MUX_IN_OFF              0xC000u
 #define MUX_CHUNK               16384u
 
-/* /dev/hakios-usbmux packet queues (32 slots x 16 KB each direction) */
+/* /dev/hakios-usbmux: 128 KB RX byte ring (512B mps OUT TRBs, zero ZLP hang) + 32 x 16 KB TX slots */
+#define MUX_RX_RING_SIZE        (128u * 1024u)
 #define MUX_SLOTS               32u
 struct mux_pkt {
 	uint32_t len;
+	uint32_t pad;
 	uint8_t  data[MUX_CHUNK];
 };
 static uint32_t apple_mux;              /* usb_gadget_apple=0/1 (default 1 on exynos9820) */
-static struct mux_pkt *mux_rx_q, *mux_tx_q;
+static uint8_t *mux_rx_ring;
+static struct mux_pkt *mux_tx_q;
 static uint32_t mux_rx_head, mux_rx_tail, mux_tx_head, mux_tx_tail;
 static bool mux_tx_need_zlp;
 static uint64_t n_mux_rx, n_mux_tx, n_mux_rx_drop;
@@ -807,14 +810,15 @@ pump_mux_out(void)
 	if (!apple_mux || steps < 5 || acm.config == 0 || pep[PEP_MUX_OUT].active || (acm.halted & 8)) {
 		return;
 	}
-	if (mux_rx_q == NULL) {
+	if (mux_rx_ring == NULL) {
 		return;
 	}
+	uint32_t mps = high_speed ? USBACM_HS_BULK : USBACM_FS_BULK;
 	lck_mtx_lock(&mux_mtx);
-	bool room = (mux_rx_head - mux_rx_tail) < MUX_SLOTS;
+	bool room = (MUX_RX_RING_SIZE - (mux_rx_head - mux_rx_tail)) >= mps;
 	lck_mtx_unlock(&mux_mtx);
 	if (room) {
-		(void)start_xfer(PEP_MUX_OUT, dma_pa + MUX_OUT_OFF, MUX_CHUNK, TRBCTL_NORMAL);
+		(void)start_xfer(PEP_MUX_OUT, dma_pa + MUX_OUT_OFF, mps, TRBCTL_NORMAL);
 	}
 }
 
@@ -830,10 +834,12 @@ static inline void
 dma_copy_to_uncached(volatile uint8_t *dst, const uint8_t *src, uint32_t len)
 {
 	uint32_t i = 0;
-	volatile uint64_t *d64 = (volatile uint64_t *)(uintptr_t)dst;
-	const uint64_t *s64 = (const uint64_t *)(const void *)src;
-	for (; i + 8 <= len; i += 8) {
-		d64[i >> 3] = s64[i >> 3];
+	if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0) {
+		volatile uint64_t *d64 = (volatile uint64_t *)(uintptr_t)dst;
+		const uint64_t *s64 = (const uint64_t *)(const void *)src;
+		for (; i + 8 <= len; i += 8) {
+			d64[i >> 3] = s64[i >> 3];
+		}
 	}
 	for (; i < len; i++) {
 		dst[i] = src[i];
@@ -844,10 +850,12 @@ static inline void
 dma_copy_from_uncached(uint8_t *dst, const volatile uint8_t *src, uint32_t len)
 {
 	uint32_t i = 0;
-	uint64_t *d64 = (uint64_t *)(void *)dst;
-	const volatile uint64_t *s64 = (const volatile uint64_t *)(uintptr_t)src;
-	for (; i + 8 <= len; i += 8) {
-		d64[i >> 3] = s64[i >> 3];
+	if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0) {
+		uint64_t *d64 = (uint64_t *)(void *)dst;
+		const volatile uint64_t *s64 = (const volatile uint64_t *)(uintptr_t)src;
+		for (; i + 8 <= len; i += 8) {
+			d64[i >> 3] = s64[i >> 3];
+		}
 	}
 	for (; i < len; i++) {
 		dst[i] = src[i];
@@ -1338,17 +1346,24 @@ bulk_complete(int p)
 			(void)start_xfer(PEP_OUT, dma_pa + OUT_OFF, high_speed ? USBACM_HS_BULK : USBACM_FS_BULK, TRBCTL_NORMAL);
 		}
 	} else if (apple_mux && p == PEP_MUX_OUT) {
-		if (done > 0 && mux_rx_q != NULL) {
+		if (done > 0 && mux_rx_ring != NULL) {
 			lck_mtx_lock(&mux_mtx);
-			if ((mux_rx_head - mux_rx_tail) < MUX_SLOTS) {
-				struct mux_pkt *pkt = &mux_rx_q[mux_rx_head % MUX_SLOTS];
-				pkt->len = done > MUX_CHUNK ? MUX_CHUNK : done;
-				dma_copy_from_uncached(pkt->data, dma + MUX_OUT_OFF, pkt->len);
-				mux_rx_head++;
-				n_mux_rx += pkt->len;
+			uint32_t space = MUX_RX_RING_SIZE - (mux_rx_head - mux_rx_tail);
+			if (done <= space) {
+				uint32_t pos = mux_rx_head & (MUX_RX_RING_SIZE - 1);
+				uint32_t first = MUX_RX_RING_SIZE - pos;
+				if (first > done) {
+					first = done;
+				}
+				dma_copy_from_uncached(mux_rx_ring + pos, dma + MUX_OUT_OFF, first);
+				if (done > first) {
+					dma_copy_from_uncached(mux_rx_ring, dma + MUX_OUT_OFF + first, done - first);
+				}
+				mux_rx_head += done;
+				n_mux_rx += done;
 				wakeup(&mux_rx_wait);
 			} else {
-				n_mux_rx_drop++;
+				n_mux_rx_drop += done;
 			}
 			lck_mtx_unlock(&mux_mtx);
 			mux_kick_fast();
@@ -2634,8 +2649,8 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			if (pep[PEP_MUX_IN].active && mux_in_started_at != 0) {
 				uint64_t elapsed_ns = 0;
 				absolutetime_to_nanoseconds(mach_absolute_time() - mux_in_started_at, &elapsed_ns);
-				if (elapsed_ns > 2ULL * NSEC_PER_SEC) {
-					say("usb: usbmux IN stuck >2s (len=%u), resetting ep\n", pep[PEP_MUX_IN].len);
+				if (elapsed_ns > 5ULL * NSEC_PER_SEC) {
+					say("usb: usbmux IN stuck >5s (len=%u), resetting ep\n", pep[PEP_MUX_IN].len);
 					end_xfer(PEP_MUX_IN);
 					mux_tx_need_zlp = false;
 					mux_in_started_at = 0;
@@ -2785,14 +2800,17 @@ mux_cdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 static int
 mux_cdev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 {
-	struct mux_pkt *tmp;
+	uint8_t *tmp;
 	uint32_t len = 0;
 	int err = 0;
 
-	if (!apple_mux || mux_rx_q == NULL) {
+	if (!apple_mux || mux_rx_ring == NULL) {
 		return ENODEV;
 	}
-	tmp = kalloc_data(sizeof(*tmp), Z_WAITOK);
+	if (uio_resid(uio) <= 0) {
+		return 0;
+	}
+	tmp = kalloc_data(MUX_CHUNK, Z_WAITOK);
 	if (tmp == NULL) {
 		return ENOMEM;
 	}
@@ -2800,28 +2818,34 @@ mux_cdev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	while (mux_rx_head == mux_rx_tail) {
 		if (ioflag & IO_NDELAY) {
 			lck_mtx_unlock(&mux_mtx);
-			kfree_data(tmp, sizeof(*tmp));
+			kfree_data(tmp, MUX_CHUNK);
 			return EWOULDBLOCK;
 		}
 		err = msleep(&mux_rx_wait, &mux_mtx, PCATCH | PZERO, "usbmux_rx", NULL);
 		if (err != 0) {
 			lck_mtx_unlock(&mux_mtx);
-			kfree_data(tmp, sizeof(*tmp));
+			kfree_data(tmp, MUX_CHUNK);
 			return err;
 		}
 	}
 	{
-		struct mux_pkt *pkt = &mux_rx_q[mux_rx_tail % MUX_SLOTS];
-		len = pkt->len;
-		memcpy(tmp->data, pkt->data, len);
-		mux_rx_tail++;
+		uint32_t avail = mux_rx_head - mux_rx_tail;
+		uint32_t want = uio_resid(uio) > (user_ssize_t)MUX_CHUNK ? MUX_CHUNK : (uint32_t)uio_resid(uio);
+		uint32_t pos = mux_rx_tail & (MUX_RX_RING_SIZE - 1);
+		uint32_t first = MUX_RX_RING_SIZE - pos;
+		len = avail < want ? avail : want;
+		if (first > len) {
+			first = len;
+		}
+		memcpy(tmp, mux_rx_ring + pos, first);
+		if (len > first) {
+			memcpy(tmp + first, mux_rx_ring, len - first);
+		}
+		mux_rx_tail += len;
 	}
 	lck_mtx_unlock(&mux_mtx);
-	if ((user_ssize_t)len > uio_resid(uio)) {
-		len = (uint32_t)uio_resid(uio);
-	}
-	err = uiomove((caddr_t)tmp->data, (int)len, uio);
-	kfree_data(tmp, sizeof(*tmp));
+	err = uiomove((caddr_t)tmp, (int)len, uio);
+	kfree_data(tmp, MUX_CHUNK);
 	return err;
 }
 
@@ -2885,7 +2909,7 @@ mux_cdev_select(__unused dev_t dev, int which, __unused void *wql, __unused stru
 {
 	int ready = 0;
 
-	if (!apple_mux || mux_rx_q == NULL || mux_tx_q == NULL) {
+	if (!apple_mux || mux_rx_ring == NULL || mux_tx_q == NULL) {
 		return 0;
 	}
 	lck_mtx_lock(&mux_mtx);
@@ -2914,9 +2938,9 @@ hakios_usb_mux_dev_init(void)
 	if (!apple_mux || steps < 5) {
 		return;
 	}
-	mux_rx_q = kalloc_data(sizeof(struct mux_pkt) * MUX_SLOTS, Z_WAITOK | Z_ZERO);
+	mux_rx_ring = kalloc_data(MUX_RX_RING_SIZE, Z_WAITOK | Z_ZERO);
 	mux_tx_q = kalloc_data(sizeof(struct mux_pkt) * MUX_SLOTS, Z_WAITOK | Z_ZERO);
-	if (mux_rx_q == NULL || mux_tx_q == NULL) {
+	if (mux_rx_ring == NULL || mux_tx_q == NULL) {
 		say("usb: usbmux: queue alloc failed\n");
 		return;
 	}
