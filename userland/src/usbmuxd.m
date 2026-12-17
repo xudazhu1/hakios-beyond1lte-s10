@@ -780,15 +780,21 @@ build_default_values(void)
 	return @{
 		@"ActivationState": @"Activated",
 		@"ActivationStateAcknowledged": @YES,
+		@"ActiveWirelessTechnology": @"WiFi",
 		@"BasebandStatus": @"NoIcc",
+		@"BasebandVersion": @"6.03.00",
 		@"BluetoothAddress": @"02:00:00:10:98:21",
 		@"BoardId": @6,
 		@"BrickState": @NO,
 		@"BuildVersion": @"20F66",
 		@"CPUArchitecture": @"arm64",
 		@"ChipID": @32789,
+		@"DeviceBackingColor": @"1",
 		@"DeviceClass": @"iPhone",
 		@"DeviceColor": @"1",
+		@"DeviceCoverGlassColor": @"1",
+		@"DeviceEnclosureColor": @"1",
+		@"DeviceHousingColor": @"1",
 		@"DeviceName": @"HakiOS S10",
 		@"DevicePublicKey": g_pub_pem ?: [NSData data],
 		@"DieID": @0x0000109820001234ULL,
@@ -807,6 +813,7 @@ build_default_values(void)
 		@"ProductVersion": @"16.5",
 		@"ProtocolVersion": @"2",
 		@"RegionInfo": @"CH/A",
+		@"RegulatoryModelNumber": @"A1865",
 		@"SerialNumber": DEVICE_SERIAL,
 		@"SoftwareBehavior": [NSData dataWithBytes:"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" length:16],
 		@"SupportedDeviceFamilies": @[@1],
@@ -819,6 +826,7 @@ build_default_values(void)
 		@"UniqueDeviceID": DEVICE_UDID,
 		@"Uses24HourClock": @YES,
 		@"WiFiAddress": @"02:00:00:10:98:20",
+		@"WirelessBoardSerialNumber": @"C7G81234567",
 		@"BatteryCurrentCapacity": @(cap),
 	};
 }
@@ -880,6 +888,18 @@ build_domain_values(NSString *domain)
 	}
 	if ([domain isEqualToString:@"com.apple.mobile.user_preferences"]) {
 		return @{ @"DiagnosticsSubmissionEnabled": @NO };
+	}
+	if ([domain isEqualToString:@"com.apple.mobile.chaperone"]) {
+		return @{ @"DeviceIsChaperoned": @NO };
+	}
+	if ([domain isEqualToString:@"com.apple.international"]) {
+		return @{ @"Locale": @"zh_CN", @"Language": @"zh-Hans" };
+	}
+	if ([domain isEqualToString:@"com.apple.mobile.wireless_lockdown"]) {
+		return @{ @"EnableWifiConnections": @NO };
+	}
+	if ([domain isEqualToString:@"com.apple.fmip"]) {
+		return @{ @"IsAssociated": @NO };
 	}
 	return @{};
 }

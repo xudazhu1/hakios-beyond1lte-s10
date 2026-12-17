@@ -54,9 +54,10 @@ hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSErro
 		*error = nil;
 	}
 	uint8_t zeroHash[20] = { 0 };
+	NSString *bid = bundle_id_for_url(url);
 	NSMutableDictionary *d = [NSMutableDictionary dictionary];
 	if (kMISValidationInfoSigningID != NULL) {
-		d[(__bridge NSString *)kMISValidationInfoSigningID] = bundle_id_for_url(url);
+		d[(__bridge NSString *)kMISValidationInfoSigningID] = bid;
 	}
 	if (kMISValidationInfoTeamID != NULL) {
 		d[(__bridge NSString *)kMISValidationInfoTeamID] = @"0000000000";
@@ -65,7 +66,10 @@ hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSErro
 		d[(__bridge NSString *)kMISValidationInfoSignerType] = @2; /* AppStore/valid without profile */
 	}
 	if (kMISValidationInfoEntitlements != NULL) {
-		d[(__bridge NSString *)kMISValidationInfoEntitlements] = @{};
+		d[(__bridge NSString *)kMISValidationInfoEntitlements] = @{
+			@"application-identifier": [NSString stringWithFormat:@"0000000000.%@", bid],
+			@"com.apple.developer.team-identifier": @"0000000000",
+		};
 	}
 	if (kMISValidationInfoValidatedByProfile != NULL) {
 		d[(__bridge NSString *)kMISValidationInfoValidatedByProfile] = @NO;
