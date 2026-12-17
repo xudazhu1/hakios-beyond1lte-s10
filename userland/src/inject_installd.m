@@ -1,94 +1,100 @@
 /*
- * libhakios.installd.dylib: AppSync-style signature validation bypass for HakiOS installd.
- * Injected into installd (and MobileInstallationHelperService) via /redwood/etc/inject.conf.
- * HakiOS XNU already accepts unsigned / ad-hoc binaries in AMFI; this lets installd accept
- * unsigned or expired-profile decrypted IPAs (e.g. open-source / decrypted apps installed via i4Tools).
+ * libhi.dylib: AppSync-style signature validation bypass for HakiOS installd.
+ * Injected into installd via /redwood/etc/inject.conf.
+ *
+ * In iOS 16.5, MobileInstallation.framework and libmis.dylib both live in the dyld shared cache,
+ * so __DATA,__interpose does not intercept intra-cache calls. Swizzling
+ * +[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:] via the ObjC
+ * runtime cleanly intercepts all signature checks in installd.
  */
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 
-extern int MISValidateSignature(CFStringRef path, CFDictionaryRef opts);
-extern int MISValidateSignatureAndCopyInfo(CFStringRef path, CFDictionaryRef opts, CFDictionaryRef *info);
-extern int MISValidateSignatureAndCopyInfoWithProgress(CFStringRef path, CFDictionaryRef opts,
-    CFDictionaryRef *info, void *progress);
-extern int MISProfileValidateSignature(void *profile);
-extern int MISProvisioningProfileValidateSignature(void *profile);
-extern int MISValidateUPP(CFStringRef path, CFDictionaryRef opts);
+extern const CFStringRef kMISValidationInfoSigningID;
+extern const CFStringRef kMISValidationInfoTeamID;
+extern const CFStringRef kMISValidationInfoSignerType;
+extern const CFStringRef kMISValidationInfoEntitlements;
+extern const CFStringRef kMISValidationInfoValidatedByProfile;
+extern const CFStringRef kMISValidationInfoValidatedByLocalProfile;
+extern const CFStringRef kMISValidationInfoValidatedByUniversalProfile;
+extern const CFStringRef kMISValidationInfoCdHash;
+extern const CFStringRef kMISValidationInfoCDVersion;
 
-static void
-fill_fake_mis_info(CFDictionaryRef *info)
+typedef NSDictionary *(*validate_imp_t)(id, SEL, NSURL *, NSDictionary *, NSError **);
+static validate_imp_t orig_validate = NULL;
+
+static NSString *
+bundle_id_for_url(NSURL *url)
 {
-	if (info == NULL || *info != NULL) {
+	if (url == nil) {
+		return @"com.hakios.app";
+	}
+	NSString *p = url.path;
+	if (p == nil) {
+		return @"com.hakios.app";
+	}
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[p stringByAppendingPathComponent:@"Info.plist"]];
+	if (info == nil) {
+		info = [NSDictionary dictionaryWithContentsOfFile:[[p stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Info.plist"]];
+	}
+	NSString *bid = info[@"CFBundleIdentifier"];
+	return (bid != nil && bid.length > 0) ? bid : @"com.hakios.app";
+}
+
+static NSDictionary *
+hakios_validate_sig(id self, SEL _cmd, NSURL *url, NSDictionary *options, NSError **error)
+{
+	NSError *localErr = nil;
+	NSDictionary *res = orig_validate ? orig_validate(self, _cmd, url, options, &localErr) : nil;
+	if (res != nil) {
+		return res;
+	}
+	if (error != NULL) {
+		*error = nil;
+	}
+	uint8_t zeroHash[20] = { 0 };
+	NSMutableDictionary *d = [NSMutableDictionary dictionary];
+	if (kMISValidationInfoSigningID != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoSigningID] = bundle_id_for_url(url);
+	}
+	if (kMISValidationInfoTeamID != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoTeamID] = @"0000000000";
+	}
+	if (kMISValidationInfoSignerType != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoSignerType] = @5; /* AdHoc */
+	}
+	if (kMISValidationInfoEntitlements != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoEntitlements] = @{};
+	}
+	if (kMISValidationInfoValidatedByProfile != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoValidatedByProfile] = @NO;
+	}
+	if (kMISValidationInfoValidatedByLocalProfile != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoValidatedByLocalProfile] = @NO;
+	}
+	if (kMISValidationInfoValidatedByUniversalProfile != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoValidatedByUniversalProfile] = @NO;
+	}
+	if (kMISValidationInfoCdHash != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoCdHash] = [NSData dataWithBytes:zeroHash length:sizeof(zeroHash)];
+	}
+	if (kMISValidationInfoCDVersion != NULL) {
+		d[(__bridge NSString *)kMISValidationInfoCDVersion] = @0x20400;
+	}
+	return d;
+}
+
+__attribute__((constructor)) static void
+hakios_installd_init(void)
+{
+	Class cls = objc_getClass("MICodeSigningVerifier");
+	if (cls == Nil) {
 		return;
 	}
-	NSDictionary *d = @{
-		@"ValidatedByProfile": @YES,
-		@"ProfileValidated": @YES,
-		@"SignerIdentity": @"Apple iPhone OS Application Signing",
-		@"Entitlements": @{},
-	};
-	*info = (__bridge_retained CFDictionaryRef)d;
-}
-
-static int
-my_MISValidateSignature(CFStringRef path, CFDictionaryRef opts)
-{
-	(void)path;
-	(void)opts;
-	return 0;
-}
-
-static int
-my_MISValidateSignatureAndCopyInfo(CFStringRef path, CFDictionaryRef opts, CFDictionaryRef *info)
-{
-	int r = MISValidateSignatureAndCopyInfo(path, opts, info);
-	if (r != 0) {
-		fill_fake_mis_info(info);
-		return 0;
+	SEL sel = @selector(_validateSignatureAndCopyInfoForURL:withOptions:error:);
+	Method m = class_getClassMethod(cls, sel);
+	if (m != NULL) {
+		orig_validate = (validate_imp_t)method_setImplementation(m, (IMP)hakios_validate_sig);
 	}
-	return 0;
 }
-
-static int
-my_MISValidateSignatureAndCopyInfoWithProgress(CFStringRef path, CFDictionaryRef opts,
-    CFDictionaryRef *info, void *progress)
-{
-	int r = MISValidateSignatureAndCopyInfoWithProgress(path, opts, info, progress);
-	if (r != 0) {
-		fill_fake_mis_info(info);
-		return 0;
-	}
-	return 0;
-}
-
-static int
-my_MISProfileValidateSignature(void *profile)
-{
-	(void)profile;
-	return 0;
-}
-
-static int
-my_MISProvisioningProfileValidateSignature(void *profile)
-{
-	(void)profile;
-	return 0;
-}
-
-static int
-my_MISValidateUPP(CFStringRef path, CFDictionaryRef opts)
-{
-	(void)path;
-	(void)opts;
-	return 0;
-}
-
-__attribute__((used)) static const struct { const void *replacement, *replacee; } interposers[]
-    __attribute__((section("__DATA,__interpose"))) = {
-	{ (const void *)my_MISValidateSignature, (const void *)MISValidateSignature },
-	{ (const void *)my_MISValidateSignatureAndCopyInfo, (const void *)MISValidateSignatureAndCopyInfo },
-	{ (const void *)my_MISValidateSignatureAndCopyInfoWithProgress, (const void *)MISValidateSignatureAndCopyInfoWithProgress },
-	{ (const void *)my_MISProfileValidateSignature, (const void *)MISProfileValidateSignature },
-	{ (const void *)my_MISProvisioningProfileValidateSignature, (const void *)MISProvisioningProfileValidateSignature },
-	{ (const void *)my_MISValidateUPP, (const void *)MISValidateUPP },
-};
