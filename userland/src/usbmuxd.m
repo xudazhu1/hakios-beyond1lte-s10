@@ -363,7 +363,7 @@ svc_diagnostics_relay(void *arg)
              consumeSource:(BOOL)consume
                    options:(id)options
        legacyProgressBlock:(void (^)(NSDictionary *status))progress
-                completion:(void (^)(NSError *error))completion;
+                completion:(void (^)(id result, NSError *error))completion;
 + (BOOL)uninstallAppWithBundleID:(NSString *)bundleID
                          options:(id)options
                      disposition:(NSUInteger *)disposition
@@ -499,8 +499,12 @@ svc_installation_proxy(void *arg)
 							ld_send_plist(cp, status);
 						}
 					}
-					                      completion:^(NSError *error) {
-						fprintf(stderr, "usbmuxd: install completion fired (err=%s)\n",
+					                      completion:^(id result, NSError *error) {
+						if (error == nil && [result isKindOfClass:[NSError class]]) {
+							error = (NSError *)result;
+						}
+						fprintf(stderr, "usbmuxd: install completion fired (res=%s err=%s)\n",
+						    result ? [[result description] UTF8String] : "nil",
 						    error ? error.localizedDescription.UTF8String : "nil");
 						instErr = error;
 						dispatch_semaphore_signal(sem);
