@@ -505,7 +505,7 @@ tcp_tx_thread(void *arg)
 			}
 			if (got > 0) {
 				send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
-				    TH_ACK_BIT | TH_PSH_BIT, data, (size_t)got);
+				    TH_ACK_BIT, data, (size_t)got);
 				conns[idx].my_seq += (uint32_t)got;
 			} else if (got == 0 || (errno != EAGAIN && errno != EINTR)) {
 				send_tcp_packet(dp, hp, conns[idx].my_seq, conns[idx].my_ack,
