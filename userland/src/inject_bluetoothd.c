@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -127,12 +128,89 @@ crash_trace(int sig)
 	_exit(1);
 }
 
+/*
+ * (hakios, gl783) In iOS 16.5 bluetoothd, when Wireless IAP fails to connect to accessoryd
+ * (com.apple.accessories.transport-server: not present here), the error path at bluetoothd+0x4eaa7c
+ * ("Could not establish connection to IAP") locks the global non-recursive StackMutex (bluetoothd+0x84b010)
+ * at +0x4eaa9c, then calls vtable +0x50 (bluetoothd+0x4ea24c) while still holding the lock; +0x4ea24c locks
+ * the same StackMutex again at +0x4ea26c -> 100% self-deadlock on the same thread, freezing StackLoop/RxLoop/
+ * TxLoop until the 20 s watchdog aborts bluetoothd.
+ *
+ * Make ONLY bluetoothd's global StackMutex (bluetoothd+0x84b010) thread-reentrant in user space without
+ * changing the underlying pthread_mutex_t type (so pthread_cond_wait in TxLoop and cross-thread
+ * pthread_mutex_trylock in Watchdog_Timer continue to work natively).
+ */
+#define BLUETOOTHD_STACK_MUTEX_OFFSET 0x84b010u
+static pthread_mutex_t *stack_mutex = NULL;
+static _Thread_local int stack_lock_depth = 0;
+static int reenter_logged = 0;
+
+static int
+my_pthread_mutex_lock(pthread_mutex_t *m)
+{
+	if (m != NULL && m == stack_mutex) {
+		if (stack_lock_depth > 0) {
+			int prev = stack_lock_depth++;
+			if (reenter_logged < 8) {
+				reenter_logged++;
+				say("libhakios.bluetoothd: reentrant StackMutex lock avoided (depth %d -> %d)\n",
+				    prev, stack_lock_depth);
+			}
+			return 0;
+		}
+		int r = pthread_mutex_lock(m);
+		if (r == 0) {
+			stack_lock_depth = 1;
+		}
+		return r;
+	}
+	return pthread_mutex_lock(m);
+}
+
+static int
+my_pthread_mutex_trylock(pthread_mutex_t *m)
+{
+	if (m != NULL && m == stack_mutex) {
+		if (stack_lock_depth > 0) {
+			stack_lock_depth++;
+			return 0;
+		}
+		int r = pthread_mutex_trylock(m);
+		if (r == 0) {
+			stack_lock_depth = 1;
+		}
+		return r;
+	}
+	return pthread_mutex_trylock(m);
+}
+
+static int
+my_pthread_mutex_unlock(pthread_mutex_t *m)
+{
+	if (m != NULL && m == stack_mutex) {
+		if (stack_lock_depth > 1) {
+			stack_lock_depth--;
+			return 0;
+		}
+		if (stack_lock_depth == 1) {
+			stack_lock_depth = 0;
+		}
+		return pthread_mutex_unlock(m);
+	}
+	return pthread_mutex_unlock(m);
+}
+
 __attribute__((constructor)) static void
 hello(void)
 {
 	struct sigaction sa;
+	const struct mach_header *hdr = _dyld_get_image_header(0);
 
-	say("libhakios.bluetoothd: in bluetoothd (pid %d): openpty's central end non-blocking\n", getpid());
+	if (hdr != NULL) {
+		stack_mutex = (pthread_mutex_t *)((uintptr_t)hdr + BLUETOOTHD_STACK_MUTEX_OFFSET);
+	}
+	say("libhakios.bluetoothd: in bluetoothd (pid %d): StackMutex %p reentrant guard active\n",
+	    getpid(), (void *)stack_mutex);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = crash_trace;
 	sigemptyset(&sa.sa_mask);
@@ -172,4 +250,7 @@ __attribute__((used)) static const struct { const void *replacement, *replacee; 
     __attribute__((section("__DATA,__interpose"))) = {
 	{ (const void *)my_openpty, (const void *)openpty },
 	{ (const void *)my_xpc_connection_create_mach_service, (const void *)xpc_connection_create_mach_service },
+	{ (const void *)my_pthread_mutex_lock, (const void *)pthread_mutex_lock },
+	{ (const void *)my_pthread_mutex_trylock, (const void *)pthread_mutex_trylock },
+	{ (const void *)my_pthread_mutex_unlock, (const void *)pthread_mutex_unlock },
 };
