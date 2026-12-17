@@ -71,10 +71,16 @@ for name, data in entries:
     if name == b'kernel':
         data = new
         found = True
-    if name == b'cmdline' and shub:
-        # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
-        data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
-        print('cmdline: + shub=%s' % shub)
+    if name == b'cmdline':
+        if shub:
+            # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
+            data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
+            print('cmdline: + shub=%s' % shub)
+        torch_slot = b'brightness_bridge=1        '
+        torch_fill = b'brightness_bridge=1 torch=3'
+        if torch_slot in data and b'torch=' not in data:
+            data = data.replace(torch_slot, torch_fill, 1)
+            print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 torch=3')
     rebuilt.append((name, data))
 if not found:
     sys.exit('基底 payload 里没有 kernel 条目')
@@ -88,20 +94,26 @@ blob += b'\0' * (-len(blob) % 16)
 struct.pack_into('<Q', blob, 16, (len(blob) + 0xFFFF) & ~0xFFFF)
 
 # 去掉手动限频，让 governor 自动决定（cpufreq_gov=1 保留：它就是自动调频），
-# 并利用腾出的等长空格位原位写入 brightness_bridge=1（供 SpringBoard 的 libhakios.sb.dylib 读取）
+# 并利用腾出的等长空格位原位写入 brightness_bridge=1 torch=3（供 SpringBoard 与 loader 注入 /product/camera flash）
 limit = b'cpufreq_gov=1 cpufreq_gov_big_max=2400000 cpufreq_gov_big_unlock=1'
-keep = b'cpufreq_gov=1 brightness_bridge=1'
+keep = b'cpufreq_gov=1 brightness_bridge=1 torch=3'
+torch_slot = b'brightness_bridge=1        '
+torch_fill = b'brightness_bridge=1 torch=3'
 blank_slot = b'cpufreq_gov=1' + b' ' * (len(limit) - len(b'cpufreq_gov=1'))
 if limit in blob:
     i = blob.index(limit)
     blob[i:i + len(limit)] = keep + b' ' * (len(limit) - len(keep))
-    print('cmdline: 去掉手动限频，保留 cpufreq_gov=1 并原位加入 brightness_bridge=1')
+    print('cmdline: 去掉手动限频，原位加入 brightness_bridge=1 torch=3')
+elif torch_slot in blob and b'torch=' not in blob:
+    i = blob.index(torch_slot)
+    blob[i:i + len(torch_slot)] = torch_fill
+    print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 torch=3')
 elif blank_slot in blob and b'brightness_bridge=' not in blob:
     i = blob.index(blank_slot)
     blob[i:i + len(blank_slot)] = keep + b' ' * (len(blank_slot) - len(keep))
-    print('cmdline: 在 cpufreq_gov=1 后的空格槽位原位加入 brightness_bridge=1')
+    print('cmdline: 在 cpufreq_gov=1 后的空格槽位原位加入 brightness_bridge=1 torch=3')
 else:
-    print('cmdline: 未修改 cpufreq_gov/brightness_bridge（基底可能已包含或格式不同）')
+    print('cmdline: 未修改 cpufreq_gov/brightness_bridge/torch（基底可能已包含或格式不同）')
 
 open(out, 'wb').write(blob)
 print('基底 kernel 条目：%d 字节；新内核：%d 字节；payload 条目重排后 kernel 段：%d 字节' %
