@@ -101,11 +101,24 @@ extern int hakios_s2mpb02_reg_put_bits(uint8_t reg, uint8_t mask, uint8_t val);
 #define WDMA0_PA                0x170A0000UL
 #define COMMON_DMA_PA           0x170E0000UL
 
-/* Low-4GB physical ring buffer for 32-bit WDMA: 2 slots x 8 MB (unpacked 16-bit RAW10 is 6.09 MB) */
+/* Low-4GB physical ring buffer for 32-bit WDMA: 4 slots x 7 MB = 28 MB (unpacked 16-bit RAW10 is 6.096 MB) */
 #define CAM_BUF_PA              0xD8000000UL
-#define CAM_SLOT_BYTES          (8u * 1024u * 1024u)
-#define CAM_NUM_SLOTS           2u
+#define CAM_SLOT_BYTES          (7u * 1024u * 1024u)
+#define CAM_NUM_SLOTS           4u
 #define CAM_BUF_TOTAL           (CAM_SLOT_BYTES * CAM_NUM_SLOTS)
+
+/* AK7374 AF VCM on hsi2c_3 (0x10890000, gpc0-6/7 func 2) */
+#define AK737X_ADDR             0x0Cu
+#define AK737X_REG_POS_HIGH     0x00u
+#define AK737X_REG_POS_LOW      0x01u
+#define AK737X_REG_MODE         0x02u
+#define AK737X_REG_PRODUCT      0x03u
+#define AK737X_MODE_ACTIVE      0x00u
+#define AK737X_MODE_SLEEP       0x20u
+#define AK737X_FIRST_POS        120u
+#define AK737X_POS_MAX          511u
+
+#define PACK_CHUNK_LINES        16u
 
 /* S5K2L4 2016x1512 @ 30fps RAW10 (4-lane, 1352 Mbps, settle=67) */
 #define S5K2L4_ADDR             0x10
@@ -163,6 +176,18 @@ static struct hakios_hsi2c cam0_bus = {
 	.ipclk_mhz = 200, .bus_hz = 400000,
 };
 
+static struct hakios_hsi2c af_bus = {
+	.name = "s10-af",
+	.regs_pa = 0x10890000UL,
+	.usi_mode_pa = 0x10821014UL,
+	.cmu_pa = EXYNOS_CMU_PERIC1_PA, .cmu_size = 0x4000,
+	.gates = { 0x2014u, 0x204Cu, 0x2050u }, .ngates = 3,
+	.qch = 0x3020u, .div = 0x180Cu, .mux = 0x0180u,
+	.pins_pa = EXYNOS_GPIO_PERIC1_PA + GPC0_OFF,
+	.pins_mask = 0xFF000000u, .pins_want = 0x22000000u,
+	.ipclk_mhz = 200, .bus_hz = 400000,
+};
+
 /* Mapped hardware registers (mapped once at probe) */
 static vm_offset_t g_peric0, g_peric1, g_cmgp_gpio, g_cmu_top, g_cmu_apm;
 static vm_offset_t g_pmu, g_cmu_isppre, g_sysreg_isppre, g_dphy, g_csis0, g_wdma0, g_cmn_dma;
@@ -205,8 +230,13 @@ static bool exp_pending;
 static uint32_t pending_exp_lines;
 static uint32_t pending_gain;
 
-static uint8_t g_unpack_line[CAM_UNPACKED_LINE];
-static uint8_t g_pack_line[CAM_PACKED_LINE];
+static bool g_af_mapped;
+static bool g_af_ready;
+static uint32_t cur_focus9 = AK737X_FIRST_POS;
+static bool focus_pending;
+static uint32_t pending_focus9;
+
+static uint8_t g_pack_chunk[PACK_CHUNK_LINES * CAM_PACKED_LINE];
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -368,6 +398,91 @@ sensor_apply_table(const char *label, const struct s10_cis_op *ops, size_t n)
 	return 0;
 }
 
+static int
+af_read8(uint8_t reg, uint8_t *val)
+{
+	if (hakios_hsi2c_message(&af_bus, AK737X_ADDR, false, &reg, 1, false) != 0) return -1;
+	return hakios_hsi2c_message(&af_bus, AK737X_ADDR, true, val, 1, true) == 0 ? 0 : -1;
+}
+
+static int
+af_write8(uint8_t reg, uint8_t val)
+{
+	/* Never touch AK737x OTP/settings registers (only 0x00, 0x01, 0x02 allowed) */
+	if (reg != AK737X_REG_POS_HIGH && reg != AK737X_REG_POS_LOW && reg != AK737X_REG_MODE) return -1;
+	uint8_t msg[2] = { reg, val };
+	return hakios_hsi2c_message(&af_bus, AK737X_ADDR, false, msg, 2, true) == 0 ? 0 : -1;
+}
+
+static void
+af_set_pos(uint32_t pos9)
+{
+	if (!g_af_ready) return;
+	if (pos9 > AK737X_POS_MAX) pos9 = AK737X_POS_MAX;
+	uint8_t hi = (uint8_t)((pos9 >> 1) & 0xFFu);
+	uint8_t lo = (uint8_t)((pos9 & 1u) << 7);
+	if (af_write8(AK737X_REG_POS_HIGH, hi) == 0 && af_write8(AK737X_REG_POS_LOW, lo) == 0) {
+		cur_focus9 = pos9;
+	}
+}
+
+static void
+af_hw_up(bool verbose)
+{
+	uint8_t prod = 0;
+	g_af_ready = false;
+	if (!g_af_mapped) return;
+
+	hakios_hsi2c_power(&af_bus);
+	pin_set(g_peric1 + GPC0_OFF, 6, 2, 0, -1);
+	pin_set(g_peric1 + GPC0_OFF, 7, 2, 0, -1);
+	hakios_hsi2c_reset(&af_bus);
+
+	if (af_read8(AK737X_REG_PRODUCT, &prod) != 0) {
+		if (verbose) say("cam_s10: AK737x @ 0x0c no answer (err=%#x)\n", af_bus.last_error);
+		return;
+	}
+	if (af_write8(AK737X_REG_POS_HIGH, (uint8_t)(AK737X_FIRST_POS >> 1)) != 0 ||
+	    af_write8(AK737X_REG_POS_LOW, (uint8_t)((AK737X_FIRST_POS & 1u) << 7)) != 0) {
+		if (verbose) say("cam_s10: AK737x init pos write failed\n");
+		return;
+	}
+	delay(2000);
+	if (af_write8(AK737X_REG_MODE, AK737X_MODE_ACTIVE) != 0) {
+		if (verbose) say("cam_s10: AK737x active mode failed\n");
+		return;
+	}
+	cur_focus9 = AK737X_FIRST_POS;
+	g_af_ready = true;
+	if (verbose) {
+		say("cam_s10: AK737x AF ready (product=%#x, pos=%u)\n", prod, cur_focus9);
+	}
+}
+
+static void
+af_hw_down(void)
+{
+	if (g_af_ready) {
+		(void)af_write8(AK737X_REG_MODE, AK737X_MODE_SLEEP);
+		delay(2000);
+		g_af_ready = false;
+	}
+	if (g_af_mapped) {
+		pin_set(g_peric1 + GPC0_OFF, 6, 0, 0, -1);
+		pin_set(g_peric1 + GPC0_OFF, 7, 0, 0, -1);
+	}
+}
+
+static inline void
+dcache_invalidate_range(vm_offset_t start, size_t len)
+{
+	vm_offset_t end = start + len;
+	for (vm_offset_t p = start & ~(vm_offset_t)63; p < end; p += 64) {
+		__asm__ volatile ("dc ivac, %0" : : "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
+
 static void
 sensor_apply_exposure(uint32_t lines, uint32_t gain)
 {
@@ -470,6 +585,7 @@ camera_hw_down(void)
 	}
 
 	/* Reverse power-down sensor rails */
+	af_hw_down();
 	pin_set(g_peric1 + GPC1_OFF, MCLK_PIN, 1, 1, 0);
 	pin_set(g_peric0 + GPG2_OFF, RESET_PIN, 1, 0, 0);
 	delay(1000);
@@ -584,6 +700,7 @@ camera_hw_up(bool verbose)
 	if (verbose) {
 		say("cam_s10: S5K2L4 @ 0x10 ready (model_id=0x%04x rev=0x%04x)\n", model_id, rev_id);
 	}
+	af_hw_up(verbose);
 
 	/* 5. Power on pd-isppre if off */
 	if (!(rd(g_pmu, PMU_DPU_STATUS) & 1u)) {
@@ -781,28 +898,39 @@ s10cam_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.frame_lines_max = CAM_FRAME_LINES;
 	f.margin = CAM_EXP_MARGIN;
 	f.sensor = 1; /* back wide camera */
-	f.focus = HAKIOS_CAMERA_NO_FOCUS;
+	f.focus = g_af_ready ? (cur_focus9 << 1) : HAKIOS_CAMERA_NO_FOCUS;
 	lck_mtx_unlock(cam_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN((user_ssize_t)sizeof(f), uio_resid(uio)), uio);
 
-	/* Pack 16-bit unpacked WDMA RAW10 -> 10-bit MIPI RAW10 (4 pixels -> 5 bytes) line by line */
+	/* Pack 16-bit unpacked WDMA RAW10 -> 10-bit MIPI RAW10 (4 pixels -> 5 bytes) from cached ring */
 	lck_mtx_lock(read_lock);
-	for (uint32_t y = 0; error == 0 && y < CAM_H && uio_resid(uio) > 0; y++) {
-		const void *src = (const void *)(g_buf_va + (uint64_t)slot * CAM_SLOT_BYTES + (uint64_t)y * CAM_UNPACKED_LINE);
-		memcpy(g_unpack_line, src, CAM_UNPACKED_LINE);
-		for (uint32_t x = 0, o = 0; x < CAM_W; x += 4u, o += 5u) {
-			uint32_t v0 = ((uint32_t)g_unpack_line[2u * (x + 0u)] | ((uint32_t)g_unpack_line[2u * (x + 0u) + 1u] << 8)) & 0x3FFu;
-			uint32_t v1 = ((uint32_t)g_unpack_line[2u * (x + 1u)] | ((uint32_t)g_unpack_line[2u * (x + 1u) + 1u] << 8)) & 0x3FFu;
-			uint32_t v2 = ((uint32_t)g_unpack_line[2u * (x + 2u)] | ((uint32_t)g_unpack_line[2u * (x + 2u) + 1u] << 8)) & 0x3FFu;
-			uint32_t v3 = ((uint32_t)g_unpack_line[2u * (x + 3u)] | ((uint32_t)g_unpack_line[2u * (x + 3u) + 1u] << 8)) & 0x3FFu;
-			g_pack_line[o + 0u] = (uint8_t)(v0 >> 2);
-			g_pack_line[o + 1u] = (uint8_t)(v1 >> 2);
-			g_pack_line[o + 2u] = (uint8_t)(v2 >> 2);
-			g_pack_line[o + 3u] = (uint8_t)(v3 >> 2);
-			g_pack_line[o + 4u] = (uint8_t)((v0 & 3u) | ((v1 & 3u) << 2) | ((v2 & 3u) << 4) | ((v3 & 3u) << 6));
+	if (error == 0 && uio_resid(uio) > 0) {
+		vm_offset_t slot_va = g_buf_va + (uint64_t)slot * CAM_SLOT_BYTES;
+		dcache_invalidate_range(slot_va, (size_t)CAM_H * CAM_UNPACKED_LINE);
+
+		for (uint32_t y0 = 0; error == 0 && y0 < CAM_H && uio_resid(uio) > 0; y0 += PACK_CHUNK_LINES) {
+			uint32_t lines = MIN(PACK_CHUNK_LINES, CAM_H - y0);
+			uint8_t *dst = g_pack_chunk;
+			for (uint32_t dy = 0; dy < lines; dy++) {
+				const uint64_t *src64 = (const uint64_t *)(slot_va + (uint64_t)(y0 + dy) * CAM_UNPACKED_LINE);
+				for (uint32_t q = 0; q < CAM_W / 4u; q++) {
+					uint64_t w = src64[q];
+					uint32_t v0 = (uint32_t)(w & 0x3FFu);
+					uint32_t v1 = (uint32_t)((w >> 16) & 0x3FFu);
+					uint32_t v2 = (uint32_t)((w >> 32) & 0x3FFu);
+					uint32_t v3 = (uint32_t)((w >> 48) & 0x3FFu);
+					dst[0] = (uint8_t)(v0 >> 2);
+					dst[1] = (uint8_t)(v1 >> 2);
+					dst[2] = (uint8_t)(v2 >> 2);
+					dst[3] = (uint8_t)(v3 >> 2);
+					dst[4] = (uint8_t)((v0 & 3u) | ((v1 & 3u) << 2) | ((v2 & 3u) << 4) | ((v3 & 3u) << 6));
+					dst += 5;
+				}
+			}
+			size_t chunk_bytes = (size_t)lines * CAM_PACKED_LINE;
+			error = uiomove((caddr_t)g_pack_chunk, (int)MIN((user_ssize_t)chunk_bytes, uio_resid(uio)), uio);
 		}
-		error = uiomove((caddr_t)g_pack_line, (int)MIN((user_ssize_t)CAM_PACKED_LINE, uio_resid(uio)), uio);
 	}
 	lck_mtx_unlock(read_lock);
 
@@ -832,8 +960,13 @@ s10cam_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			exp_pending = true;
 		}
 		break;
-	case HAKIOS_CAMERA_SENSOR:
 	case HAKIOS_CAMERA_FOCUS:
+		if (g_af_ready && c.a <= 1023u) {
+			pending_focus9 = c.a >> 1;
+			focus_pending = true;
+		}
+		break;
+	case HAKIOS_CAMERA_SENSOR:
 	case HAKIOS_CAMERA_KEEP:
 		break;
 	default:
@@ -923,28 +1056,36 @@ s10_cam_thread(__unused void *arg, __unused wait_result_t wr_res)
 				stream_newest_slot = (int32_t)write_slot;
 				stream_newest_seq = seq;
 
-				/* Switch WDMA to the other slot if not currently being read */
-				uint32_t next_slot = write_slot ^ 1u;
-				if (reader_slot != (int32_t)next_slot) {
-					write_slot = next_slot;
-					wdma_set_slot(write_slot);
+				/* Advance WDMA to the next free slot in the 4-slot ring */
+				uint32_t next_slot = (write_slot + 1u) % CAM_NUM_SLOTS;
+				if (reader_slot == (int32_t)next_slot) {
+					next_slot = (next_slot + 1u) % CAM_NUM_SLOTS;
 				}
+				write_slot = next_slot;
+				wdma_set_slot(write_slot);
 
 				bool do_exp = exp_pending;
 				uint32_t new_exp = pending_exp_lines;
 				uint32_t new_gain = pending_gain;
 				exp_pending = false;
+				bool do_focus = focus_pending;
+				uint32_t new_focus9 = pending_focus9;
+				focus_pending = false;
 				wakeup(&stream_newest_seq);
 				lck_mtx_unlock(cam_lock);
 
 				if (do_exp) {
 					sensor_apply_exposure(new_exp, new_gain);
 				}
+				if (do_focus) {
+					af_set_pos(new_focus9);
+				}
 				if (seq == 1 || seq == 30) {
-					say("cam_s10: streaming seq=%llu over=%u exp=%u gain=%u\n", seq, over_cnt, cur_exp_lines, cur_gain);
+					say("cam_s10: streaming seq=%llu over=%u exp=%u gain=%u focus=%u\n",
+					    seq, over_cnt, cur_exp_lines, cur_gain, g_af_ready ? (cur_focus9 << 1) : 0u);
 				}
 			} else {
-				delay_for_interval(2, NSEC_PER_MSEC);
+				delay_for_interval(1, NSEC_PER_MSEC);
 			}
 		}
 
@@ -993,9 +1134,9 @@ hakios_s10_camera_probe(void)
 		return;
 	}
 
-	g_buf_va = hakios_physmap_wc(CAM_BUF_PA, CAM_BUF_TOTAL);
+	g_buf_va = hakios_physmap_cached(CAM_BUF_PA, CAM_BUF_TOTAL);
 	if (!g_buf_va) {
-		say("cam_s10: hakios_physmap_wc failed\n");
+		say("cam_s10: hakios_physmap_cached failed\n");
 		return;
 	}
 
@@ -1010,6 +1151,7 @@ hakios_s10_camera_probe(void)
 		say("cam_s10: hsi2c_map failed\n");
 		return;
 	}
+	g_af_mapped = hakios_hsi2c_map(&af_bus, say);
 	pin_set(g_cmgp_gpio + GPM6_OFF, 0, 3, 0, -1);
 	pin_set(g_cmgp_gpio + GPM7_OFF, 0, 3, 0, -1);
 	hakios_hsi2c_power(&pb03_bus);
@@ -1019,8 +1161,7 @@ hakios_s10_camera_probe(void)
 		return;
 	}
 
-	/* Quick boot self-test: verify 533 MHz ISPPRE_BUS eliminates FIFO overflow and captures a full frame */
-	memset((void *)g_buf_va, 0xA5, CAM_SLOT_BYTES);
+	/* Quick boot self-test: verify 533 MHz ISPPRE_BUS, pixel-aligned RAW10, and AK7374 AF */
 	if (!camera_hw_up(true)) {
 		return;
 	}
@@ -1031,6 +1172,7 @@ hakios_s10_camera_probe(void)
 		uint32_t c_fcnt = rd(g_csis0, 0x0100);
 		uint32_t c_int0 = rd(g_csis0, 0x0014);
 		uint32_t w_int = rd(g_wdma0, 0x0408);
+		dcache_invalidate_range(g_buf_va, (size_t)CAM_H * CAM_UNPACKED_LINE);
 		const volatile uint16_t *p = (const volatile uint16_t *)g_buf_va;
 		uint32_t mid = (CAM_H / 2u) * CAM_W + (CAM_W / 2u);
 		uint32_t mid1 = (CAM_H / 2u + 1u) * CAM_W + (CAM_W / 2u);
