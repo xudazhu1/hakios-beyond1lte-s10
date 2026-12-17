@@ -2587,6 +2587,10 @@ static int brightness_written = -2, brightness_said = -2, brightness_writes, bri
 static float brightness_value = -1, brightness_polled = -2;
 static uint32_t brightness_auto_seq;
 static uint64_t brightness_auto_said_at;
+static float brightness_auto_goal = -1.0f;
+static bool brightness_auto_anim;
+static dispatch_source_t brightness_anim_timer;
+static bool brightness_anim_running;
 static const char *brightness_source = "";
 static uint64_t brightness_said_at;
 /* what the user set through a hook (-1: nothing yet), for Control Center's slider when it asks */
@@ -2687,6 +2691,96 @@ brightness_read_u32(const char *name, uint32_t *out)
 }
 
 static void
+brightness_anim_stop(void)
+{
+	brightness_auto_anim = false;
+	if (brightness_anim_timer != NULL && brightness_anim_running) {
+		dispatch_suspend(brightness_anim_timer);
+		brightness_anim_running = false;
+	}
+}
+
+static void
+brightness_anim_step(void)
+{
+	uint64_t state = 0;
+	bool blanked = (brightness_blanked_token != NOTIFY_TOKEN_INVALID &&
+	    notify_get_state(brightness_blanked_token, &state) == NOTIFY_STATUS_OK && state != 0);
+
+	if (!brightness_auto_anim || brightness_dragging || blanked || bks_brightness_set == NULL ||
+	    brightness_polled < 0.0f || brightness_auto_goal < 0.0f) {
+		brightness_anim_stop();
+		return;
+	}
+	float cur = brightness_polled;
+	float diff = brightness_auto_goal - cur;
+	float next;
+
+	if (fabsf(diff) <= 0.004f) {
+		next = brightness_auto_goal;
+		brightness_anim_stop();
+	} else {
+		float step = diff * 0.14f;
+
+		if (step > 0.0f) {
+			if (step < 0.004f) {
+				step = 0.004f;
+			}
+			if (step > 0.035f) {
+				step = 0.035f;
+			}
+			if (step > diff) {
+				step = diff;
+			}
+		} else {
+			if (step > -0.004f) {
+				step = -0.004f;
+			}
+			if (step < -0.035f) {
+				step = -0.035f;
+			}
+			if (step < diff) {
+				step = diff;
+			}
+		}
+		next = brightness_clamp(cur + step);
+	}
+	int approx_level = BRIGHTNESS_FLOOR + (int)((255 - BRIGHTNESS_FLOOR) * next * next + 0.5f);
+
+	brightness_polled = next;
+	brightness_value = next;
+	brightness_written = approx_level;
+	brightness_user = next;
+	void *tx = bks_brightness_tx_create ? bks_brightness_tx_create(kCFAllocatorDefault) : NULL;
+	bks_brightness_set(next, 1);
+	if (tx != NULL) {
+		CFRelease(tx);
+	}
+}
+
+static void
+brightness_anim_start(float goal)
+{
+	brightness_auto_goal = brightness_clamp(goal);
+	brightness_auto_anim = true;
+	if (brightness_anim_timer == NULL) {
+		brightness_anim_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, brightness_queue);
+		dispatch_source_set_timer(brightness_anim_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+		    33 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(brightness_anim_timer, ^{
+			brightness_anim_step();
+		});
+		dispatch_resume(brightness_anim_timer);
+		brightness_anim_running = true;
+	} else if (!brightness_anim_running) {
+		dispatch_source_set_timer(brightness_anim_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+		    33 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+		dispatch_resume(brightness_anim_timer);
+		brightness_anim_running = true;
+	}
+}
+
+static void
 brightness_tick(void)
 {
 	float value;
@@ -2694,7 +2788,10 @@ brightness_tick(void)
 
 	if (brightness_read(&value)) {
 		value = brightness_clamp(value);
-		if (brightness_polled < -1.0f || fabsf(value - brightness_polled) > 0.002f) {
+		float deadzone = brightness_auto_anim ? 0.015f : 0.002f;
+
+		if (brightness_polled < -1.0f || fabsf(value - brightness_polled) > deadzone) {
+			brightness_anim_stop();
 			brightness_polled = value;
 			brightness_value = value;
 			brightness_source = bks_brightness_get ? "BKSDisplayBrightnessGetCurrent" : "BrightnessSystemClient";
@@ -2710,7 +2807,7 @@ brightness_tick(void)
 		brightness_push();
 		return;
 	}
-	/* Sync kernel ALS auto-brightness back to iOS (Control Center & Settings sliders) via BackBoardServices. */
+	/* Sync kernel ALS auto-brightness back to iOS (Control Center & Settings sliders) smoothly at 30 Hz. */
 	if (!brightness_dragging && bks_brightness_set != NULL && brightness_polled >= 0.0f) {
 		uint32_t seq = 0;
 		uint64_t state = 0;
@@ -2727,18 +2824,10 @@ brightness_tick(void)
 				    sqrtf((float)(target - BRIGHTNESS_FLOOR) / (float)(255 - BRIGHTNESS_FLOOR));
 
 				b = brightness_clamp(b);
-				brightness_polled = b;
-				brightness_value = b;
-				brightness_written = target;
-				brightness_user = b;
-				void *tx = bks_brightness_tx_create ? bks_brightness_tx_create(kCFAllocatorDefault) : NULL;
-				bks_brightness_set(b, 1);
-				if (tx != NULL) {
-					CFRelease(tx);
-				}
+				brightness_anim_start(b);
 				uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
 				if (brightness_auto_said_at == 0 || now - brightness_auto_said_at >= 1000000) {
-					say("hakios: brightness: auto -> iOS slider %.3f (kern auto_target=%d, seq=%u)\n",
+					say("hakios: brightness: auto -> iOS slider animate to %.3f (kern auto_target=%d, seq=%u)\n",
 					    b, target, seq);
 					brightness_auto_said_at = now;
 				}
@@ -2758,6 +2847,7 @@ brightness_from_hook(float value, const char *source, bool *said)
 	value = brightness_clamp(value);
 	brightness_user = value;
 	dispatch_async(brightness_queue, ^{
+		brightness_anim_stop();
 		if (!*said) {
 			*said = true;
 			say("hakios: brightness: %s called (%.3f): the first time\n", source, value);
