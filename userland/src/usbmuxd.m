@@ -371,6 +371,45 @@ svc_diagnostics_relay(void *arg)
              legacyProgressBlock:(void (^)(NSDictionary *status))progress;
 @end
 
+static void
+scan_apps_in_dir(NSString *dir, NSString *appType, NSMutableArray *apps)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	for (NSString *entry in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+		if (![entry hasSuffix:@".app"]) {
+			continue;
+		}
+		NSString *path = [dir stringByAppendingPathComponent:entry];
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+		if (info[@"CFBundleIdentifier"] == nil) {
+			continue;
+		}
+		[apps addObject:@{
+			@"CFBundleIdentifier": info[@"CFBundleIdentifier"],
+			@"CFBundleDisplayName": info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: entry,
+			@"CFBundleName": info[@"CFBundleName"] ?: entry,
+			@"CFBundleExecutable": info[@"CFBundleExecutable"] ?: @"",
+			@"CFBundleShortVersionString": info[@"CFBundleShortVersionString"] ?: @"1.0",
+			@"CFBundleVersion": info[@"CFBundleVersion"] ?: @"1",
+			@"ApplicationType": appType,
+			@"Path": path,
+		}];
+	}
+}
+
+static NSArray *
+collect_all_apps(void)
+{
+	NSMutableArray *apps = [NSMutableArray array];
+	scan_apps_in_dir(@"/Applications", @"System", apps);
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *userRoot = @"/private/var/containers/Bundle/Application";
+	for (NSString *uuid in [fm contentsOfDirectoryAtPath:userRoot error:nil]) {
+		scan_apps_in_dir([userRoot stringByAppendingPathComponent:uuid], @"User", apps);
+	}
+	return apps;
+}
+
 static void *
 svc_installation_proxy(void *arg)
 {
@@ -389,30 +428,20 @@ svc_installation_proxy(void *arg)
 			fprintf(stderr, "usbmuxd: install_proxy cmd=%s path=%s\n",
 			    cmd.UTF8String, req[@"PackagePath"] ? [req[@"PackagePath"] UTF8String] : "-");
 			if ([cmd isEqualToString:@"Browse"]) {
-				NSMutableArray *apps = [NSMutableArray array];
-				NSFileManager *fm = [NSFileManager defaultManager];
-				for (NSString *entry in [fm contentsOfDirectoryAtPath:@"/Applications" error:nil]) {
-					if (![entry hasSuffix:@".app"]) {
-						continue;
-					}
-					NSString *path = [@"/Applications" stringByAppendingPathComponent:entry];
-					NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
-					if (info[@"CFBundleIdentifier"] == nil) {
-						continue;
-					}
-					[apps addObject:@{
-						@"CFBundleIdentifier": info[@"CFBundleIdentifier"],
-						@"CFBundleDisplayName": info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: entry,
-						@"CFBundleShortVersionString": info[@"CFBundleShortVersionString"] ?: @"1.0",
-						@"CFBundleVersion": info[@"CFBundleVersion"] ?: @"1",
-						@"ApplicationType": @"System",
-						@"Path": path,
-					}];
-				}
+				NSArray *apps = collect_all_apps();
 				ld_send_plist(&c, @{ @"Status": @"BrowsingApplications", @"CurrentAmount": @(apps.count), @"CurrentIndex": @0, @"CurrentList": apps });
 				ld_send_plist(&c, @{ @"Status": @"Complete" });
 			} else if ([cmd isEqualToString:@"Lookup"]) {
-				ld_send_plist(&c, @{ @"Status": @"Complete", @"LookupResult": @{} });
+				NSArray *apps = collect_all_apps();
+				NSArray *wantBids = req[@"ClientOptions"][@"BundleIDs"];
+				NSMutableDictionary *res = [NSMutableDictionary dictionary];
+				for (NSDictionary *a in apps) {
+					NSString *bid = a[@"CFBundleIdentifier"];
+					if (bid != nil && (wantBids == nil || [wantBids containsObject:bid])) {
+						res[bid] = a;
+					}
+				}
+				ld_send_plist(&c, @{ @"Status": @"Complete", @"LookupResult": res });
 			} else if ([cmd isEqualToString:@"Install"] || [cmd isEqualToString:@"Upgrade"] ||
 			           [cmd isEqualToString:@"InstallForLaunchServices"]) {
 				NSString *rel = req[@"PackagePath"] ?: @"";
@@ -471,6 +500,8 @@ svc_installation_proxy(void *arg)
 						}
 					}
 					                      completion:^(NSError *error) {
+						fprintf(stderr, "usbmuxd: install completion fired (err=%s)\n",
+						    error ? error.localizedDescription.UTF8String : "nil");
 						instErr = error;
 						dispatch_semaphore_signal(sem);
 					}];
