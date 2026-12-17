@@ -327,7 +327,22 @@ handle_tcp(const uint8_t *buf, size_t len)
 
 	int target_fd = c->fd;
 	if (payload_len > 0 && target_fd >= 0) {
-		c->my_ack = h_seq + (uint32_t)payload_len;
+		int32_t diff = (int32_t)(h_seq - c->my_ack);
+		if (diff < 0) {
+			uint32_t overlap = (uint32_t)(-diff);
+			if (overlap >= payload_len) {
+				send_tcp_packet(dev_port, host_port, c->my_seq, c->my_ack, TH_ACK_BIT, NULL, 0);
+				pthread_mutex_unlock(&mux_lock);
+				return;
+			}
+			payload += overlap;
+			payload_len -= overlap;
+		} else if (diff > 0) {
+			send_tcp_packet(dev_port, host_port, c->my_seq, c->my_ack, TH_ACK_BIT, NULL, 0);
+			pthread_mutex_unlock(&mux_lock);
+			return;
+		}
+		c->my_ack += (uint32_t)payload_len;
 		/* Send ACK immediately to keep host window open, then write to local socket */
 		send_tcp_packet(dev_port, host_port, c->my_seq, c->my_ack, TH_ACK_BIT, NULL, 0);
 		pthread_mutex_unlock(&mux_lock);
@@ -392,6 +407,15 @@ usb_rx_thread(void *arg)
 			}
 			usleep(10000);
 			continue;
+		}
+		/* If a fresh VERSION handshake arrived while stale partial bytes sat in buf, resync immediately */
+		if (acc > 0 && n >= 16) {
+			uint32_t p0 = ntohl(*(uint32_t *)(buf + acc + 0));
+			uint32_t l0 = ntohl(*(uint32_t *)(buf + acc + 4));
+			if (p0 == MUX_PROTO_VERSION && (l0 == 16 || l0 == 20 || l0 == 28)) {
+				memmove(buf, buf + acc, (size_t)n);
+				acc = 0;
+			}
 		}
 		acc += (size_t)n;
 		while (acc >= 8) {
