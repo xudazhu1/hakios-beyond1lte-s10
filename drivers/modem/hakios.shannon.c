@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl864-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl864-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl865-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl865-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -955,7 +955,7 @@ radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t si
 	uint32_t end = (uint32_t)((src_end + 0xfffu) >> 12);
 	uint32_t b = first;
 	uint32_t c = 0xffffffffu;
-	uint32_t differs = 0;
+	uint32_t differs = 0, dstdiff = 0;
 
 	if (scratch == NULL || scratch2 == NULL) {
 		cp_say("cp: %s: no memory for two %zu-byte read buffers\n", name, scratch_bytes);
@@ -976,6 +976,7 @@ radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t si
 		uint64_t want_end = chunk_end < src_end ? chunk_end : src_end;
 		uint32_t in_chunk = (uint32_t)(want_start - chunk_off);
 		uint32_t want_len = (uint32_t)(want_end - want_start);
+		uint32_t doff = (uint32_t)(want_start - src_off);
 		int error;
 
 		if ((error = radio_read_piece(name, chunk_off, blocks, scratch)) != 0 ||
@@ -1000,14 +1001,29 @@ radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t si
 		if (crc_out != NULL) {
 			c = crc32_feed(c, scratch + in_chunk, want_len);
 		}
-		memcpy(dst + (uint32_t)(want_start - src_off), scratch + in_chunk, (size_t)want_len);
+		memcpy(dst + doff, scratch + in_chunk, (size_t)want_len);
+		__builtin_arm_dsb(0xf);
+		if (memcmp(dst + doff, scratch + in_chunk, (size_t)want_len) != 0) {
+			uint32_t k = 0;
+
+			while (dst[doff + k] == scratch[in_chunk + k]) {
+				k++;
+			}
+			if (dstdiff < 5) {
+				cp_say("cp: %s: piece at %#llx: the CP's memory differs right after the copy (RADIO byte %#llx: "
+				    "wrote %02x, read %02x)\n", name, chunk_off, chunk_off + in_chunk + k, scratch[in_chunk + k],
+				    dst[doff + k]);
+			}
+			dstdiff++;
+		}
 		b += blocks;
 	}
 	if (crc_out != NULL) {
 		*crc_out = ~c;
 	}
-	if (differs != 0) {
-		cp_say("cp: %s: %u pieces differed between their two reads\n", name, differs);
+	if (differs != 0 || dstdiff != 0) {
+		cp_say("cp: %s: %u pieces differed between their two reads; %u pieces' CP memory differed right after the copy\n",
+		    name, differs, dstdiff);
 	}
 	kfree_data(scratch, scratch_bytes);
 	kfree_data(scratch2, scratch_bytes);
@@ -1042,14 +1058,29 @@ copy_entry(const struct toc_entry *e)
 	}
 #endif
 	crc = crc32_of(dst, e->size);
+#if CP_S5000AP
+	{
+		uint32_t crc_later;
+
+		cp_say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is "
+		    "%#x, the table's %#x: %s\n", e->name, e->size, e->offset, at, now_ms() - t0, crc, e->crc,
+		    crc == e->crc ? "THE SAME" : "DIFFERENT");
+		cp_say("cp: %s: the data as read from RADIO has CRC %#x; the CP's memory reads back as CRC %#x; the table's is "
+		    "%#x: %s\n", e->name, read_crc, crc, e->crc, crc == e->crc ? "THE SAME" : "DIFFERENT");
+		IOSleep(100);
+		__builtin_arm_dsb(0xf);
+		crc_later = crc32_of(dst, e->size);
+		cp_say("cp: %s: the CP's memory's CRC 100 ms later is %#x%s; AP2CP_CFG %#x, CP_CONFIGURATION %#x, CP_STATUS %#x, "
+		    "CP_OUT %#x\n", e->name, crc_later, crc_later == crc ? "" : " (IT CHANGED)", rd(cp.cfg, 0),
+		    rd(cp.pmu, PMU_CP_CONFIGURATION), rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_OUT));
+		return crc_later == e->crc && crc == e->crc;
+	}
+#else
 	cp_say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is %#x, "
 	    "the table's %#x: %s\n", e->name, e->size, e->offset, at, now_ms() - t0, crc, e->crc,
 	    crc == e->crc ? "THE SAME" : "DIFFERENT");
-#if CP_S5000AP
-	cp_say("cp: %s: the data as read from RADIO has CRC %#x; the CP's memory reads back as CRC %#x; the table's is "
-	    "%#x: %s\n", e->name, read_crc, crc, e->crc, crc == e->crc ? "THE SAME" : "DIFFERENT");
-#endif
 	return crc == e->crc;
+#endif
 }
 
 /* cp_nv=2: EFS read through hakios_ufs_read_partition, which only reads (drivers/storage/ufs/hakios.ufs.c) */
@@ -1163,6 +1194,20 @@ load_and_check(void)
 	if (!cp_power_first()) {
 		return false;
 	}
+#if CP_S5000AP
+	{
+		/* gl865-diag: if S-Boot left AP2CP_CFG's bit 0 set, the CP may have started its boot ROM when cp_init
+		 * released it (and can be writing its own memory): read it, clear bit 0 and wait, before the load. */
+		uint32_t cfg = rd(cp.cfg, 0);
+
+		cp_say("cp: AP2CP_CFG is %#x after the power domain is up\n", cfg);
+		if (cfg & 1u) {
+			wr(cp.cfg, 0, cfg & ~1u);
+			IOSleep(5);
+			cp_say("cp: AP2CP_CFG had bit 0 set; cleared to %#x and waited 5 ms\n", rd(cp.cfg, 0));
+		}
+	}
+#endif
 	smc(SMC_SSS_CLK, 0, 0, 0);
 	answer = (uint32_t)smc(SMC_CP, 2, 0, 0);
 	smc(SMC_SSS_CLK, 1, 0, 0);

@@ -1,11 +1,12 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
 > 开始：2026-12-18。当前状态：阶段 0 `gl857` 与阶段 1 `gl859-diag` 均已实机通过（`bootable-gl857`、`bootable-gl859`）；
-> `gl860-diag` 走通 9820 `cp_init` 与 BOOT 拷贝/CRC，`gl861-diag` 确认 MAIN 的 256 KB 块 EIO，`gl862-diag` 定位为单块尾部请求
-> `OCS 27`；`gl863-diag` 改为 4 KB 对齐的 32 块（128 KB）读取后**所有块读取成功（无 OCS、无重试）**，BOOT CRC 一致，
-> 但 MAIN 全量拷贝后的 CRC 为 `0x6e867a71`，与 TOC 的 `0x86a61c5e` 不符（安全退出 `state=102`，未写 AP2CP_CFG、未启动 CP）。
-> 已打包 `gl864-diag`：每片 32 块读两次比较（记录差异块/两次 CRC/首个差异字节）；流式计算 RADIO 读出数据的 CRC
-> （`read_crc`）并分别打印「读出的数据 CRC / CP 内存回读 CRC / TOC CRC」；拷贝后加 `DSB` 再回读；仍 `cp=2`，待刷机抓日志。
+> `gl860-diag` 走通 9820 `cp_init`/BOOT，`gl861-diag` 确认 MAIN 的 256 KB 块 EIO，`gl862-diag` 定位为单块尾部请求 `OCS 27`，
+> `gl863-diag` 对齐 32 块读取后所有块读成功但 MAIN 回读 CRC 不符；`gl864-diag` 实机证明 **UFS 读出的 MAIN 数据完全正确且稳定**
+> （每片双读无 `DIFFER`，读出 CRC `0x86a61c5e` == TOC），问题在写入 CP 内存之后（CP 内存回读 CRC `0xcdfbfdf8`，与 gl863 的
+> `0x6e867a71` 不同，且加 DSB 亦然）。已打包 `gl865-diag`：阶段 2 上电后读取并打印 `AP2CP_CFG`（若 bit0 为 1 则清零并等 5 ms，
+> 怀疑 CP 提前运行改写自身内存）；每片 memcpy 后 DSB 并立即比较 CP 内存与读到数据（不一致打印首个差异字节）；拷贝后立即与
+> 100 ms 后的 CP 内存 CRC 各算一次并打印 CP 寄存器；仍 `cp=2`，待刷机抓日志。
 
 ## 0. 目标与现状
 
@@ -119,7 +120,8 @@
   - ✅/🔶 `gl861-diag`：阶段 2 重试诊断（仍 `cp=2`，不启动 CP）：`copy_entry()` 对 S10 改为每块 256 KB（等于原生 UFS 一个 64-block 请求/槽缓冲大小）并在失败时最多重试 3 次（间隔 20 ms）。实机：9820 `cp_init` 与 BOOT CRC 正常；第 128 个 256 KB 块（RADIO `0x1fc2420..0x2002420`）每次重试都 EIO，安全退出 `state=102`；与 gl860 的 1 MB 块 `0x1f02420..0x2002420` 中最后一个 256 KB 子块是同一范围。
   - ✅/🔶 `gl862-diag`：UFS 错误可见性诊断（仍 `cp=2`，256 KB × 3 次重试，不启动 CP）：`hc_say()` 在 `printf("%s", line)` 后加 `hakios_say("[gl862-diag] %s", line)`，把 UFS 驱动错误行实时输出。实机显示失败请求为 `slot 4 (read LUN 0, blocks 66050..66050): OCS 27`（4 次全同）——即非对齐读拆出的单块尾部请求在 LUN 0 LBA 66050 失败；前面的 64 块请求成功，安全退出 `state=102`。
   - ✅/🔶 `gl863-diag`：阶段 2 对齐多块读取（`cp=2`，不写 `AP2CP_CFG`、不启动 CP、不写闪存）：`radio_read_aligned(name, dst, src_off, size)` 按 4 KB 对齐、每次最多 32 块（128 KB），源偏移向下对齐并用 128 KB scratch 拷贝需求字节，每块 3 次重试。实机：MAIN 的 304 个对齐 32 块全部读取成功、无 OCS/重试，BOOT CRC 一致；但 MAIN 回读 CRC `0x6e867a71` != `0x86a61c5e`（DIFFERENT），安全退出 `state=102`。
-  - ⏳ `gl864-diag`：MAIN CRC 不一致诊断（仍 `cp=2`，不启动 CP、不写闪存）：`radio_read_aligned` 每片（32 块）读两次到两块 128 KB scratch 并比较，若不同打印片的 RADIO 偏移、两次 CRC 与首个差异字节（使用第一次读）；若传入 `crc_out`，用 `crc32_feed` 流式计算按拷贝顺序的 RADIO 读出数据 CRC；`copy_entry()` 在拷贝后加 `__builtin_arm_dsb(0xf)` 再对 CP 内存计算 CRC，并打印两个新值：「the data as read from RADIO has CRC …; the CP's memory reads back as CRC …; the table's is …」；前缀 `[gl864-diag]`。待刷机抓日志判断是 UFS 读数据本身有差异/错误，还是 CP 内存写入/回读问题。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅/🔶 `gl864-diag`：MAIN CRC 不一致诊断（`cp=2`，不启动 CP、不写闪存）。实机：BOOT 读出/CP 内存/表三者一致；MAIN 双读无 `DIFFER`，**读出数据 CRC `0x86a61c5e` == TOC（UFS 读正确且稳定）**，但 CP 内存回读 CRC `0xcdfbfdf8`（与 gl863 的 `0x6e867a71` 不同）；安全退出 `state=102`，未写 AP2CP_CFG、未启动 CP。
+  - ⏳ `gl865-diag`：CP 内存回读不一致定位（仍 `cp=2`，不启动 CP、不写闪存）：`load_and_check()` 在 `cp_power_first()` 后读 `AP2CP_CFG` 并打印；若 bit0 为 1 则清零并等 5 ms 再打印（怀疑 CP 提前运行改写自身内存；S9 注释称该位 1 才让 CP 处理器运行）；`radio_read_aligned` 在每片 `memcpy` 后加 `__builtin_arm_dsb(0xf)` 并立即 `memcmp` CP 内存与读到数据（不一致时打印 RADIO 偏移、首差字节写入值/读回值，及差异片总数）；`copy_entry` 拷贝后立即算 CP 内存 CRC，`IOSleep(100)` + DSB 后再算一次并打印两值是否变化及 `AP2CP_CFG/CP_CONFIGURATION/CP_STATUS/CP_OUT`；前缀 `[gl865-diag]`。待刷机抓日志确定根因（AP2CP_CFG 值/CP 运行/写入立即丢失/随时间变化）。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -209,4 +211,15 @@
   - `copy_entry()`（S5000AP）在拷贝完成后加 `__builtin_arm_dsb(0xf)`，然后对 CP 内存 `dst` 计算 CRC，并额外打印：`cp: MAIN: the data as read from RADIO has CRC %#x; the CP's memory reads back as CRC %#x; the table's is %#x: %s`（BOOT/MAIN/VSS 均打印）。
   - 诊断前缀 `[gl864-diag]`（两文件）。S9 路径不变；S9 主机测试通过，S10 分支主机编译通过。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl864-diag.tar`，SHA-256 `eb57ad2b301d61359209a88e8528f87d139f8f78cb12c0d86516dbe275772322`；基底仍 `gl857-base.tar`；kernel 16,897,200 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。每片双读使 MAIN 拷贝约 2 倍时间（约 10 s）。
-  - 待刷机抓 `[gl864-diag] cp:` / `[gl864-diag] ufs:` 日志：期望看到每片两次读是否一致；若 `read_crc == 0x86a61c5e` 而 CP 内存 CRC 不同 → 写入/回读问题（屏障/映射）；若两次读有 DIFFER → UFS 读不稳定/并发问题；若两次读一致且 `read_crc != 0x86a61c5e` → 数据确定性错误（进一步检查请求/偏移/硬件）。
+  - 实机日志（`logs/usb-console-gl864-diag.txt`，COM8 打开后 60 s；刷入本镜像后开机成功）：
+    - `[gl864-diag] cp: BOOT: the data as read from RADIO has CRC 0x61f2df69; the CP's memory reads back as CRC 0x61f2df69; the table's is 0x61f2df69: THE SAME`
+    - `[gl864-diag] cp: MAIN: 39823264 bytes of RADIO at 0x2420 copied to the CP's memory at 0x10000 in 5139 ms; read back, their CRC is 0xcdfbfdf8, the table's 0x86a61c5e: DIFFERENT`
+    - `[gl864-diag] cp: MAIN: the data as read from RADIO has CRC 0x86a61c5e; the CP's memory reads back as CRC 0xcdfbfdf8; the table's is 0x86a61c5e: DIFFERENT`
+    - 没有 `DIFFER` 行（每片 32 块两次读相同），没有重试/OCS 行：**UFS 读出的数据正确且稳定**（read CRC == TOC `0x86a61c5e`）。加 DSB 后 CP 内存回读 CRC 仍不对（`0xcdfbfdf8`，与 gl863 无 DSB 时的 `0x6e867a71` 不同）→ 数据在写入 CP 内存的 `memcpy` 之后/对外可见时就不一致，且在不同运行间变化。失败后安全退出 `state=102`，未 SMC mode 0、未写 `AP2CP_CFG`、未启动 CP。`bootable-gl864` tag = 主仓库 `1841e31` / XNU `a5b6219`。
+- `gl865-diag`（诊断版，阶段 2 `cp=2` 的 CP 内存回读不一致定位；仍不启动 CP）：
+  - `load_and_check()`：`cp_power_first()` 成功后读取 `AP2CP_CFG`（`cp.cfg` 0x15020000）并打印 `cp: AP2CP_CFG is %#x after the power domain is up`；若 bit0 为 1 则写回 `cfg & ~1u`、等 5 ms、打印 `cp: AP2CP_CFG had bit 0 set; cleared to %#x and waited 5 ms`（假设：S-Boot 留下 1 时 CP 在 `cp_init` 释放后提前运行改写自身内存）。此前从未读过/写过这个寄存器。
+  - `radio_read_aligned`：每片 `memcpy` 到 CP 内存后 `__builtin_arm_dsb(0xf)` 并立即 `memcmp(dst, scratch, want_len)`；不一致时（前 5 片）打印 `cp: <name>: piece at <chunk_off>: the CP's memory differs right after the copy (RADIO byte <off>: wrote %02x, read %02x)`，并统计差异片总数，结尾与双读差异一起打印 `cp: <name>: %u pieces differed between their two reads; %u pieces' CP memory differed right after the copy`。
+  - `copy_entry()`：拷贝后立即算第一次 CP 内存 CRC 并按原格式打印 `read-back ... CRC ... table ...` 与 `data as read from RADIO has CRC ...; CP's memory reads back as CRC ...; table's is ...`；`IOSleep(100)` + DSB 后再算一次并打印 `cp: <name>: the CP's memory's CRC 100 ms later is %#x[ (IT CHANGED)]; AP2CP_CFG %#x, CP_CONFIGURATION %#x, CP_STATUS %#x, CP_OUT %#x`；返回要求两次 CRC 都等于 TOC CRC。
+  - 其余保持 gl864（每片双读比较、对齐 32 块、3 次重试）；诊断前缀 `[gl865-diag]`（两文件）。S9 主机测试通过、S10 分支主机编译通过（S10 host 测试运行时按旧布局/缺映射会崩，仅作编译检查）。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl865-diag.tar`，SHA-256 `4f8ab78574b3cb2293bfdd3f3f056ee68328dc0c809d330868e5814e2eff0d95`；基底仍 `gl857-base.tar`；kernel 16,897,200 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
+  - 待刷机抓 `[gl865-diag] cp:` 日志：看 `AP2CP_CFG` 原值；若为 1 且清零后立即比较都一致、MAIN/VSS/TOC 完成并 SMC mode 0 通过 → 根因确认 AP2CP_CFG 提前放开 CP，阶段 2 可能一次完成进入 `state=2`。若原值为 0 仍出现「differs right after the copy」或 100 ms 后 IT CHANGED → 继续按证据定位（写入丢失/映射/外部改写）。
