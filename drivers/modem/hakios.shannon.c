@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl863-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl863-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl864-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl864-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -630,21 +630,27 @@ send_msg(uint16_t value)
 	mbox_raise(INT_AP_MSG);
 }
 
+static const uint32_t crc32_nibble[16] = {
+	0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+	0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
+};
+
+/* the running CRC-32: start with 0xffffffffu, finish with ~c */
+static uint32_t
+crc32_feed(uint32_t c, const uint8_t *p, uint32_t n)
+{
+	while (n-- != 0) {
+		c ^= *p++;
+		c = crc32_nibble[c & 15] ^ (c >> 4);
+		c = crc32_nibble[c & 15] ^ (c >> 4);
+	}
+	return c;
+}
+
 static uint32_t
 crc32_of(const uint8_t *p, uint32_t n)
 {
-	static const uint32_t nibble[16] = {
-		0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
-		0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
-	};
-	uint32_t c = 0xffffffffu;
-
-	while (n-- != 0) {
-		c ^= *p++;
-		c = nibble[c & 15] ^ (c >> 4);
-		c = nibble[c & 15] ^ (c >> 4);
-	}
-	return ~c;
+	return ~crc32_feed(0xffffffffu, p, n);
 }
 
 /* the CP's memory must be nobody's: not XNU's pages, not where the kernel itself was loaded */
@@ -906,28 +912,59 @@ cp_power_first(void)
 }
 
 #if CP_S5000AP
+static int
+radio_read_piece(const char *name, uint64_t chunk_off, uint32_t blocks, uint8_t *buf)
+{
+	uint32_t chunk_len = blocks << 12;
+	uint32_t attempt;
+
+	for (attempt = 0;; attempt++) {
+		int error = hakios_ufs_read_partition("RADIO", chunk_off, buf, chunk_len, NULL);
+
+		if (error == 0) {
+			return 0;
+		}
+		if (attempt >= 3) {
+			cp_say("cp: %s: RADIO could not be read at %#llx (%u bytes, %u aligned blocks, error %d) after 3 retries\n",
+			    name, chunk_off, chunk_len, blocks, error);
+			return error;
+		}
+		cp_say("cp: %s: RADIO read at %#llx (%u bytes, %u aligned blocks) failed (error %d): trying again (%u of 3)\n",
+		    name, chunk_off, chunk_len, blocks, error, attempt + 1);
+		IOSleep(20);
+	}
+}
+
 /*
  * S5000AP: read [src_off, src_off + size) of RADIO in 4 KB-aligned pieces of at most 32 blocks (128 KB), each one
  * SCSI request through the native UFS driver (its slot buffer is 256 KB, 64 blocks), and copy only the wanted bytes
- * into dst. Unaligned reads let hc_rw split off a lone 1-block tail: the 256 KB reads at 0x1fc2420 did that at LUN 0
- * block 66050 (RADIO offset 0x2002000), and that single-block request answered OCS 0x27 four times. Aligned 32-block
- * pieces never ask for a lone block and never split; the source offset is rounded down to a block and the extra bytes
- * are read into a scratch buffer, not written outside dst. Up to three retries per piece, each logged.
+ * into dst. Aligned 32-block pieces never ask for a lone block and never split. gl864-diag: every piece is read twice
+ * into two scratch buffers and the two are compared (a difference is logged with its RADIO offset and CRCs); the CRC
+ * of the bytes as read from RADIO, in the order they are copied, goes to *crc_out when not NULL, so the caller can
+ * tell a wrong read from a wrong read-back of the CP's memory. Up to three retries per piece, each logged.
  * Returns 0, or the last error (after the failure was logged).
  */
 static int
-radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t size)
+radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t size, uint32_t *crc_out)
 {
 	size_t scratch_bytes = 32u * 4096u;
 	uint8_t *scratch = kalloc_data(scratch_bytes, Z_WAITOK);
+	uint8_t *scratch2 = kalloc_data(scratch_bytes, Z_WAITOK);
 	uint64_t src_end = (uint64_t)src_off + size;
 	uint32_t first = src_off >> 12;
 	uint32_t end = (uint32_t)((src_end + 0xfffu) >> 12);
 	uint32_t b = first;
-	int error = 0;
+	uint32_t c = 0xffffffffu;
+	uint32_t differs = 0;
 
-	if (scratch == NULL) {
-		cp_say("cp: %s: no memory for a %zu-byte read buffer\n", name, scratch_bytes);
+	if (scratch == NULL || scratch2 == NULL) {
+		cp_say("cp: %s: no memory for two %zu-byte read buffers\n", name, scratch_bytes);
+		if (scratch != NULL) {
+			kfree_data(scratch, scratch_bytes);
+		}
+		if (scratch2 != NULL) {
+			kfree_data(scratch2, scratch_bytes);
+		}
 		return ENOMEM;
 	}
 	while (b < end) {
@@ -937,28 +974,43 @@ radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t si
 		uint64_t chunk_end = chunk_off + chunk_len;
 		uint64_t want_start = chunk_off > src_off ? chunk_off : src_off;
 		uint64_t want_end = chunk_end < src_end ? chunk_end : src_end;
-		uint32_t attempt;
+		uint32_t in_chunk = (uint32_t)(want_start - chunk_off);
+		uint32_t want_len = (uint32_t)(want_end - want_start);
+		int error;
 
-		for (attempt = 0;; attempt++) {
-			error = hakios_ufs_read_partition("RADIO", chunk_off, scratch, chunk_len, NULL);
-			if (error == 0) {
-				break;
-			}
-			if (attempt >= 3) {
-				cp_say("cp: %s: RADIO could not be read at %#llx (%u bytes, %u aligned blocks, error %d) after 3 retries\n",
-				    name, chunk_off, chunk_len, blocks, error);
-				kfree_data(scratch, scratch_bytes);
-				return error;
-			}
-			cp_say("cp: %s: RADIO read at %#llx (%u bytes, %u aligned blocks) failed (error %d): trying again (%u of 3)\n",
-			    name, chunk_off, chunk_len, blocks, error, attempt + 1);
-			IOSleep(20);
+		if ((error = radio_read_piece(name, chunk_off, blocks, scratch)) != 0 ||
+		    (error = radio_read_piece(name, chunk_off, blocks, scratch2)) != 0) {
+			kfree_data(scratch, scratch_bytes);
+			kfree_data(scratch2, scratch_bytes);
+			return error;
 		}
-		memcpy(dst + (uint32_t)(want_start - src_off), scratch + (uint32_t)(want_start - chunk_off),
-		    (size_t)(want_end - want_start));
+		if (memcmp(scratch + in_chunk, scratch2 + in_chunk, want_len) != 0) {
+			uint32_t k = 0, c1, c2;
+
+			while (scratch[in_chunk + k] == scratch2[in_chunk + k]) {
+				k++;
+			}
+			c1 = crc32_of(scratch + in_chunk, want_len);
+			c2 = crc32_of(scratch2 + in_chunk, want_len);
+			cp_say("cp: %s: RADIO piece at %#llx (%u bytes): the two reads DIFFER (first CRC %#x, second %#x, first "
+			    "difference at byte %#llx): using the first\n", name, chunk_off, chunk_len, c1, c2,
+			    chunk_off + in_chunk + k);
+			differs++;
+		}
+		if (crc_out != NULL) {
+			c = crc32_feed(c, scratch + in_chunk, want_len);
+		}
+		memcpy(dst + (uint32_t)(want_start - src_off), scratch + in_chunk, (size_t)want_len);
 		b += blocks;
 	}
+	if (crc_out != NULL) {
+		*crc_out = ~c;
+	}
+	if (differs != 0) {
+		cp_say("cp: %s: %u pieces differed between their two reads\n", name, differs);
+	}
 	kfree_data(scratch, scratch_bytes);
+	kfree_data(scratch2, scratch_bytes);
 	return 0;
 }
 #endif
@@ -970,11 +1022,13 @@ copy_entry(const struct toc_entry *e)
 	uint8_t *dst = (uint8_t *)cp.mem + at;
 	uint64_t t0 = now_ms();
 	uint32_t crc;
-
 #if CP_S5000AP
-	if (radio_read_aligned(e->name, dst, e->offset, e->size) != 0) {
+	uint32_t read_crc = 0;
+
+	if (radio_read_aligned(e->name, dst, e->offset, e->size, &read_crc) != 0) {
 		return false;
 	}
+	__builtin_arm_dsb(0xf);         /* the stores to the CP's write-combined memory all done before they are read back */
 #else
 	for (uint32_t done = 0; done < e->size;) {
 		uint32_t n = MIN(e->size - done, 1u << 20);
@@ -991,6 +1045,10 @@ copy_entry(const struct toc_entry *e)
 	cp_say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is %#x, "
 	    "the table's %#x: %s\n", e->name, e->size, e->offset, at, now_ms() - t0, crc, e->crc,
 	    crc == e->crc ? "THE SAME" : "DIFFERENT");
+#if CP_S5000AP
+	cp_say("cp: %s: the data as read from RADIO has CRC %#x; the CP's memory reads back as CRC %#x; the table's is "
+	    "%#x: %s\n", e->name, read_crc, crc, e->crc, crc == e->crc ? "THE SAME" : "DIFFERENT");
+#endif
 	return crc == e->crc;
 }
 
@@ -1123,7 +1181,7 @@ load_and_check(void)
 	    (uint64_t)(cp.toc[0].address - cp.boot->address) + cp.toc[0].size <= CP_IPC_OFFSET) {
 		uint32_t at = cp.toc[0].address - cp.boot->address;
 
-		if (radio_read_aligned("TOC", (uint8_t *)cp.mem + at, cp.toc[0].offset, cp.toc[0].size) != 0) {
+		if (radio_read_aligned("TOC", (uint8_t *)cp.mem + at, cp.toc[0].offset, cp.toc[0].size, NULL) != 0) {
 			return false;
 		}
 		cp_say("cp: TOC: %u bytes of RADIO at %#x copied to the CP's memory at %#x (the image's own table)\n",

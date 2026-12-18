@@ -1,11 +1,11 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
 > 开始：2026-12-18。当前状态：阶段 0 `gl857` 与阶段 1 `gl859-diag` 均已实机通过（`bootable-gl857`、`bootable-gl859`）；
-> `gl860-diag` 走通 9820 `cp_init` 与 BOOT 拷贝/CRC，`gl861-diag` 确认 MAIN 的 256 KB 块 `[0x1fc2420, 0x2002420)` 连续 4 次 EIO；
-> `gl862-diag` 实机看到 UFS 错误为 `slot 4 (read LUN 0, blocks 66050..66050): OCS 27` —— 非对齐 256 KB 读被拆出的
-> **单块尾部请求**在 LUN 0 LBA 66050（RADIO `0x2002000`）失败（此前的 64 块请求 65986..66049 成功）。已打包 `gl863-diag`：
-> S5000AP 的 RADIO 读取改为 **4 KB 对齐、每次最多 32 块（128 KB）**、源偏移向下对齐并用 128 KB scratch 拷贝需求字节、
-> 每块 3 次重试，从而没有单块尾部请求；UFS OCS 错误行扩展打印 UTRD2/IS/HCS/response；仍 `cp=2`，待刷机抓日志。
+> `gl860-diag` 走通 9820 `cp_init` 与 BOOT 拷贝/CRC，`gl861-diag` 确认 MAIN 的 256 KB 块 EIO，`gl862-diag` 定位为单块尾部请求
+> `OCS 27`；`gl863-diag` 改为 4 KB 对齐的 32 块（128 KB）读取后**所有块读取成功（无 OCS、无重试）**，BOOT CRC 一致，
+> 但 MAIN 全量拷贝后的 CRC 为 `0x6e867a71`，与 TOC 的 `0x86a61c5e` 不符（安全退出 `state=102`，未写 AP2CP_CFG、未启动 CP）。
+> 已打包 `gl864-diag`：每片 32 块读两次比较（记录差异块/两次 CRC/首个差异字节）；流式计算 RADIO 读出数据的 CRC
+> （`read_crc`）并分别打印「读出的数据 CRC / CP 内存回读 CRC / TOC CRC」；拷贝后加 `DSB` 再回读；仍 `cp=2`，待刷机抓日志。
 
 ## 0. 目标与现状
 
@@ -118,7 +118,8 @@
   - ✅/🔶 `gl860-diag`：阶段 2（`cp=2`）镜像加载 + SMC 校验（9820 `cal_cp_init` 电源序列 + 复制 BOOT/MAIN/VSS/TOC 与 NV 填零 + SMC mode 0 校验，含 `0x100 → mode 8` 续跑）；**不写 AP2CP_CFG、不启动 CP、不写闪存**；新增把 TOC 表项（entry 0）复制到 CP 内存 0x8000。实机：9820 `cp_init` 成功、SMC mode 2 返回 `0xb`（正常继续）、BOOT 拷贝 CRC 一致；MAIN 读 RADIO 31 MB 后 EIO（`0x1f02420`），安全退出（state=102，无校验/无启动）。
   - ✅/🔶 `gl861-diag`：阶段 2 重试诊断（仍 `cp=2`，不启动 CP）：`copy_entry()` 对 S10 改为每块 256 KB（等于原生 UFS 一个 64-block 请求/槽缓冲大小）并在失败时最多重试 3 次（间隔 20 ms）。实机：9820 `cp_init` 与 BOOT CRC 正常；第 128 个 256 KB 块（RADIO `0x1fc2420..0x2002420`）每次重试都 EIO，安全退出 `state=102`；与 gl860 的 1 MB 块 `0x1f02420..0x2002420` 中最后一个 256 KB 子块是同一范围。
   - ✅/🔶 `gl862-diag`：UFS 错误可见性诊断（仍 `cp=2`，256 KB × 3 次重试，不启动 CP）：`hc_say()` 在 `printf("%s", line)` 后加 `hakios_say("[gl862-diag] %s", line)`，把 UFS 驱动错误行实时输出。实机显示失败请求为 `slot 4 (read LUN 0, blocks 66050..66050): OCS 27`（4 次全同）——即非对齐读拆出的单块尾部请求在 LUN 0 LBA 66050 失败；前面的 64 块请求成功，安全退出 `state=102`。
-  - ⏳ `gl863-diag`：阶段 2 对齐多块读取（仍 `cp=2`，不写 `AP2CP_CFG`、不启动 CP、不写闪存）：新增 `radio_read_aligned(name, dst, src_off, size)`，S5000AP 的 `copy_entry()` 与 TOC 复制都改走它——每次最多 4 KB 对齐的 **32 块 = 128 KB**（小于原生 UFS 64 块槽缓冲，必是一次不拆分的 SCSI 请求；源偏移向下对齐到块、多余字节读到 128 KB `kalloc_data` scratch、只拷贝需求区间到 `dst`），每块最多重试 3 次并打印偏移/长度/块数/错误/次数；`hakios.ufshc.c` 的 OCS 错误行扩展打印 `UTRD2/IS/HCS/response 8 字节`；诊断前缀 `[gl863-diag]`。待刷机抓日志：期望 LBA 66050 落在以其为首的 32 块请求中读通、阶段 2 完成 `state=2`。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅/🔶 `gl863-diag`：阶段 2 对齐多块读取（`cp=2`，不写 `AP2CP_CFG`、不启动 CP、不写闪存）：`radio_read_aligned(name, dst, src_off, size)` 按 4 KB 对齐、每次最多 32 块（128 KB），源偏移向下对齐并用 128 KB scratch 拷贝需求字节，每块 3 次重试。实机：MAIN 的 304 个对齐 32 块全部读取成功、无 OCS/重试，BOOT CRC 一致；但 MAIN 回读 CRC `0x6e867a71` != `0x86a61c5e`（DIFFERENT），安全退出 `state=102`。
+  - ⏳ `gl864-diag`：MAIN CRC 不一致诊断（仍 `cp=2`，不启动 CP、不写闪存）：`radio_read_aligned` 每片（32 块）读两次到两块 128 KB scratch 并比较，若不同打印片的 RADIO 偏移、两次 CRC 与首个差异字节（使用第一次读）；若传入 `crc_out`，用 `crc32_feed` 流式计算按拷贝顺序的 RADIO 读出数据 CRC；`copy_entry()` 在拷贝后加 `__builtin_arm_dsb(0xf)` 再对 CP 内存计算 CRC，并打印两个新值：「the data as read from RADIO has CRC …; the CP's memory reads back as CRC …; the table's is …」；前缀 `[gl864-diag]`。待刷机抓日志判断是 UFS 读数据本身有差异/错误，还是 CP 内存写入/回读问题。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -196,4 +197,16 @@
   - `drivers/storage/ufs/hakios.ufshc.c`：OCS 非 0 的错误行扩展为 `OCS %x (UTRD2 %08x, IS %08x, HCS %08x, response 8 字节)`（`hc_say` 经 `hakios_say` 已可见），前缀改 `[gl863-diag]`；`hakios.shannon.c` 前缀改 `[gl863-diag]`。
   - S9 主机测试通过；S10 分支主机编译通过。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl863-diag.tar`，SHA-256 `355d788e34e6d2c48a3a2ba8b933117e70489e94f4a872a91127167e8750ea13`；基底仍 `gl857-base.tar`；kernel 16,897,024 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
-  - 待刷机抓 `[gl863-diag] cp:` / `[gl863-diag] ufs:` 日志：期望对齐 32 块读取包含 LBA 66050 仍成功（若仍失败会给出 OCS/UTRD2/IS/HCS/response 细节），随后 TOC/BOOT/MAIN/VSS 拷贝 CRC 一致、NV 填零、SMC mode 0 校验回答 0、`state=2` 与 `stage 2 done`。
+  - 实机日志（`logs/usb-console-gl863-diag.txt`，COM8 打开后 60 s；刷入本镜像后开机成功）：
+    - `[gl863-diag] cp: BOOT: 8176 bytes of RADIO at 0x420 copied to the CP's memory at 0 in 1 ms; read back, their CRC is 0x61f2df69, the table's 0x61f2df69: THE SAME`
+    - `[gl863-diag] cp: MAIN: 39823264 bytes of RADIO at 0x2420 copied to the CP's memory at 0x10000 in 4699 ms; read back, their CRC is 0x6e867a71, the table's 0x86a61c5e: DIFFERENT`
+    - `[gl863-diag] cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started`
+    - `PMU after the failed load: CP_CONFIGURATION 0x1, CP_STATUS 0x1, CP_OUT 0x1038, CP_IN 0x10`；`CP_CTRL_NS 0x1, CP_CTRL_S 0x8`；`scion-celld: stage=2 state=1 ...`（失败前状态）；失败后安全退出 `state=102`。
+    - 32 块对齐读取使 LBA 66050 成功通过：MAIN 的 304 片全部读取成功、无任何 OCS 或重试日志。新的问题只是 MAIN 拷贝后的 CRC 与 TOC 不符（BOOT 一致）。可能：① 原生 UFS 在长读/并发（root 在 UFS 上运行）中某片数据损坏或不稳定（32 块读取仍有静默错误）；② scratch→CP 内存（写合并映射）写入/回读问题（缺屏障等）；③ 确定性数据错误。`bootable-gl863` tag = 主仓库 `0872f9b` / XNU `795e6f9`。
+- `gl864-diag`（诊断版，阶段 2 `cp=2` 的 MAIN CRC 不一致定位；仍不启动 CP）：
+  - `radio_read_piece(name, chunk_off, blocks, buf)`：30 块/片（32 块 = 128 KB）的 RADIO 读 + 最多 3 次重试与日志；`radio_read_aligned(name, dst, src_off, size, crc_out)`：每片先读入 scratch，再读入 scratch2，若两片需求区间 `memcmp` 不同则打印 `RADIO piece at <off> (<len> bytes): the two reads DIFFER (first CRC ..., second CRC ..., first difference at byte <RADIO off>)` 与总差异片数，仍使用第一次读；用 `crc32_feed` 流式计算按顺序的 RADIO 读出数据 CRC，写入 `*crc_out`；仍只 memcpy 需求区间到 `dst`。
+  - `crc32_of` 拆为文件级 `crc32_nibble[16]` + `crc32_feed(c,p,n)` + `crc32_of`（算法不变）。
+  - `copy_entry()`（S5000AP）在拷贝完成后加 `__builtin_arm_dsb(0xf)`，然后对 CP 内存 `dst` 计算 CRC，并额外打印：`cp: MAIN: the data as read from RADIO has CRC %#x; the CP's memory reads back as CRC %#x; the table's is %#x: %s`（BOOT/MAIN/VSS 均打印）。
+  - 诊断前缀 `[gl864-diag]`（两文件）。S9 路径不变；S9 主机测试通过，S10 分支主机编译通过。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl864-diag.tar`，SHA-256 `eb57ad2b301d61359209a88e8528f87d139f8f78cb12c0d86516dbe275772322`；基底仍 `gl857-base.tar`；kernel 16,897,200 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。每片双读使 MAIN 拷贝约 2 倍时间（约 10 s）。
+  - 待刷机抓 `[gl864-diag] cp:` / `[gl864-diag] ufs:` 日志：期望看到每片两次读是否一致；若 `read_crc == 0x86a61c5e` 而 CP 内存 CRC 不同 → 写入/回读问题（屏障/映射）；若两次读有 DIFFER → UFS 读不稳定/并发问题；若两次读一致且 `read_crc != 0x86a61c5e` → 数据确定性错误（进一步检查请求/偏移/硬件）。
