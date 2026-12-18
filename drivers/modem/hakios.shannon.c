@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl860-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl860-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl861-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl861-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -914,6 +914,28 @@ copy_entry(const struct toc_entry *e)
 	uint32_t crc;
 
 	for (uint32_t done = 0; done < e->size;) {
+#if CP_S5000AP
+		/* 256 KB at a time (one 64-block request, the native UFS driver's slot buffer size) and up to three
+		 * retries: reading the 50 MB RADIO partition got one EIO 31 MB into MAIN; the same bytes are asked for
+		 * again, and the error and offset are logged if they persist. */
+		uint32_t n = MIN(e->size - done, 1u << 18);
+		int error;
+
+		for (uint32_t attempt = 0;; attempt++) {
+			error = hakios_ufs_read_partition("RADIO", (uint64_t)e->offset + done, dst + done, n, NULL);
+			if (error == 0) {
+				break;
+			}
+			if (attempt >= 3) {
+				cp_say("cp: %s: RADIO could not be read at %#x (%u bytes, error %d) after 3 retries\n", e->name,
+				    e->offset + done, n, error);
+				return false;
+			}
+			cp_say("cp: %s: RADIO read at %#x (%u bytes) failed (error %d): trying again (%u of 3)\n", e->name,
+			    e->offset + done, n, error, attempt + 1);
+			IOSleep(20);
+		}
+#else
 		uint32_t n = MIN(e->size - done, 1u << 20);
 		int error = hakios_ufs_read_partition("RADIO", (uint64_t)e->offset + done, dst + done, n, NULL);
 
@@ -921,6 +943,7 @@ copy_entry(const struct toc_entry *e)
 			cp_say("cp: %s: RADIO could not be read at %#x (error %d)\n", e->name, e->offset + done, error);
 			return false;
 		}
+#endif
 		done += n;
 	}
 	crc = crc32_of(dst, e->size);

@@ -1,8 +1,9 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
-> 开始：2026-12-18。当前状态：阶段 0 `gl857` 已实机确认开机（`bootable-gl857`）；
-> 阶段 1 `gl859-diag` 已实机完整通过（RADIO 6 项 TOC 与镜像 MEM 表 6 项符合预期，`stage 1 done`，`bootable-gl859`）；
-> 阶段 2 `gl860-diag`（`cp=2` 加载镜像 + SMC 校验，不启动 CP，新增复制 TOC 到 CP 0x8000）已打包，待刷机抓日志。
+> 开始：2026-12-18。当前状态：阶段 0 `gl857` 与阶段 1 `gl859-diag` 均已实机通过（`bootable-gl857`、`bootable-gl859`）；
+> `gl860-diag` 实机走通 9820 `cp_init`（`CP_CTRL_S 0 -> 0x8`、`CP_STATUS 0x1/CP_CONFIGURATION 0x1/CP_IN 0x10`）与 BOOT 拷贝/CRC，
+> 但 MAIN 读到 RADIO `0x1f02420`（31 MB 处）一次 `EIO` 失败并安全退出（未 SMC 校验、未启动 CP）；已打包 `gl861-diag`
+> （256KB 分块 + 失败重试 3 次、打印重试信息；仍 `cp=2`），待刷机抓 `[gl861-diag] cp:` 日志。
 
 ## 0. 目标与现状
 
@@ -112,7 +113,8 @@
 - **M0（CP 启动，进行中）**
   - ✅ `gl857`：loader 把 XNU payload 从 `0xF0000000` 搬到 `0xE0000000`，并将 S10 的 CP 内存 `0xF0000000 + 0xD900000`（`modem_if + cp_ram_logging`）以及 uH `el2_earlymem` 加入 `keep_out`；`pack-replace-kernel.sh` 支持 `LOADER=` 等长替换 `loader.efi`。已实机确认开机，打 `bootable-gl857` tag。
   - ✅ `gl858-diag` → `gl859-diag`：`drivers/modem/hakios.shannon.c` 同时编译 S9（9810/ss360ap）与 S10（9820/S5000AP，`HAKIOS_DEVICE_IS_BEYOND1LTE`）：9820 的 PMU 寄存器/电源序列（`CP_CONFIGURATION 0x3000`、`CP_STATUS 0x3004`、`CP_IN 0x3024`、`CP_OUT 0x3020`，`CP_CTRL_S 0x3014` 经 SMC）、mailbox `0x15920000`、`AP2CP_CFG 0x15020000`、CP 内存 `0xF0000000 + 0xB900000`、IPC `0xB200000`、SMC 校验的 `0x100 → mode 8` 续跑、内存表上限 10 项；S10 的 SBD 环表 10 通道（前 7 个 + `ipc_loopback0` ch244 + 两个 `multipdp` ch10/11，`RING_HIPRIO=8`/`RING_DATA=9`；`modem_if` 5 MB IPC 内共 4,300,800 字节缓冲区）。`beyond1lte.config` 与 `.config` 开启 `CONFIG_HAKIOS_SHANNON=y`；cmdline 追加 `cp=1 cp_delay=10`（503 字节）。`gl859-diag` 修复了 `hakios_ufs_read_partition()` 分区名大小写（`RADIO`/`radio`）并让内存表按 RADIO 分区偏移读取。阶段 1 实机完成：PMU/SMC/mailbox/CP 内存首字、RADIO 6 项 TOC 与 MEM 表 6 项均读出，`stage 1 done`。
-  - ⏳ `gl860-diag`：阶段 2（`cp=2`）镜像加载 + SMC 校验（9820 `cal_cp_init` 电源序列 + 复制 BOOT/MAIN/VSS/TOC 与 NV 填零 + SMC mode 0 校验，含 `0x100 → mode 8` 续跑）；**不写 AP2CP_CFG、不启动 CP、不写闪存**；新增把 TOC 表项（entry 0）复制到 CP 内存 0x8000；诊断前缀 `[gl860-diag]`；待刷机抓日志。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅/🔶 `gl860-diag`：阶段 2（`cp=2`）镜像加载 + SMC 校验（9820 `cal_cp_init` 电源序列 + 复制 BOOT/MAIN/VSS/TOC 与 NV 填零 + SMC mode 0 校验，含 `0x100 → mode 8` 续跑）；**不写 AP2CP_CFG、不启动 CP、不写闪存**；新增把 TOC 表项（entry 0）复制到 CP 内存 0x8000。实机：9820 `cp_init` 成功、SMC mode 2 返回 `0xb`（正常继续）、BOOT 拷贝 CRC 一致；MAIN 读 RADIO 31 MB 后 EIO（`0x1f02420`），安全退出（state=102，无校验/无启动）。
+  - ⏳ `gl861-diag`：阶段 2 重试诊断（仍 `cp=2`，不启动 CP）：`copy_entry()` 对 S10 改为每块 256 KB（等于原生 UFS 一个 64-block 请求/槽缓冲大小）并在失败时最多重试 3 次（间隔 20 ms），每次失败打印偏移/字节数/错误与重试次数；诊断前缀 `[gl861-diag]`；待刷机抓日志。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -157,4 +159,16 @@
   - 流程：`cp_power_first()` 读 `CP_STATUS=0` → 9820 `cal_cp_init`（SMC 写 `CP_CTRL_S` bit3，写 `CP_CONFIGURATION` bit0=1，等 `CP_STATUS` bit0=1 与 `CP_IN` bit4=1）→ SMC mode 2（`param2=0,param3=0`，SSS 时钟开/关）→ 复制 TOC 1040 B 到偏移 0x8000、BOOT 8176 B 到 0、MAIN 39,823,264 B 到 0x10000、VSS 6,159,296 B 到 0x7800000 → NV 位置（偏移 0x5600000，1 MB）填零（不写 EFS/闪存）→ SMC mode 0（`0xF0000000, boot.size=8176, main.size=39823264`，SSS 时钟开/关，含 `0x100 → mode 8` 续跑）→ 打印安全世界结果。**不写 `AP2CP_CFG`，不启动 CP**；stage 2 成功后进程返回，CP 电源域保持已初始化但未运行。
   - S9 主机测试通过；S10 分支主机编译通过。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl860-diag.tar`，SHA-256 `4b77029092b9bd4fe639f3c4272f0180262a696a3abaf4b8b0a5fa191b347cfd`；基底仍 `gl857-base.tar`；kernel 16,880,456 字节，cmdline 503 字节（`cp=2 cp_delay=10`），loader/ramdisk/kernel.ver 与 gl857 相同。
-  - 待刷机抓 `[gl860-diag] cp:` 日志：期望 9820 `cp_init` 成功（CP_CTRL_S/CP_CONFIGURATION/CP_STATUS/CP_IN 变化）、各段复制 CRC 一致、SMC 校验回答 0，`state=2` 与 `stage 2 done: the image is loaded and accepted, the CP is not started`。确认后进入 `cp=3` 启动。
+  - 实机日志（`logs/usb-console-gl860-diag.txt`，COM8 打开后 60 s；刷入本镜像后开机成功）：
+    - `[gl860-diag] cp: the CP's power domain has never been started in this boot: starting it (Samsung's 9820 "cp_init")`
+    - `[gl860-diag] cp: CP_CTRL_S 0 -> 0x8 (start), the secure world answered 0`
+    - `[gl860-diag] cp: the CP's power domain is up (CP_STATUS 0x1, CP_CONFIGURATION 0x1, CP_IN 0x10)`
+    - `[gl860-diag] cp: the secure world asked to open the CP's memory for loading (mode 2): it answered 0xb (CP not working)`（与 S9 相同：从未运行的 CP 给出的正常回答，继续复制）
+    - `[gl860-diag] cp: BOOT: 8176 bytes of RADIO at 0x420 copied to the CP's memory at 0 in 1 ms; read back, their CRC is 0x61f2df69, the table's 0x61f2df69: THE SAME`
+    - `[gl860-diag] cp: MAIN: RADIO could not be read at 0x1f02420 (error 5)`：MAIN 起始 0x2420，每块 1 MB，前 31 块（31 MB）读完后第 32 块在 RADIO 偏移 `0x1f02420` 处返回 `EIO`（错误 5）。且当 `cp_say` 日志前后只有 launchd 行，没有 `hc_say` 实时输出（`hakios.ufshc.c` 用 `printf`，不实时进 USB 控制台，错误详情看不到）。失败后驱动安全返回：`cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started`、`PMU after the failed load: CP_CONFIGURATION 0x1, CP_STATUS 0x1, CP_OUT 0x1038, CP_IN 0x10`、`CP_CTRL_NS 0x1, CP_CTRL_S 0x8`；`scion-celld: stage=2 state=102`。系统正常运行；未写 AP2CP_CFG、未启动 CP。
+    - 结论：9820 `cp_init` 序列、安全字 SMC 写入、PMU 寄存器读写、UFS 读小数据（BOOT）全部正确；唯一阻塞点是原生 UFS (`ufs_native=4`，`hc_rw`) 在连续读 31 MB 后对某个 256 KB/64-block 请求返回 EIO（`hc_scsi_result` 的 CHECK CONDITION/EAGAIN 会映射为 EIO，而 `ufs_own` 模式无重试/回退；`hc_say` 的详情用 `printf` 不进 USB 控制台）。`bootable-gl860` tag = 主仓库 `6b5f561` / XNU `8eca68d`。
+- `gl861-diag`（诊断版，阶段 2 `cp=2` 重试；仍不启动 CP）：
+  - `drivers/modem/hakios.shannon.c`：S5000AP 的 `copy_entry()` 每块从 1 MB 改为 **256 KB**（与原生 UFS 驱动 `hc_slot_buffer` 256 KB 的一个 64-block 请求一致，单次 `hc_rw` 只挂一个请求），失败时最多 **重试 3 次**（每次间隔 20 ms），每次失败打印 `RADIO read at 偏移 (字节数) failed (error %d): trying again (n of 3)`，最终仍失败打印 `... after 3 retries`；诊断前缀改为 `[gl861-diag]`（149 处字符串）。S9 路径保持原 1 MB 单次读。
+  - S9 主机测试通过；S10 分支主机编译通过。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl861-diag.tar`，SHA-256 `da3deed493e40239611f9ffe8f15ad4db9c7c7818bfe68a76cbe7b677f77ae56`；基底仍 `gl857-base.tar`；cmdline 503 字节（`cp=2 cp_delay=10`），loader/ramdisk/kernel.ver 与 gl857 相同；内核因重试代码/日志字符串略增。
+  - 待刷机抓 `[gl861-diag] cp:` 日志：期望看到重试后 MAIN/VSS CRC 一致、TOC 复制与 NV 填零、SMC mode 0 校验（含 `0x100 → mode 8`）结果、`state=2` 与 `stage 2 done`。
