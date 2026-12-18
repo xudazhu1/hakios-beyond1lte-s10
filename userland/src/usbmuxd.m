@@ -94,7 +94,6 @@ init_device_keys(void)
 	CFErrorRef err = NULL;
 	g_priv_key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)params, &err);
 	if (err != NULL) {
-		fprintf(stderr, "usbmuxd: SecKeyCreateRandomKey failed\n");
 		CFRelease(err);
 	}
 	if (g_priv_key != NULL) {
@@ -108,7 +107,6 @@ init_device_keys(void)
 			CFRelease(pub);
 		}
 	}
-	fprintf(stderr, "usbmuxd: device RSA key %s\n", (g_priv_key && g_pub_pem) ? "ready" : "FAILED");
 }
 
 /* ---- Framed plist I/O (plain TCP or SecureTransport TLS) ---- */
@@ -425,8 +423,6 @@ svc_installation_proxy(void *arg)
 		NSDictionary *req;
 		while ((req = ld_recv_plist(&c)) != nil) {
 			NSString *cmd = req[@"Command"] ?: @"";
-			fprintf(stderr, "usbmuxd: install_proxy cmd=%s path=%s\n",
-			    cmd.UTF8String, req[@"PackagePath"] ? [req[@"PackagePath"] UTF8String] : "-");
 			if ([cmd isEqualToString:@"Browse"]) {
 				NSString *wantType = req[@"ClientOptions"][@"ApplicationType"];
 				NSArray *allApps = collect_all_apps();
@@ -441,11 +437,7 @@ svc_installation_proxy(void *arg)
 				ld_send_plist(&c, @{ @"Status": @"Complete" });
 			} else if ([cmd isEqualToString:@"Lookup"]) {
 				NSDictionary *copts = req[@"ClientOptions"];
-				static unsigned lk_log;
-				if (lk_log < 3) {
-					lk_log++;
-					fprintf(stderr, "usbmuxd: Lookup opts=%s\n", copts ? [[copts description] UTF8String] : "nil");
-				}
+
 				NSString *wantType = copts[@"ApplicationType"];
 				id rawBids = copts[@"BundleIDs"];
 				NSArray *wantBids = nil;
@@ -492,7 +484,6 @@ svc_installation_proxy(void *arg)
 				Class optCls = NSClassFromString(@"MIInstallOptions");
 				SEL installSel = @selector(installApplication:consumeSource:options:legacyProgressBlock:completion:);
 				if (ixCls == Nil || ![ixCls respondsToSelector:installSel]) {
-					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator unavailable (cls=%p)\n", (__bridge void *)ixCls);
 					ld_send_plist(&c, @{ @"Error": @"APIInternalError", @"ErrorDescription": @"InstallCoordination unavailable" });
 				} else {
 					id miOpts = (optCls != Nil) ? [(HakiMIInstallOptions *)[optCls alloc] initWithLegacyOptionsDictionary:opts] : nil;
@@ -508,7 +499,6 @@ svc_installation_proxy(void *arg)
 					__block NSError *instErr = nil;
 					__block BOOL gotErrDict = NO;
 					struct ld_conn *cp = &c;
-					fprintf(stderr, "usbmuxd: IXAppInstallCoordinator installing %s\n", full.UTF8String);
 					[(Class)ixCls installApplication:url
 					                   consumeSource:YES
 					                         options:miOpts
@@ -516,13 +506,6 @@ svc_installation_proxy(void *arg)
 						if (status != nil) {
 							if (status[@"Error"] != nil) {
 								gotErrDict = YES;
-								fprintf(stderr, "usbmuxd: install error dict: %s (%s)\n",
-								    [status[@"Error"] UTF8String] ?: "-",
-								    status[@"ErrorDescription"] ? [status[@"ErrorDescription"] UTF8String] : "-");
-							} else {
-								fprintf(stderr, "usbmuxd: install progress: %s (%d%%)\n",
-								    status[@"Status"] ? [status[@"Status"] UTF8String] : "-",
-								    status[@"PercentComplete"] ? [status[@"PercentComplete"] intValue] : -1);
 							}
 							ld_send_plist(cp, status);
 						}
@@ -531,34 +514,17 @@ svc_installation_proxy(void *arg)
 						if (error == nil && [result isKindOfClass:[NSError class]]) {
 							error = (NSError *)result;
 						}
-						fprintf(stderr, "usbmuxd: install completion fired (res=%s err=%s)\n",
-						    result ? [[result description] UTF8String] : "nil",
-						    error ? error.localizedDescription.UTF8String : "nil");
 						instErr = error;
 						dispatch_semaphore_signal(sem);
 					}];
 					dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-					if (gotErrDict || instErr != nil) {
-						NSString *mlog = [NSString stringWithContentsOfFile:@"/private/var/installd/Library/Logs/MobileInstallation/mobile_installation.log.0"
-						                                           encoding:NSUTF8StringEncoding error:nil];
-						if (mlog != nil) {
-							NSArray *lines = [mlog componentsSeparatedByString:@"\n"];
-							NSUInteger start = lines.count > 12 ? lines.count - 12 : 0;
-							for (NSUInteger i = start; i < lines.count; i++) {
-								if ([lines[i] length] > 0) {
-									fprintf(stderr, "usbmuxd: installd.log: %s\n", [lines[i] UTF8String]);
-								}
-							}
-						}
-					}
+
 					if (instErr == nil && !gotErrDict) {
-						fprintf(stderr, "usbmuxd: install SUCCESS: %s\n", full.UTF8String);
 						ld_send_plist(&c, @{ @"Status": @"Complete" });
 					} else if (instErr != nil && !gotErrDict) {
 						NSString *desc = [NSString stringWithFormat:@"%@ (%ld): %@",
 						    instErr.domain ?: @"Error", (long)instErr.code,
 						    instErr.localizedDescription ?: @""];
-						fprintf(stderr, "usbmuxd: install FAILED: %s\n", desc.UTF8String);
 						ld_send_plist(&c, @{
 							@"Error": @"InstallFailed",
 							@"ErrorDescription": desc,
@@ -918,18 +884,15 @@ upgrade_to_tls(struct ld_conn *c, NSString *hostID)
 	NSData *certPem = rec[@"DeviceCertificate"];
 	NSData *certDer = pem_to_der(certPem);
 	if (certDer == nil || g_priv_key == NULL) {
-		fprintf(stderr, "usbmuxd: TLS missing cert or key for host %s\n", hostID.UTF8String);
 		return false;
 	}
 	SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)certDer);
 	if (cert == NULL) {
-		fprintf(stderr, "usbmuxd: SecCertificateCreateWithData failed\n");
 		return false;
 	}
 	SecIdentityRef ident = SecIdentityCreate(NULL, cert, g_priv_key);
 	CFRelease(cert);
 	if (ident == NULL) {
-		fprintf(stderr, "usbmuxd: SecIdentityCreate failed\n");
 		return false;
 	}
 
@@ -943,7 +906,6 @@ upgrade_to_tls(struct ld_conn *c, NSString *hostID)
 	OSStatus st = SSLSetCertificate(ssl, (__bridge CFArrayRef)certs);
 	CFRelease(ident);
 	if (st != noErr) {
-		fprintf(stderr, "usbmuxd: SSLSetCertificate failed: %d\n", (int)st);
 		CFRelease(ssl);
 		return false;
 	}
@@ -951,7 +913,6 @@ upgrade_to_tls(struct ld_conn *c, NSString *hostID)
 		st = SSLHandshake(ssl);
 	} while (st == errSSLWouldBlock);
 	if (st != noErr) {
-		fprintf(stderr, "usbmuxd: SSLHandshake failed: %d\n", (int)st);
 		CFRelease(ssl);
 		return false;
 	}
@@ -989,12 +950,7 @@ lockdown_client_thread(void *arg)
 					if (v != nil) {
 						resp[@"Value"] = v;
 					} else {
-						static unsigned miss_log;
-						if (miss_log < 15) {
-							miss_log++;
-							fprintf(stderr, "usbmuxd: GetValue missing domain=%s key=%s\n",
-							    domain ? domain.UTF8String : "-", key.UTF8String);
-						}
+
 						resp[@"Error"] = @"MissingValue";
 					}
 				} else {
@@ -1011,7 +967,6 @@ lockdown_client_thread(void *arg)
 				}
 				uint8_t bag[32];
 				arc4random_buf(bag, sizeof(bag));
-				fprintf(stderr, "usbmuxd: paired with host %s\n", hostID.UTF8String);
 				ld_send_plist(&c, @{
 					@"Request": @"Pair",
 					@"EscrowBag": [NSData dataWithBytes:bag length:sizeof(bag)],
@@ -1034,7 +989,6 @@ lockdown_client_thread(void *arg)
 			} else if ([cmd isEqualToString:@"StartSession"]) {
 				NSString *hostID = req[@"HostID"] ?: @"default";
 				if (![[NSFileManager defaultManager] fileExistsAtPath:pair_path(hostID)]) {
-					fprintf(stderr, "usbmuxd: StartSession InvalidHostID=%s\n", hostID.UTF8String);
 					ld_send_plist(&c, @{ @"Request": @"StartSession", @"Error": @"InvalidHostID" });
 					continue;
 				}
@@ -1093,7 +1047,6 @@ lockdown_client_thread(void *arg)
 						@"EnableServiceSSL": @NO,
 					});
 				} else {
-					fprintf(stderr, "usbmuxd: StartService UNSUPPORTED: %s\n", svc.UTF8String);
 					ld_send_plist(&c, @{
 						@"Request": @"StartService",
 						@"Service": svc,
@@ -1128,7 +1081,6 @@ main(void)
 
 	int lfd = socket(AF_INET, SOCK_STREAM, 0);
 	if (lfd < 0) {
-		fprintf(stderr, "usbmuxd: socket failed: %s\n", strerror(errno));
 		return 1;
 	}
 	int one = 1;
@@ -1139,10 +1091,8 @@ main(void)
 	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	sa.sin_port = htons(LOCKDOWN_PORT);
 	if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(lfd, 16) < 0) {
-		fprintf(stderr, "usbmuxd: bind/listen :%d failed: %s\n", LOCKDOWN_PORT, strerror(errno));
 		return 1;
 	}
-	fprintf(stderr, "usbmuxd: listening on 127.0.0.1:%d (lockdown + AFC/AFC2 + usbmux)\n", LOCKDOWN_PORT);
 
 	for (;;) {
 		int cfd = accept(lfd, NULL, NULL);

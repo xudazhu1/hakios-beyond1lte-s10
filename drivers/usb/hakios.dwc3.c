@@ -952,23 +952,7 @@ bulk_up(void)
 		if (apple_mux) {
 			pump_mux_out();
 			pump_mux_in();
-			{
-				static uint64_t last_mux_diag;
-				uint64_t now_m = mach_absolute_time(), ns_m = 0;
-				if (last_mux_diag == 0) {
-					last_mux_diag = now_m;
-				}
-				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
-				if (ns_m >= 5ULL * NSEC_PER_SEC) {
-					volatile struct trb *t4 = trb_of(PEP_MUX_OUT);
-					last_mux_diag = now_m;
-					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d t4=(%x,%x) ena=%x cfg=%u\n",
-					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
-					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
-					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active,
-					    t4->size, t4->ctrl, rd(DALEPENA), acm.config);
-				}
-			}
+
 		}
 	}
 }
@@ -2729,23 +2713,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 			}
 			pump_mux_out();
 			pump_mux_in();
-			{
-				static uint64_t last_mux_diag;
-				uint64_t now_m = mach_absolute_time(), ns_m = 0;
-				if (last_mux_diag == 0) {
-					last_mux_diag = now_m;
-				}
-				absolutetime_to_nanoseconds(now_m - last_mux_diag, &ns_m);
-				if (ns_m >= 5ULL * NSEC_PER_SEC) {
-					volatile struct trb *t4 = trb_of(PEP_MUX_OUT);
-					last_mux_diag = now_m;
-					say("usb: mux diag: rx=%llu tx=%llu drop=%llu rxq=%u txq=%u ep4=%d ep5=%d t4=(%x,%x) ena=%x cfg=%u\n",
-					    n_mux_rx, n_mux_tx, n_mux_rx_drop,
-					    mux_rx_head - mux_rx_tail, mux_tx_head - mux_tx_tail,
-					    pep[PEP_MUX_OUT].active, pep[PEP_MUX_IN].active,
-					    t4->size, t4->ctrl, rd(DALEPENA), acm.config);
-				}
-			}
+
 		}
 	}
 	if (!connected && !link_stopped && glue->phy_state != NULL) {

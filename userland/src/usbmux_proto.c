@@ -96,10 +96,7 @@ mux_write_raw(const void *buf, size_t len)
 	if (mux_fd < 0 || len == 0 || len > MUX_MAX_PKT) {
 		return;
 	}
-	ssize_t r = write(mux_fd, buf, len);
-	if (r < 0) {
-		fprintf(stderr, "usbmuxd: write /dev/hakios-usbmux (%zu) failed: %s\n", len, strerror(errno));
-	}
+(void)write(mux_fd, buf, len);
 }
 
 static void
@@ -393,7 +390,6 @@ usb_rx_thread(void *arg)
 				continue;
 			}
 			acc = 0;
-			fprintf(stderr, "usbmuxd: opened /dev/hakios-usbmux\n");
 		}
 		size_t space = MUX_RX_MAX_PKT - acc;
 		if (space == 0) {
@@ -447,7 +443,6 @@ usb_rx_thread(void *arg)
 			    proto == MUX_PROTO_SETUP || proto == MUX_PROTO_TCP);
 			if (!proto_ok || pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT ||
 			    (proto == MUX_PROTO_VERSION && pkt_len != 16 && pkt_len != 20 && pkt_len != 28)) {
-				fprintf(stderr, "usbmuxd: drop invalid mux pkt proto=%u len=%u (acc=%zu)\n", proto, pkt_len, acc);
 				acc = 0;
 				break;
 			}
@@ -458,8 +453,6 @@ usb_rx_thread(void *arg)
 				uint32_t magic;
 				memcpy(&magic, buf + 8, 4);
 				if (ntohl(magic) != MUX_V2_MAGIC) {
-					fprintf(stderr, "usbmuxd: drop bad mux v2 magic=%#x len=%u (acc=%zu)\n",
-					    ntohl(magic), pkt_len, acc);
 					acc = 0;
 					break;
 				}
