@@ -1,9 +1,11 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
 > 开始：2026-12-18。当前状态：阶段 0 `gl857` 与阶段 1 `gl859-diag` 均已实机通过（`bootable-gl857`、`bootable-gl859`）；
-> `gl860-diag` 实机走通 9820 `cp_init` 与 BOOT 拷贝/CRC；`gl861-diag` 重试确认 MAIN 的 RADIO 偏移 `[0x1fc2420, 0x2002420)`（256 KB）连续 4 次 EIO，
-> 驱动安全退出（未 SMC 校验、未启动 CP、`state=102`）。已打包 `gl862-diag`：把原生 UFS 驱动 `hc_say` 的行用 `hakios_say("[gl862-diag] ...")` 实时转发到串口，
-> 待刷机看该块读失败的 UFS 错误详情（仍 `cp=2`、256 KB × 3 次重试）。
+> `gl860-diag` 走通 9820 `cp_init` 与 BOOT 拷贝/CRC，`gl861-diag` 确认 MAIN 的 256 KB 块 `[0x1fc2420, 0x2002420)` 连续 4 次 EIO；
+> `gl862-diag` 实机看到 UFS 错误为 `slot 4 (read LUN 0, blocks 66050..66050): OCS 27` —— 非对齐 256 KB 读被拆出的
+> **单块尾部请求**在 LUN 0 LBA 66050（RADIO `0x2002000`）失败（此前的 64 块请求 65986..66049 成功）。已打包 `gl863-diag`：
+> S5000AP 的 RADIO 读取改为 **4 KB 对齐、每次最多 32 块（128 KB）**、源偏移向下对齐并用 128 KB scratch 拷贝需求字节、
+> 每块 3 次重试，从而没有单块尾部请求；UFS OCS 错误行扩展打印 UTRD2/IS/HCS/response；仍 `cp=2`，待刷机抓日志。
 
 ## 0. 目标与现状
 
@@ -115,7 +117,8 @@
   - ✅ `gl858-diag` → `gl859-diag`：`drivers/modem/hakios.shannon.c` 同时编译 S9（9810/ss360ap）与 S10（9820/S5000AP，`HAKIOS_DEVICE_IS_BEYOND1LTE`）：9820 的 PMU 寄存器/电源序列（`CP_CONFIGURATION 0x3000`、`CP_STATUS 0x3004`、`CP_IN 0x3024`、`CP_OUT 0x3020`，`CP_CTRL_S 0x3014` 经 SMC）、mailbox `0x15920000`、`AP2CP_CFG 0x15020000`、CP 内存 `0xF0000000 + 0xB900000`、IPC `0xB200000`、SMC 校验的 `0x100 → mode 8` 续跑、内存表上限 10 项；S10 的 SBD 环表 10 通道（前 7 个 + `ipc_loopback0` ch244 + 两个 `multipdp` ch10/11，`RING_HIPRIO=8`/`RING_DATA=9`；`modem_if` 5 MB IPC 内共 4,300,800 字节缓冲区）。`beyond1lte.config` 与 `.config` 开启 `CONFIG_HAKIOS_SHANNON=y`；cmdline 追加 `cp=1 cp_delay=10`（503 字节）。`gl859-diag` 修复了 `hakios_ufs_read_partition()` 分区名大小写（`RADIO`/`radio`）并让内存表按 RADIO 分区偏移读取。阶段 1 实机完成：PMU/SMC/mailbox/CP 内存首字、RADIO 6 项 TOC 与 MEM 表 6 项均读出，`stage 1 done`。
   - ✅/🔶 `gl860-diag`：阶段 2（`cp=2`）镜像加载 + SMC 校验（9820 `cal_cp_init` 电源序列 + 复制 BOOT/MAIN/VSS/TOC 与 NV 填零 + SMC mode 0 校验，含 `0x100 → mode 8` 续跑）；**不写 AP2CP_CFG、不启动 CP、不写闪存**；新增把 TOC 表项（entry 0）复制到 CP 内存 0x8000。实机：9820 `cp_init` 成功、SMC mode 2 返回 `0xb`（正常继续）、BOOT 拷贝 CRC 一致；MAIN 读 RADIO 31 MB 后 EIO（`0x1f02420`），安全退出（state=102，无校验/无启动）。
   - ✅/🔶 `gl861-diag`：阶段 2 重试诊断（仍 `cp=2`，不启动 CP）：`copy_entry()` 对 S10 改为每块 256 KB（等于原生 UFS 一个 64-block 请求/槽缓冲大小）并在失败时最多重试 3 次（间隔 20 ms）。实机：9820 `cp_init` 与 BOOT CRC 正常；第 128 个 256 KB 块（RADIO `0x1fc2420..0x2002420`）每次重试都 EIO，安全退出 `state=102`；与 gl860 的 1 MB 块 `0x1f02420..0x2002420` 中最后一个 256 KB 子块是同一范围。
-  - ⏳ `gl862-diag`：UFS 错误可见性诊断（仍 `cp=2`，256 KB × 3 次重试，不启动 CP）：`drivers/storage/ufs/hakios.ufshc.c` 的 `hc_say()` 在 `printf("%s", line)` 后加 `hakios_say("[gl862-diag] %s", line)`，把 UFS 驱动的错误/状态行实时输出到串口（`printf` 到不了控制台），以确定该块读失败是 CHECK CONDITION/OCS/其他哪种；诊断前缀 `[gl862-diag]`；待刷机抓日志。之后：针对错误类型修复读取，再 `cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅/🔶 `gl862-diag`：UFS 错误可见性诊断（仍 `cp=2`，256 KB × 3 次重试，不启动 CP）：`hc_say()` 在 `printf("%s", line)` 后加 `hakios_say("[gl862-diag] %s", line)`，把 UFS 驱动错误行实时输出。实机显示失败请求为 `slot 4 (read LUN 0, blocks 66050..66050): OCS 27`（4 次全同）——即非对齐读拆出的单块尾部请求在 LUN 0 LBA 66050 失败；前面的 64 块请求成功，安全退出 `state=102`。
+  - ⏳ `gl863-diag`：阶段 2 对齐多块读取（仍 `cp=2`，不写 `AP2CP_CFG`、不启动 CP、不写闪存）：新增 `radio_read_aligned(name, dst, src_off, size)`，S5000AP 的 `copy_entry()` 与 TOC 复制都改走它——每次最多 4 KB 对齐的 **32 块 = 128 KB**（小于原生 UFS 64 块槽缓冲，必是一次不拆分的 SCSI 请求；源偏移向下对齐到块、多余字节读到 128 KB `kalloc_data` scratch、只拷贝需求区间到 `dst`），每块最多重试 3 次并打印偏移/长度/块数/错误/次数；`hakios.ufshc.c` 的 OCS 错误行扩展打印 `UTRD2/IS/HCS/response 8 字节`；诊断前缀 `[gl863-diag]`。待刷机抓日志：期望 LBA 66050 落在以其为首的 32 块请求中读通、阶段 2 完成 `state=2`。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -182,4 +185,15 @@
 - `gl862-diag`（诊断版，阶段 2 `cp=2`，UFS 错误可见性；仍不启动 CP）：
   - `drivers/storage/ufs/hakios.ufshc.c`：新增 `extern int hakios_say(...)` 声明，`hc_say()` 在 `printf("%s", line)` 后调用 `hakios_say("[gl862-diag] %s", line)`（所有 UFS 驱动 `hc_say` 行实时进串口并带前缀；正式清理时删除）。`hakios.shannon.c` 前缀改为 `[gl862-diag]`。其余不变（`cp=2`、256 KB 块 × 3 次重试、复制 TOC/BOOT/MAIN/VSS、NV 填零、SMC 校验）。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl862-diag.tar`，SHA-256 `6abe4d2f52cb92b8af8b27133fceba470923ce2d0f217c4ce1965d1a8f687fc1`；基底仍 `gl857-base.tar`；kernel 16,896,840 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
-  - 待刷机抓 `[gl862-diag]` 串口日志：期望看到 `cp: MAIN: RADIO read at 0x1fc2420 ... failed` 前后 UFS 驱动（`[gl862-diag] ufs: native: ...`）的具体错误行（CHECK CONDITION sense / OCS / 其他），据此修读路径或恢复策略。
+  - 实机日志（`logs/usb-console-gl862-diag.txt`，COM8 打开后 60 s；刷入本镜像后开机成功）：
+    - `[gl862-diag] ufs: own: 4 slots of 256 KB, command descriptors of 3200 bytes, PRDT entries of 16 bytes and 4 KB at most, offsets in bytes, all below 4 GB`
+    - `[gl862-diag] cp: MAIN: RADIO read at 0x1fc2420 (262144 bytes) failed (error 5): trying again (1 of 3)`（重试 2、3 相同）
+    - `[gl862-diag] ufs: native: slot 4 (read LUN 0, blocks 66050..66050): OCS 27`（原读 + 3 次重试共 4 次，每次 slot 4、同 LBA）
+    - 解析：`copy_entry` 的 256 KB 读取以 RADIO 偏移 `0x1fc2420`（非 4 KB 对齐，余 0x420）开始，原生 UFS 驱动 `hc_rw()` 把它拆成 64 块请求（LUN 0 LBA 65986..66049，成功）+ **1 块尾部请求**（LBA 66050，即 RADIO 偏移 `0x2002000..0x2003000`）；失败的是单块尾部请求，OCS 为非常规的 `0x27`（标准 OCS 0x0–0xA/0xF，低 4 位为 7 = fatal error）。此前 127 个 256 KB 块也同样有 1 块尾部请求且都成功，说明是 LBA 66050 这个单块请求的确定性问题。失败后仍安全退出：`state=102`，未 SMC mode 0 校验、未写 `AP2CP_CFG`、未启动 CP，PMU/secure 状态同前。
+    - `bootable-gl862` tag = 主仓库 `b4273d0` / XNU `4bb2de6`。
+- `gl863-diag`（诊断版，阶段 2 `cp=2` 对齐多块读取；仍不启动 CP）：
+  - `drivers/modem/hakios.shannon.c`：新增 `radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t size)`（S5000AP）：把 `[src_off, src_off+size)` 按 4 KB 向下对齐的块切成每片最多 32 块（128 KB）的读请求，经 `hakios_ufs_read_partition("RADIO", chunk_off, scratch, chunk_len)` 读入 128 KB `kalloc_data` scratch（每片失败最多重试 3 次，打印 `[gl863-diag] cp: <name>: RADIO read at <off> (<len> bytes, <blocks> aligned blocks) failed (error %d): trying again (n of 3)`，最终失败打印 `... after 3 retries`），只把所需交集字节 `memcpy` 到 `dst`。`copy_entry()` 的 S5000AP 路径与 TOC 表拷贝都改用它（不再有非对齐读或单块尾部请求；32 块小于 64 块槽缓冲，必是一条 SCSI 请求；对齐块使 LBA 66050 成为以其为首的 32 块请求的一部分）。S9 路径保持原 1 MB 单次读。
+  - `drivers/storage/ufs/hakios.ufshc.c`：OCS 非 0 的错误行扩展为 `OCS %x (UTRD2 %08x, IS %08x, HCS %08x, response 8 字节)`（`hc_say` 经 `hakios_say` 已可见），前缀改 `[gl863-diag]`；`hakios.shannon.c` 前缀改 `[gl863-diag]`。
+  - S9 主机测试通过；S10 分支主机编译通过。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl863-diag.tar`，SHA-256 `355d788e34e6d2c48a3a2ba8b933117e70489e94f4a872a91127167e8750ea13`；基底仍 `gl857-base.tar`；kernel 16,897,024 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
+  - 待刷机抓 `[gl863-diag] cp:` / `[gl863-diag] ufs:` 日志：期望对齐 32 块读取包含 LBA 66050 仍成功（若仍失败会给出 OCS/UTRD2/IS/HCS/response 细节），随后 TOC/BOOT/MAIN/VSS 拷贝 CRC 一致、NV 填零、SMC mode 0 校验回答 0、`state=2` 与 `stage 2 done`。

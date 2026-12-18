@@ -518,7 +518,7 @@ hc_say(const char *format, ...)
 	}
 	va_end(list);
 	printf("%s", line);
-	hakios_say("[gl862-diag] %s", line);        /* gl862-diag: also to the console (printf does not reach it) */
+	hakios_say("[gl863-diag] %s", line);        /* gl862/863-diag: also to the console (printf does not reach it) */
 	if (hc_direct) {
 		loader_log_line(line);  /* ufs=3: into the loader's log as it happens (printf does not reach it) */
 		return;
@@ -1542,7 +1542,9 @@ hc_scsi_result(struct hc_slot *s, uint8_t lun, const char *what, bool quiet)
 
 	if (ocs != OCS_SUCCESS) {
 		if (!quiet) {
-			hc_say("ufs: native: slot %u (%s): OCS %x\n", s->number, what, ocs);
+			hc_say("ufs: native: slot %u (%s): OCS %x (UTRD2 %08x, IS %08x, HCS %08x, response %02x %02x %02x %02x "
+			    "%02x %02x %02x %02x)\n", s->number, what, ocs, s->utrd[2], hc_read(UFSHC_IS), hc_read(UFSHC_HCS), r[0],
+			    r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
 		}
 		return EIO;
 	}

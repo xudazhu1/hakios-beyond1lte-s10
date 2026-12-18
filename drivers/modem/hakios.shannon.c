@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl862-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl862-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl863-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl863-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -905,6 +905,64 @@ cp_power_first(void)
 #endif
 }
 
+#if CP_S5000AP
+/*
+ * S5000AP: read [src_off, src_off + size) of RADIO in 4 KB-aligned pieces of at most 32 blocks (128 KB), each one
+ * SCSI request through the native UFS driver (its slot buffer is 256 KB, 64 blocks), and copy only the wanted bytes
+ * into dst. Unaligned reads let hc_rw split off a lone 1-block tail: the 256 KB reads at 0x1fc2420 did that at LUN 0
+ * block 66050 (RADIO offset 0x2002000), and that single-block request answered OCS 0x27 four times. Aligned 32-block
+ * pieces never ask for a lone block and never split; the source offset is rounded down to a block and the extra bytes
+ * are read into a scratch buffer, not written outside dst. Up to three retries per piece, each logged.
+ * Returns 0, or the last error (after the failure was logged).
+ */
+static int
+radio_read_aligned(const char *name, uint8_t *dst, uint32_t src_off, uint32_t size)
+{
+	size_t scratch_bytes = 32u * 4096u;
+	uint8_t *scratch = kalloc_data(scratch_bytes, Z_WAITOK);
+	uint64_t src_end = (uint64_t)src_off + size;
+	uint32_t first = src_off >> 12;
+	uint32_t end = (uint32_t)((src_end + 0xfffu) >> 12);
+	uint32_t b = first;
+	int error = 0;
+
+	if (scratch == NULL) {
+		cp_say("cp: %s: no memory for a %zu-byte read buffer\n", name, scratch_bytes);
+		return ENOMEM;
+	}
+	while (b < end) {
+		uint32_t blocks = end - b < 32u ? end - b : 32u;
+		uint64_t chunk_off = (uint64_t)b << 12;
+		uint32_t chunk_len = blocks << 12;
+		uint64_t chunk_end = chunk_off + chunk_len;
+		uint64_t want_start = chunk_off > src_off ? chunk_off : src_off;
+		uint64_t want_end = chunk_end < src_end ? chunk_end : src_end;
+		uint32_t attempt;
+
+		for (attempt = 0;; attempt++) {
+			error = hakios_ufs_read_partition("RADIO", chunk_off, scratch, chunk_len, NULL);
+			if (error == 0) {
+				break;
+			}
+			if (attempt >= 3) {
+				cp_say("cp: %s: RADIO could not be read at %#llx (%u bytes, %u aligned blocks, error %d) after 3 retries\n",
+				    name, chunk_off, chunk_len, blocks, error);
+				kfree_data(scratch, scratch_bytes);
+				return error;
+			}
+			cp_say("cp: %s: RADIO read at %#llx (%u bytes, %u aligned blocks) failed (error %d): trying again (%u of 3)\n",
+			    name, chunk_off, chunk_len, blocks, error, attempt + 1);
+			IOSleep(20);
+		}
+		memcpy(dst + (uint32_t)(want_start - src_off), scratch + (uint32_t)(want_start - chunk_off),
+		    (size_t)(want_end - want_start));
+		b += blocks;
+	}
+	kfree_data(scratch, scratch_bytes);
+	return 0;
+}
+#endif
+
 static bool
 copy_entry(const struct toc_entry *e)
 {
@@ -913,29 +971,12 @@ copy_entry(const struct toc_entry *e)
 	uint64_t t0 = now_ms();
 	uint32_t crc;
 
-	for (uint32_t done = 0; done < e->size;) {
 #if CP_S5000AP
-		/* 256 KB at a time (one 64-block request, the native UFS driver's slot buffer size) and up to three
-		 * retries: reading the 50 MB RADIO partition got one EIO 31 MB into MAIN; the same bytes are asked for
-		 * again, and the error and offset are logged if they persist. */
-		uint32_t n = MIN(e->size - done, 1u << 18);
-		int error;
-
-		for (uint32_t attempt = 0;; attempt++) {
-			error = hakios_ufs_read_partition("RADIO", (uint64_t)e->offset + done, dst + done, n, NULL);
-			if (error == 0) {
-				break;
-			}
-			if (attempt >= 3) {
-				cp_say("cp: %s: RADIO could not be read at %#x (%u bytes, error %d) after 3 retries\n", e->name,
-				    e->offset + done, n, error);
-				return false;
-			}
-			cp_say("cp: %s: RADIO read at %#x (%u bytes) failed (error %d): trying again (%u of 3)\n", e->name,
-			    e->offset + done, n, error, attempt + 1);
-			IOSleep(20);
-		}
+	if (radio_read_aligned(e->name, dst, e->offset, e->size) != 0) {
+		return false;
+	}
 #else
+	for (uint32_t done = 0; done < e->size;) {
 		uint32_t n = MIN(e->size - done, 1u << 20);
 		int error = hakios_ufs_read_partition("RADIO", (uint64_t)e->offset + done, dst + done, n, NULL);
 
@@ -943,9 +984,9 @@ copy_entry(const struct toc_entry *e)
 			cp_say("cp: %s: RADIO could not be read at %#x (error %d)\n", e->name, e->offset + done, error);
 			return false;
 		}
-#endif
 		done += n;
 	}
+#endif
 	crc = crc32_of(dst, e->size);
 	cp_say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is %#x, "
 	    "the table's %#x: %s\n", e->name, e->size, e->offset, at, now_ms() - t0, crc, e->crc,
@@ -1081,10 +1122,8 @@ load_and_check(void)
 	if (cp.ntoc >= 1 && strcmp(cp.toc[0].name, "TOC") == 0 && cp.toc[0].address >= cp.boot->address &&
 	    (uint64_t)(cp.toc[0].address - cp.boot->address) + cp.toc[0].size <= CP_IPC_OFFSET) {
 		uint32_t at = cp.toc[0].address - cp.boot->address;
-		int e = hakios_ufs_read_partition("RADIO", cp.toc[0].offset, (uint8_t *)cp.mem + at, cp.toc[0].size, NULL);
 
-		if (e != 0) {
-			cp_say("cp: TOC: RADIO could not be read at %#x (error %d)\n", cp.toc[0].offset, e);
+		if (radio_read_aligned("TOC", (uint8_t *)cp.mem + at, cp.toc[0].offset, cp.toc[0].size) != 0) {
 			return false;
 		}
 		cp_say("cp: TOC: %u bytes of RADIO at %#x copied to the CP's memory at %#x (the image's own table)\n",
