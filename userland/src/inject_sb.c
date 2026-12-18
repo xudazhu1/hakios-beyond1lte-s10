@@ -349,6 +349,45 @@ setup_activation_state(id self, __unused SEL selector)
 	LOCKDOWN_STATE(self) = LOCKDOWN_ACTIVATED;
 }
 
+/*
+ * Allow launching decrypted / unsigned third-party apps installed via AppSync (libhi.dylib):
+ * SpringBoard checks -[FBSApplicationInfo unauthoritativeTrustState] (must be 8, Trusted)
+ * and FrontBoardServices' trust providers call into libmis, which rejects ad-hoc/decrypted
+ * signatures with -67030. Return Trusted (8) and signature version supported (YES).
+ */
+static unsigned long
+app_trust_state_trusted(__unused id self, __unused SEL selector)
+{
+	return 8UL;
+}
+
+static unsigned long
+app_trust_state_for_app(__unused id self, __unused SEL selector, __unused id app)
+{
+	return 8UL;
+}
+
+static BOOL
+app_signature_version_supported(__unused id self, __unused SEL selector)
+{
+	return YES;
+}
+
+static void
+app_trust_hooks(void)
+{
+	(void)replace_method("FBSApplicationInfo", "unauthoritativeTrustState",
+	    0x19b903d04UL, (IMP)app_trust_state_trusted);
+	(void)replace_method("FBSApplicationTrustFacade", "trustStateForApplication:",
+	    0x19b945114UL, (IMP)app_trust_state_for_app);
+	(void)replace_method("FBSSignatureValidationService", "trustStateForApplication:",
+	    0x19b90b524UL, (IMP)app_trust_state_for_app);
+	(void)replace_method("FBSLegacySignatureValidationService", "trustStateForApplication:",
+	    0x19b942b34UL, (IMP)app_trust_state_for_app);
+	(void)replace_method("FBSApplicationInfo", "isSignatureVersionSupported",
+	    0x19b90f418UL, (IMP)app_signature_version_supported);
+}
+
 /* -[SBSetupManager _setSetupRequiredReason:]: 0 = no need for the setup assistant */
 static void (*original_set_setup_required_reason)(id self, SEL selector, long reason);
 
@@ -4225,6 +4264,7 @@ hakios_springboard_init(void)
 	}
 	cellular_hook();
 	sb_fps_hooks();
+	app_trust_hooks();
 	say("hakios: battery UI: shows%% %s, set-shows%% %s, bolt %s, chargePercent %s, setChargePercent %s, lockscreen ring %s\n",
 	    original_battery_view_shows_percentage ? "ok" : "NO",
 	    original_battery_view_set_shows_percentage ? "ok" : "NO",
