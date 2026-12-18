@@ -239,6 +239,10 @@
 #include "hakios.ufshc.h"
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.xnu.h>
+
+/* gl862-diag bring-up: the UFS driver's lines, printf'd into its own log, also go to the phone's console with
+ * the image's diag tag (so an error seen by the cellular loader shows its reason). Removed with the other diag code. */
+extern int hakios_say(const char *format, ...) __printflike(1, 2);
 extern boolean_t pmap_valid_address(uint64_t addr);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
@@ -514,6 +518,7 @@ hc_say(const char *format, ...)
 	}
 	va_end(list);
 	printf("%s", line);
+	hakios_say("[gl862-diag] %s", line);        /* gl862-diag: also to the console (printf does not reach it) */
 	if (hc_direct) {
 		loader_log_line(line);  /* ufs=3: into the loader's log as it happens (printf does not reach it) */
 		return;
