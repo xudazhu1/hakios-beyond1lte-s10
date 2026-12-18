@@ -408,23 +408,61 @@ usb_rx_thread(void *arg)
 			usleep(10000);
 			continue;
 		}
-		/* If a fresh VERSION handshake arrived while stale partial bytes sat in buf, resync immediately */
-		if (acc > 0 && n >= 16) {
-			uint32_t p0 = ntohl(*(uint32_t *)(buf + acc + 0));
-			uint32_t l0 = ntohl(*(uint32_t *)(buf + acc + 4));
-			if (p0 == MUX_PROTO_VERSION && (l0 == 16 || l0 == 20 || l0 == 28)) {
-				memmove(buf, buf + acc, (size_t)n);
+		/* Only resync on an exact, complete VERSION handshake (never match random binary IPA payload) */
+		if (acc > 0 && (n == 16 || n == 20 || n == 28)) {
+			const uint8_t *cand = buf + acc;
+			uint32_t p0, l0, w2, w3, w4, w5, w6;
+			memcpy(&p0, cand + 0, 4); p0 = ntohl(p0);
+			memcpy(&l0, cand + 4, 4); l0 = ntohl(l0);
+			bool is_ver = false;
+			if (p0 == MUX_PROTO_VERSION && l0 == (uint32_t)n) {
+				if (n == 16) {
+					memcpy(&w2, cand + 8, 4); w2 = ntohl(w2);
+					memcpy(&w3, cand + 12, 4); w3 = ntohl(w3);
+					is_ver = (w2 == 1 || w2 == 2) && w3 == 0;
+				} else if (n == 20) {
+					memcpy(&w2, cand + 8, 4); w2 = ntohl(w2);
+					memcpy(&w3, cand + 12, 4); w3 = ntohl(w3);
+					memcpy(&w4, cand + 16, 4); w4 = ntohl(w4);
+					is_ver = (w2 == 1 || w2 == 2) && w3 == 0 && w4 == 0;
+				} else {
+					memcpy(&w2, cand + 8, 4); memcpy(&w3, cand + 12, 4);
+					memcpy(&w4, cand + 16, 4); w4 = ntohl(w4);
+					memcpy(&w5, cand + 20, 4); w5 = ntohl(w5);
+					memcpy(&w6, cand + 24, 4); w6 = ntohl(w6);
+					is_ver = w2 == 0 && w3 == 0 && (w4 == 1 || w4 == 2) && w5 == 0 && w6 == 0;
+				}
+			}
+			if (is_ver) {
+				memmove(buf, cand, (size_t)n);
 				acc = 0;
 			}
 		}
 		acc += (size_t)n;
 		while (acc >= 8) {
-			uint32_t proto = ntohl(*(uint32_t *)(buf + 0));
-			uint32_t pkt_len = ntohl(*(uint32_t *)(buf + 4));
-			if (pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT) {
+			uint32_t proto, pkt_len;
+			memcpy(&proto, buf + 0, 4); proto = ntohl(proto);
+			memcpy(&pkt_len, buf + 4, 4); pkt_len = ntohl(pkt_len);
+			bool proto_ok = (proto == MUX_PROTO_VERSION || proto == MUX_PROTO_CONTROL ||
+			    proto == MUX_PROTO_SETUP || proto == MUX_PROTO_TCP);
+			if (!proto_ok || pkt_len < 8 || pkt_len > MUX_RX_MAX_PKT ||
+			    (proto == MUX_PROTO_VERSION && pkt_len != 16 && pkt_len != 20 && pkt_len != 28)) {
 				fprintf(stderr, "usbmuxd: drop invalid mux pkt proto=%u len=%u (acc=%zu)\n", proto, pkt_len, acc);
 				acc = 0;
 				break;
+			}
+			if (proto == MUX_PROTO_TCP && mux_ver >= 2 && pkt_len >= sizeof(struct mux_v2_hdr)) {
+				if (acc < sizeof(struct mux_v2_hdr)) {
+					break;
+				}
+				uint32_t magic;
+				memcpy(&magic, buf + 8, 4);
+				if (ntohl(magic) != MUX_V2_MAGIC) {
+					fprintf(stderr, "usbmuxd: drop bad mux v2 magic=%#x len=%u (acc=%zu)\n",
+					    ntohl(magic), pkt_len, acc);
+					acc = 0;
+					break;
+				}
 			}
 			if (acc < pkt_len) {
 				/* Reassemble multi-chunk USB transfer (> 16 KB) */

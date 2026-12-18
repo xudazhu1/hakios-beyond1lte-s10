@@ -230,7 +230,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.locationd.dylib locationd
-/redwood/lib/libhi.dylib installd"}
+/redwood/lib/libhi.dylib installd
+/redwood/lib/libhc.dylib @app"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bluetool.dylib BlueTool
 /redwood/lib/libhakios.bluetoothd.dylib bluetoothd"
@@ -497,6 +498,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# AppSync-style signature bypass for installd (src/inject_installd.m; short name keeps inject.conf < 512B)
 		$DYN -dynamiclib -install_name /redwood/lib/libhi.dylib -fobjc-arc -framework Foundation -lmis \
 			-o obj/libhi.dylib src/inject_installd.m
+		# CoreUI sRGB->P3 asset fallback for third-party apps (src/inject_cui.c)
+		$DYN -dynamiclib -install_name /redwood/lib/libhc.dylib -lobjc \
+			-o obj/libhc.dylib src/inject_cui.c
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
@@ -830,6 +834,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	mkdir -p root/dev root/private/var
 	mkdir -p root/lib
 	cp obj/libhakios.dylib obj/libhakios.sb.dylib root/lib/
+	[ -f obj/libhc.dylib ] && cp obj/libhc.dylib root/lib/
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/

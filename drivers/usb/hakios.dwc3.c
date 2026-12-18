@@ -327,7 +327,7 @@ SYSCTL_DECL(_kern_hakios);
 #define MUX_CHUNK               16384u
 
 /* /dev/hakios-usbmux: 128 KB RX byte ring (512B mps OUT TRBs, zero ZLP hang) + 32 x 16 KB TX slots */
-#define MUX_RX_RING_SIZE        (128u * 1024u)
+#define MUX_RX_RING_SIZE        (512u * 1024u)
 #define MUX_SLOTS               32u
 struct mux_pkt {
 	uint32_t len;
@@ -547,7 +547,7 @@ start_xfer(int p, uint64_t buf_pa, uint32_t len, uint32_t trbctl)
 		if (p >= 2) {
 			(void)depcmd(p, CMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_PARAM(pep[p].rsc ? pep[p].rsc : 1),
 			    0, 0, 0, NULL);
-			delay(100);
+			delay(500);
 			t->size = len & TRB_SIZE_MASK;
 			t->ctrl = trbctl | TRB_CTRL_LST | TRB_CTRL_IOC | TRB_CTRL_ISP_IMI | TRB_CTRL_HWO;
 			__asm__ volatile ("dsb sy" ::: "memory");
@@ -586,7 +586,7 @@ ep_config(int p, uint32_t type, uint32_t mps, uint32_t action, uint32_t interval
 	}
 	if (type == 0) {
 		p1 |= DEPCFG_XFER_NOT_READY_EN;
-	} else {
+	} else if (type != 2) {
 		p1 |= DEPCFG_XFER_IN_PROGRESS_EN;
 	}
 	if (type == 3) {
@@ -1332,10 +1332,13 @@ pump_in(void)
 
 static void console(char *line);
 
+static uint32_t mux_out_done_in_tick;
+
 static void
 bulk_complete(int p)
 {
 	volatile struct trb *t = trb_of(p);
+	__asm__ volatile ("dsb sy" ::: "memory");
 	uint32_t left = t->size & TRB_SIZE_MASK, done = pep[p].len > left ? pep[p].len - left : 0;
 
 	if (p == PEP_IN) {
@@ -1372,6 +1375,7 @@ bulk_complete(int p)
 				n_mux_rx_drop += done;
 			}
 			lck_mtx_unlock(&mux_mtx);
+			mux_out_done_in_tick++;
 			mux_kick_fast();
 		}
 		pump_mux_out();
@@ -1455,6 +1459,13 @@ events(void)
 			uint32_t type = (ev >> 6) & 0xf, status = (ev >> 12) & 0xf;
 
 			if (p < NPEPS && type == DEPEVT_XFERCOMPLETE) {
+				if (apple_mux && (p == PEP_MUX_OUT || p == PEP_MUX_IN)) {
+					__asm__ volatile ("dsb sy" ::: "memory");
+					if (!pep[p].active || (trb_of(p)->ctrl & TRB_CTRL_HWO)) {
+						wr(GEVNTCOUNT, 4);
+						continue;
+					}
+				}
 				pep[p].active = false;
 				if (p <= 1) {
 					ep0_complete(p);
@@ -2649,28 +2660,62 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		link_watch();
 	}
 	if (!link_stopped) {
+		mux_out_done_in_tick = 0;
 		events();
+		if (apple_mux && mux_out_done_in_tick != 0) {
+			uint64_t burst_start = mach_absolute_time(), burst_ns = 0;
+			for (int bi = 0; bi < 63; bi++) {
+				uint32_t prev = mux_out_done_in_tick;
+				for (int wi = 0; wi < 40 && !(rd(GEVNTCOUNT) & GEVNTCOUNT_MASK); wi++) {
+					delay(1);
+				}
+				if (!(rd(GEVNTCOUNT) & GEVNTCOUNT_MASK)) {
+					break;
+				}
+				events();
+				if (mux_out_done_in_tick == prev) {
+					break;
+				}
+				absolutetime_to_nanoseconds(mach_absolute_time() - burst_start, &burst_ns);
+				if (burst_ns >= 1000000ULL) {
+					break;
+				}
+			}
+		}
 		pump_in();
 		if (apple_mux) {
-			/* Reap completed TRBs ONLY if HWO stayed 0 for >=50 consecutive ticks (~25-100ms) with no event */
-			static uint32_t ep4_stale_ticks, ep5_stale_ticks;
-			if (pep[PEP_MUX_OUT].active && !(trb_of(PEP_MUX_OUT)->ctrl & TRB_CTRL_HWO)) {
-				if (++ep4_stale_ticks >= 50) {
-					ep4_stale_ticks = 0;
-					pep[PEP_MUX_OUT].active = false;
-					bulk_complete(PEP_MUX_OUT);
+			/* Only reap a completed TRB if GEVNTCOUNT stays 0 and HWO stays 0 for >= 150 ms */
+			static uint64_t ep4_stale_at, ep5_stale_at;
+			bool ev_empty = (rd(GEVNTCOUNT) & GEVNTCOUNT_MASK) == 0;
+			uint64_t now_s = mach_absolute_time(), ns_s = 0;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			if (ev_empty && pep[PEP_MUX_OUT].active && !(trb_of(PEP_MUX_OUT)->ctrl & TRB_CTRL_HWO)) {
+				if (ep4_stale_at == 0) {
+					ep4_stale_at = now_s;
+				} else {
+					absolutetime_to_nanoseconds(now_s - ep4_stale_at, &ns_s);
+					if (ns_s >= 150ULL * NSEC_PER_MSEC) {
+						ep4_stale_at = 0;
+						pep[PEP_MUX_OUT].active = false;
+						bulk_complete(PEP_MUX_OUT);
+					}
 				}
 			} else {
-				ep4_stale_ticks = 0;
+				ep4_stale_at = 0;
 			}
-			if (pep[PEP_MUX_IN].active && !(trb_of(PEP_MUX_IN)->ctrl & TRB_CTRL_HWO)) {
-				if (++ep5_stale_ticks >= 50) {
-					ep5_stale_ticks = 0;
-					pep[PEP_MUX_IN].active = false;
-					bulk_complete(PEP_MUX_IN);
+			if (ev_empty && pep[PEP_MUX_IN].active && !(trb_of(PEP_MUX_IN)->ctrl & TRB_CTRL_HWO)) {
+				if (ep5_stale_at == 0) {
+					ep5_stale_at = now_s;
+				} else {
+					absolutetime_to_nanoseconds(now_s - ep5_stale_at, &ns_s);
+					if (ns_s >= 150ULL * NSEC_PER_MSEC) {
+						ep5_stale_at = 0;
+						pep[PEP_MUX_IN].active = false;
+						bulk_complete(PEP_MUX_IN);
+					}
 				}
 			} else {
-				ep5_stale_ticks = 0;
+				ep5_stale_at = 0;
 			}
 			if (pep[PEP_MUX_IN].active && mux_in_started_at != 0) {
 				uint64_t elapsed_ns = 0;
@@ -2725,7 +2770,7 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 again:
 	if (connected && apple_mux && mach_absolute_time() < os_atomic_load(&mux_fast_until, relaxed)) {
-		clock_interval_to_deadline(500, NSEC_PER_USEC, &deadline);
+		clock_interval_to_deadline(100, NSEC_PER_USEC, &deadline);
 	} else {
 		clock_interval_to_deadline(connected ? poll_ms : 20, NSEC_PER_MSEC, &deadline);
 	}

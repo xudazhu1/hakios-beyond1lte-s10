@@ -93,22 +93,36 @@ hakios_exec_applog_path(int fd, const char *path)
  * from a job description, which is why the kernel adds this one. Set once by our init (from
  * etc/inject.conf) before it hands over to launchd.
  */
-static char exec_inject_conf[512];
+static char exec_inject_conf[4096];
 SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
 
 static bool
+is_third_party_app_path(const char *path)
+{
+	static const char p1[] = "/private/var/containers/Bundle/Application/";
+	static const char p2[] = "/var/containers/Bundle/Application/";
+
+	if (path == NULL) {
+		return false;
+	}
+	return strncmp(path, p1, sizeof(p1) - 1) == 0 || strncmp(path, p2, sizeof(p2) - 1) == 0;
+}
+
+static bool
 exec_inject_env(struct image_params *imgp, char *env, size_t size)
 {
-	const char *name, *p = exec_inject_conf;
+	const char *name, *fullpath, *p = exec_inject_conf;
 	size_t namelen, used;
-	bool any = false;
+	bool any = false, is_app;
 
 	if (*p == 0 || imgp->ip_ndp == NULL) {
 		return false;
 	}
 	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
+	fullpath = imgp->ip_ndp->ni_cnd.cn_pnbuf;
+	is_app = is_third_party_app_path(fullpath);
 	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
 	while (*p != 0) {
 		const char *library;
@@ -125,12 +139,15 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
 		liblen = (size_t)(p - library);
 		while (*p == ' ') {
 			const char *word = ++p;
+			size_t wlen;
 
 			while (*p != 0 && *p != ' ' && *p != ';') {
 				p++;
 			}
-			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
-			    strncmp(word, name, namelen) == 0) {
+			wlen = (size_t)(p - word);
+			if (!matched && liblen != 0 &&
+			    ((wlen == 4 && is_app && strncmp(word, "@app", 4) == 0) ||
+			     (wlen == namelen && namelen != 0 && strncmp(word, name, namelen) == 0))) {
 				matched = true;         /* this group names this program; its library is added once */
 			}
 		}
