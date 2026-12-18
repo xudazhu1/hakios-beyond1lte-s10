@@ -67,6 +67,7 @@ new = open(kernel, 'rb').read()
 found = False
 rebuilt = []
 shub = __import__('os').environ.get('SHUB', '').strip()
+extra_cmd = __import__('os').environ.get('EXTRA_CMDLINE', '').strip()
 for name, data in entries:
     if name == b'kernel':
         data = new
@@ -81,6 +82,12 @@ for name, data in entries:
         if torch_slot in data and b'torch=' not in data:
             data = data.replace(torch_slot, torch_fill, 1)
             print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 torch=3')
+        if extra_cmd:
+            s = ' '.join(data.rstrip(b'\0').decode('ascii').split()) + ' ' + extra_cmd
+            if len(s) >= 608:
+                sys.exit('cmdline exceeds BOOT_LINE_LENGTH(608): %d' % (len(s) + 1))
+            data = s.encode('ascii') + b'\0'
+            print('cmdline: + %s (%d bytes)' % (extra_cmd, len(data)))
     rebuilt.append((name, data))
 if not found:
     sys.exit('基底 payload 里没有 kernel 条目')
