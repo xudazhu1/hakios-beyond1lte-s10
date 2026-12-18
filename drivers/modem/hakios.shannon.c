@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl871-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl871-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl872-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl872-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1819,6 +1819,55 @@ rfs_continued(const uint8_t *m, uint32_t n)
 	}
 }
 
+/*
+ * gl872-diag: file-level RFS commands that answer with the generic { int ret; int err; } (8 bytes, see
+ * libsamsung-ipc's rfs.c). The driver never opens, creates, changes or removes anything on EFS: with cp_rfs=1
+ * each of these is answered "not there" (ret -1, ENOENT) so the CP's file client does not wait. gl871-diag
+ * showed the S5000AP asking UNLINK FILE (0x0b) before its first phone state, unanswered in that run.
+ */
+static const char *
+rfs_file_cmd_name(uint8_t cmd)
+{
+	switch (cmd) {
+	case 0x03: return "READ FILE";
+	case 0x04: return "WRITE FILE";
+	case 0x05: return "LSEEK FILE";
+	case 0x06: return "CLOSE FILE";
+	case 0x09: return "RENAME FILE";
+	case 0x0b: return "UNLINK FILE";
+	case 0x0c: return "MAKE DIR";
+	case 0x0d: return "REMOVE DIR";
+	case 0x0e: return "OPEN DIR";
+	case 0x10: return "CLOSE DIR";
+	case 0x12: return "FTRUNCATE FILE";
+	case 0x13: return "GET HANDLE INFO";
+	case 0x14: return "CREATE FILE";
+	default: return NULL;
+	}
+}
+
+/* gl872-diag: a file-level request carrying a path: int32 path_len at m[6..9], then the bytes (no NUL needed) */
+static void
+rfs_print_path(const uint8_t *m, uint32_t n)
+{
+	char text[129];
+	uint32_t plen, k, lim;
+
+	if (n < 10) {
+		return;
+	}
+	plen = (uint32_t)m[6] | (uint32_t)m[7] << 8 | (uint32_t)m[8] << 16 | (uint32_t)m[9] << 24;
+	lim = plen < n - 10 ? plen : n - 10;
+	if (lim > sizeof(text) - 1) {
+		lim = sizeof(text) - 1;
+	}
+	for (k = 0; k < lim; k++) {
+		text[k] = (m[10 + k] >= 0x20 && m[10 + k] < 0x7f) ? (char)m[10 + k] : '.';
+	}
+	text[k] = 0;
+	cp_say("cp:   path_len %u, first %u bytes: \"%s\"\n", plen, lim, text);
+}
+
 /* a file request of the CP: logged; with cp_nv=2 an NV read or write is answered from the RAM copy, nothing else is */
 static void
 rfs_received(const uint8_t *m, uint32_t n)
@@ -1900,6 +1949,20 @@ rfs_received(const uint8_t *m, uint32_t n)
 		(void)rfs_answer(0x11, id, (const uint8_t *)none, sizeof(none));
 		cp_say("cp: FILE REQUEST %u from the CP: OPEN FILE (id %u, %u bytes): answered \"not there\" (ENOENT), the %uth\n",
 		    cp.rfs_requests, id, len, cp.rfs_opens);
+	} else if (cp.rfs_open != 0 && cp.nv_ram != NULL && rfs_file_cmd_name(cmd) != NULL) {
+		/* gl872-diag: a file-level command the CP may wait for. Nothing on EFS is touched; answer the
+		 * generic { ret = -1, err = ENOENT } as cp_rfs's open does, so the CP's file client goes on. */
+		static const int32_t none[2] = { -1, 2 };
+		const char *what = rfs_file_cmd_name(cmd);
+
+		cp.rfs_opens++;
+		(void)rfs_answer(cmd, id, (const uint8_t *)none, sizeof(none));
+		cp_say("cp: FILE REQUEST %u from the CP: %s (id %u, %u bytes in all): answered \"not there\" (ENOENT), the %uth; "
+		    "nothing opened, created, changed or removed\n", cp.rfs_requests, what, id, len, cp.rfs_opens);
+		if (cmd == 0x09 || cmd == 0x0b || cmd == 0x0c || cmd == 0x0d || cmd == 0x0e) {
+			rfs_print_path(m, n);
+		}
+		return;
 	} else {
 		cp_say("cp: FILE REQUEST %u from the CP (not answered): command %#x, id %u, %u bytes in all\n", cp.rfs_requests, cmd,
 		    id, len);
@@ -2948,6 +3011,10 @@ print_state(void)
 	cp_say("; control messages %u, file requests %u (%u answered: %u NV writes kept in RAM, %u NV reads; %u frames of other "
 	    "data dropped unread), PHONE_START %u times, last phone state %d\n", cp.fmt_messages, cp.rfs_requests,
 	    cp.rfs_answered, cp.nv_writes_kept, cp.nv_reads_answered, cp.dropped[3], cp.phone_starts, cp.phone_state);
+	if (cp.ul[1].len != 0) {
+		cp_say("cp: uplink ring counters: FMT rp %u wp %u of %u, RFS rp %u wp %u of %u\n", ipc_rd16(cp.ul[1].rp),
+		    ipc_rd16(cp.ul[1].wp), cp.ul[1].len, ipc_rd16(cp.ul[3].rp), ipc_rd16(cp.ul[3].wp), cp.ul[3].len);
+	}
 	if (cp.mbox != 0) {
 		look_mbox("now");
 		look_pmu("now");
