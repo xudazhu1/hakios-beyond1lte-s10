@@ -231,9 +231,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.locationd.dylib locationd
 /redwood/lib/libhi.dylib installd
-/redwood/lib/libhc.dylib @app Caculator"}
-# libhc: @app falls back P3-only assets for third-party apps by path; Caculator is named explicitly
-# because the by-name match is the verified route on device (the @app path rule has not matched yet).
+/redwood/lib/libhc.dylib @app"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bluetool.dylib BlueTool
 /redwood/lib/libhakios.bluetoothd.dylib bluetoothd"

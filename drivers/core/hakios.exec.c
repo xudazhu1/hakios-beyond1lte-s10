@@ -11,6 +11,7 @@
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
 #include <sys/namei.h>
+#include <sys/vnode.h>
 #include <sys/imgact.h>
 #include <sys/user.h>
 #include <kern/startup.h>
@@ -109,10 +110,41 @@ is_third_party_app_path(const char *path)
 	return strncmp(path, p1, sizeof(p1) - 1) == 0 || strncmp(path, p2, sizeof(p2) - 1) == 0;
 }
 
+/*
+ * Whether the program being exec'd is a third-party app (under
+ * /private/var/containers/Bundle/Application). The namei path buffer
+ * ni_cnd.cn_pnbuf has not matched here on device, so ask the executable
+ * vnode for its canonical path, falling back to the original exec-time
+ * path saved at the front of ip_strings by kern_exec.c exec_save_path().
+ */
+static bool
+exec_is_third_party_app(struct image_params *imgp)
+{
+	if (imgp->ip_vp != NULLVP) {
+		char pathbuf[MAXPATHLEN];
+		int len = sizeof(pathbuf);
+
+		if (vn_getpath(imgp->ip_vp, pathbuf, &len) == 0) {
+			return is_third_party_app_path(pathbuf);
+		}
+	}
+	if (imgp->ip_strings != NULL) {
+		static const char key[] = "executable_path=";
+
+		if (strncmp(imgp->ip_strings, key, sizeof(key) - 1) == 0) {
+			return is_third_party_app_path(imgp->ip_strings + sizeof(key) - 1);
+		}
+	}
+	if (imgp->ip_ndp != NULL) {
+		return is_third_party_app_path(imgp->ip_ndp->ni_cnd.cn_pnbuf);
+	}
+	return false;
+}
+
 static bool
 exec_inject_env(struct image_params *imgp, char *env, size_t size)
 {
-	const char *name, *fullpath, *p = exec_inject_conf;
+	const char *name, *p = exec_inject_conf;
 	size_t namelen, used;
 	bool any = false, is_app;
 
@@ -121,8 +153,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
 	}
 	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
-	fullpath = imgp->ip_ndp->ni_cnd.cn_pnbuf;
-	is_app = is_third_party_app_path(fullpath);
+	is_app = exec_is_third_party_app(imgp);
 	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
 	while (*p != 0) {
 		const char *library;
