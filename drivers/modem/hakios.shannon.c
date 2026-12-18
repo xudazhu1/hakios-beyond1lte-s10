@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl859-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl859-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl860-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl860-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1052,6 +1052,22 @@ load_and_check(void)
 		cp_say("cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started\n");
 		return false;
 	}
+#if CP_S5000AP
+	/* The S10's table of contents is its first entry (TOC, for the CP at 0x40008000, 1040 bytes, CRC 0): copy it
+	 * to the CP's memory in the gap between BOOT and MAIN (0x8000) too, so nothing there is left as found. */
+	if (cp.ntoc >= 1 && strcmp(cp.toc[0].name, "TOC") == 0 && cp.toc[0].address >= cp.boot->address &&
+	    (uint64_t)(cp.toc[0].address - cp.boot->address) + cp.toc[0].size <= CP_IPC_OFFSET) {
+		uint32_t at = cp.toc[0].address - cp.boot->address;
+		int e = hakios_ufs_read_partition("RADIO", cp.toc[0].offset, (uint8_t *)cp.mem + at, cp.toc[0].size, NULL);
+
+		if (e != 0) {
+			cp_say("cp: TOC: RADIO could not be read at %#x (error %d)\n", cp.toc[0].offset, e);
+			return false;
+		}
+		cp_say("cp: TOC: %u bytes of RADIO at %#x copied to the CP's memory at %#x (the image's own table)\n",
+		    cp.toc[0].size, cp.toc[0].offset, at);
+	}
+#endif
 	if (cp.vss != NULL && cp.vss_on) {
 		if (cp.vss->address - cp.boot->address + (uint64_t)cp.vss->size > CP_IPC_OFFSET ||
 		    cp.vss->address < cp.main->address + cp.main->size) {
