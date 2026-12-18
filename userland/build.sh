@@ -495,6 +495,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			  echo "build.sh: no ldid: gnssd is unsigned, and locationd will refuse its fixes"; }
 		# Apple USBMux + Lockdown + AFC/AFC2 daemon (src/usbmuxd.m, src/usbmux_proto.c, src/usbmux_afc.c)
 		$DYN -fobjc-arc -framework Foundation -framework Security -o obj/usbmuxd src/usbmuxd.m src/usbmux_proto.c src/usbmux_afc.c
+		# installcoordinationd checks InstallCoordination.allowed on its XPC connection: an unsigned usbmuxd gets 4097
+		{ ${LDID:-ldid} -Ssrc/usbmuxd.entitlements obj/usbmuxd 2>/dev/null ||
+		  python3 ../tools/machosign.py obj/usbmuxd src/usbmuxd.entitlements com.hakios.usbmuxd ||
+		  echo "build.sh: no ldid: usbmuxd is unsigned, and installcoordinationd will refuse its XPC connection"; }
 		# AppSync-style signature bypass for installd (src/inject_installd.m; short name keeps inject.conf < 512B)
 		$DYN -dynamiclib -install_name /redwood/lib/libhi.dylib -fobjc-arc -framework Foundation -lmis \
 			-o obj/libhi.dylib src/inject_installd.m
