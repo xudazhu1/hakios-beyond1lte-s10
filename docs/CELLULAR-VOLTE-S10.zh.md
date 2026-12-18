@@ -1,7 +1,7 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
-> 开始：2026-12-18。当前状态：阶段 0（loader 内存布局）已实现于 `gl857`，待刷机验证；
-> 阶段 1（把 Shannon 驱动移植到 S10 的 S5000AP）下一步开始。
+> 开始：2026-12-18。当前状态：阶段 0 `gl857` 已实机确认开机（`bootable-gl857`），
+> 阶段 1 的驱动移植已打包为 `gl858-diag`（`cp=1` 只读 look），待刷机抓串口日志。
 
 ## 0. 目标与现状
 
@@ -109,8 +109,8 @@
 原则：沿用项目当前做法（不依赖 stock CommCenter 的 Apple 私有 baseband 驱动）：**内核驱动 S5000AP + 发布 `kern.hakios.cellular_*` sysctl + `telephonyd` / `inject_sb` 接入**；数据先经 `hakios.cell.c` 的 `en1`（configd ARP/DHCP）打通；VoLTE/IMS 以同源开源 SIP/IMS 实现为参考，逐步推进。安全硬约束始终遵守：不写 EFS/RADIO/NV 到闪存、敏感标识不落日志。
 
 - **M0（CP 启动，进行中）**
-  - ✅ `gl857`：loader 把 XNU payload 从 `0xF0000000` 搬到 `0xE0000000`，并将 S10 的 CP 内存 `0xF0000000 + 0xD900000`（`modem_if + cp_ram_logging`）以及 uH `el2_earlymem` 加入 `keep_out`；`pack-replace-kernel.sh` 支持 `LOADER=` 等长替换 `loader.efi`。待刷机确认。
-  - 移植 `hakios.shannon.c` 到 9820/S5000AP（按第 1.5 节的地址/PMU/SMC 差异）：先做 `cp=1` 只读 look（PMU/mailbox/TOC/内存首字）→ `cp=2` 加载并 SMC 校验（含 `cal_cp_init` 9820 序列）→ `cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅ `gl857`：loader 把 XNU payload 从 `0xF0000000` 搬到 `0xE0000000`，并将 S10 的 CP 内存 `0xF0000000 + 0xD900000`（`modem_if + cp_ram_logging`）以及 uH `el2_earlymem` 加入 `keep_out`；`pack-replace-kernel.sh` 支持 `LOADER=` 等长替换 `loader.efi`。已实机确认开机，打 `bootable-gl857` tag。
+  - ⏳ `gl858-diag`：`drivers/modem/hakios.shannon.c` 同时编译 S9（9810/ss360ap）与 S10（9820/S5000AP，`HAKIOS_DEVICE_IS_BEYOND1LTE`）：9820 的 PMU 寄存器/电源序列（`CP_CONFIGURATION 0x3000`、`CP_STATUS 0x3004`、`CP_IN 0x3024`、`CP_OUT 0x3020`，`CP_CTRL_S 0x3014` 经 SMC）、mailbox `0x15920000`、`AP2CP_CFG 0x15020000`、CP 内存 `0xF0000000 + 0xB900000`、IPC `0xB200000`、SMC 校验的 `0x100 → mode 8` 续跑、内存表上限 10 项；S10 的 SBD 环表 10 通道（前 7 个 + `ipc_loopback0` ch244 + 两个 `multipdp` ch10/11，`RING_HIPRIO=8`/`RING_DATA=9`；`modem_if` 5 MB IPC 内共 4,300,800 字节缓冲区）。`beyond1lte.config` 与 `.config` 开启 `CONFIG_HAKIOS_SHANNON=y`，诊断日志全部带 `[gl858-diag]` 前缀；cmdline 追加 `cp=1 cp_delay=10`（503 字节）。**待刷机抓日志**（阶段 1 只读 look：PMU/secure words/mailbox/CP 内存首字/RADIO TOC/MEM 表）。之后：`cp=2` 加载并 SMC 校验（含 `cal_cp_init` 9820 序列）→ `cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -121,4 +121,10 @@
 - `gl857`：loader 平台改动（`payload_home=0xE0000000`，`keep_out` CP `0xF0000000+0xD900000` + uH `el2_earlymem`）、`scripts/pack-replace-kernel.sh` 支持 `LOADER` 等长替换；新基底 `gl857-base.tar`。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl857.tar`，SHA-256 `04d493c64845f2f7d7401b6d37df4fd32d1741aefe014b3476e13208dde75b79`。
   - loader.efi SHA-256 `0b12789897a1b9580e8404bb44e354a5ba4d8297c3462666cdda07c8604185bf`（与旧 loader 同 152,064 字节，仅平台数据与 PE 时间戳变化；cmdline 486 字节、ramdisk 与 gl856 相同）。
-  - 待刷机确认开机后打 `bootable-gl857`。
+  - 已实机确认可开机；`bootable-gl857` tag = 主仓库 `03b9a05` / XNU `8b7e05e`。
+- `gl858-diag`（诊断版，`cp=1` 只读 look）：
+  - 驱动：`drivers/modem/hakios.shannon.c` 增加 S10/S5000AP 分支（`HAKIOS_DEVICE_IS_BEYOND1LTE`），保持 S9 代码路径不变。关键事实对照见第 1.5 节与本节；9820 `link_device_memory_sbd.c` 的 SBD 布局（`DESC_RGN_OFFSET=2048`、`BUFF_RGN_OFFSET=0x10000`、`sbd_global_desc` 为 version/num_channels/rbps_offset + `rb_ch[32]` + `rb_desc[32][2]`）与 S9 相同。`init_ctrl_tables()` 过滤后 S10 的 SBD 通道为 10 个（cass、ipc0、ipc1、rfs0、csd、router、dm0、`ipc_loopback0` ch244、`multipdp_hiprio` ch10、`multipdp` ch11），前 7 个与 S9 顺序一致，FMT/RFS 索引不变（1/3），数据环索引为 8/9。`cp=?` 的后续数据/零拷贝路径暂不用于 S10（`zc_offer()` 对 S5000AP 直接返回，S10 的 L2B/vparam 区不会被碰）。
+  - 配置：`devices/beyond1lte/configs/beyond1lte.config` 与 `.config` 开启 `CONFIG_HAKIOS_SHANNON=y`（`HAKIOS_DRIVERS_LIST` 中加入 `shannon`）；`CONFIG_CP*` 仍不内建，靠 cmdline。
+  - 诊断日志前缀 `[gl858-diag]`（`hakios.shannon.c` 的 `cp_say` 宏，正式固化前清理/移除）。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl858-diag.tar`，SHA-256 `e41c3648372245daf0e006bceaca0bca60e53f79f9437cb117ba2bb8c4f34ab0`；基底仍 `gl857-base.tar`；kernel 16,880,456 字节（因 shannon 驱动加入比 gl857 大 53,232 字节），cmdline 503 字节（原 486 + ` cp=1 cp_delay=10`），loader/ramdisk/kernel.ver 与 gl857 相同。
+  - 待刷机抓取串口日志验证 `cp=1`：期望 `[gl858-diag] cp:` 行显示 state=1、9820 PMU 寄存器、secure words 读回、CP 内存首字、RADIO TOC 与镜像内存表；确认后进入 `cp=2`/`cp=3`。

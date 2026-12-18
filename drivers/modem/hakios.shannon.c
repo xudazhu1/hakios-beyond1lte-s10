@@ -1,8 +1,44 @@
 // SPDX-License-Identifier: MIT-0
 /*
- * The cellular modem of the Galaxy S9 (starlte, SM-G960F): the Samsung "Shannon" CP that is part of the Exynos 9810
- * itself (Samsung's driver calls it ss360ap). Only with boot-arg cp=N on this phone; with cp absent or 0 nothing
- * below runs: no register is read, no memory mapped, no call made to the secure world.
+ * The cellular modem of the Galaxy S9 (starlte, SM-G960F; Exynos 9810, Samsung's ss360ap) and the Galaxy S10
+ * (beyond1lte, SM-G973N/F; Exynos 9820, Samsung's S5000AP, built with HAKIOS_DEVICE_IS_BEYOND1LTE; the S10 section is
+ * below). Only with boot-arg cp=N on this phone; with cp absent or 0 nothing below runs: no register is read, no
+ * memory mapped, no call made to the secure world.
+ *
+ * THE GALAXY S10 (beyond1lte: Exynos 9820, Shannon S5000AP; Samsung modem_v1 "s5000ap", SIPC 5.0 over SBD)
+ *   The same source is compiled for two SoCs. When the kernel is built for beyond1lte (HAKIOS_DEVICE_IS_BEYOND1LTE
+ *   in bsd/dev/hakios.drivers.h), CP_S5000AP below is 1 and the numbers and power sequences are those of the Exynos
+ *   9820 as Samsung's GPL kernel and the beyond1lte device tree give them:
+ *   its memory      0xF0000000 + 0xB900000 ("modem_if", 185 MB). The CP sees it from 0x40000000. Its own layout is in
+ *                   the memory map at BOOT + 0xA0 ("MEMn"): CP code/data up to the VSS placed at 0x7800000 (8 MB), L2B
+ *                   at 0x8000000 (50 MB), IPC at 0xB200000 (5 MB, the same size as the S9's) and VPA (vparam) at
+ *                   0xB700000 (2 MB). The driver reads the map from the RADIO image and uses the IPC offset and size
+ *                   the image gives (device tree's shmem node agrees).
+ *   its RADIO       the same table of contents (32-byte entries: TOC, BOOT, MAIN, VSS, NV, OFFSET), image and CRC
+ *                   layout as the S9. Nothing of the EFS partition is written; NV is handled as the stages below say.
+ *   the secure      the S9's SMC 0x82000700 (x1 2 open, 0 or CP memory address check; x2 BOOT size, x3 MAIN size;
+ *   world           READ_CTRL 3 / WRITE_CTRL 4, REG 0 CP_CTRL_S / 1 CP_CTRL_NS) and clock 0x82001011 are the same on
+ *                   the 9820 (Samsung pmucal_cp.c / pmucal_cp_exynos9820.h). The 9820 check may answer 0x100
+ *                   ("signature check not finished") and then be continued with x1 = 8 until it answers something
+ *                   else (Samsung link_device_shmem.c MODE_CP_CHECK_CONTINUE).
+ *   the PMU         base 0x15860000. CP_CTRL_NS (offset 0x3010) and CP_CTRL_S (0x3014) go through the SMC (x3 is
+ *                   still 0 for _S and 1 for _NS). CP_CONFIGURATION 0x3000 bit 0, CP_STATUS 0x3004 bit 0, CP_OUT 0x3020
+ *                   bit 16 (dump_pc_no_pg), CP_IN 0x3024 bit 4. "cp_init" when CP_STATUS is 0: SMC write CP_CTRL_S
+ *                   bit 3, set CP_CONFIGURATION bit 0, wait CP_STATUS bit 0 and CP_IN bit 4. Reset assert clears
+ *                   CP_CONFIGURATION bit 0 and waits CP_STATUS bit 0 = 0; stop sets CP_OUT bit 16 first.
+ *   AP2CP_CFG       0x15020000, bit 0, written 1 once the CP may run (s5000ap_on in Samsung modem_ctrl_s5000ap.c).
+ *   the mailbox     0x15920000; the same register layout and word use as the S9 (words 0-9, the same sbi_* positions
+ *                   of the beyond1lte device tree: cp_status 4:1, lte_active bit 5, pda_active bit 5 in the AP word,
+ *                   ap_status 4:1, revision bits 13:6, dual SIM bits 15:14).
+ *   the SBD          same PIO ring table as the S9 with the S5000AP's own iodev table: the first seven channels are
+ *   ring table       cass, ipc0, ipc1, rfs0, csd, router and dm0, then the S10's ipc_loopback0 (channel 244), then the
+ *                   two multipdp rings (channels 10 and 11, their buffers in the IPC memory as on the S9; the S10's
+ *                   0xB700000/0xB900000 are left alone because cp_zc is not used before stage 7). Its 10 channels'
+ *                   descriptors and the SBD layout (descriptor region at 2048, buffers at 64 KB) are those of
+ *                   Samsung's link_device_memory_sbd.c/sbd.h for the 9820.
+ *   Not yet ported for the S10: the zero-copy data path through the S10's L2B/ZMB region (stage 7's packet path),
+ *   the S10's data-context ring format and the later stages. Stages 1-3 (look, load and SMC check, start and the
+ *   SBD handshake) use the same code as the S9 with the numbers above.
  *
  * WHAT THE CP IS, AS THE AP SEES IT (the phone's device tree and Samsung's kernel, read as data)
  *   its memory     146 MB of the phone's DRAM at 0xF0000000 (the device tree's reserved "modem_if"), outside XNU's
@@ -164,6 +200,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.xnu.h>
+#include <sys/hakios.exynos_soc.h>       /* bsd/dev/hakios.drivers.h: HAKIOS_DEVICE_IS_BEYOND1LTE */
 #include "hakios.ext4ro.h"
 #include <net/kpi_interface.h>
 #include <net/kpi_protocol.h>
@@ -177,18 +214,40 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
+/* Temporary bring-up diagnostics (gl858-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl858-diag] " __VA_ARGS__)
+
 /* ---- addresses ---- */
 
-#define CP_MEM_PA               0xF0000000ULL   /* the device tree's "modem_if" */
+#if defined(HAKIOS_DEVICE_IS_BEYOND1LTE)        /* Galaxy S10: Exynos 9820, Shannon S5000AP */
+#define CP_S5000AP              1
+#define CP_MEM_BYTES            0x0B900000ULL   /* "modem_if": 185 MB (0xF0000000..0xFB8FFFFF) */
+#define CP_IPC_OFFSET           0x0B200000u     /* shmem,ipc_offset; the image's memory map is checked against it */
+#define CP_IPC_BYTES            0x00500000u     /* shmem,ipc_size */
+#define CP_PMU_PA               0x15860000UL    /* exynos9820: PMU_CP_* at 0x3000.. */
+#define CP_MBOX_PA              0x15920000UL
+#define CP_CFG_PA               0x15020000UL    /* ap2cp_cfg_addr */
+#else                                            /* Galaxy S9: Exynos 9810, Shannon ss360ap */
+#define CP_S5000AP              0
 #define CP_MEM_BYTES            0x09200000ULL
 #define CP_IPC_OFFSET           0x08000000u     /* the device tree's; the image's table is checked against it */
 #define CP_IPC_BYTES            0x00500000u
 #define CP_PMU_PA               0x14060000UL
-#define CP_PMU_BYTES            0x4000
 #define CP_MBOX_PA              0x14170000UL
 #define CP_CFG_PA               0x14820000UL    /* AP2CP_CFG */
+#endif
+#define CP_MEM_PA               0xF0000000ULL   /* the device tree's "modem_if" (both) */
+#define CP_PMU_BYTES            0x4000
 #define CP_GICD_PA              0x10100000UL    /* the interrupt controller: one "pending" word read, nothing else */
 
+#if CP_S5000AP
+#define PMU_CP_CTRL_NS          0x3010          /* through the SMC (x3 = 1) */
+#define PMU_CP_CTRL_S           0x3014          /* through the SMC (x3 = 0) */
+#define PMU_CP_CONFIGURATION    0x3000
+#define PMU_CP_STATUS           0x3004
+#define PMU_CP_OUT              0x3020
+#define PMU_CP_IN               0x3024
+#else
 #define PMU_CP_CTRL_NS          0x0030          /* through the SMC */
 #define PMU_CP_CTRL_S           0x0034          /* through the SMC */
 #define PMU_CP_STAT             0x0038
@@ -198,11 +257,15 @@
 #define PMU_CP_PWR_FIRST        0x1320          /* RESET_AHEAD, CLEANY_BUS, LOGIC_RESET, TCXO_GATE, DISABLE_ISO, RESET_ISO, DUMP_PC */
 #define PMU_CLEANY_BUS_CP_CFG   0x3920
 #define PMU_CLEANY_BUS_CP_STAT  0x3924
+#endif
 
 #define NS_PWRON                (1u << 1)
 #define NS_RESET_SET            (1u << 2)
 #define NS_DUMP_PC_NO_PG        (1u << 17)
 #define S_START                 (1u << 3)
+#define CP_OUT_DUMP_PC_NO_PG    (1u << 16)      /* 9820: CP_OUT bit 16 */
+#define CP_IN_READY             (1u << 4)       /* 9820: CP_IN bit 4 */
+#define CP_STATUS_READY         (1u << 0)       /* 9820: CP_STATUS bit 0 */
 
 #define MBOX_MCUCTLR            0x00
 #define MBOX_INTGR0             0x08
@@ -281,6 +344,25 @@ static const struct ring_cfg {
 	uint16_t ul_len, ul_size, dl_len, dl_size;
 	const char *name;
 } ring_cfgs[] = {
+#if CP_S5000AP
+	/*
+	 * The beyond1lte iodevs in Samsung's order that link_device_memory_sbd.c's init_ctrl_tables() gives an SBD ring:
+	 * the seven common ones, the S10's ipc_loopback0 (channel 244), then the two multipdp rings (their channel is
+	 * the QoS priority 10/11; dims from iodev 16/17). rmnet0..7 are packet-switched channels, umts_boot0 and
+	 * umts_ramdump0 are boot/dump, and smd4/umts_ciq0 are option-region channels ("kor_skt"/"usa_spr"), so the
+	 * total is ten (the buffers come to 4,300,800 bytes of the 5 MB IPC memory).
+	 */
+	{ 35, 16, 2048, 16, 2048, "cass" },
+	{ CH_FMT, 16, 4096, 32, 4096, "ipc0" },
+	{ 236, 16, 4096, 32, 4096, "ipc1" },
+	{ CH_RFS, 16, 2048, 512, 2048, "rfs0" },
+	{ 1, 32, 2048, 64, 2048, "csd" },
+	{ 25, 16, 2048, 16, 2048, "router" },
+	{ 28, 16, 2048, 128, 2048, "dm0" },
+	{ 244, 16, 2048, 32, 2048, "loopback0" },
+	{ 10, 256, 2048, 256, 2048, "data, high priority" },
+	{ 11, 512, 2048, 2048, 8, "data" },
+#else
 	{ 35, 16, 2048, 16, 2048, "cass" },
 	{ CH_FMT, 16, 4096, 32, 4096, "ipc0" },
 	{ 236, 16, 4096, 32, 4096, "ipc1" },
@@ -290,6 +372,7 @@ static const struct ring_cfg {
 	{ 28, 16, 2048, 128, 2048, "dm0" },
 	{ 10, 256, 2048, 256, 2048, "data, high priority" },
 	{ 11, 512, 2048, 2048, 8, "data" },     /* its downlink ring holds addresses of ZMC buffers: none given here */
+#endif
 };
 #define NRINGS                  (sizeof(ring_cfgs) / sizeof(ring_cfgs[0]))
 
@@ -375,7 +458,7 @@ static int cp_go;
 static int cp_state_out;
 
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_NODE(_kern_hakios, OID_AUTO, cp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the Galaxy S9's cellular modem (hakios.shannon.c, cp=N)");
+SYSCTL_NODE(_kern_hakios, OID_AUTO, cp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the cellular modem (Shannon; hakios.shannon.c, cp=N)");
 SYSCTL_INT(_kern_hakios_cp, OID_AUTO, state, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &cp_state_out, 0, "the stage reached (1 looked, 2 loaded and checked, 3 the CP up, 4 the link up), 100 + the stage that failed, 200 stopped");
 SYSCTL_INT(_kern_hakios_cp, OID_AUTO, go, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &cp_go, 0, "set: 1 the state printed, 2 the CP stopped, 3 the version asked");
 
@@ -455,8 +538,13 @@ smc_error(uint32_t e)
 		"ASP enable failed", "ASP disable failed", "CP not working", "CP already working", "CP already in dump mode",
 		"not a valid magic", "CP should be disabled", "CP memory already enabled", "window already set",
 		"failed to set the window", "invalid CP base", "corrupted CP memory information",
+		"CP is checking the sign", "CP is not checking the sign", "CP is in an invalid state",
+		"CP is in an invalid state (2)", "error while checking the CP's signature",
 	};
 
+	if (e == 0x100) {
+		return "the signature check has not finished (0x100)";
+	}
 	return e < sizeof(names) / sizeof(names[0]) ? names[e] : "not one of the listed errors";
 }
 
@@ -468,12 +556,12 @@ secure_read(uint32_t which, uint32_t *value)
 	uint32_t hi;
 
 	if (lo & 0xffff) {
-		say("cp: the secure world would not read CP_CTRL_%s (low half): %#x\n", which == SMC_CP_REG_S ? "S" : "NS", lo);
+		cp_say("cp: the secure world would not read CP_CTRL_%s (low half): %#x\n", which == SMC_CP_REG_S ? "S" : "NS", lo);
 		return false;
 	}
 	hi = (uint32_t)smc(SMC_CP, SMC_CP_READ, 1, which);
 	if (hi & 0xffff) {
-		say("cp: the secure world would not read CP_CTRL_%s (high half): %#x\n", which == SMC_CP_REG_S ? "S" : "NS", hi);
+		cp_say("cp: the secure world would not read CP_CTRL_%s (high half): %#x\n", which == SMC_CP_REG_S ? "S" : "NS", hi);
 		return false;
 	}
 	*value = (hi & 0xffff0000u) | (lo >> 16);
@@ -492,7 +580,7 @@ secure_update(uint32_t which, uint32_t clear, uint32_t set, const char *why)
 	}
 	answer = (uint32_t)smc(SMC_CP, SMC_CP_WRITE, (before & ~clear) | set, which);
 	(void)secure_read(which, &after);
-	say("cp: CP_CTRL_%s %#x -> %#x (%s), the secure world answered %#x\n", which == SMC_CP_REG_S ? "S" : "NS", before,
+	cp_say("cp: CP_CTRL_%s %#x -> %#x (%s), the secure world answered %#x\n", which == SMC_CP_REG_S ? "S" : "NS", before,
 	    after, why, answer);
 	return answer == 0;
 }
@@ -510,16 +598,18 @@ pmu_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t ms, const char *na
 		}
 		delay(100);
 	} while (now_ms() < until);
-	say("cp: %s stayed %#x (wanted %#x under %#x) for %u ms\n", name, v, want, mask, ms);
+	cp_say("cp: %s stayed %#x (wanted %#x under %#x) for %u ms\n", name, v, want, mask, ms);
 	return false;
 }
 
-/* the CP's own interrupt to the AP's interrupt controller, as Samsung's sequences wait for it: only looked at */
+#if !CP_S5000AP
+/* the CP's own interrupt to the AP's interrupt controller, as Samsung's 9810 sequences wait for it: only looked at */
 static bool
 cp_irq_pending(void)
 {
 	return cp.gicd != 0 && (rd(cp.gicd, 0x238) & (1u << 28)) != 0;       /* GICD_ISPENDR14 (0x1238), bit 28 */
 }
+#endif
 
 static void
 mbox_raise(uint32_t n)
@@ -567,14 +657,14 @@ memory_is_free(void)
 
 	for (uint32_t i = 0; i < 2; i++) {
 		if (here[i] >= CP_MEM_PA && here[i] < CP_MEM_PA + CP_MEM_BYTES) {
-			say("cp: this kernel itself is loaded in the CP's memory (%#llx): the modem cannot be used on this boot path\n",
+			cp_say("cp: this kernel itself is loaded in the CP's memory (%#llx): the modem cannot be used on this boot path\n",
 			    here[i]);
 			return false;
 		}
 	}
 	for (uint64_t pa = CP_MEM_PA; pa < CP_MEM_PA + CP_MEM_BYTES; pa += PAGE_SIZE) {
 		if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
-			say("cp: %#llx of the CP's memory is one of XNU's pages: the modem cannot be used with this memory layout\n", pa);
+			cp_say("cp: %#llx of the CP's memory is one of XNU's pages: the modem cannot be used with this memory layout\n", pa);
 			return false;
 		}
 	}
@@ -589,17 +679,27 @@ look_pmu(const char *when)
 	uint32_t ns = 0, s = 0;
 	bool have_ns = secure_read(SMC_CP_REG_NS, &ns), have_s = secure_read(SMC_CP_REG_S, &s);
 
-	say("cp: PMU %s: CP_STAT %#x, CENTRAL_SEQ_CP config %#x status %#x, RESET_SEQUENCER_STATUS %#x, CLEANY_BUS_CP "
+#if CP_S5000AP
+	/* Exynos 9820 (pmucal_cp_exynos9820.h): the normal PMU registers are 0x3000..0x3024; CP_CTRL_S/NS are read
+	 * through the SMC only (never through the PMU window). */
+	cp_say("cp: PMU %s: CP_CONFIGURATION %#x, CP_STATUS %#x, CP_OUT %#x, CP_IN %#x\n", when,
+	    rd(cp.pmu, PMU_CP_CONFIGURATION), rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_OUT), rd(cp.pmu, PMU_CP_IN));
+	if (have_ns && have_s) {
+		cp_say("cp: PMU %s: the secure words: CP_CTRL_NS %#x, CP_CTRL_S %#x\n", when, ns, s);
+	}
+#else
+	cp_say("cp: PMU %s: CP_STAT %#x, CENTRAL_SEQ_CP config %#x status %#x, RESET_SEQUENCER_STATUS %#x, CLEANY_BUS_CP "
 	    "config %#x status %#x\n", when, rd(cp.pmu, PMU_CP_STAT), rd(cp.pmu, PMU_CENTRAL_SEQ_CP_CFG),
 	    rd(cp.pmu, PMU_CENTRAL_SEQ_CP_STAT), rd(cp.pmu, PMU_RESET_SEQ_STAT), rd(cp.pmu, PMU_CLEANY_BUS_CP_CFG),
 	    rd(cp.pmu, PMU_CLEANY_BUS_CP_STAT));
-	say("cp: PMU %s: the CP's power-down words 0x1320-0x1338: %#x %#x %#x %#x %#x %#x %#x\n", when,
+	cp_say("cp: PMU %s: the CP's power-down words 0x1320-0x1338: %#x %#x %#x %#x %#x %#x %#x\n", when,
 	    rd(cp.pmu, 0x1320), rd(cp.pmu, 0x1324), rd(cp.pmu, 0x1328), rd(cp.pmu, 0x132c), rd(cp.pmu, 0x1330),
 	    rd(cp.pmu, 0x1334), rd(cp.pmu, 0x1338));
 	if (have_ns && have_s) {
-		say("cp: PMU %s: the secure words: CP_CTRL_NS %#x, CP_CTRL_S %#x; the CP's interrupt %s\n", when, ns, s,
+		cp_say("cp: PMU %s: the secure words: CP_CTRL_NS %#x, CP_CTRL_S %#x; the CP's interrupt %s\n", when, ns, s,
 		    cp_irq_pending() ? "pending" : "not pending");
 	}
+#endif
 	/* AP2CP_CFG is NOT read here: it is in the CP's own power domain, and reading it before that domain was ever
 	 * started, while the CP is held in reset, or while the running CP has put itself to sleep is a bus error (seen
 	 * three times: an SError panic). It is touched once, at the start, as Samsung's driver does. */
@@ -608,10 +708,10 @@ look_pmu(const char *when)
 static void
 look_mbox(const char *when)
 {
-	say("cp: mailbox %s: MCUCTLR %#x, to the AP: mask %#x status %#x, to the CP: mask %#x status %#x\n", when,
+	cp_say("cp: mailbox %s: MCUCTLR %#x, to the AP: mask %#x status %#x, to the CP: mask %#x status %#x\n", when,
 	    rd(cp.mbox, MBOX_MCUCTLR), rd(cp.mbox, MBOX_INTMR0), rd(cp.mbox, MBOX_INTSR0), rd(cp.mbox, MBOX_INTMR1),
 	    rd(cp.mbox, MBOX_INTSR1));
-	say("cp: mailbox %s: words 0-9: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x (CP's state %u, active %u)\n", when,
+	cp_say("cp: mailbox %s: words 0-9: %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x (CP's state %u, active %u)\n", when,
 	    rd(cp.mbox, MBOX_ISSR(0)), rd(cp.mbox, MBOX_ISSR(1)), rd(cp.mbox, MBOX_ISSR(2)), rd(cp.mbox, MBOX_ISSR(3)),
 	    rd(cp.mbox, MBOX_ISSR(4)), rd(cp.mbox, MBOX_ISSR(5)), rd(cp.mbox, MBOX_ISSR(6)), rd(cp.mbox, MBOX_ISSR(7)),
 	    rd(cp.mbox, MBOX_ISSR(8)), rd(cp.mbox, MBOX_ISSR(9)), CP_STATE_STATUS(rd(cp.mbox, MBOX_ISSR(WORD_CP_STATE))),
@@ -636,12 +736,19 @@ look_mem(void)
 {
 	const volatile uint32_t *m = (const volatile uint32_t *)cp.mem;
 
-	say("cp: the CP's memory as found: first words %#x %#x %#x %#x; at 0xA0 %#x, at 0x2A0 %#x (\"MEM\" would be an image "
+	cp_say("cp: the CP's memory as found: first words %#x %#x %#x %#x; at 0xA0 %#x, at 0x2A0 %#x (\"MEM\" would be an image "
 	    "left there by the boot loader)\n", m[0], m[1], m[2], m[3], m[0xa0 / 4], m[0x2a0 / 4]);
-	say("cp: the CP's memory as found: bytes not zero in the first 64 KB %u, in MAIN's first MB %u, in the NV place %u "
+#if CP_S5000AP
+	cp_say("cp: the CP's memory as found: bytes not zero in the first 64 KB %u, in the next 1 MB %u, in the IPC memory's "
+	    "first 64 KB %u; IPC magic %#x access %#x\n", not_zero(0, 0x10000), not_zero(0x10000, 0x100000),
+	    not_zero(CP_IPC_OFFSET, 0x10000), ipc_rd32(IPC_MAGIC), ipc_rd32(IPC_ACCESS));
+	/* The TOC's BOOT/MAIN/VSS/NV places are printed after read_toc(), which knows the S10 image's own map. */
+#else
+	cp_say("cp: the CP's memory as found: bytes not zero in the first 64 KB %u, in MAIN's first MB %u, in the NV place %u "
 	    "of 1048576, in the IPC memory's first 64 KB %u; IPC magic %#x access %#x\n", not_zero(0, 0x10000),
 	    not_zero(0x10000, 0x100000), not_zero(0x4900000, 0x100000), not_zero(CP_IPC_OFFSET, 0x10000),
 	    ipc_rd32(IPC_MAGIC), ipc_rd32(IPC_ACCESS));
+#endif
 }
 
 static const struct toc_entry *
@@ -671,12 +778,12 @@ read_toc(void)
 		IOSleep(500);
 	}
 	if (error != 0 || size < sizeof(head)) {
-		say("cp: no RADIO partition to read (error %d, %llu bytes)\n", error, size);
+		cp_say("cp: no RADIO partition to read (error %d, %llu bytes)\n", error, size);
 		return false;
 	}
 	error = hakios_ufs_read_partition("RADIO", 0, head, sizeof(head), NULL);
 	if (error != 0) {
-		say("cp: RADIO's first block could not be read (error %d)\n", error);
+		cp_say("cp: RADIO's first block could not be read (error %d)\n", error);
 		return false;
 	}
 	cp.ntoc = 0;
@@ -688,7 +795,7 @@ read_toc(void)
 			break;
 		}
 		e->name[sizeof(e->name) - 1] = 0;
-		say("cp: RADIO (%llu bytes) entry %u: %s at %#x in the partition, for the CP at %#x, %u bytes, CRC %#x\n", size,
+		cp_say("cp: RADIO (%llu bytes) entry %u: %s at %#x in the partition, for the CP at %#x, %u bytes, CRC %#x\n", size,
 		    i, e->name, e->offset, e->address, e->size, e->crc);
 		cp.ntoc++;
 	}
@@ -701,7 +808,7 @@ read_toc(void)
 	    (uint64_t)(cp.main->address - cp.boot->address) + cp.main->size > CP_IPC_OFFSET ||
 	    (uint64_t)cp.boot->offset + cp.boot->size > size || (uint64_t)cp.main->offset + cp.main->size > size ||
 	    cp.boot->size > cp.main->address - cp.boot->address) {
-		say("cp: RADIO's table of contents is not the one this driver knows: nothing is loaded\n");
+		cp_say("cp: RADIO's table of contents is not the one this driver knows: nothing is loaded\n");
 		return false;
 	}
 	/* the image's own memory table, 0xA0 into BOOT: "MEMn", the CP's size, the rest's size, a count, then
@@ -714,7 +821,7 @@ read_toc(void)
 			memcpy(&tag, head + at, 4);
 			memcpy(&count, head + at + 12, 4);
 		}
-		cp.mem_table = (tag & 0xffffff00u) == 0x4d454d00u && count >= 1 && count <= 5;
+		cp.mem_table = (tag & 0xffffff00u) == 0x4d454d00u && count >= 1 && count <= 10;     /* the 9820 map has up to 10 */
 		if (cp.mem_table) {
 			for (uint32_t i = 0; i < count; i++) {
 				uint32_t t, a, s;
@@ -722,15 +829,15 @@ read_toc(void)
 				memcpy(&t, head + at + 16 + 12 * i, 4);
 				memcpy(&a, head + at + 20 + 12 * i, 4);
 				memcpy(&s, head + at + 24 + 12 * i, 4);
-				say("cp: the image's memory table: %c%c%c at %#x, %#x bytes\n", (char)(t >> 16), (char)(t >> 8), (char)t,
+				cp_say("cp: the image's memory table: %c%c%c at %#x, %#x bytes\n", (char)(t >> 16), (char)(t >> 8), (char)t,
 				    a, s);
 				if ((t & 0xffffff) == 0x495043 /* "IPC" */ && (a != CP_IPC_OFFSET || s != CP_IPC_BYTES)) {
-					say("cp: the image puts the IPC memory somewhere this driver does not expect: nothing is loaded\n");
+					cp_say("cp: the image puts the IPC memory somewhere this driver does not expect: nothing is loaded\n");
 					return false;
 				}
 			}
 		} else {
-			say("cp: the image has no memory table: the device tree's layout is used\n");
+			cp_say("cp: the image has no memory table: the device tree's layout is used\n");
 		}
 	}
 	return true;
@@ -741,13 +848,38 @@ read_toc(void)
 static bool
 cp_power_first(void)
 {
+#if CP_S5000AP
+	/*
+	 * Exynos 9820 (pmucal_cp_exynos9820.h, pmucal_cp.c): CP_STATUS bit 0 says the CP's power domain is
+	 * initialised. S-Boot usually did that already on a cold boot; if not, Samsung's cp_init sequence is: SMC
+	 * write CP_CTRL_S with bit 3, set CP_CONFIGURATION bit 0, wait for CP_STATUS bit 0 and then CP_IN bit 4.
+	 * (link_device_shmem.c's shmem_security_request does the same when cal_cp_status() == 0.)
+	 */
+	if (rd(cp.pmu, PMU_CP_STATUS) & CP_STATUS_READY) {
+		cp_say("cp: the CP's power domain is already up (CP_STATUS %#x, CP_CONFIGURATION %#x): left as it is\n",
+		    rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_CONFIGURATION));
+		return true;
+	}
+	cp_say("cp: the CP's power domain has never been started in this boot: starting it (Samsung's 9820 \"cp_init\")\n");
+	if (!secure_update(SMC_CP_REG_S, 0, S_START, "start")) {
+		return false;
+	}
+	wr(cp.pmu, PMU_CP_CONFIGURATION, rd(cp.pmu, PMU_CP_CONFIGURATION) | 1u);
+	if (!pmu_wait(PMU_CP_STATUS, CP_STATUS_READY, CP_STATUS_READY, 500, "CP_STATUS") ||
+	    !pmu_wait(PMU_CP_IN, CP_IN_READY, CP_IN_READY, 500, "CP_IN")) {
+		return false;
+	}
+	cp_say("cp: the CP's power domain is up (CP_STATUS %#x, CP_CONFIGURATION %#x, CP_IN %#x)\n",
+	    rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_CONFIGURATION), rd(cp.pmu, PMU_CP_IN));
+	return true;
+#else
 	uint32_t seq = rd(cp.pmu, PMU_RESET_SEQ_STAT) & 7;
 
 	if (seq != 0) {
-		say("cp: the CP's power domain was started before us (RESET_SEQUENCER_STATUS %u): left as it is\n", seq);
+		cp_say("cp: the CP's power domain was started before us (RESET_SEQUENCER_STATUS %u): left as it is\n", seq);
 		return true;
 	}
-	say("cp: the CP's power domain has never been started in this boot: starting it (Samsung's \"cp_init\")\n");
+	cp_say("cp: the CP's power domain has never been started in this boot: starting it (Samsung's \"cp_init\")\n");
 	if (!secure_update(SMC_CP_REG_NS, 0, NS_PWRON, "power on") || !secure_update(SMC_CP_REG_S, 0, S_START, "start")) {
 		return false;
 	}
@@ -758,9 +890,10 @@ cp_power_first(void)
 	for (uint32_t i = 0; i < 500 && !cp_irq_pending(); i++) {
 		IOSleep(1);
 	}
-	say("cp: the CP's power domain is up (RESET_SEQUENCER_STATUS %u), its interrupt %s\n",
+	cp_say("cp: the CP's power domain is up (RESET_SEQUENCER_STATUS %u), its interrupt %s\n",
 	    rd(cp.pmu, PMU_RESET_SEQ_STAT) & 7, cp_irq_pending() ? "pending" : "not pending after 500 ms (gone on anyway)");
 	return true;
+#endif
 }
 
 static bool
@@ -776,13 +909,13 @@ copy_entry(const struct toc_entry *e)
 		int error = hakios_ufs_read_partition("RADIO", (uint64_t)e->offset + done, dst + done, n, NULL);
 
 		if (error != 0) {
-			say("cp: %s: RADIO could not be read at %#x (error %d)\n", e->name, e->offset + done, error);
+			cp_say("cp: %s: RADIO could not be read at %#x (error %d)\n", e->name, e->offset + done, error);
 			return false;
 		}
 		done += n;
 	}
 	crc = crc32_of(dst, e->size);
-	say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is %#x, "
+	cp_say("cp: %s: %u bytes of RADIO at %#x copied to the CP's memory at %#x in %llu ms; read back, their CRC is %#x, "
 	    "the table's %#x: %s\n", e->name, e->size, e->offset, at, now_ms() - t0, crc, e->crc,
 	    crc == e->crc ? "THE SAME" : "DIFFERENT");
 	return crc == e->crc;
@@ -808,11 +941,11 @@ nv_from_efs(uint32_t size)
 	int e;
 
 	if ((e = hakios_ufs_read_partition("EFS", 0, NULL, 0, &part)) != 0) {
-		say("cp: cp_nv=2: the EFS partition cannot be read (errno %d): not going on\n", e);
+		cp_say("cp: cp_nv=2: the EFS partition cannot be read (errno %d): not going on\n", e);
 		return false;
 	}
 	if ((e = ext4ro_open(&fs)) != 0) {
-		say("cp: cp_nv=2: EFS (%llu bytes) is no ext4 this reader knows (errno %d): not going on\n", part, e);
+		cp_say("cp: cp_nv=2: EFS (%llu bytes) is no ext4 this reader knows (errno %d): not going on\n", part, e);
 		return false;
 	}
 	fs.blk = kalloc_data(fs.block_size, Z_WAITOK);
@@ -830,7 +963,7 @@ nv_from_efs(uint32_t size)
 		kfree_data(fs.blk2, fs.block_size);
 	}
 	if (e != 0 || got != size) {
-		say("cp: cp_nv=2: EFS's /nv_data.bin not read (errno %d, %llu bytes, the NV place has %u): not going on\n", e,
+		cp_say("cp: cp_nv=2: EFS's /nv_data.bin not read (errno %d, %llu bytes, the NV place has %u): not going on\n", e,
 		    got, size);
 		if (cp.nv_ram != NULL) {
 			bzero(cp.nv_ram, size);
@@ -840,7 +973,7 @@ nv_from_efs(uint32_t size)
 		return false;
 	}
 	cp.nv_ram_size = size;
-	say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, CRC-32 %04x..., "
+	cp_say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, CRC-32 %04x..., "
 	    "%llu ms): kept in RAM only\n", part, fs.block_size, size, crc32_of(cp.nv_ram, size) >> 16, now_ms() - t0);
 	return true;
 }
@@ -854,13 +987,13 @@ fill_nv(void)
 	uint64_t file_size = 0;
 
 	if (cp.nv == NULL) {
-		say("cp: the image names no NV place\n");
+		cp_say("cp: the image names no NV place\n");
 		return true;
 	}
 	at = cp.nv->address - cp.boot->address;
 	size = cp.nv->size;
 	if (cp.nv->address < cp.main->address + cp.main->size || (uint64_t)at + size > CP_IPC_OFFSET || size > (4u << 20)) {
-		say("cp: the NV place (%#x, %u bytes) is not where this driver expects one: left alone\n", at, size);
+		cp_say("cp: the NV place (%#x, %u bytes) is not where this driver expects one: left alone\n", at, size);
 		return false;
 	}
 	dst = (uint8_t *)cp.mem + at;
@@ -870,21 +1003,21 @@ fill_nv(void)
 		}
 		memcpy(dst, cp.nv_ram, size);
 		cp.nv_loaded = true;
-		say("cp: NV: the RAM copy of EFS's nv_data.bin (%u bytes) copied to the CP's memory at %#x\n", size, at);
+		cp_say("cp: NV: the RAM copy of EFS's nv_data.bin (%u bytes) copied to the CP's memory at %#x\n", size, at);
 	} else if (cp.nv_file) {
 		file = hakios_image_file("fw", "nv_data.bin", &file_size, NULL);
 		if (file == NULL || file_size != size) {
-			say("cp: cp_nv=1, but the boot image carries no nv_data.bin of %u bytes (found %llu): not going on\n", size,
+			cp_say("cp: cp_nv=1, but the boot image carries no nv_data.bin of %u bytes (found %llu): not going on\n", size,
 			    file_size);
 			return false;
 		}
 		memcpy(dst, file, size);
 		cp.nv_loaded = true;
-		say("cp: NV: the builder's nv_data.bin (%u bytes, never from the EFS partition by this kernel) copied to the "
+		cp_say("cp: NV: the builder's nv_data.bin (%u bytes, never from the EFS partition by this kernel) copied to the "
 		    "CP's memory at %#x\n", size, at);
 	} else {
 		bzero(dst, size);
-		say("cp: NV: the place at %#x (%u bytes) filled with zeros: the CP gets no non-volatile data in this run\n", at,
+		cp_say("cp: NV: the place at %#x (%u bytes) filled with zeros: the CP gets no non-volatile data in this run\n", at,
 		    size);
 	}
 	return true;
@@ -902,18 +1035,18 @@ load_and_check(void)
 	smc(SMC_SSS_CLK, 0, 0, 0);
 	answer = (uint32_t)smc(SMC_CP, 2, 0, 0);
 	smc(SMC_SSS_CLK, 1, 0, 0);
-	say("cp: the secure world asked to open the CP's memory for loading (mode 2): it answered %#x (%s)\n", answer,
+	cp_say("cp: the secure world asked to open the CP's memory for loading (mode 2): it answered %#x (%s)\n", answer,
 	    smc_error(answer));
 	/* (Samsung's daemon goes on whatever this answers: "CP not working" is what a CP that never ran gives) */
 
 	if (!copy_entry(cp.boot) || !copy_entry(cp.main)) {
-		say("cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started\n");
+		cp_say("cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started\n");
 		return false;
 	}
 	if (cp.vss != NULL && cp.vss_on) {
 		if (cp.vss->address - cp.boot->address + (uint64_t)cp.vss->size > CP_IPC_OFFSET ||
 		    cp.vss->address < cp.main->address + cp.main->size) {
-			say("cp: VSS is not where this driver expects it: not copied\n");
+			cp_say("cp: VSS is not where this driver expects it: not copied\n");
 		} else if (!copy_entry(cp.vss)) {
 			return false;
 		}
@@ -925,11 +1058,27 @@ load_and_check(void)
 	mode = cp.mem_table ? CP_MEM_PA : 0;
 	smc(SMC_SSS_CLK, 0, 0, 0);
 	answer = (uint32_t)smc(SMC_CP, mode, cp.boot->size, cp.main->size);
+#if CP_S5000AP
+	{
+		/* Samsung 9820 link_device_shmem.c: answer 0x100 = CP_CHECK_SIGN_NOT_FINISH; continue with mode 8
+		 * (MODE_CP_CHECK_CONTINUE) up to 0x1000 times until it answers something else. */
+		uint32_t tries = 0;
+
+		while (answer == 0x100 && tries < 0x1000) {
+			tries++;
+			answer = (uint32_t)smc(SMC_CP, 0x8, 0, 0);
+		}
+		if (tries != 0) {
+			cp_say("cp: the signature check answered 0x100 and was continued %u times with mode 8: it then answered "
+			    "%#x (%s)\n", tries, answer, smc_error(answer));
+		}
+	}
+#endif
 	smc(SMC_SSS_CLK, 1, 0, 0);
-	say("cp: THE SECURE WORLD'S CHECK of the image (mode 0, memory %#llx, BOOT %u bytes, MAIN %u bytes): it answered "
+	cp_say("cp: THE SECURE WORLD'S CHECK of the image (mode 0, memory %#llx, BOOT %u bytes, MAIN %u bytes): it answered "
 	    "%#x (%s)\n", mode, cp.boot->size, cp.main->size, answer, smc_error(answer));
 	if (answer != 0) {
-		say("cp: the secure world did not accept the image: stopping here, the CP is not started\n");
+		cp_say("cp: the secure world did not accept the image: stopping here, the CP is not started\n");
 		return false;
 	}
 	return true;
@@ -943,9 +1092,20 @@ cp_stop(const char *why)
 	if (!cp.started) {
 		return;
 	}
-	say("cp: stopping the CP (%s)\n", why);
+	cp_say("cp: stopping the CP (%s)\n", why);
 	mbox_raise(INT_AP_WAKEUP);
 	IOSleep(5);
+#if CP_S5000AP
+	/* s5000ap_off / modem_shutdown: wake the CP, enable dump_pc_no_pg (CP_OUT bit 16), then reset assert
+	 * (CP_CONFIGURATION bit 0 = 0 and wait for CP_STATUS bit 0 = 0). */
+	wr(cp.pmu, PMU_CP_OUT, rd(cp.pmu, PMU_CP_OUT) | CP_OUT_DUMP_PC_NO_PG);
+	wr(cp.pmu, PMU_CP_CONFIGURATION, rd(cp.pmu, PMU_CP_CONFIGURATION) & ~1u);
+	delay(1024);
+	if (pmu_wait(PMU_CP_STATUS, CP_STATUS_READY, 0, 200, "CP_STATUS")) {
+		cp_say("cp: THE CP IS IN RESET (CP_STATUS %#x, CP_CONFIGURATION %#x)\n", rd(cp.pmu, PMU_CP_STATUS),
+		    rd(cp.pmu, PMU_CP_CONFIGURATION));
+	}
+#else
 	(void)secure_update(SMC_CP_REG_NS, 0, NS_DUMP_PC_NO_PG, "keep its program counter readable");
 	wr(cp.pmu, 0x1320, rd(cp.pmu, 0x1320) & ~3u);
 	wr(cp.pmu, 0x1324, rd(cp.pmu, 0x1324) & ~1u);
@@ -958,8 +1118,9 @@ cp_stop(const char *why)
 	wr(cp.pmu, PMU_CENTRAL_SEQ_CP_CFG, rd(cp.pmu, PMU_CENTRAL_SEQ_CP_CFG) & ~(1u << 16));
 	delay(1024);
 	if (pmu_wait(PMU_CENTRAL_SEQ_CP_STAT, 0xffu << 16, 0x80u << 16, 200, "CENTRAL_SEQ_CP_STATUS")) {
-		say("cp: THE CP IS IN RESET (CENTRAL_SEQ_CP_STATUS %#x)\n", rd(cp.pmu, PMU_CENTRAL_SEQ_CP_STAT));
+		cp_say("cp: THE CP IS IN RESET (CENTRAL_SEQ_CP_STATUS %#x)\n", rd(cp.pmu, PMU_CENTRAL_SEQ_CP_STAT));
 	}
+#endif
 	/* the mailbox's interrupts to the AP masked and cleared, nothing pending for whoever boots next */
 	wr(cp.mbox, MBOX_INTMR0, 0xffff0000u);
 	wr(cp.mbox, MBOX_INTCR0, 0xffff0000u);
@@ -978,7 +1139,7 @@ boot_send(uint32_t word)
 	uint32_t head = ipc_rd32(IPC_RAW_TX_HEAD), tail = ipc_rd32(IPC_RAW_TX_TAIL);
 
 	if (head >= IPC_RAW_TX_BYTES || tail >= IPC_RAW_TX_BYTES) {
-		say("cp: the boot queue's pointers are out of range (%u, %u)\n", head, tail);
+		cp_say("cp: the boot queue's pointers are out of range (%u, %u)\n", head, tail);
 		return false;
 	}
 	for (uint32_t i = 0; i < sizeof(frame); i++) {
@@ -1009,7 +1170,7 @@ boot_receive(uint32_t *word, uint32_t ms)
 			ipc_wr32(IPC_RAW_RX_TAIL, head);
 			memcpy(word, frame + 4, 4);
 			if ((frame[0] & 0xf8) != 0xf8 || frame[1] != CH_BOOT) {
-				say("cp: the boot queue held %u bytes that are no boot frame: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				cp_say("cp: the boot queue held %u bytes that are no boot frame: %02x %02x %02x %02x %02x %02x %02x %02x\n",
 				    have, frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7]);
 				return false;
 			}
@@ -1030,13 +1191,13 @@ boot_ask(uint32_t question, uint32_t expected)
 		return false;
 	}
 	if (!boot_receive(&answer, 5000)) {
-		say("cp: the boot loader was asked %#x and said nothing in 5 s (queue to it: head %u tail %u; from it: head %u "
+		cp_say("cp: the boot loader was asked %#x and said nothing in 5 s (queue to it: head %u tail %u; from it: head %u "
 		    "tail %u; mailbox status %#x, word 1 %#x, CP's state word %#x)\n", question, ipc_rd32(IPC_RAW_TX_HEAD),
 		    ipc_rd32(IPC_RAW_TX_TAIL), ipc_rd32(IPC_RAW_RX_HEAD), ipc_rd32(IPC_RAW_RX_TAIL), rd(cp.mbox, MBOX_INTSR0),
 		    rd(cp.mbox, MBOX_ISSR(WORD_CP_MSG)), rd(cp.mbox, MBOX_ISSR(WORD_CP_STATE)));
 		return false;
 	}
-	say("cp: the boot loader was asked %#x and answered %#x after %llu ms (%s)\n", question, answer, now_ms() - t0,
+	cp_say("cp: the boot loader was asked %#x and answered %#x after %llu ms (%s)\n", question, answer, now_ms() - t0,
 	    answer == expected ? "as Android's daemon expects" : "NOT the expected answer");
 	return answer == expected;
 }
@@ -1096,7 +1257,7 @@ write_rings(void)
 	__builtin_arm_dsb(0xf);
 	cp.zc_alloc = cp.zc_pre = 0;
 	zc_offer();                     /* (stage 7 only) */
-	say("cp: the ring table written: %u channels, the table ends at %u of 65536, the buffers at %u of %u\n",
+	cp_say("cp: the ring table written: %u channels, the table ends at %u of 65536, the buffers at %u of %u\n",
 	    (uint32_t)NRINGS, desc, buffers, CP_IPC_BYTES);
 }
 
@@ -1111,7 +1272,7 @@ ring_send(uint32_t i, const uint8_t *frame, uint32_t n, bool tell, uint32_t tag)
 	uint16_t wp = ipc_rd16(r->wp), rp = ipc_rd16(r->rp);
 
 	if (n > r->size || wp >= r->len || rp >= r->len || (uint16_t)((wp + 1) % r->len) == rp) {
-		say("cp: no room to send on channel %u (write %u, read %u of %u)\n", ring_cfgs[i].ch, wp, rp, r->len);
+		cp_say("cp: no room to send on channel %u (write %u, read %u of %u)\n", ring_cfgs[i].ch, wp, rp, r->len);
 		return false;
 	}
 	memcpy(cp.ipc + r->buffers + (uint32_t)wp * r->size, frame, n);
@@ -1149,7 +1310,7 @@ fmt_send(uint8_t group, uint8_t index, uint8_t type, const uint8_t *data, uint16
 	if (n != 0) {
 		memcpy(frame + 11, data, n);
 	}
-	say("cp: sent to the CP on channel 235: group %#x number %#x type %#x, sequence %u, %u bytes of data\n", group, index,
+	cp_say("cp: sent to the CP on channel 235: group %#x number %#x type %#x, sequence %u, %u bytes of data\n", group, index,
 	    type, cp.mseq, n);
 	/* while the CP has not taken INIT_END the frame only waits in the ring: the "data" message would replace
 	 * INIT_END in the one message word (the watch loop tells the CP once it has) */
@@ -1194,7 +1355,7 @@ print_text(const char *what, const uint8_t *p, uint32_t n)
 		text[k++] = (p[i] >= 0x20 && p[i] < 0x7f) ? (char)p[i] : '.';
 	}
 	text[k] = 0;
-	say("cp:   %s \"%s\"\n", what, text);
+	cp_say("cp:   %s \"%s\"\n", what, text);
 }
 
 static void
@@ -1204,7 +1365,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 	uint8_t group, index, type;
 
 	if (n < 7) {
-		say("cp: from the CP on channel 235: %u bytes, too short for a message\n", n);
+		cp_say("cp: from the CP on channel 235: %u bytes, too short for a message\n", n);
 		return;
 	}
 	memcpy(&len, m, 2);
@@ -1212,12 +1373,12 @@ fmt_received(const uint8_t *m, uint32_t n)
 	index = m[5];
 	type = m[6];
 	cp.fmt_messages++;
-	say("cp: from the CP on channel 235: group %#x number %#x type %#x (%s), its sequence %u answering ours %u, %u "
+	cp_say("cp: from the CP on channel 235: group %#x number %#x type %#x (%s), its sequence %u answering ours %u, %u "
 	    "bytes of data (its length word %u)\n", group, index, type, type == 1 ? "indication" : type == 2 ? "response" :
 	    type == 3 ? "notification" : "?", m[2], m[3], n - 7, len);
 	if (group == 0x0a && index == 0x01 && type == 2 && n >= 7 + 64) {
 		/* the version answer: text fields of 32 bytes: software, hardware, calibration date (no identity in them) */
-		say("cp: THE MODEM ANSWERED THE VERSION QUESTION (%u bytes):\n", n - 7);
+		cp_say("cp: THE MODEM ANSWERED THE VERSION QUESTION (%u bytes):\n", n - 7);
 		print_text("software version", m + 7 + 1, 32);
 		if (n >= 7 + 1 + 64) {
 			print_text("hardware version", m + 7 + 33, 32);
@@ -1227,12 +1388,12 @@ fmt_received(const uint8_t *m, uint32_t n)
 		}
 		cp.version_answered = true;
 	} else if (group == 0x08 && index == 0x07 && type == 2) {
-		say("cp: THE MODEM ANSWERED THE BAND SELECTION QUESTION (%u bytes): %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		cp_say("cp: THE MODEM ANSWERED THE BAND SELECTION QUESTION (%u bytes): %02x %02x %02x %02x %02x %02x %02x %02x\n",
 		    n - 7, n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0, n > 10 ? m[10] : 0, n > 11 ? m[11] : 0,
 		    n > 12 ? m[12] : 0, n > 13 ? m[13] : 0, n > 14 ? m[14] : 0);
 	} else if (group == 0x80 && n >= 7 + 5) {
 		/* the general response: which request it answers and a 16-bit result */
-		say("cp:   a general response to group %#x number %#x type %#x: result %#x\n", m[7], m[8], m[9],
+		cp_say("cp:   a general response to group %#x number %#x type %#x: result %#x\n", m[7], m[8], m[9],
 		    (uint32_t)(m[10] | m[11] << 8));
 		if (m[7] == 0x0d && cp.data_step != 0 && cp.data_result < 0 && m[3] == cp.data_seq) {
 			cp.data_result = m[10] | m[11] << 8;
@@ -1240,7 +1401,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 	} else if (group == 0x0d && index == 0x10 && n >= 7 + 2) {
 		/* the data call's status: context, state, then a cause: state words, no identity */
 		cp.data_notes++;
-		say("cp:   DATA CALL STATUS: context %u, state %u, then %02x %02x %02x (of %u)\n", m[7], m[8], n > 9 ? m[9] : 0,
+		cp_say("cp:   DATA CALL STATUS: context %u, state %u, then %02x %02x %02x (of %u)\n", m[7], m[8], n > 9 ? m[9] : 0,
 		    n > 10 ? m[10] : 0, n > 11 ? m[11] : 0, n - 7);
 	} else if (group == 0x0d && index == 0x09 && n >= 7 + 4) {
 		/* the context's address configuration: its length, context, flag byte and one octet; the addresses are not
@@ -1251,7 +1412,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 		for (uint32_t k = 0; k < 5 && n >= 7 + 3 + 4 * (k + 1); k++) {
 			set |= (m[10 + 4 * k] | m[11 + 4 * k] | m[12 + 4 * k] | m[13 + 4 * k]) != 0 ? 1u << k : 0;
 		}
-		say("cp:   DATA ADDRESS CONFIGURATION: %u bytes, context %u, flags %#x, the first address' first octet %u (the "
+		cp_say("cp:   DATA ADDRESS CONFIGURATION: %u bytes, context %u, flags %#x, the first address' first octet %u (the "
 		    "rest is not logged); of the five 4-byte fields after the flags these are set: %#x\n", n - 7, m[7], m[8],
 		    m[10], set);
 		if (m[7] == DATA_CID && cp.data_step != 0 && n >= 7 + 3 + 8) {
@@ -1273,20 +1434,20 @@ fmt_received(const uint8_t *m, uint32_t n)
 	} else if (group == 0x01 && index == 0x07 && n >= 7 + 1) {
 		/* the phone state: 1 low power (the radio off), 2 normal */
 		cp.phone_state = m[7];
-		say("cp:   PHONE STATE %u (%s)\n", m[7], m[7] == 1 ? "low power mode: the radio is off" : m[7] == 2 ?
+		cp_say("cp:   PHONE STATE %u (%s)\n", m[7], m[7] == 1 ? "low power mode: the radio is off" : m[7] == 2 ?
 		    "NORMAL: the radio may be on" : "not a value this driver knows");
 		if (m[7] != 1 && (!cp.normal_asked || cp.back_asked)) {
-			say("cp:   the CP is not in low power mode: it is stopped now\n");
+			cp_say("cp:   the CP is not in low power mode: it is stopped now\n");
 			cp.stop = true;
 		}
 	} else if (group == 0x01 && n <= 7 + 8) {
 		/* power group: short state words, no identity */
-		say("cp:   power group data: %02x %02x %02x %02x (of %u)\n", n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0,
+		cp_say("cp:   power group data: %02x %02x %02x %02x (of %u)\n", n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0,
 		    n > 10 ? m[10] : 0, n - 7);
 	} else if (group == 0x05 && (index == 0x01 || index == 0x07) && n <= 7 + 2) {
 		/* the SIM's status (number 1: 0x00 initialising, 0x80 no card, 0x82 ready, 0x83 phone book ready, 1-8 a lock)
 		 * and the card's type (number 7): no identity in either */
-		say("cp:   SIM %s: %02x %02x (of %u)\n", index == 1 ? "status" : "card type", n > 7 ? m[7] : 0, n > 8 ? m[8] : 0,
+		cp_say("cp:   SIM %s: %02x %02x (of %u)\n", index == 1 ? "status" : "card type", n > 7 ? m[7] : 0, n > 8 ? m[8] : 0,
 		    n - 7);
 		if (index == 1 && n > 7) {
 			cp.sim_status = m[7];
@@ -1297,12 +1458,12 @@ fmt_received(const uint8_t *m, uint32_t n)
 		 * how many digits the network code has (its fourth byte's low half) */
 		uint32_t got = m[9];
 
-		say("cp: THE SIM FILE READ WAS ANSWERED (EF_AD): status words %02x %02x, %u bytes of data; the network code's "
+		cp_say("cp: THE SIM FILE READ WAS ANSWERED (EF_AD): status words %02x %02x, %u bytes of data; the network code's "
 		    "digits: %u\n", m[7], m[8], got, got >= 4 && n >= 7 + 3 + 4 ? m[13] & 0xfu : 0);
 	} else if (group == 0x08 && index == 0x05 && n >= 7 + 3) {
 		/* the registration state: technology, domain, state (1 none, 2 home, 3 searching, 4 emergency only, 5 unknown,
 		 * 6 roaming). The cell's numbers after them are not logged. */
-		say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9], m[9] == 1 ? "none" :
+		cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9], m[9] == 1 ? "none" :
 		    m[9] == 2 ? "HOME" : m[9] == 3 ? "SEARCHING" : m[9] == 4 ? "EMERGENCY ONLY" : m[9] == 6 ? "ROAMING" : "?");
 		if (m[9] != (uint8_t)cp.reg_state) {
 			cp.reg_changes++;
@@ -1315,10 +1476,10 @@ fmt_received(const uint8_t *m, uint32_t n)
 		cp.gen++;
 		if ((m[9] == 2 || m[9] == 6) && cp.registered_ms == 0 && cp.normal_asked) {
 			cp.registered_ms = now_ms();
-			say("cp:   REGISTERED %llu ms after normal mode was asked for\n", cp.registered_ms - cp.normal_ms);
+			cp_say("cp:   REGISTERED %llu ms after normal mode was asked for\n", cp.registered_ms - cp.normal_ms);
 		}
 		if (m[9] != 1 && !cp.normal_asked) {
-			say("cp:   a registration state other than \"none\" without normal mode asked for: the CP is stopped now\n");
+			cp_say("cp:   a registration state other than \"none\" without normal mode asked for: the CP is stopped now\n");
 			cp.stop = true;
 		}
 	} else if (group == 0x08 && index == 0x03 && n >= 7 + 4) {
@@ -1343,7 +1504,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 			strlcpy(cp.oper, code, sizeof(cp.oper));
 			cp.gen++;
 		}
-		say("cp:   SERVING NETWORK: operator code %s (of %u bytes)\n", k != 0 ? code : "not found in it", n - 7);
+		cp_say("cp:   SERVING NETWORK: operator code %s (of %u bytes)\n", k != 0 ? code : "not found in it", n - 7);
 	} else if (group == 0x07 && (index == 0x01 || index == 0x06) && n >= 7 + 4) {
 		/* signal: the display group's icon (number 1) and strength (number 6) words: levels, no identity */
 		cp.signals++;
@@ -1354,7 +1515,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 		}
 		cp.gen++;
 		if (cp.signals <= 6 || cp.signals % 10 == 0) {
-			say("cp:   SIGNAL (%s, the %uth): %02x %02x %02x %02x %02x %02x\n", index == 1 ? "icons" : "strength",
+			cp_say("cp:   SIGNAL (%s, the %uth): %02x %02x %02x %02x %02x %02x\n", index == 1 ? "icons" : "strength",
 			    cp.signals, m[7], m[8], m[9], m[10], n > 11 ? m[11] : 0, n > 12 ? m[12] : 0);
 		}
 	}
@@ -1371,7 +1532,7 @@ rfs_answer(uint8_t cmd, uint8_t id, const uint8_t *body, uint32_t n)
 	uint32_t len = 6 + n;
 
 	if (4 + len > sizeof(frame) || 4 + len > cp.ul[RING_RFS].size) {
-		say("cp: an answer of %u bytes to file request command %#x does not fit one frame: not sent\n", len, cmd);
+		cp_say("cp: an answer of %u bytes to file request command %#x does not fit one frame: not sent\n", len, cmd);
 		return false;
 	}
 	frame[0] = 0xf8;
@@ -1421,7 +1582,7 @@ rfs_write_data(const uint8_t *d, uint32_t n)
 		cp.w_active = false;
 		cp.nv_writes_kept++;
 		rfs_nv_answer(2, cp.w_id, true, cp.w_off, cp.w_len);
-		say("cp: NV write %u of the CP (offset %#x, %u bytes) kept in RAM only, answered\n", cp.nv_writes_kept, cp.w_off,
+		cp_say("cp: NV write %u of the CP (offset %#x, %u bytes) kept in RAM only, answered\n", cp.nv_writes_kept, cp.w_off,
 		    cp.w_len);
 	}
 }
@@ -1446,7 +1607,7 @@ rfs_continued(const uint8_t *m, uint32_t n)
 	if (cp.rfs_more == 0 && cp.w_active) {
 		cp.w_active = false;
 		rfs_nv_answer(2, cp.w_id, false, cp.w_off, cp.w_len);
-		say("cp: NV write of the CP (offset %#x, %u bytes) ended after %u bytes: refused\n", cp.w_off, cp.w_len,
+		cp_say("cp: NV write of the CP (offset %#x, %u bytes) ended after %u bytes: refused\n", cp.w_off, cp.w_len,
 		    cp.w_got);
 	}
 }
@@ -1468,7 +1629,7 @@ rfs_received(const uint8_t *m, uint32_t n)
 	}
 	cp.rfs_requests++;
 	if (n < 6) {
-		say("cp: from the CP on channel 245: %u bytes, too short for a file request\n", n);
+		cp_say("cp: from the CP on channel 245: %u bytes, too short for a file request\n", n);
 		return;
 	}
 	memcpy(&len, m, 4);
@@ -1490,18 +1651,18 @@ rfs_received(const uint8_t *m, uint32_t n)
 
 				rfs_nv_answer(1, id, ok, offset, ok ? length : 0);
 				cp.nv_reads_answered += ok;
-				say("cp: FILE REQUEST %u from the CP: an NV READ, offset %#x, %u bytes: %s\n", cp.rfs_requests, offset,
+				cp_say("cp: FILE REQUEST %u from the CP: an NV READ, offset %#x, %u bytes: %s\n", cp.rfs_requests, offset,
 				    length, ok ? "answered from the RAM copy" : "refused (out of the NV data or too long for one frame)");
 				return;
 			}
 			if (!fits || len < 14 || length > len - 14) {
 				/* (its data must be in the NV data and in the request: 6 bytes of header, offset, length, data) */
 				rfs_nv_answer(2, id, false, offset, length);
-				say("cp: FILE REQUEST %u from the CP: an NV WRITE out of the NV data or longer than its request (offset "
+				cp_say("cp: FILE REQUEST %u from the CP: an NV WRITE out of the NV data or longer than its request (offset "
 				    "%#x, %u bytes, request %u): refused\n", cp.rfs_requests, offset, length, len);
 				return;
 			}
-			say("cp: FILE REQUEST %u from the CP: an NV WRITE, offset %#x, %u bytes: into the RAM copy only\n",
+			cp_say("cp: FILE REQUEST %u from the CP: an NV WRITE, offset %#x, %u bytes: into the RAM copy only\n",
 			    cp.rfs_requests, offset, length);
 			cp.w_active = true;
 			cp.w_id = id;
@@ -1511,14 +1672,14 @@ rfs_received(const uint8_t *m, uint32_t n)
 			rfs_write_data(m + 14, MIN(n - 14, length));
 			return;
 		}
-		say("cp: FILE REQUEST %u from the CP (not answered): %s of the NV data, offset %#x, %u bytes (request %u, id %u)\n",
+		cp_say("cp: FILE REQUEST %u from the CP (not answered): %s of the NV data, offset %#x, %u bytes (request %u, id %u)\n",
 		    cp.rfs_requests, cmd == 1 ? "a READ" : "a WRITE (its data dropped, never kept)", offset, length, len, id);
 		cp.writes_dropped += cmd == 2;
 		return;
 	}
 	if (len > n) {
 		/* longer than this buffer and not an NV read or write: its header only, no look for a name in data */
-		say("cp: FILE REQUEST %u from the CP (not answered): command %#x, id %u, %u bytes in all (data dropped)\n",
+		cp_say("cp: FILE REQUEST %u from the CP (not answered): command %#x, id %u, %u bytes in all (data dropped)\n",
 		    cp.rfs_requests, cmd, id, len);
 		return;
 	}
@@ -1530,10 +1691,10 @@ rfs_received(const uint8_t *m, uint32_t n)
 
 		cp.rfs_opens++;
 		(void)rfs_answer(0x11, id, (const uint8_t *)none, sizeof(none));
-		say("cp: FILE REQUEST %u from the CP: OPEN FILE (id %u, %u bytes): answered \"not there\" (ENOENT), the %uth\n",
+		cp_say("cp: FILE REQUEST %u from the CP: OPEN FILE (id %u, %u bytes): answered \"not there\" (ENOENT), the %uth\n",
 		    cp.rfs_requests, id, len, cp.rfs_opens);
 	} else {
-		say("cp: FILE REQUEST %u from the CP (not answered): command %#x, id %u, %u bytes in all\n", cp.rfs_requests, cmd,
+		cp_say("cp: FILE REQUEST %u from the CP (not answered): command %#x, id %u, %u bytes in all\n", cp.rfs_requests, cmd,
 		    id, len);
 	}
 	/* a path, if the request starts with one after a few words: printable text of 4 characters or more with a '/' or '.' */
@@ -1554,8 +1715,13 @@ rfs_received(const uint8_t *m, uint32_t n)
 
 /* ---- the data rings (stage 7) ---- */
 
+#if CP_S5000AP
+#define RING_HIPRIO             8u              /* ring_cfgs' "data, high priority" (after ipc_loopback0) */
+#define RING_DATA               9u              /* ring_cfgs' "data" */
+#else
 #define RING_HIPRIO             7u              /* ring_cfgs' "data, high priority": ordinary buffers both ways */
 #define RING_DATA               8u              /* ring_cfgs' "data": up ordinary buffers, down the zero-copy slots */
+#endif
 #define CH_PDP0                 10u             /* context 1's channel */
 #define ZMB_OFFSET              CP_IPC_BYTES    /* the "ZMC" region is right behind the IPC memory */
 #define ZMB_BYTES               0x00b00000u
@@ -1578,8 +1744,10 @@ zc_offer(void)
 	struct ring *r = &cp.dl[RING_DATA];
 	uint32_t n = 0;
 
-	if (cp.stage < 7 || r->len < 2 || r->size != 8 || (uint32_t)r->len * ZMB_CELL > ZMB_BYTES || cp.zc_alloc >= r->len ||
-	    cp.zc_pre >= r->len) {
+	/* CP_S5000AP: the S10's data path lives elsewhere (L2B/vparam, not behind the IPC memory): no zero-copy
+	 * slots are offered to the CP by this driver until that path is implemented. */
+	if (CP_S5000AP || cp.stage < 7 || r->len < 2 || r->size != 8 || (uint32_t)r->len * ZMB_CELL > ZMB_BYTES ||
+	    cp.zc_alloc >= r->len || cp.zc_pre >= r->len) {
 		return;
 	}
 	while ((uint16_t)((cp.zc_alloc + 1u) % r->len) != cp.zc_pre) {
@@ -1640,7 +1808,7 @@ pdp_over_budget(uint32_t n)
 	}
 	if (!pdp.capped) {
 		pdp.capped = true;
-		say("cp: pdp_ip0: the boot's budget of %u KB is used up (cp_if_kb): everything is dropped from now on\n", cp.if_kb);
+		cp_say("cp: pdp_ip0: the boot's budget of %u KB is used up (cp_if_kb): everything is dropped from now on\n", cp.if_kb);
 	}
 	return true;
 }
@@ -1811,7 +1979,7 @@ pdp_attach(void)
 
 	if (pdp.ifp == NULL) {
 		if ((e = ifnet_allocate_extended(&init, &ifp)) != 0) {
-			say("cp: pdp_ip0 cannot be made: error %d\n", e);
+			cp_say("cp: pdp_ip0 cannot be made: error %d\n", e);
 			cp.if_on = 0;
 			return;
 		}
@@ -1821,7 +1989,7 @@ pdp_attach(void)
 		ifnet_set_addrlen(ifp, 0);
 		ifnet_set_baudrate(ifp, 50 * 1000 * 1000);
 		if ((e = ifnet_attach(ifp, NULL)) != 0) {
-			say("cp: pdp_ip0 cannot be attached: error %d\n", e);
+			cp_say("cp: pdp_ip0 cannot be attached: error %d\n", e);
 			ifnet_release(ifp);
 			cp.if_on = 0;
 			return;
@@ -1830,10 +1998,10 @@ pdp_attach(void)
 		proto.input = pdp_proto_input;
 		proto.pre_output = pdp_proto_pre_output;
 		if ((e = ifnet_attach_protocol(ifp, PF_INET, &proto)) != 0) {
-			say("cp: pdp_ip0: IPv4 cannot be attached: error %d\n", e);
+			cp_say("cp: pdp_ip0: IPv4 cannot be attached: error %d\n", e);
 		}
 		pdp.ifp = ifp;
-		say("cp: pdp_ip0 attached (IPv4, point to point, MTU %u): the data context %u's packets go through it\n", PDP_MTU,
+		cp_say("cp: pdp_ip0 attached (IPv4, point to point, MTU %u): the data context %u's packets go through it\n", PDP_MTU,
 		    DATA_CID);
 	}
 	if (!pdp.addressed && sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
@@ -1850,7 +2018,7 @@ pdp_attach(void)
 		m->sin_addr.s_addr = 0xffffffffu;
 		e = sock_ioctl(so, SIOCAIFADDR, &ifra);
 		pdp.addressed = e == 0;
-		say("cp: pdp_ip0: the context's IPv4 address (first octet %u; the rest not logged) put on it: %s (%d)\n", cp.ip4[0],
+		cp_say("cp: pdp_ip0: the context's IPv4 address (first octet %u; the rest not logged) put on it: %s (%d)\n", cp.ip4[0],
 		    e == 0 ? "done" : "FAILED", e);
 		sock_close(so);
 		so = NULL;
@@ -1884,7 +2052,7 @@ pdp_attach(void)
 		mh.msg_iovlen = 1;
 		e = sock_send(so, &mh, 0, &sent);
 		pdp.routed = e == 0;
-		say("cp: pdp_ip0: an IPv4 default route through it: %s (%d)\n", e == 0 ? "added" :
+		cp_say("cp: pdp_ip0: an IPv4 default route through it: %s (%d)\n", e == 0 ? "added" :
 		    e == EEXIST ? "there is one already (Wi-Fi's?): none added" : "FAILED", e);
 		sock_close(so);
 	}
@@ -1942,7 +2110,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 	cp.data_packets++;
 	cp.data_bytes += n;
 	if (cp.data_packets <= 4) {
-		say("cp: from the CP on data channel %u: a packet of %u bytes, IP version %u, protocol %u (addresses not logged)\n",
+		cp_say("cp: from the CP on data channel %u: a packet of %u bytes, IP version %u, protocol %u (addresses not logged)\n",
 		    ch, n, version, version == 4 && n >= 20 ? p[9] : version == 6 && n >= 40 ? p[6] : 0);
 	}
 	if (version == 6 && n >= 40) {
@@ -1974,7 +2142,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 		} else if (c[0] == 0 && c[1] == 0 && memcmp(p + 12, cp.ping4, 4) == 0 && c[4] == (PING_ID >> 8) &&
 		    c[5] == (PING_ID & 0xff) && c[6] == 0 && c[7] == 1 && cp.ping_sent_ms != 0 && cp.ping_ms == 0) {
 			cp.ping_ms = MAX(now_ms() - cp.ping_sent_ms, 1);
-			say("cp: STAGE 7: THE ECHO REQUEST WAS ANSWERED after %llu ms (a reply of %u bytes, its checksums right)\n",
+			cp_say("cp: STAGE 7: THE ECHO REQUEST WAS ANSWERED after %llu ms (a reply of %u bytes, its checksums right)\n",
 			    cp.ping_ms, total);
 		} else {
 			cp.data_other++;
@@ -1992,7 +2160,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 			cp.dns_ms = MAX(now_ms() - cp.dns_sent_ms, 1);
 			cp.dns_rcode = u[11] & 0xfu;
 			cp.dns_answers = (uint32_t)u[14] << 8 | u[15];
-			say("cp: STAGE 7: THE DNS QUESTION WAS ANSWERED after %llu ms: response code %u, %u answer records (%u bytes, "
+			cp_say("cp: STAGE 7: THE DNS QUESTION WAS ANSWERED after %llu ms: response code %u, %u answer records (%u bytes, "
 			    "its checksums right)\n", cp.dns_ms, cp.dns_rcode, cp.dns_answers, total);
 		} else {
 			cp.data_other++;
@@ -2094,7 +2262,7 @@ send_ping(void)
 	c[2] = (uint8_t)(sum >> 8);
 	c[3] = (uint8_t)sum;
 	cp.ping_sent_ms = now_ms();
-	say("cp: STAGE 7: one echo request of %u bytes sent up (%s): %s\n", 20 + (uint32_t)sizeof(c), cp.ping_given ?
+	cp_say("cp: STAGE 7: one echo request of %u bytes sent up (%s): %s\n", 20 + (uint32_t)sizeof(c), cp.ping_given ?
 	    "to the builder's cp_ping address" : "to the context's first DNS server", data_send(1, cp.ping4, c, sizeof(c)) ?
 	    "in the ring" : "NOT SENT");
 }
@@ -2127,7 +2295,7 @@ send_dns(void)
 	u[6] = (uint8_t)(sum >> 8);
 	u[7] = (uint8_t)sum;
 	cp.dns_sent_ms = now_ms();
-	say("cp: STAGE 7: one DNS question of %u bytes (the A record of example.com) sent up to the context's first DNS "
+	cp_say("cp: STAGE 7: one DNS question of %u bytes (the A record of example.com) sent up to the context's first DNS "
 	    "server: %s\n", 20 + ulen, data_send(17, cp.dns4, u, ulen) ? "in the ring" : "NOT SENT");
 }
 
@@ -2216,13 +2384,13 @@ rings_receive(void)
 				}
 			}
 			if (n < hdr || (frame[0] & 0xf8) != 0xf8) {
-				say("cp: from the CP on ring %u (%s): %u bytes that are no frame\n", i, ring_cfgs[i].name, n);
+				cp_say("cp: from the CP on ring %u (%s): %u bytes that are no frame\n", i, ring_cfgs[i].name, n);
 			} else if (frame[1] == CH_FMT || frame[1] == 236) {
 				fmt_received(frame + hdr, n - hdr);
 			} else if (frame[1] == CH_RFS) {
 				rfs_received(frame + hdr, n - hdr);
 			} else {
-				say("cp: from the CP on channel %u (%s): a frame of %u bytes (not looked into)\n", frame[1],
+				cp_say("cp: from the CP on channel %u (%s): a frame of %u bytes (not looked into)\n", frame[1],
 				    ring_cfgs[i].name, n);
 			}
 			bzero(frame, n);
@@ -2237,16 +2405,16 @@ static bool
 handle_msg(uint16_t v)
 {
 	if (!(v & MSG_VALID)) {
-		say("cp: the CP raised its message interrupt with %#x in its word (not a valid message)\n", v);
+		cp_say("cp: the CP raised its message interrupt with %#x in its word (not a valid message)\n", v);
 		return true;
 	}
 	if (v & MSG_CMD) {
 		switch (v & 0x3f) {
 		case CMD_INIT_START:
-			say("cp: the CP says INIT_START (it runs its main program)\n");
+			cp_say("cp: the CP says INIT_START (it runs its main program)\n");
 			write_rings();
 			send_msg(MSG_VALID | MSG_CMD | CMD_PIF_INIT_DONE);
-			say("cp: told the CP PIF_INIT_DONE\n");
+			cp_say("cp: told the CP PIF_INIT_DONE\n");
 			break;
 		case CMD_PHONE_START:
 			cp.phone_starts++;
@@ -2266,11 +2434,11 @@ handle_msg(uint16_t v)
 				ipc_wr32(IPC_ACCESS, 1);
 				cp.up = true;
 				set_state(3);
-				say("cp: the CP says PHONE_START: THE CP IS UP (its state word %#x: state %u, active %u)\n",
+				cp_say("cp: the CP says PHONE_START: THE CP IS UP (its state word %#x: state %u, active %u)\n",
 				    rd(cp.mbox, MBOX_ISSR(WORD_CP_STATE)), CP_STATE_STATUS(rd(cp.mbox, MBOX_ISSR(WORD_CP_STATE))),
 				    CP_STATE_ACTIVE(rd(cp.mbox, MBOX_ISSR(WORD_CP_STATE))));
 			} else if (cp.phone_starts < 5 || cp.phone_starts % 20 == 0) {
-				say("cp: the CP says PHONE_START again (%u times now)\n", cp.phone_starts);
+				cp_say("cp: the CP says PHONE_START again (%u times now)\n", cp.phone_starts);
 			}
 			cp.phone_start_ms = now_ms();
 			if (cp.link && !cp.link_acked) {
@@ -2280,7 +2448,7 @@ handle_msg(uint16_t v)
 			}
 			if (!cp.link && cp.stage >= 4 && !cp.nv_loaded) {
 				if (cp.phone_starts == 1) {
-					say("cp: stage 4 REFUSED: the CP has no NV data of its own (zeros): INIT_END is not sent, its protocol "
+					cp_say("cp: stage 4 REFUSED: the CP has no NV data of its own (zeros): INIT_END is not sent, its protocol "
 					    "stack is not started, the run stays at stage 3 (a CP with blank NV goes to its normal state by "
 					    "itself with a default identity and no calibration: never near a network)\n");
 				}
@@ -2294,20 +2462,20 @@ handle_msg(uint16_t v)
 				(void)fmt_send(0x01, 0x07, 0x01, lpm, sizeof(lpm));
 				send_msg(MSG_VALID | MSG_CMD | CMD_INIT_END);
 				cp.init_end_ms = cp.lpm_sent_ms = now_ms();
-				say("cp: \"LOW POWER MODE\" (the radio off) put in the ring for the CP, the first thing it will find; "
+				cp_say("cp: \"LOW POWER MODE\" (the radio off) put in the ring for the CP, the first thing it will find; "
 				    "then told the CP INIT_END\n");
 			}
 			break;
 		case CMD_CRASH_RESET:
 		case CMD_CRASH_EXIT:
-			say("cp: THE CP SAYS IT CRASHED (%s)\n", (v & 0x3f) == CMD_CRASH_RESET ? "CRASH_RESET" : "CRASH_EXIT");
+			cp_say("cp: THE CP SAYS IT CRASHED (%s)\n", (v & 0x3f) == CMD_CRASH_RESET ? "CRASH_RESET" : "CRASH_EXIT");
 			/* its reason, if it left text at the place Samsung's kernel reads one (the IPC memory's 2 KB at 2048 -
 			 * the old layout - or 63488): printable text only */
 			print_text("text at the IPC memory's 0x800:", cp.ipc + 0x800 + 4, 64);
 			print_text("text at the IPC memory's 0xF800:", cp.ipc + 0xf800 + 4, 64);
 			return false;
 		default:
-			say("cp: the CP sent command %#x (not one this driver knows)\n", v & 0x3f);
+			cp_say("cp: the CP sent command %#x (not one this driver knows)\n", v & 0x3f);
 			break;
 		}
 	}
@@ -2336,13 +2504,13 @@ poll_once(void)
 			alive = handle_msg(msg);
 		}
 		if (pending & ~(1u << (16 + IRQ_CP_MSG))) {
-			say("cp: the CP raised interrupts %#x (2 state, 3 active, 5-7 clock requests, 8 wake lock, 9 radio mode); "
+			cp_say("cp: the CP raised interrupts %#x (2 state, 3 active, 5-7 clock requests, 8 wake lock, 9 radio mode); "
 			    "its state word %#x, words 5-7 %#x %#x %#x\n", pending >> 16, state, rd(cp.mbox, MBOX_ISSR(5)),
 			    rd(cp.mbox, MBOX_ISSR(6)), rd(cp.mbox, MBOX_ISSR(7)));
 		}
 	}
 	if (state != last_state) {
-		say("cp: the CP's state word is now %#x (state %u, active %u)\n", state, CP_STATE_STATUS(state),
+		cp_say("cp: the CP's state word is now %#x (state %u, active %u)\n", state, CP_STATE_STATUS(state),
 		    CP_STATE_ACTIVE(state));
 		last_state = state;
 	}
@@ -2366,15 +2534,15 @@ start(void)
 		wr(cp.mbox, MBOX_ISSR(i), 0);
 	}
 	wr(cp.mbox, MBOX_ISSR(WORD_AP_STATE), AP_STATE_REV(cp.rev) | AP_STATE_DS(cp.ds) | AP_STATE_PDA_ACTIVE);
-	say("cp: the mailbox cleared; the AP's state word %#x (revision %u, dual SIM field %u, PDA active)\n",
+	cp_say("cp: the mailbox cleared; the AP's state word %#x (revision %u, dual SIM field %u, PDA active)\n",
 	    rd(cp.mbox, MBOX_ISSR(WORD_AP_STATE)), cp.rev, cp.ds);
 
-	say("cp: the IPC memory before the start: magic %#x access %#x\n", ipc_rd32(IPC_MAGIC), ipc_rd32(IPC_ACCESS));
+	cp_say("cp: the IPC memory before the start: magic %#x access %#x\n", ipc_rd32(IPC_MAGIC), ipc_rd32(IPC_ACCESS));
 
-	say("cp: AP2CP_CFG was %#x: writing 1, the CP's processor may run\n", rd(cp.cfg, 0));
+	cp_say("cp: AP2CP_CFG was %#x: writing 1, the CP's processor may run\n", rd(cp.cfg, 0));
 	cp.started = true;
 	wr(cp.cfg, 0, 1);
-	say("cp: AP2CP_CFG is %#x\n", rd(cp.cfg, 0));
+	cp_say("cp: AP2CP_CFG is %#x\n", rd(cp.cfg, 0));
 
 	until = now_ms() + 3000;
 	do {
@@ -2385,18 +2553,18 @@ start(void)
 		IOSleep(5);
 	} while (now_ms() < until);
 	if (CP_STATE_STATUS(state) == 0) {
-		say("cp: the CP did not report a state in 3 s (its word %#x)\n", state);
+		cp_say("cp: the CP did not report a state in 3 s (its word %#x)\n", state);
 		look_pmu("with the CP silent");
 		look_mbox("with the CP silent");
 		return false;
 	}
-	say("cp: THE CP'S BOOT LOADER RUNS: its state word %#x (state %u) %llu ms after the start\n", state,
+	cp_say("cp: THE CP'S BOOT LOADER RUNS: its state word %#x (state %u) %llu ms after the start\n", state,
 	    CP_STATE_STATUS(state), now_ms() - (until - 3000));
 
 	/* Android's order: only now, with the boot loader running, the old queues' pointers are zeroed and the magic
 	 * "BOOT" written (the boot loader clears the memory's first words itself when it starts: a magic written before
 	 * the start was gone, and the first question was never taken) */
-	say("cp: the IPC memory with the boot loader running: magic %#x access %#x, queue words %#x %#x %#x %#x\n",
+	cp_say("cp: the IPC memory with the boot loader running: magic %#x access %#x, queue words %#x %#x %#x %#x\n",
 	    ipc_rd32(IPC_MAGIC), ipc_rd32(IPC_ACCESS), ipc_rd32(IPC_RAW_TX_HEAD), ipc_rd32(IPC_RAW_TX_TAIL),
 	    ipc_rd32(IPC_RAW_RX_HEAD), ipc_rd32(IPC_RAW_RX_TAIL));
 	for (uint32_t off = 8; off <= IPC_RAW_RX_TAIL; off += 4) {
@@ -2405,18 +2573,18 @@ start(void)
 	ipc_wr32(IPC_MAGIC, MAGIC_BOOT);
 	__builtin_arm_dsb(0xf);
 	if (ipc_rd32(IPC_MAGIC) != MAGIC_BOOT) {
-		say("cp: the IPC memory's magic reads back %#x, not \"BOOT\"\n", ipc_rd32(IPC_MAGIC));
+		cp_say("cp: the IPC memory's magic reads back %#x, not \"BOOT\"\n", ipc_rd32(IPC_MAGIC));
 		return false;
 	}
 	/* and the AP's "boot confirm": its own state field 1 in its state word. The boot loader takes no question
 	 * before it (seen: without it the first question lay in the queue untouched for 5 s) */
 	wr(cp.mbox, MBOX_ISSR(WORD_AP_STATE), rd(cp.mbox, MBOX_ISSR(WORD_AP_STATE)) | AP_STATE_STATUS(1));
-	say("cp: the magic \"BOOT\" written, the AP's state word now %#x (its state field 1: boot confirmed)\n",
+	cp_say("cp: the magic \"BOOT\" written, the AP's state word now %#x (its state field 1: boot confirmed)\n",
 	    rd(cp.mbox, MBOX_ISSR(WORD_AP_STATE)));
 	if (!boot_ask(0x0000900d, 0x0000a00d) || !boot_ask(0x00009f00, 0x0000af00)) {
 		return false;
 	}
-	say("cp: the boot loader's handshake is complete; waiting for the CP's main program\n");
+	cp_say("cp: the boot loader's handshake is complete; waiting for the CP's main program\n");
 
 	until = now_ms() + 15000;
 	while (!cp.up && now_ms() < until) {
@@ -2426,7 +2594,7 @@ start(void)
 		IOSleep(1);
 	}
 	if (!cp.up) {
-		say("cp: the CP's main program did not report itself in 15 s\n");
+		cp_say("cp: the CP's main program did not report itself in 15 s\n");
 		look_pmu("with no PHONE_START");
 		look_mbox("with no PHONE_START");
 		return false;
@@ -2455,7 +2623,7 @@ data_stage(void)
 		d[1] = DATA_CID;
 		d[2] = 2;
 		strlcpy((char *)d + 3, cp.apn, 124);
-		say("cp: STAGE 6: defining data context %u with the builder's access point name (%u characters)\n", DATA_CID,
+		cp_say("cp: STAGE 6: defining data context %u with the builder's access point name (%u characters)\n", DATA_CID,
 		    (uint32_t)strlen(cp.apn));
 		cp.data_result = -1;
 		if (!fmt_send(0x0d, 0x01, 0x03, d, 127)) {
@@ -2470,13 +2638,13 @@ data_stage(void)
 			return now - cp.data_ms > 10000 ? "no answer to the data context's definition in 10 s" : NULL;
 		}
 		if (cp.data_result != 0x8000) {
-			say("cp: STAGE 6: THE CP REFUSED THE DEFINITION (result %#x): nothing else is tried\n", cp.data_result);
+			cp_say("cp: STAGE 6: THE CP REFUSED THE DEFINITION (result %#x): nothing else is tried\n", cp.data_result);
 			return "the CP refused the data context's definition";
 		}
 		/* accepted: the context activated: enable, the context's number, no user name, no password */
 		d[0] = 1;
 		d[1] = DATA_CID;
-		say("cp: STAGE 6: the definition is accepted; asking for the context's activation\n");
+		cp_say("cp: STAGE 6: the definition is accepted; asking for the context's activation\n");
 		cp.data_result = -1;
 		if (!fmt_send(0x0d, 0x04, 0x03, d, 101)) {
 			return "the activation could not be sent";
@@ -2490,10 +2658,10 @@ data_stage(void)
 			return now - cp.data_ms > 30000 ? "no answer to the activation in 30 s" : NULL;
 		}
 		if (cp.data_result != 0x8000) {
-			say("cp: STAGE 6: THE CP REFUSED THE ACTIVATION (result %#x): nothing else is tried\n", cp.data_result);
+			cp_say("cp: STAGE 6: THE CP REFUSED THE ACTIVATION (result %#x): nothing else is tried\n", cp.data_result);
 			return "the CP refused the activation";
 		}
-		say("cp: STAGE 6: THE ACTIVATION IS ACCEPTED %llu ms after it was asked; watching it\n", now - cp.data_ms);
+		cp_say("cp: STAGE 6: THE ACTIVATION IS ACCEPTED %llu ms after it was asked; watching it\n", now - cp.data_ms);
 		cp.data_step = 3;
 		cp.data_ms = now;
 		return NULL;
@@ -2512,7 +2680,7 @@ data_stage(void)
 				next_say = now + 60000;
 			} else if (now >= next_say) {
 				next_say = now + 60000;
-				say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu up %llu down\n", pdp.out,
+				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu up %llu down\n", pdp.out,
 				    pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in);
 			}
 			return NULL;
@@ -2532,11 +2700,11 @@ data_stage(void)
 			return NULL;
 		}
 		if (cp.stage >= 7 && !cp.have4) {
-			say("cp: STAGE 7: no IPv4 address and DNS server were read from the CP's address configuration: no packet "
+			cp_say("cp: STAGE 7: no IPv4 address and DNS server were read from the CP's address configuration: no packet "
 			    "is sent\n");
 		}
 		d[1] = DATA_CID;
-		say("cp: STAGE 6: %llu s with the context (%u status notes, %u address configurations, %u packets of %u bytes "
+		cp_say("cp: STAGE 6: %llu s with the context (%u status notes, %u address configurations, %u packets of %u bytes "
 		    "from the CP): asking for its deactivation\n", (now - cp.data_ms) / 1000, cp.data_notes, cp.data_configs,
 		    cp.data_packets, cp.data_bytes);
 		cp.data_result = -1;
@@ -2552,9 +2720,9 @@ data_stage(void)
 			return NULL;
 		}
 		if (cp.data_result < 0) {
-			say("cp: STAGE 6: no answer to the deactivation in 5 s (low power mode ends the context anyway)\n");
+			cp_say("cp: STAGE 6: no answer to the deactivation in 5 s (low power mode ends the context anyway)\n");
 		} else {
-			say("cp: STAGE 6: the deactivation's result %#x\n", cp.data_result);
+			cp_say("cp: STAGE 6: the deactivation's result %#x\n", cp.data_result);
 		}
 		cp.data_step = 5;
 		return "the data stage is over";
@@ -2566,11 +2734,11 @@ data_stage(void)
 static void
 print_state(void)
 {
-	say("cp: state %u; frames from the CP by ring:", cp.state);
+	cp_say("cp: state %u; frames from the CP by ring:", cp.state);
 	for (uint32_t i = 0; i < NRINGS; i++) {
-		say(" %s %u", ring_cfgs[i].name, cp.frames[i]);
+		cp_say(" %s %u", ring_cfgs[i].name, cp.frames[i]);
 	}
-	say("; control messages %u, file requests %u (%u answered: %u NV writes kept in RAM, %u NV reads; %u frames of other "
+	cp_say("; control messages %u, file requests %u (%u answered: %u NV writes kept in RAM, %u NV reads; %u frames of other "
 	    "data dropped unread), PHONE_START %u times, last phone state %d\n", cp.fmt_messages, cp.rfs_requests,
 	    cp.rfs_answered, cp.nv_writes_kept, cp.nv_reads_answered, cp.dropped[3], cp.phone_starts, cp.phone_state);
 	if (cp.mbox != 0) {
@@ -2589,7 +2757,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	thread_set_thread_name(current_thread(), "hakios.shannon");
 	/* not at once: the boot's own flood of lines would push these out of the log before the USB console has it */
 	IOSleep(cp.delay_s * 1000);
-	say("cp: stage %u asked for (1 a look, 2 load and check, 3 start, 4 the link, 5 the network)%s\n", cp.stage,
+	cp_say("cp: stage %u asked for (1 a look, 2 load and check, 3 start, 4 the link, 5 the network)%s\n", cp.stage,
 	    cp.nv_file == 2 ? ", with EFS's nv_data.bin (RAM copy)" : cp.nv_file ? ", with the builder's nv_data.bin" :
 	    ", no non-volatile data (zeros)");
 
@@ -2600,10 +2768,14 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	cp.pmu = ml_io_map(CP_PMU_PA, CP_PMU_BYTES);
 	cp.mbox = ml_io_map(CP_MBOX_PA, 0x1000);
 	cp.cfg = ml_io_map(CP_CFG_PA, 0x1000);
+#if CP_S5000AP
+	cp.gicd = 0;                                             /* not used by the 9820 paths */
+#else
 	cp.gicd = ml_io_map(CP_GICD_PA + 0x1000, 0x1000);       /* the page of the "set pending" words */
+#endif
 	cp.mem = hakios_physmap_wc(CP_MEM_PA, CP_MEM_BYTES);
 	if (cp.pmu == 0 || cp.mbox == 0 || cp.cfg == 0 || cp.mem == 0) {
-		say("cp: a mapping failed (PMU %d, mailbox %d, AP2CP_CFG %d, the CP's memory %d)\n", cp.pmu != 0, cp.mbox != 0,
+		cp_say("cp: a mapping failed (PMU %d, mailbox %d, AP2CP_CFG %d, the CP's memory %d)\n", cp.pmu != 0, cp.mbox != 0,
 		    cp.cfg != 0, cp.mem != 0);
 		set_state(101);
 		return;
@@ -2621,11 +2793,12 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	 * back (Samsung's daemon's mode 2 "re-init" after a reset assert and release, not run here) is tried on purpose with
 	 * cp_warm=1, the CP is left alone: no memory read, no secure call.
 	 */
+#if !CP_S5000AP
 	{
 		uint32_t seq = rd(cp.pmu, PMU_RESET_SEQ_STAT) & 7, warm = 0;
 
 		if (seq != 0 && (!PE_parse_boot_argn("cp_warm", &warm, sizeof(warm)) || warm == 0)) {
-			say("cp: the CP's power domain was started by an earlier kernel without a reset of the SoC "
+			cp_say("cp: the CP's power domain was started by an earlier kernel without a reset of the SoC "
 			    "(RESET_SEQUENCER_STATUS %u: a warm restart): its memory is the secure world's since that run's check, "
 			    "and touching it ended a run in an SError; the CP is left alone (a cold boot brings the modem; "
 			    "cp_warm=1 goes on anyway)\n", seq);
@@ -2633,6 +2806,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			return;
 		}
 	}
+#endif
 	look_mem();
 	if (!read_toc()) {
 		set_state(101);
@@ -2640,7 +2814,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	}
 	set_state(1);
 	if (cp.stage < 2) {
-		say("cp: stage 1 done: looked, nothing changed\n");
+		cp_say("cp: stage 1 done: looked, nothing changed\n");
 		return;
 	}
 
@@ -2652,7 +2826,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	set_state(2);
 	look_pmu("after the check");
 	if (cp.stage < 3) {
-		say("cp: stage 2 done: the image is loaded and accepted, the CP is not started\n");
+		cp_say("cp: stage 2 done: the image is loaded and accepted, the CP is not started\n");
 		return;
 	}
 
@@ -2675,11 +2849,11 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		if (cp.link && !cp.link_acked && now_ms() - cp.init_end_ms > 150 && now_ms() - cp.phone_start_ms > 350) {
 			cp.link_acked = true;
 			cp.lpm_sent_ms = now_ms();
-			say("cp: the CP has stopped repeating PHONE_START %llu ms after INIT_END: it took it, the link is up\n",
+			cp_say("cp: the CP has stopped repeating PHONE_START %llu ms after INIT_END: it took it, the link is up\n",
 			    now_ms() - cp.init_end_ms);
 		}
 		if (cp.link && !cp.link_acked && now_ms() - cp.init_end_ms > 4000) {
-			say("cp: the CP still repeats PHONE_START 4 s after INIT_END: it is stopped now\n");
+			cp_say("cp: the CP still repeats PHONE_START 4 s after INIT_END: it is stopped now\n");
 			why = "it did not take INIT_END";
 			break;
 		}
@@ -2690,7 +2864,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			kick = now_ms() + 200;
 		}
 		if (cp.link_acked && cp.phone_state != 1 && !cp.normal_asked && now_ms() - cp.lpm_sent_ms > 5000) {
-			say("cp: no \"low power mode\" from the CP 5 s after it was asked (its last phone state: %d): it is stopped now\n",
+			cp_say("cp: no \"low power mode\" from the CP 5 s after it was asked (its last phone state: %d): it is stopped now\n",
 			    cp.phone_state);
 			why = "it did not confirm low power mode";
 			break;
@@ -2700,19 +2874,19 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			uint64_t waited = now_ms() - cp.lpm_sent_ms;
 
 			if ((cp.sim_status == 0x82 || cp.sim_status == 0x83) && now_ms() - cp.sim_ms > 2000) {
-				say("cp: STAGE 5: the SIM is ready (status %#x) and the CP is in low power mode: asking for NORMAL mode "
+				cp_say("cp: STAGE 5: the SIM is ready (status %#x) and the CP is in low power mode: asking for NORMAL mode "
 				    "(the radio on; the phone will register on its network)\n", cp.sim_status);
 				cp.normal_asked = true;
 				cp.normal_ms = now_ms();
 				until = cp.normal_ms + 100000;          /* 100 s to register, at most */
 				ask_phone_state(2);
 			} else if (cp.sim_status >= 1 && cp.sim_status <= 8 && now_ms() - cp.sim_ms > 3000) {
-				say("cp: STAGE 5: the SIM is locked (status %#x: it wants a PIN or PUK). NO attempt is made. Staying in low "
+				cp_say("cp: STAGE 5: the SIM is locked (status %#x: it wants a PIN or PUK). NO attempt is made. Staying in low "
 				    "power mode and stopping\n", cp.sim_status);
 				why5 = "the SIM is locked";
 				break;
 			} else if (waited > 20000) {
-				say("cp: STAGE 5: no SIM ready 20 s after the link came up (its last status %#x; 0x80 no card, 0x81 card "
+				cp_say("cp: STAGE 5: no SIM ready 20 s after the link came up (its last status %#x; 0x80 no card, 0x81 card "
 				    "error, 0 initialising): normal mode is NOT asked for\n", cp.sim_status);
 				why5 = "no SIM ready";
 				break;
@@ -2739,7 +2913,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				back = data_stage();
 			}
 			if (back != NULL) {
-				say("cp: STAGE 5: %s (last registration state %d, %u changes, %u signal reports): asking for LOW POWER MODE\n",
+				cp_say("cp: STAGE 5: %s (last registration state %d, %u changes, %u signal reports): asking for LOW POWER MODE\n",
 				    back, cp.reg_state, cp.reg_changes, cp.signals);
 				cp.back_asked = true;
 				cp.back_ms = now_ms();
@@ -2752,7 +2926,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			}
 		}
 		if (cp.back_asked && cp.phone_state == 1 && now_ms() - cp.back_ms > 1500) {
-			say("cp: STAGE 5: the CP is in low power mode again %llu ms after it was asked\n", now_ms() - cp.back_ms);
+			cp_say("cp: STAGE 5: the CP is in low power mode again %llu ms after it was asked\n", now_ms() - cp.back_ms);
 			break;
 		}
 		if (go != 0) {
@@ -2781,7 +2955,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			static const uint8_t read_ad[6] = { 0xb0, 0xad, 0x6f, 0x00, 0x00, 0x04 };
 
 			cp.sim_asked = true;
-			say("cp: one SIM file read asked (EF_AD, 4 bytes, no identity in it)\n");
+			cp_say("cp: one SIM file read asked (EF_AD, 4 bytes, no identity in it)\n");
 			(void)fmt_send(0x05, 0x05, 0x02, read_ad, sizeof(read_ad));
 		}
 		if (cp.version_answered && !cp.bands_asked && cp.phone_state == 1) {
@@ -2806,19 +2980,19 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		}
 	}
 	if (cp.normal_asked) {
-		say("cp: STAGE 5 SUMMARY: normal mode asked; registered: %s; last registration state %d; %u changes of it; %u "
+		cp_say("cp: STAGE 5 SUMMARY: normal mode asked; registered: %s; last registration state %d; %u changes of it; %u "
 		    "signal reports; low power again: %s; NV writes the CP asked for and that were dropped: %u\n",
 		    cp.registered_ms != 0 ? "YES" : "no", cp.reg_state, cp.reg_changes, cp.signals,
 		    cp.back_asked && cp.phone_state == 1 ? "confirmed" : "NOT confirmed", cp.writes_dropped);
 	}
 	if (cp.data_step != 0) {
-		say("cp: STAGE 6 SUMMARY: the data stage got to step %u (1 defined, 2 activation asked, 3 active, 4 deactivation "
+		cp_say("cp: STAGE 6 SUMMARY: the data stage got to step %u (1 defined, 2 activation asked, 3 active, 4 deactivation "
 		    "asked, 5 over); %u status notes, %u address configurations, %u packets of %u bytes from the CP on the data "
 		    "channels\n", cp.data_step, cp.data_notes, cp.data_configs, cp.data_packets,
 		    cp.data_bytes);
 	}
 	if (cp.stage >= 7 && cp.data_step != 0) {
-		say("cp: STAGE 7 SUMMARY: up %u packets of %u bytes; down %u packets of %u bytes: echo %s (%llu ms), DNS %s (%llu ms, "
+		cp_say("cp: STAGE 7 SUMMARY: up %u packets of %u bytes; down %u packets of %u bytes: echo %s (%llu ms), DNS %s (%llu ms, "
 		    "response code %u, %u answers), not ours %u, IPv6 %u, MALFORMED %u; the zero-copy ring's next slot to offer %u, to "
 		    "take %u\n", cp.data_up, cp.data_up_bytes, cp.data_packets, cp.data_bytes, cp.ping_ms != 0 ? "ANSWERED" :
 		    "not answered", cp.ping_ms, cp.dns_ms != 0 ? "ANSWERED" : "not answered", cp.dns_ms, cp.dns_rcode,
@@ -2922,6 +3096,6 @@ hakios_shannon_init(void)
 	if (kernel_thread_start(cp_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
-		say("cp: no thread\n");
+		cp_say("cp: no thread\n");
 	}
 }
