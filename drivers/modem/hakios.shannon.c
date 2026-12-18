@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl866-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl866-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl867-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl867-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1191,19 +1191,33 @@ load_and_check(void)
 	uint32_t answer;
 	uint64_t mode;
 
+#if CP_S5000AP
+	/*
+	 * gl867-diag: on the S10 the image is copied while the CP is still held in reset (CP_STATUS 0); only then is its
+	 * power domain started (Samsung's 9820 cp_init) and the secure world asked (mode 2, mode 0). gl866-diag showed
+	 * the CP's memory changing during and after the 9.4 s MAIN copy when cp_init was done before it: every piece
+	 * matched right after its copy but the whole image's CRC differed and changed again 100 ms later, so the CP was
+	 * already running while its image was written. (AP2CP_CFG is not touched here: reading it at this stage is a bus
+	 * error, seen as an SError panic in gl865-diag; it is read and written only in start(), as on the S9.)
+	 * On the S9 the order stays cp_init -> mode 2 -> copy -> mode 0.
+	 */
+	cp_say("cp: the image is loaded while the CP is held in reset: CP_STATUS %#x, CP_CONFIGURATION %#x\n",
+	    rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_CONFIGURATION));
+	if (rd(cp.pmu, PMU_CP_STATUS) & CP_STATUS_READY) {
+		cp_say("cp: the CP's power domain is ALREADY up before the load (CP_CONFIGURATION %#x): a warm boot?\n",
+		    rd(cp.pmu, PMU_CP_CONFIGURATION));
+	}
+#else
 	if (!cp_power_first()) {
 		return false;
 	}
-#if CP_S5000AP
-	/* AP2CP_CFG is not touched in this stage: reading it here (after cp_init, before the SMC image check) is a bus
-	 * error, seen as an SError panic in gl865-diag. It is read and written only in start(), as on the S9. */
-#endif
 	smc(SMC_SSS_CLK, 0, 0, 0);
 	answer = (uint32_t)smc(SMC_CP, 2, 0, 0);
 	smc(SMC_SSS_CLK, 1, 0, 0);
 	cp_say("cp: the secure world asked to open the CP's memory for loading (mode 2): it answered %#x (%s)\n", answer,
 	    smc_error(answer));
 	/* (Samsung's daemon goes on whatever this answers: "CP not working" is what a CP that never ran gives) */
+#endif
 
 	if (!copy_entry(cp.boot) || !copy_entry(cp.main)) {
 		cp_say("cp: the image in the CP's memory is not the image in RADIO: the secure world is not asked, nothing started\n");
@@ -1234,6 +1248,19 @@ load_and_check(void)
 	if (!fill_nv()) {
 		return false;
 	}
+
+#if CP_S5000AP
+	/* the image is in place: start the CP's power domain (Samsung's 9820 cp_init), then the secure world's mode 2
+	 * and mode 0 (the image check). */
+	if (!cp_power_first()) {
+		return false;
+	}
+	smc(SMC_SSS_CLK, 0, 0, 0);
+	answer = (uint32_t)smc(SMC_CP, 2, 0, 0);
+	smc(SMC_SSS_CLK, 1, 0, 0);
+	cp_say("cp: the secure world asked to open the CP's memory for loading (mode 2): it answered %#x (%s)\n", answer,
+	    smc_error(answer));
+#endif
 
 	mode = cp.mem_table ? CP_MEM_PA : 0;
 	smc(SMC_SSS_CLK, 0, 0, 0);

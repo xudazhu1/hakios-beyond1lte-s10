@@ -2,12 +2,12 @@
 
 > 开始：2026-12-18。当前状态：阶段 0 `gl857` 与阶段 1 `gl859-diag` 均已实机通过（`bootable-gl857`、`bootable-gl859`）；
 > `gl860-diag` 走通 9820 `cp_init`/BOOT，`gl861-diag` 确认 MAIN 的 256 KB 块 EIO，`gl862-diag` 定位为单块尾部请求 `OCS 27`，
-> `gl863-diag` 对齐 32 块读取后所有块读成功但 MAIN 回读 CRC 不符；`gl864-diag` 实机证明 UFS 读出的 MAIN 数据完全正确且稳定
-> （读出 CRC `0x86a61c5e` == TOC，无 `DIFFER`），问题在写入 CP 内存之后（CP 内存回读 CRC 每次不同）。
-> `gl865-diag` 实机在阶段 2 读取 `AP2CP_CFG`（0x15020000）时触发 **SError panic**（`cp_thread → hakios_say → vsnprintf` 栈，
-> ESR `0xbe000011`；此阶段/SMC 检查前不能读 AP2CP_CFG），未打 `bootable-gl865` tag。已移除该读取并打包 `gl866-diag`：
-> 保留每片 memcpy 后 DSB 立即比较 CP 内存与读取数据、拷贝后立即与 100 ms 后两次 CP 内存 CRC 复测（观察是否 `IT CHANGED`）
-> 与 PMU 寄存器打印；仍 `cp=2`，待刷机抓日志定位写入/回读不一致。
+> `gl863-diag` 对齐 32 块读取后所有块读成功但 MAIN 回读 CRC 不符；`gl864-diag` 实机证明 UFS 读出的 MAIN 数据完全正确且稳定。
+> `gl866-diag` 实机进一步定位：每片写后立即比较**全部一致**（无 `differs right after the copy`）、双读无差异、BOOT 稳定，
+> 但 MAIN 整段 CRC 在拷贝刚结束时 `0x844b85ee`、100 ms 后 `0xb521ef90` **(IT CHANGED)** → 数据是在写入**之后被持续改写**
+> （外部写入者，最可能是 CP 核心：此前 `cp_power_first()` 的 9820 `cp_init` 在拷贝**之前**就释放了 CP，CP 一边运行一边改自身内存）。
+> 已打包 `gl867-diag`：S5000AP 改为 **先在 CP 保持复位（CP_STATUS=0）时拷贝 TOC/BOOT/MAIN/VSS/NV，拷贝完再 `cp_power_first()`
+> （9820 `cp_init`）与 SMC mode 2 / mode 0 镜像校验**；仍不碰 `AP2CP_CFG`、不写闪存，待刷机抓日志（期望阶段 2 全部通过进入 `state=2`）。
 
 ## 0. 目标与现状
 
@@ -123,7 +123,8 @@
   - ✅/🔶 `gl863-diag`：阶段 2 对齐多块读取（`cp=2`，不写 `AP2CP_CFG`、不启动 CP、不写闪存）：`radio_read_aligned(name, dst, src_off, size)` 按 4 KB 对齐、每次最多 32 块（128 KB），源偏移向下对齐并用 128 KB scratch 拷贝需求字节，每块 3 次重试。实机：MAIN 的 304 个对齐 32 块全部读取成功、无 OCS/重试，BOOT CRC 一致；但 MAIN 回读 CRC `0x6e867a71` != `0x86a61c5e`（DIFFERENT），安全退出 `state=102`。
   - ✅/🔶 `gl864-diag`：MAIN CRC 不一致诊断（`cp=2`，不启动 CP、不写闪存）。实机：BOOT 读出/CP 内存/表三者一致；MAIN 双读无 `DIFFER`，**读出数据 CRC `0x86a61c5e` == TOC（UFS 读正确且稳定）**，但 CP 内存回读 CRC `0xcdfbfdf8`（与 gl863 的 `0x6e867a71` 不同）；安全退出 `state=102`，未写 AP2CP_CFG、未启动 CP。
   - ⚠️ `gl865-diag`（未打 tag）：阶段 2 上电后读 `AP2CP_CFG` 触发 **SError panic**（`Unhandled implementation specific error`，ESR `0xbe000011`，ELR 在 `vsnprintf`，栈 `cp_thread → hakios_say → vsnprintf → ___doprnt → fleh_serror`）。确认 `AP2CP_CFG` 在此阶段（`cp_init` 后、SMC mode 0 镜像检查前）不可读；该读取已移除，只保留在将来 start()/镜像检查后按 S9/Samsung 方式操作。该版虽能开机到驱动运行但随后 panic，不算可稳定开机，未打 tag。
-  - ⏳ `gl866-diag`：CP 内存回读不一致定位（仍 `cp=2`，不启动 CP、不写闪存；不碰 `AP2CP_CFG`）：保留 `radio_read_aligned` 每片 `memcpy` 后 `DSB` + 立即 `memcmp` CP 内存与读取数据（前 5 片差异打印 RADIO 偏移/首差字节写入值/读回值 + 总差异片数）、`copy_entry` 拷贝后立即与 `IOSleep(100)` 后两次 CP 内存 CRC（打印是否 `IT CHANGED`）及 PMU 寄存器（`CP_CONFIGURATION/CP_STATUS/CP_OUT/CP_IN`）；前缀 `[gl866-diag]`。待刷机抓日志区分写入立即不可见 vs 之后被改写。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+  - ✅/🔶 `gl866-diag`：CP 内存回读不一致定位（`cp=2`，不碰 `AP2CP_CFG`）。实机：每片写后立即比较全部一致（无 `differs right after the copy`、无重试/OCS、双读无差异），BOOT 稳定；MAIN 读出 CRC `0x86a61c5e` == TOC，但 CP 内存刚拷完 CRC `0x844b85ee`，100 ms 后 `0xb521ef90` **(IT CHANGED)** → CP 内存被外部持续改写（CP 核心此前在 `cp_init` 后已释放、在加载期间运行）。失败后安全退出 `state=102`（未写 `AP2CP_CFG`、未启动 CP）。
+  - ⏳ `gl867-diag`：阶段 2 顺序改为「CP 复位时加载，再上电校验」（仍 `cp=2`，不碰 `AP2CP_CFG`、不写闪存）：S5000AP 下 `load_and_check()` 不再在拷贝前调用 `cp_power_first()`/SMC mode 2，而是先记录/打印 `CP_STATUS`/`CP_CONFIGURATION` 并 **在 CP 保持复位时拷贝 TOC/BOOT/MAIN/VSS/NV**（期间 CP 不能运行改内存）；拷贝完成后才调用 `cp_power_first()`（9820 `cp_init`）→ SMC mode 2（开/关 SSS 时钟）→ SMC mode 0 镜像校验（`CP_MEM_PA` 若 `mem_table`，遇 `0x100` 用 mode 8 续跑）。S9 保持原顺序（`cp_init` → mode 2 → 拷贝 → mode 0）。保留全部 gl866 诊断日志（每片立即比较、双读比较、立即/100 ms 后 CRC、PMU 寄存器）；若拷贝前 CP_STATUS 已为 1 会打印 `ALREADY up before the load` 警告。诊断前缀 `[gl867-diag]`。待刷机抓日志：期望拷贝期间 `CP_STATUS 0/CP_CONFIGURATION 0`、各段 CRC 与 TOC 一致（MAIN `0x86a61c5e`）、100 ms 后不变；随后 `cp_init` 成功、mode 2 回答（可能 `0xb`）、mode 0 安全校验回答 0，阶段 2 完成 `state=2` 并打印 `stage 2 done`。之后：`cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
 - **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
 - **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
 - **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
@@ -236,4 +237,12 @@
   - 保留 gl865 新增的其余诊断：`radio_read_aligned` 每片 `memcpy` 后 `__builtin_arm_dsb(0xf)` 并立即 `memcmp(dst, scratch)`（不一致前 5 片打印 `piece at ... the CP's memory differs right after the copy (RADIO byte ...: wrote %02x, read %02x)`，结尾打印总差异片数）；`copy_entry()` 拷贝后立即算 CP 内存 CRC，`IOSleep(100)` + DSB 后再算一次，打印 `the CP's memory's CRC 100 ms later is %#x%s; CP_CONFIGURATION %#x, CP_STATUS %#x, CP_OUT %#x, CP_IN %#x`（`%s` 为 ` (IT CHANGED)` 或空）；移除了日志里对 `AP2CP_CFG`（`rd(cp.cfg,0)`）的读取。其余同 gl864（每片双读比较、对齐 32 块、3 次重试、TOC/BOOT/MAIN/VSS、S9 路径不变）。
   - 诊断前缀 `[gl866-diag]`（两文件）。S9 主机测试通过、S10 分支主机编译通过。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl866-diag.tar`，SHA-256 `a0bd2025697edc76977f296a1e6e458d223ccb0dde6951a5ccb30b36075ea466`；基底仍 `gl857-base.tar`；kernel 16,897,200 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
-  - 待刷机抓 `[gl866-diag] cp:` 日志：看是否有 `the CP's memory differs right after the copy`（写入立即不可见）与 `100 ms later ... (IT CHANGED)`（之后被改写），以及 `the data as read from RADIO has CRC ...; the CP's memory reads back as CRC ...` 三值对比。
+  - 实机日志（`logs/usb-console-gl866-diag.txt`，COM8 打开后 60 s；刷入本镜像后开机成功）：
+    - BOOT：`the data as read from RADIO has CRC 0x61f2df69; the CP's memory reads back as CRC 0x61f2df69; the table's is 0x61f2df69: THE SAME`，100 ms 后仍 `0x61f2df69`，`CP_CONFIGURATION 0x1, CP_STATUS 0x1, CP_OUT 0x1038, CP_IN 0x10`。
+    - MAIN 拷贝耗时 9428 ms，无任何 `differs right after the copy`、无 `pieces differed`、无重试/OCS：`the data as read from RADIO has CRC 0x86a61c5e; the CP's memory reads back as CRC 0x844b85ee; the table's is 0x86a61c5e: DIFFERENT`；随后 `the CP's memory's CRC 100 ms later is 0xb521ef90 (IT CHANGED); CP_CONFIGURATION 0x1, CP_STATUS 0x1, CP_OUT 0x1038, CP_IN 0x10`。
+    - 解析：每个 128 KB 片写入 CP 内存后立即比较都等于读到的数据；但整段 MAIN 的 CRC 不一致，且 100 ms 后又变了 → 写入本身正确，**CP 内存在拷贝期间/之后被另一个执行者持续改写**。最可能：`cp_power_first()` 在拷贝**之前**完成了 9820 `cp_init`（`CP_CTRL_S=0x8`、`CP_CONFIGURATION=1`、`CP_STATUS=1`），CP 核心已开始运行并修改自身内存（BOOT 区未被改到、MAIN 区被改）。失败后安全退出 `state=102`，未写 `AP2CP_CFG`、未启动 CP。`bootable-gl866` tag = 主仓库 `b028794` / XNU `af80450`。
+- `gl867-diag`（诊断版，阶段 2 `cp=2` 改为“CP 复位时加载，再上电校验”；仍不碰 `AP2CP_CFG`、不写闪存）：
+  - `load_and_check()`（仅 S5000AP）：开头不再调用 `cp_power_first()`/SMC mode 2，改为打印 `cp: the image is loaded while the CP is held in reset: CP_STATUS %#x, CP_CONFIGURATION %#x`（若 `CP_STATUS & 1` 则再打印 `ALREADY up before the load ... a warm boot?` 警告），然后照常复制 BOOT/MAIN/TOC/VSS、NV 填零（此时 CP 应保持复位，不能运行改写内存）；全部拷贝完成后才 `if (!cp_power_first()) return false;`（9820 `cp_init`）→ SMC mode 2（SSS 时钟开/关）并打印回答 → SMC mode 0 镜像校验（`mode = cp.mem_table ? CP_MEM_PA : 0;`、`0x100 → mode 8` 续跑）。S9 路径保持原顺序（`cp_power_first` → mode 2 → 拷贝 → mode 0）。
+  - 保留全部 gl866 诊断（每片双读比较、每片写后 DSB 立即比较、拷贝后立即与 100 ms 后两次 CP 内存 CRC、BOOT/MAIN/VSS 三值 CRC、PMU 寄存器日志）；不再读取 `AP2CP_CFG`。诊断前缀 `[gl867-diag]`（两文件）。S9 主机测试通过、S10 分支主机编译通过。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl867-diag.tar`，SHA-256 `bcdd829fba181e5aca6b126ad890818515f15d13a80c03a120fcbbc741a38073`；基底仍 `gl857-base.tar`；kernel 16,897,200 字节，cmdline 503 字节（`cp=2 cp_delay=10`）；loader/ramdisk/kernel.ver 与 gl857 相同。
+  - 待刷机抓 `[gl867-diag] cp:` 日志：期望拷贝期间日志里 `CP_STATUS 0/CP_CONFIGURATION 0`、无 `differs right after`/`IT CHANGED`、MAIN CRC == `0x86a61c5e`；拷贝完成后 `cp_init`（`CP_CTRL_S 0 -> 0x8`、`power domain is up`）→ mode 2 回答 → `THE SECURE WORLD'S CHECK ... (mode 0, memory 0xf0000000, BOOT 8176, MAIN 39823264)` 回答 0，随后 `state=2`、`cp: stage 2 done: the image is loaded and accepted, the CP is not started`。若仍有异常按日志证据继续调整。
