@@ -80,6 +80,10 @@ for name, data in entries:
         data = new_loader
         print('loader.efi: 替换为 %s（%d 字节，与原条目等长）' % (loader_path, len(data)))
     if name == b'cmdline':
+        if b'autounlock=' in data:
+            toks = [t for t in data.rstrip(b'\0').decode('ascii').split() if not t.startswith('autounlock=')]
+            data = ' '.join(toks).encode('ascii') + b'\0'
+            print('cmdline: 去掉 autounlock=（不再开机自动解锁）')
         if shub:
             # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
             data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'

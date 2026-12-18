@@ -1744,9 +1744,6 @@ CONFIG_MODEM_AGAIN=y
 # read by hakios.exec.c (kernel)
 # CONFIG_APPLOG_NAME is not set
 
-# read by inject_sb.c (user space)
-# CONFIG_AUTOUNLOCK is not set
-
 # the brightness the user sets (Control Center's slider, Settings) is taken to the panel
 # CONFIG_BRIGHTNESS_BRIDGE is not set
 

@@ -10,7 +10,7 @@
 - **爱思助手侧载安装**：`svc_installation_proxy` 通过 `IXAppInstallCoordinator installApplication:...` 安装 IPA（`options` 关闭 `performAPFSClone`）；`installd` 由 `libhi.dylib` 做代码签名校验绕过（swizzle `+[MICodeSigningVerifier _validateSignatureAndCopyInfoForURL:withOptions:error:]`）；`SpringBoard` 由 `libhakios.sb.dylib` 放行免签/砸壳 App 的信任状态（`FBSApplicationInfo` 等）。
 - **显示色域兼容**：loader 把设备树 `artwork-display-gamut` 写为 `sRGB`（`xnuloader/devicetree.c`，不传 `gamut=p3` 时），避免 WebKit 使用 10-bit 表面导致 Safari 网页黑屏；同时用 `libhc.dylib`（`userland/src/inject_cui.c`）对第三方 App 的 CoreUI 资源查询做 sRGB→P3 回退，解决仅带 P3 资源的脱壳 App（如计算器 `com.calc.iphone`）启动 `SIGTRAP` 闪退。
   - `libhc` 注入规则：`/redwood/etc/inject.conf` 中 `/redwood/lib/libhc.dylib @app`（通配所有位于 `/private/var/containers/Bundle/Application/` 下的第三方 App；系统 App / Safari 不注入）。
-  - 正式版 cmdline 长度 486 字节（含 `autounlock=1`），无任何调试参数。
+  - 正式版 cmdline 长度 486 字节（旧基底含 `autounlock=1`；gl870 起打包时已去掉该参数，开机停在锁屏等待上滑），无任何调试参数。
 
 ## 2. 关键坑与结论（以后改 USB/安装/注入先看这里）
 
