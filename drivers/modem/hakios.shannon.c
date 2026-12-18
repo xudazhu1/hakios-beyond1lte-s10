@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl865-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl865-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl866-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl866-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1070,9 +1070,9 @@ copy_entry(const struct toc_entry *e)
 		IOSleep(100);
 		__builtin_arm_dsb(0xf);
 		crc_later = crc32_of(dst, e->size);
-		cp_say("cp: %s: the CP's memory's CRC 100 ms later is %#x%s; AP2CP_CFG %#x, CP_CONFIGURATION %#x, CP_STATUS %#x, "
-		    "CP_OUT %#x\n", e->name, crc_later, crc_later == crc ? "" : " (IT CHANGED)", rd(cp.cfg, 0),
-		    rd(cp.pmu, PMU_CP_CONFIGURATION), rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_OUT));
+		cp_say("cp: %s: the CP's memory's CRC 100 ms later is %#x%s; CP_CONFIGURATION %#x, CP_STATUS %#x, CP_OUT %#x, "
+		    "CP_IN %#x\n", e->name, crc_later, crc_later == crc ? "" : " (IT CHANGED)", rd(cp.pmu, PMU_CP_CONFIGURATION),
+		    rd(cp.pmu, PMU_CP_STATUS), rd(cp.pmu, PMU_CP_OUT), rd(cp.pmu, PMU_CP_IN));
 		return crc_later == e->crc && crc == e->crc;
 	}
 #else
@@ -1195,18 +1195,8 @@ load_and_check(void)
 		return false;
 	}
 #if CP_S5000AP
-	{
-		/* gl865-diag: if S-Boot left AP2CP_CFG's bit 0 set, the CP may have started its boot ROM when cp_init
-		 * released it (and can be writing its own memory): read it, clear bit 0 and wait, before the load. */
-		uint32_t cfg = rd(cp.cfg, 0);
-
-		cp_say("cp: AP2CP_CFG is %#x after the power domain is up\n", cfg);
-		if (cfg & 1u) {
-			wr(cp.cfg, 0, cfg & ~1u);
-			IOSleep(5);
-			cp_say("cp: AP2CP_CFG had bit 0 set; cleared to %#x and waited 5 ms\n", rd(cp.cfg, 0));
-		}
-	}
+	/* AP2CP_CFG is not touched in this stage: reading it here (after cp_init, before the SMC image check) is a bus
+	 * error, seen as an SError panic in gl865-diag. It is read and written only in start(), as on the S9. */
 #endif
 	smc(SMC_SSS_CLK, 0, 0, 0);
 	answer = (uint32_t)smc(SMC_CP, 2, 0, 0);
