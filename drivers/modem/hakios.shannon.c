@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl867-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl867-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl868-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl868-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 

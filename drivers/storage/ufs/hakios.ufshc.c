@@ -309,6 +309,17 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
  */
 #define UFSHC_S9_MEM_PA     EXYNOS9810_MEM_UFS_PA
 #define UFSHC_S9_MEM_BYTES  EXYNOS9810_MEM_SIZE(UFS)
+/*
+ * The S10's own-mode memory: 4 MB below 4 GB, outside XNU's RAM and outside the CP's reserve. It first sat at
+ * 0xF2000000, which is inside Samsung's beyond1lte "modem_if" (0xF0000000 + 0xB900000, the Shannon CP's memory):
+ * loading the CP's MAIN image there overwrote these slots' buffers and lists while they were in use (first an OCS
+ * 0x27 on a read, then the image read back changed; gl860-867-diag). 0xE8000000 is in the lower bank's free gap
+ * between the loader's payload block (0xE0000000 + 64 MB) and pstore (0xEB308000), clear of the ABOX ring
+ * (0xC1000000), the display (0xD4...), the camera (0xD8..., 0xDC...), the CP (0xF0000000..0xFD900000) and XNU's
+ * RAM in the bank at 0x880000000.
+ */
+#define UFSHC_S10_MEM_PA    0xE8000000ULL
+#define UFSHC_S10_MEM_BYTES 0x400000ULL
 
 struct ufshc_soc {
 	const char *name;
@@ -384,7 +395,7 @@ static const struct ufshc_soc hc_socs[] = {
 		.name = "exynos9820", .pa = UFSHC_EXY_HCI, .size = 0x200, .vs_pa = UFSHC_EXY_VS, .vs_size = 0x200,
 		.prdt_bytes = true, .prd_entry = 128, .prd_max = 4096, .rsp_offset = 1024, .rsp_length = 1024,
 		.prdt_offset = 2048, .clear_with_ones = true, .dma32 = true, .slot_buffer = 256u << 10,
-		.carve_pa = 0xF2000000ULL, .carve_size = 0x400000ULL, .carve_wc = 512u << 10,
+		.carve_pa = UFSHC_S10_MEM_PA, .carve_size = UFSHC_S10_MEM_BYTES, .carve_wc = 512u << 10,
 		.default_step = 5, .dma_lo = 0x80000000ULL, .dma_hi = 0x100000000ULL,
 		.default_slots = 4, .cnr = true,
 		.look = exynos_look, .adopt = exynos_adopt, .nexus = exynos_nexus, .give_back = exynos_give_back,
@@ -518,7 +529,7 @@ hc_say(const char *format, ...)
 	}
 	va_end(list);
 	printf("%s", line);
-	hakios_say("[gl867-diag] %s", line);        /* gl862..867-diag: also to the console (printf does not reach it) */
+	hakios_say("[gl868-diag] %s", line);        /* gl862..868-diag: also to the console (printf does not reach it) */
 	if (hc_direct) {
 		loader_log_line(line);  /* ufs=3: into the loader's log as it happens (printf does not reach it) */
 		return;
