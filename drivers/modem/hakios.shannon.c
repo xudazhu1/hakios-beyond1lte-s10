@@ -102,13 +102,13 @@
  *      waited for, the boot loader's two questions (0x900D, answer 0xA00D; 0x9F00, answer 0xAF00), then the
  *      running CP's INIT_START, the ring table written, PIF_INIT_DONE, and its PHONE_START: "THE CP IS UP".
  *      It is watched for cp_wait seconds (20) and then put back in reset.
- *   4  that, and the link, ONLY with the phone's own NV data loaded (cp_nv=1): the one command this driver ever
+ *   4  that, and the link, ONLY with the phone's own NV data loaded (cp_nv=1 or 2): the one command this driver ever
  *      sends that changes anything, "phone state: low power mode" (Samsung IPC's power group 0x01, number 0x07,
  *      "execute", the two bytes 01 00: what Android sends for airplane mode), is put in the ring first, then
  *      INIT_END is said (and said again on every PHONE_START until the CP stops repeating it: it looks at the one
  *      message word about every 100 ms, and anything written there sooner replaces INIT_END). The running
  *      CP otherwise goes to its NORMAL state by itself, receiver on, looking for a network (seen on 12 Nov 2026 with
- *      zeros for NV; never again: with zeros or without cp_nv=1 this stage is refused and the run stays at stage
+ *      zeros for NV; never again: with zeros or without cp_nv=1/2 this stage is refused and the run stays at stage
  *      3). The CP is stopped at once if its next "phone state" is not low power, if none comes in 5 s, or if a
  *      registration state other than "none" is ever reported. Everything the CP sends is logged (the channel, the
  *      message's group, number and type, its length; the phone state, the SIM status bytes, the registration state;
@@ -150,9 +150,9 @@
  *      against the ring's length and against what was offered, a length over 2048 is a malformed packet, and a
  *      packet is copied out before it is looked at.
  *
- * NEVER DONE HERE: no partition is written; EFS is not read; no request that sets an identity, a band, a power or
- * a calibration value, no test or factory mode, no PIN; the radio is on only in stage 5. An answer that could carry
- * an identity is logged as its length only.
+ * NEVER DONE HERE: no partition is written; EFS is read only with cp_nv=2 (read-only, never mounted, never written);
+ * no request that sets an identity, a band, a power or a calibration value, no test or factory mode, no PIN; the radio
+ * is on only in stage 5. An answer that could carry an identity is logged as its length only.
  *
  * kern.hakios.cp.state reads where it got to (the stage reached, 100 + a stage that failed, 200 stopped);
  * kern.hakios.cp.go: 1 the state printed, 2 the CP stopped (reset asserted), 3 the version asked again.
@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl870-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl870-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl871-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl871-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
