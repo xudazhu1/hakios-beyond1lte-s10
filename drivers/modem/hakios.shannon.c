@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl858-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl858-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl859-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl859-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -775,6 +775,9 @@ read_toc(void)
 		if (error == 0) {
 			break;
 		}
+		if (waited == 20) {
+			cp_say("cp: still waiting for the RADIO partition after 10 s (error %d)\n", error);
+		}
 		IOSleep(500);
 	}
 	if (error != 0 || size < sizeof(head)) {
@@ -812,23 +815,29 @@ read_toc(void)
 		return false;
 	}
 	/* the image's own memory table, 0xA0 into BOOT: "MEMn", the CP's size, the rest's size, a count, then
-	 * (tag, offset, size) entries. Samsung's kernel gives the secure world the memory's address when it is there. */
+	 * (tag, offset, size) entries. Samsung's kernel gives the secure world the memory's address when it is there.
+	 * Read from the RADIO partition at BOOT's offset (read through the partition reader, not assumed to be in the
+	 * first 4 KB: the 9820 image's BOOT can sit further in). */
 	{
-		uint32_t at = cp.boot->offset + 0xa0;
+		uint64_t at = (uint64_t)cp.boot->offset + 0xa0;
+		uint8_t tab[16 + 12 * 10];
 		uint32_t tag = 0, count = 0;
 
-		if (cp.boot->offset < sizeof(head) - 0xa0 - 16 - 12 * 5) {
-			memcpy(&tag, head + at, 4);
-			memcpy(&count, head + at + 12, 4);
+		bzero(tab, sizeof(tab));
+		if (hakios_ufs_read_partition("RADIO", at, tab, sizeof(tab), NULL) == 0) {
+			memcpy(&tag, tab, 4);
+			memcpy(&count, tab + 12, 4);
+		} else {
+			cp_say("cp: the memory table at RADIO + %#llx could not be read\n", at);
 		}
 		cp.mem_table = (tag & 0xffffff00u) == 0x4d454d00u && count >= 1 && count <= 10;     /* the 9820 map has up to 10 */
 		if (cp.mem_table) {
 			for (uint32_t i = 0; i < count; i++) {
 				uint32_t t, a, s;
 
-				memcpy(&t, head + at + 16 + 12 * i, 4);
-				memcpy(&a, head + at + 20 + 12 * i, 4);
-				memcpy(&s, head + at + 24 + 12 * i, 4);
+				memcpy(&t, tab + 16 + 12 * i, 4);
+				memcpy(&a, tab + 20 + 12 * i, 4);
+				memcpy(&s, tab + 24 + 12 * i, 4);
 				cp_say("cp: the image's memory table: %c%c%c at %#x, %#x bytes\n", (char)(t >> 16), (char)(t >> 8), (char)t,
 				    a, s);
 				if ((t & 0xffffff) == 0x495043 /* "IPC" */ && (a != CP_IPC_OFFSET || s != CP_IPC_BYTES)) {
@@ -921,7 +930,7 @@ copy_entry(const struct toc_entry *e)
 	return crc == e->crc;
 }
 
-/* cp_nv=2: EFS read through hakios_ufs_read_partition, which only reads (bsd/dev/herolte_ufs.c) */
+/* cp_nv=2: EFS read through hakios_ufs_read_partition, which only reads (drivers/storage/ufs/hakios.ufs.c) */
 static int
 efs_read(__unused void *ctx, uint64_t off, void *dst, uint32_t len)
 {

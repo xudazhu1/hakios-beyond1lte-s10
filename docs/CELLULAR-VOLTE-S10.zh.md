@@ -1,7 +1,8 @@
 # 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
 
-> 开始：2026-12-18。当前状态：阶段 0 `gl857` 已实机确认开机（`bootable-gl857`），
-> 阶段 1 的驱动移植已打包为 `gl858-diag`（`cp=1` 只读 look），待刷机抓串口日志。
+> 开始：2026-12-18。当前状态：阶段 0 `gl857` 已实机确认开机（`bootable-gl857`）；
+> `gl858-diag` 已实机抓日志：阶段 1 的 9820 PMU/SMC/mailbox/CP 内存首字均按预期读出，但 RADIO 分区名大小写问题
+> 使 TOC 读取停在重试；已修复并打包 `gl859-diag`（`[gl859-diag]` 前缀），待刷机抓 `cp=1` TOC/MEM 表日志。
 
 ## 0. 目标与现状
 
@@ -127,4 +128,16 @@
   - 配置：`devices/beyond1lte/configs/beyond1lte.config` 与 `.config` 开启 `CONFIG_HAKIOS_SHANNON=y`（`HAKIOS_DRIVERS_LIST` 中加入 `shannon`）；`CONFIG_CP*` 仍不内建，靠 cmdline。
   - 诊断日志前缀 `[gl858-diag]`（`hakios.shannon.c` 的 `cp_say` 宏，正式固化前清理/移除）。
   - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl858-diag.tar`，SHA-256 `e41c3648372245daf0e006bceaca0bca60e53f79f9437cb117ba2bb8c4f34ab0`；基底仍 `gl857-base.tar`；kernel 16,880,456 字节（因 shannon 驱动加入比 gl857 大 53,232 字节），cmdline 503 字节（原 486 + ` cp=1 cp_delay=10`），loader/ramdisk/kernel.ver 与 gl857 相同。
-  - 待刷机抓取串口日志验证 `cp=1`：期望 `[gl858-diag] cp:` 行显示 state=1、9820 PMU 寄存器、secure words 读回、CP 内存首字、RADIO TOC 与镜像内存表；确认后进入 `cp=2`/`cp=3`。
+  - 实机日志（`logs/usb-console-gl858-diag.txt`，COM8 打开后 60 s；设备已刷入本镜像并成功开机）：
+    - `[gl858-diag] cp: stage 1 asked for (1 a look, 2 load and check, 3 start, 4 the link, 5 the network), no non-volatile data (zeros)`
+    - `CP_CONFIGURATION 0, CP_STATUS 0, CP_OUT 0x1, CP_IN 0xc`，`CP_CTRL_NS 0x1, CP_CTRL_S 0` → 9820 PMU 地址正确、SMC 秒读正常，CP 电源域尚未初始化（阶段 2 会走 9820 `cal_cp_init` 序列）。
+    - mailbox 全 0（MCUCTLR 0、INTMR/INTSR 0、words 0–9 全 0）。
+    - CP 内存首字 `0 0x1c67820 0x64616f6c 0x652e7265`、`0xA0 0x6b253fb7`、`0x2A0 0`；不是 bootloader 镜像，而是 loader 搬移 payload 后旧位置的 XNU/UEFI `loader.efi` 残留（`0x64616f6c` = "load"）。“下一 1 MB” 978,288 字节非零、IPC 首 64KB 全非零（magic `0xfffeffff` access `0xfff...`），`memory_is_free()` 通过（无 pmap 页面）。**后续阶段在加载/启动 CP 前需要清空 IPC 区域（至少 0..64 KB 控制区）**，避免残留进入 SBD 环表/队列；BOOT/MAIN/VSS/NV 由阶段 2 覆写或填零。
+    - 日志停在 `the CP's memory as found: ... IPC magic ...`，没有 RADIO TOC 条目：`read_toc()` 中 `hakios_ufs_read_partition("RADIO", ...)` 一直失败并静默重试（240×500 ms = 120 s，60 s 抓取未到超时打印）。根因：loader 传入的分区名是小写（`/dev/ufs_radio`、`/dev/ufs_efs` 由 `snprintf("ufs_%s", part.name)` 生成），而 `hakios_ufs_read_partition()` 用大小写敏感 `strcmp("RADIO")` 查不到，返回 `ENOENT`。
+  - 阶段 1 后半（TOC + MEM 表）待 `gl859-diag` 验证。
+- `gl859-diag`（诊断版，`cp=1` 只读 look，修复分区名与内存表读取）：
+  - `drivers/storage/ufs/hakios.ufs.c`：新增 `ufs_entry_ci()` 大小写不敏感分区名匹配（支持 `_a`/`_b` 槽后缀），`hakios_ufs_read_partition()` 改用它（`radio`/`RADIO` 均可，`EFS` 等同理）；`ufs_entry()` 原样保留给其他调用。
+  - `drivers/modem/hakios.shannon.c`：`read_toc()` 的镜像内存表改为直接调用 `hakios_ufs_read_partition("RADIO", BOOT 偏移 + 0xA0, tab, 136 字节)`，不再要求 BOOT 偏移在前 4 KB 内（S10 的 BOOT 可能更靠后）；等待 RADIO 10 秒时打印一次 `still waiting for the RADIO partition after 10 s (error %d)`；诊断前缀改为 `[gl859-diag]`（`cp_say` 宏）。
+  - S9 主机测试 `tools/modem/shannon-test.sh`（3000 次变异输入，共 3810 项检查）通过；S10 分支主机编译通过。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl859-diag.tar`，SHA-256 `006e804eedfce88c8034cb7ff2d1ff15ac565009ecb783dc9890ba4ce0b8475a`；基底仍 `gl857-base.tar`；kernel 16,880,456 字节，cmdline 503 字节（`cp=1 cp_delay=10`），loader/ramdisk/kernel.ver 与 gl857 相同。驱动日志带 `[gl859-diag]` 前缀（146 处字符串，无 `gl858-diag` 残留）。
+  - 待刷机抓日志：期望 TOC 条目与镜像 MEM 表（IPC 项应与 `0xB200000/0x500000` 相符），随后 `state=1`、`cp: stage 1 done: looked, nothing changed`；确认后进入 `cp=2`/`cp=3`。

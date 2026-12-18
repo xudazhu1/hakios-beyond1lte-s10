@@ -1659,6 +1659,34 @@ ufs_entry(const char *name)
  * [offset, offset + len) of the partition of that name (or of its _a or _b slot), and how big it
  * is. ENXIO without the storage, ENOENT without the partition; nothing is written.
  */
+/* the partition table of the loader names the S10's partitions in lower case ("radio", "efs"): compare without case */
+static uint32_t
+ufs_entry_ci(const char *name)
+{
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		const char *p = (const char *)ufs_page->part[i].name;
+		uint32_t k = 0;
+
+		for (; name[k] != 0 && p[k] != 0; k++) {
+			char a = name[k], b = p[k];
+
+			if (a >= 'A' && a <= 'Z') {
+				a += 'a' - 'A';
+			}
+			if (b >= 'A' && b <= 'Z') {
+				b += 'a' - 'A';
+			}
+			if (a != b) {
+				break;
+			}
+		}
+		if (name[k] == 0 && p[k] == 0) {
+			return i;
+		}
+	}
+	return BLOCK_MAX_PARTS;
+}
+
 int
 hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
 {
@@ -1667,12 +1695,12 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
 	if (ufs_page == NULL) {
 		return ENXIO;
 	}
-	part = ufs_entry(name);
+	part = ufs_entry_ci(name);
 	for (const char *slot = "_a"; part == BLOCK_MAX_PARTS && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
 		char slotted[48];
 
 		snprintf(slotted, sizeof(slotted), "%s%s", name, slot);
-		part = ufs_entry(slotted);
+		part = ufs_entry_ci(slotted);
 	}
 	if (part == BLOCK_MAX_PARTS) {
 		return ENOENT;
