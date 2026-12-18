@@ -68,10 +68,17 @@ found = False
 rebuilt = []
 shub = __import__('os').environ.get('SHUB', '').strip()
 extra_cmd = __import__('os').environ.get('EXTRA_CMDLINE', '').strip()
+loader_path = __import__('os').environ.get('LOADER', '').strip()
+new_loader = open(loader_path, 'rb').read() if loader_path else None
 for name, data in entries:
     if name == b'kernel':
         data = new
         found = True
+    if name == b'loader.efi' and new_loader is not None:
+        if len(new_loader) != len(data):
+            sys.exit('新 loader.efi %d 字节，与基底条目 %d 字节不同：偏移会移动，拒绝打包' % (len(new_loader), len(data)))
+        data = new_loader
+        print('loader.efi: 替换为 %s（%d 字节，与原条目等长）' % (loader_path, len(data)))
     if name == b'cmdline':
         if shub:
             # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）

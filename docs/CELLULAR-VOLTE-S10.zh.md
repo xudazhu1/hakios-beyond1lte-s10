@@ -1,0 +1,124 @@
+# 蜂窝网络与 VoLTE（S10 / Exynos 9820 / Shannon S5000AP）调研与计划
+
+> 开始：2026-12-18。当前状态：阶段 0（loader 内存布局）已实现于 `gl857`，待刷机验证；
+> 阶段 1（把 Shannon 驱动移植到 S10 的 S5000AP）下一步开始。
+
+## 0. 目标与现状
+
+- 目标：在 HakiOS（XNU on Galaxy S10 SM-G973N，`beyond1lte` / Exynos 9820）上打通蜂窝网络（SIM / 注册 / 信号 / LTE 数据）与 VoLTE（IMS）。
+- 现状：
+  - `CommCenter` 需要 Apple 的 `AppleBasebandPCI` / `AppleIPAppender` 驱动（PCIe + QMI），本移植没有，所以在 `userland/mkjobs.py` 的 DENY 里；
+    `telephonyd`（`userland/src/telephonyd.m`）临时顶替 `com.apple.commcenter*.xpc`，回答“无 SIM/无服务”。
+  - `inject_sb.c` 已把状态栏信号条接到 `kern.hakios.cellular_bars`；`drivers/modem/hakios.cell.c` 有 `en1` ARP/DHCP 方案（来自 POCO/Qualcomm MPSS 路线）。
+  - 本仓库已有 S9（Exynos 9810）的 Shannon 驱动 `drivers/modem/hakios.shannon.c`（`cp=N`，7 个阶段，117 KB），但针对 9810 `ss360ap`、硬编码 S9 地址，且未给 `beyond1lte` 启用（`CONFIG_HAKIOS_SHANNON` 默认 n）。
+  - S10 的 CP 是 **Samsung Shannon S5000AP**（Samsung `modem_v1` 称 `s5000ap` / `SEC_S5000AP`，`mif,modem_type=11`），集成在 Exynos 9820 内，AP/CP 共享 DRAM + mailbox + SIPC5/SBD 环形队列。
+
+## 1. 硬件事实（来自三星 GPL 内核 + beyond1lte 设备树）
+
+来源：`ExtremeXT/android_kernel_samsung_exynos9820`（LineageOS GPL 内核）的
+`arch/arm64/boot/dts/samsung/exynos9820-beyond1lte_eur_open_26.dts`（与 `kor_26.dts` 仅 phandle/iod id 差异）、
+`drivers/misc/modem_v1/{modem_ctrl_s5000ap.c,link_device_shmem.c,link_device_memory_sbd.c,modem_main.c,include/sipc5.h}`、
+`drivers/misc/mcu_ipc/{mcu_ipc.c,shm_ipc.c,regs-mcu_ipc.h}`、
+`drivers/soc/samsung/cal-if/{pmucal_cp.c,pmucal_cp.h,exynos9820/pmucal_cp_exynos9820.h}`。
+
+### 1.1 保留内存与共享内存布局
+
+| 区域 | 物理地址 / 大小 | 说明 |
+|---|---|---|
+| `modem_if` | `0xF0000000` + `0xB900000`（185 MB，`0xF0000000..0xFB8FFFFF`） | CP 代码/数据/VSS/L2B/IPC/Vparam，`reg = <0x0 0xf0000000 0xb900000>` |
+| `cp_ram_logging` | `0xFB900000` + `0x2000000`（32 MB，`0xFB900000..0xFD8FFFFF`） | 紧接 `modem_if`；两者合起来 `0xF0000000` + `0xD900000` |
+| `modem_spare` | `0xD0000000` + `0x1600000`（22 MB） | 不要用作 payload 落点 |
+| `debug_snapshot` 日志 | 从 `0xFD900000` 起（header/log_kernel/...） | 紧接 CP 区之后 |
+| `abox-rmem` | 动态分配，`size = 0x3C00000`，`alloc-ranges = <0xC0000000 0xE0000000>` | S10 音频目前不用 calliope/该区 |
+| 低端 DDR | `0x80000000..0x100000000` | 另有高端 bank `0x8_80000000`、`0x9_00000000` 各 2 GB |
+
+`shmem` 节点（`samsung,exynos-shm_ipc`）：`cp_size=0x7800000`（120 MB）、
+`vss_offset=0x7800000, size=0x800000`（8 MB）、`l2b_offset=0x8000000, size=0x3200000`（50 MB）、
+`ipc_offset=0xB200000, size=0x500000`（5 MB）、`zmb_offset=0, zmb_size=0`、`vparam_offset=0xB700000, size=0x200000`（2 MB）。
+（与 S9 的 `ss360ap` 不同：S9 是 IPC `0x8000000`、ZMC 在 `0x8500000` 11 MB；S10 的 IPC 在 `0xB200000`，中间是 50 MB L2B。）
+
+### 1.2 SIPC5 / SBD / iodevs
+
+- `mif_pdata`（`compatible="sec_modem,modem_pdata"`）：`mif,name="s5000ap"`、`modem_net=0 (UMTS)`、`modem_type=11`、`ipc_version=50`（SIPC 5.0）、
+  `link_types=0x200 (LINKDEV_SHMEM)`、`link_name="shmem"`、`link_attrs=0x7C9`（`SBD_IPC | DPRAM_MAGIC | MEM_BOOT | MEM_DUMP | BOOT_ALIGNED | DUMP_ALIGNED | XMIT_BTDLR`）。
+- 共享内存区域 `shm_ipc.c` 在 probe 时会尝试读区域偏移 `0x200 + 0xA0` 的镜像自带内存表（MEMn），有效时代替 DT 值。
+- SIPC5 帧（`include/sipc5.h`）：byte0 配置字（高 5 位 `11111` 起始标记；低 3 位 `PADDING`/`EXT_LEN`/`CTL` 标志），byte1 通道，byte2-3 长度（LE）；
+  可选 control 字节或 2 字节扩展长度 → 头部 4/5/6 字节；`LINK_ATTR_IPC_ALIGNED` 时按 4 字节对齐。
+- iodev 通道：`umts_ipc0/1` FMT ch 235/236、`umts_rfs0` RFS ch 245、`rmnet0..7` RAW ch 10..17（网络数据）、`multipdp*` ch 0（多路复用）、
+  `umts_boot0` BOOT ch 215、`umts_ramdump0` DUMP ch 225、`umts_csd` ch 1、`umts_router` ch 25、`umts_dm0` ch 28、`umts_cass/smd4/umts_ciq0` 等；
+  与本仓库 S9 驱动里的 SIPC5 常量一致（boot 215、fmt 235、rfs 245、data 10 起）。
+
+### 1.3 Mailbox / AP2CP_CFG / 中断
+
+- `mailbox_cp`：`0x15920000` + `0x180`（`samsung,exynos-shd-ipc-mailbox`，`mcu,name="mcu_ipc_cp"`，`mcu,id=0`，SPI 41）。
+  寄存器布局与 `regs-mcu_ipc.h` 相同：INTGR0/INTCR0/INTMR0/INTSR0 在 `0x08..0x18`，INTGR1.. 在 `0x1C..0x2C`，ISSRn 在 `0x80+4n`。
+- `ap2cp_cfg_addr = <0x15020000>`（S9 是 `0x14820000`）。
+- `mif_pdata` 中断：`CP2AP_WAKEUP` SPI 375、`DIT_BUS_ERR/RX_DONE/TX_DONE` SPI 68/67/66；`mif,int_ap2cp_{msg,wakeup,status,active}=0,1,2,3`，
+  `mif,irq_cp2ap_{msg,status,active}=0,2,3`，`perf_req_cpu/mif/int=5/6/7`，`wakelock=8`，`ratmode=9`。
+- mailbox 字：`mbx_ap2cp_msg=0`、`mbx_cp2ap_msg=1`、`mbx_ap2cp_united_status=2`、`mbx_cp2ap_united_status=3`、
+  `mbx_cp2ap_dvfsreq_{cpu,mif,int}=5/6/7`、`mbx_ap2cp_kerneltime=9`（与 S9 一致）。
+- 状态位（`sbi_*`）：`cp_status` mask `0xF` pos 1、`lte_active` pos 5、`cp_wakelock` pos 6、`cp_evs_mode` pos 7、`cp_rat_mode` mask `0x3F` pos 26；
+  `pda_active` pos 5、`ap_status` mask `0xF` pos 1、`sys_rev` mask `0xFF` pos 6（默认 `cp_rev=26`）、`ds_det` mask `3` pos 14、
+  `crash_type` mask `0xF` pos 23、`device_type` mask `0x1F` pos 18、`ext_backtrace` pos 17、`kerneltime` sec mask `0xFFF` pos 20 / usec mask `0xFFFFF` pos 0。
+
+### 1.4 PMU / SMC（9820 与 9820 的序列在 `pmucal_cp_exynos9820.h` / `pmucal_cp.c`）
+
+- PMU 基址：**`0x15860000`**（S9 是 `0x14060000`）。
+- 安全寄存器经 **SMC `0x82000700`**：`READ_CTRL=3`（`x2=0` 低半部、`x2=1` 高半部，`x3=REG`），`WRITE_CTRL=4`（`x2=值`，`x3=REG`）；
+  `REG: 0=CP_CTRL_S, 1=CP_CTRL_NS`；读回值高 16 位是数据、低 16 位为错误码。9820 的 PMU 偏移：`CP_CTRL_NS=0x3010`、`CP_CTRL_S=0x3014`（S9 是 `0x30/0x34`）。
+- `cp_init` 序列（`pmucal_cp_exynos9820.h`）：
+  1. SMC 写 `CP_CTRL_S` 置 `bit3`（`0x8`）；
+  2. 写 `CP_CONFIGURATION (0x3000)` 置 `bit0`；
+  3. 等 `CP_STATUS (0x3004)` 的 `bit0 == 1`；
+  4. 等 `CP_IN (0x3024)` 的 `bit4 == 1`。
+- `reset_assert`：`CP_CONFIGURATION` bit0=0，等 `CP_STATUS` bit0==0。
+  `reset_release`：`CP_CONFIGURATION` bit0=1，等 `CP_STATUS` bit0==1，再等 `CP_IN` bit4==1。
+  `dump_pc_no_pg`：`CP_OUT (0x3020)` bit16=1。
+- `SMC_SSS_CLK=0x82001011`、`SMC_CP=0x82000700`、模式 `2`（开内存）/`0`（校验加锁）等与 S9 一致；`link_device_shmem.c` 在
+  `cal_cp_status()==0` 时会先 `cal_cp_init()` 再发 SMC。
+- `modem_ctrl_s5000ap.c`：`s5000ap_on` 清 mailbox → 写 `ds_det/hw_rev/device_type` 到 `ap2cp_united_status` → 置 `pda_active`；
+  若 DT 有 `ap2cp_cfg_addr`（本机有），对 `AP2CP_CFG` 写 1 并回读（S9 走 `cal_cp_init()/reset_release()` 分支）；
+  `boot_on` 等 `cp_status != 0`（100 次 × 10–20 ms）；`off/shutdown`：`int_cp_wakeup` 中断 → 等 5–10 ms → `dump_pc_no_pg` → `reset_assert`；
+  `reset`：若 `shmem + 0xF80 == 0xDEB` 则直接返回，否则唤醒 → dump_pc → reset_assert → 延时 → reset_release → `mbox_sw_reset`。
+- 三星 `SEC_MODEM_S5000AP` 选择的特性：`UMTS_MODEM_S5000AP`、`LINK_DEVICE_SHMEM`、`CP_SECURE_BOOT`、`CP_RAM_LOGGING`、`LINK_DEVICE_NAPI`、`CP_ZEROCOPY`、`MODEM_IF_NET_GRO`、`CP_LINEAR_WA`、`CP_ETDAC_OTP_WA`。
+
+### 1.5 对现有 S9 `hakios.shannon.c` 的影响（移植要点）
+
+- 驱动中硬编码的 S9 常量需按 SoC 区分：`CP_PMU_PA`（0x14060000→0x15860000）、PMU 偏移/位、`CP_MBOX_PA`（0x14170000→0x15920000）、
+  `CP_CFG_PA`（0x14820000→0x15020000）、`CP_MEM_BYTES`（0x09200000→0x0B900000）、`CP_IPC_OFFSET/BYTES`（0x8000000/0x500000→0xB200000/0x500000），
+  S10 还有 `l2b`（50 MB）与 `vparam`；SMC 的 ID/参数布局与 `secure_read/update` 写法可直接沿用（仅 PMU 正常寄存器序列变化）。
+- 运行时选择平台（S9 9810 vs S10 9820）建议通过设备/SoC 判断或编译期宏；`CONFIG_HAKIOS_SHANNON` 目前只对 S9 开放，需给 `beyond1lte` 打开并整理成 S5000AP 变体。
+- 现有 S9 驱动七个阶段（1 look、2 load/check、3 start+handshake、4 link/RFS、5 网络注册、6 数据上下文、7 三个包验证）可直接作为 S10 的阶段表；
+  先做 **阶段 1（只看寄存器/内存/TOC，不写任何硬件状态）** 验证地址与 SMC 可通，再做后续阶段。
+
+## 2. 参考项目与资料（已核对）
+
+1. **Scion-Project/scion-starlte `docs/modem-plan.md`**（同源上游的 S9 规划，研究非常详细）：
+   - 9810 Shannon `ss360ap` 的 CP 启动、SMC 参数、TOC 布局（`TOC`/`BOOT`/`MAIN`/`VSS`/`NV`/`OFFSET`）、boot 握手值（`0x900D→0xA00D`、`0x9F00→0xAF00`）、SIPC5/SBD/RFS 说明；
+   - 关键安全规则：**不写 EFS/SEC_EFS/CPEFS/nv_data**、NV/RFS 写入只进内核 RAM overlay、不打印 IMEI/IMSI/ICCID/手机号、`modem.bin` 只在运行时从只读 RADIO 分区读取、不放进仓库/镜像；
+   - 架构结论：现有 POCO `en1`（`hakios.cell.c`）可作过渡数据路径；若走 stock CommCenter 需补齐 `AppleBasebandPCI`/`AppleIPAppender` + QMI server + 私有服务，估计 2–4 个月且高风险；自研守护进程 + App 更便宜但非 stock（与本项目 `telephonyd` 路线一致）。
+2. **Nuxel（`illdynamics/nuxel`，RikkeTik 的 Samsung Galaxy S10+ Linux 项目）**：在 **同款 Exynos 9820 / Shannon S5000AP（beyond2lte）** 上用下游 Linux 4.14 内核 + 自研 userspace 打通了 SIPC5 SHMEM、RFS、LTE 数据、IMS 注册、IMS SMS、VoLTE 呼叫（主叫已通，RTP/双向音频持续修复）。仓库含
+   `SHANNON_ARCHITECTURE.md`、`reports/S5000AP-07-TELEPHONY.md`、`tools/s10plus/s5000ap-05/docs/VOICE_MEDIA_REPAIR_STAGE06.md` 等架构/排障记录（SIP、AKA/IPsec、AMR-WB、RFC 4733 DTMF、抖动缓冲、ABOX 路由），是 S5000AP 协议与 IMS 实现的最直接同类项目；注意主板 `main` 不携带其部署版 radio 源码，但其文档与设计可作事实参考。
+3. **三星开源内核（9820）**：`ExtremeXT/android_kernel_samsung_exynos9820`（GPL）—— 上述 `modem_v1`/`mcu_ipc`/`cal-if` 源码与 `beyond1lte` DTS 的直接来源；另有 `grant-h/SM-G973F-Kernel`、`LineageOS/android_kernel_samsung_exynos9820`。
+4. **Shannon 安全/逆向**：hardwear.io 2020《Reversing & Emulating Samsung's Shannon Baseband》（以 S10 SM-G973F 为目标，讲 `modem_v1` ioctl、`cbd`、boot 流程、Shannon 仿真）；`grant-h/ShannonBaseband`（ShannonLoader/Ghidra）；`haehet/Shannon-Baseband`（设备 SM-G973N，CP 固件 G973NKOU7HVL3 的 RTOS/任务/IPC 分析）；FirmWire。
+5. **VoLTE/IMS 参考**：`phhusson/ims`、`krazey/ims`、`ProjectCiRCLE-ROM/packages_apps_PhhIms`（开源 SIP/IMS：AKA/IPsec、P-CSCF、REGISTER、VoLTE 呼叫、AMR-NB/WB、IMS SMS；已覆盖 Exynos9810/9830）；iodé 社区报告 S10 系列 LineageOS 23.x 通过 phh IMS 在 beta 中启用 VoLTE/VoWiFi。
+6. **postmarketOS / Nura wiki**：Exynos 9820 的 S10 主线内核 Modem/Calls/SMS/Data 均 Broken，无现成方案；本项目的 S5000AP XNU 驱动需自行移植（S9 已有基础）。
+
+## 3. 路线计划
+
+原则：沿用项目当前做法（不依赖 stock CommCenter 的 Apple 私有 baseband 驱动）：**内核驱动 S5000AP + 发布 `kern.hakios.cellular_*` sysctl + `telephonyd` / `inject_sb` 接入**；数据先经 `hakios.cell.c` 的 `en1`（configd ARP/DHCP）打通；VoLTE/IMS 以同源开源 SIP/IMS 实现为参考，逐步推进。安全硬约束始终遵守：不写 EFS/RADIO/NV 到闪存、敏感标识不落日志。
+
+- **M0（CP 启动，进行中）**
+  - ✅ `gl857`：loader 把 XNU payload 从 `0xF0000000` 搬到 `0xE0000000`，并将 S10 的 CP 内存 `0xF0000000 + 0xD900000`（`modem_if + cp_ram_logging`）以及 uH `el2_earlymem` 加入 `keep_out`；`pack-replace-kernel.sh` 支持 `LOADER=` 等长替换 `loader.efi`。待刷机确认。
+  - 移植 `hakios.shannon.c` 到 9820/S5000AP（按第 1.5 节的地址/PMU/SMC 差异）：先做 `cp=1` 只读 look（PMU/mailbox/TOC/内存首字）→ `cp=2` 加载并 SMC 校验（含 `cal_cp_init` 9820 序列）→ `cp=3` 启动 + 握手 + SBD 环 → `cp=4` link/RFS RAM overlay（NV 只读，写只进 RAM）→ `cp=5` SIM/注册/信号，发布 sysctl。
+- **M1（telephonyd / 状态栏）**：内核发布 SIM/注册/运营商/信号（掩码），扩展 `telephonyd` 的 `have_subscription()`、`getSubscriptionInfo:`/`getActiveContexts:` 与 `ctserver` 回答；保持无 SIM 时兼容；状态栏信号条已有 `inject_sb` 通路。
+- **M2（LTE 数据）**：S5000AP 的 PDP/SBD 数据通道 → `hakios.cell.c` `en1`（ARP/DHCP 内核应答 + configd 路由）；核对 S10 的 L2B/IPC/ZMB（`zmb_size=0`、`CP_ZEROCOPY`）数据布局与通道。先用 SIM APN/默认 profile 打通移动数据，再考虑 pdp_ip。
+- **M3（SMS / 传统语音，可选）**：Samsung IPC 的 SMS/CALL 组，3GPP PDU 可直接透传。
+- **M4（VoLTE/IMS）**：独立 IMS bearer（PDP）+ SIP 注册（AKA/IPsec、P-CSCF 发现/PCO）+ SMS over IMS + VoLTE 呼叫（SIP INVITE/PRACK/UPDATE、RTP AMR-WB RFC4867、抖动缓冲、DTMF RFC4733）；音频走 S10 的 ABOX/CS47L93 通路（需补通话音频路由与可能的 VSS/Calliope 路径）；用户界面与 stock Phone 的取舍待 IMS 打通后决定（参考 Nuxel/PhhIms 的开源 IMS 栈）。
+
+## 4. 版本记录
+
+- `gl857`：loader 平台改动（`payload_home=0xE0000000`，`keep_out` CP `0xF0000000+0xD900000` + uH `el2_earlymem`）、`scripts/pack-replace-kernel.sh` 支持 `LOADER` 等长替换；新基底 `gl857-base.tar`。
+  - 镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl857.tar`，SHA-256 `04d493c64845f2f7d7401b6d37df4fd32d1741aefe014b3476e13208dde75b79`。
+  - loader.efi SHA-256 `0b12789897a1b9580e8404bb44e354a5ba4d8297c3462666cdda07c8604185bf`（与旧 loader 同 152,064 字节，仅平台数据与 PE 时间戳变化；cmdline 486 字节、ramdisk 与 gl856 相同）。
+  - 待刷机确认开机后打 `bootable-gl857`。

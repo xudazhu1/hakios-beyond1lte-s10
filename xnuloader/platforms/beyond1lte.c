@@ -11,9 +11,11 @@
  *   - pstore: debug_snapshot/log_pstore 0xEB308000 + 0x8000 (two 16 KiB halves: dmesg then pmsg).
  *   - UFS: ufs@13D60000, PHY 0x13D50000, UniPro 0x13D70000.
  *
- * The payload is left at 0xF0000000 for the first bring-up: that is inside modem_if (0xF0000000 + 0xB900000), and the
- * CP is not started before XNU. Once the modem driver is brought up, give the platform a payload_home outside it and
- * the CP's and ABOX's ranges to keep_out, as starlte.c does.
+ * The boot shim leaves the XNUP payload at 0xF0000000, which is inside the Shannon CP's memory: Samsung's beyond1lte
+ * device tree reserves modem_if 0xF0000000 + 0xB900000 (185 MB, "s5000ap") and cp_ram_logging 0xFB900000 + 0x2000000
+ * (32 MB) right after it. The CP is not running while the loader runs, so the payload is moved at the start to
+ * 0xE0000000 (a 64 MiB block in the low DDR bank clear of UEFI, the display buffer, modem_spare at 0xD0000000 + 0x1600000,
+ * pstore and the CP's ranges), and the CP's two ranges are kept out of XNU's window and UEFI's allocator below.
  */
 static const struct platform platform_beyond1lte = {
 	.name = "beyond1lte", .io_base = 0x10000000, .io_size = 0x10000000,
@@ -39,14 +41,21 @@ static const struct platform platform_beyond1lte = {
 	.ram_log = 0xEB30C000, .ram_log_size = 0x4000,
 	/* The first bring-up comes back through UEFI's ResetSystem (recovery_pmu 0); a PMU SWRESET is added once the
 	 * phone's INFORM/SWRESET words have been checked on this board. */
+	.payload_home = 0xE0000000,
 	/*
-	 * The hypervisor's own memory inside XNU's window. Samsung's device tree, reserved-memory:
-	 *   el2_earlymem { compatible = "el2,uh"; reg = <0x09 0xfd800000 0x2800000>; };
-	 * -- the top 40 MiB of 0x880000000..0xA00000000, which is the largest free block this loader picks. The uH
-	 * protects 0x87000000 ("el2_code") from EL1 writes with a stage-2 fault and a PMU SWRESET; its early memory is
-	 * its own the same way. Kept out of the window, or XNU's allocator will eventually write into it.
+	 * Two ranges kept out of UEFI's allocator and XNU's window:
+	 *  - the Shannon CP's memory (Samsung's beyond1lte device tree, reserved-memory: modem_if 0xF0000000 + 0xB900000
+	 *    and cp_ram_logging 0xFB900000 + 0x2000000, contiguous), which the CP's EL3 window is fixed to at cold boot;
+	 *  - the hypervisor's own memory inside XNU's window: el2_earlymem { compatible = "el2,uh";
+	 *    reg = <0x09 0xfd800000 0x2800000>; } -- the top 40 MiB of 0x880000000..0xA00000000, which is the largest
+	 *    free block this loader picks. The uH protects 0x87000000 ("el2_code") from EL1 writes with a stage-2 fault
+	 *    and a PMU SWRESET; its early memory is its own the same way. Kept out of the window, or XNU's allocator
+	 *    will eventually write into it.
 	 */
-	.keep_out = { { 0x9FD800000, 0x02800000, "uH: el2_earlymem (0x9fd800000 + 40 MiB, top of the window)" }, { 0, 0, 0 } },
+	.keep_out = {
+		{ 0xF0000000, 0x0D900000, "CP: modem_if, cp_ram_logging" },
+		{ 0x9FD800000, 0x02800000, "uH: el2_earlymem (0x9fd800000 + 40 MiB, top of the window)" },
+	},
 	.ufs_hc = 0x13D60000,
 	/* reset-marker test: INFORM3 (+0x80C) is written "LOAD" just before platform_restart resets the phone */
 	.reset_marker_pmu = 0x15860000,
