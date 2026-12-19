@@ -1048,10 +1048,6 @@ module_patch(char *file, size_t room, uint64_t *size)
 }
 #endif   /* __has_include(<vm/vm_kern_xnu.h>) / module_patch */
 
-static uint32_t link_baud = BAUD;
-static int early_baud_try(uint32_t baud);
-static bool early_baud_disabled, early_baud_failed;
-
 static bool
 patch(void)
 {
@@ -1064,7 +1060,6 @@ patch(void)
 	uint32_t sent = 0;
 	int r;
 
-	early_baud_failed = false;
 	/* note: for xnu-8796 the file name default is "bcm4361B2.hcd" (see declaration above); for 12377 it is "" */
 #if __has_include(<vm/vm_kern_xnu.h>)   /* xnu-12377: patch from iOS root filesystem */
 	data = module_patch(file, sizeof(file), &size);
@@ -1107,17 +1102,6 @@ patch(void)
 		return false;
 	}
 	sleep_ms(MINIDRV_MS);
-	/*
-	 * gl886: the records are 176 KB at 115200 baud (about 20 s, and the "bluetooth" node only comes up
-	 * afterwards). Some Broadcom ROMs take Update_UART_Baud_Rate (fc18) once the minidriver runs: try it
-	 * here so the records go at 4 Mbaud. Refused (status 01, no answer): carry on at 115200 as before.
-	 */
-	if (link_baud == BAUD && !early_baud_disabled) {
-		if (early_baud_try(4000000) < 0) {
-			early_baud_failed = true;
-			return false;
-		}
-	}
 	say("bt: 6: the records, one by one, each answered before the next\n");
 	while (bcm_hcd_next(data, (size_t)size, &off, &rec) == 1) {
 		bool last = rec.opcode == BCM_LAUNCH_RAM;
@@ -1154,9 +1138,11 @@ patch(void)
 #define UTRSTAT_TX_EMPTY        (1u << 2)
 #define SCAN_MAX                48
 
+static uint32_t link_baud = BAUD;
 static struct hci_local_version running;
 static uint8_t own_addr[6];
 static volatile bool resident;          /* the chip powered, patched and answering: the console may use it */
+static volatile bool bt_failed;         /* gl887: bt_thread gave up before resident: a waiting client must not hang */
 static volatile SInt32 busy;            /* one user of the UART at a time */
 static bool inquiry_done;
 
@@ -1222,59 +1208,6 @@ raise_baud(uint32_t baud)
 	say("bt: 7: at %u baud, flow control on: Read Local Version answers (LMP subversion %04x, HCI revision %04x)\n",
 	    baud, v.lmp_subver, v.hci_rev);
 	return true;
-}
-
-/*
- * gl886: Update_UART_Baud_Rate (fc18) right after Download Minidriver, before the .hcd records. 1: the
- * chip is now at baud; 0: not taken (unknown command, no answer), stay at 115200 as before; -1: fc18 was
- * taken but the chip did not answer at baud (the caller power-cycles with early_baud_disabled set).
- */
-static int
-early_baud_try(uint32_t baud)
-{
-	uint8_t p[6] = { 0, 0, (uint8_t)baud, (uint8_t)(baud >> 8), (uint8_t)(baud >> 16), (uint8_t)(baud >> 24) };
-	uint8_t ret[255], rl = 0;
-	struct hci_local_version v;
-
-	say("bt: 6: trying Update_UART_Baud_Rate (fc18) %u before the patch records\n", baud);
-	if (!hci(BCM_UPDATE_BAUD, p, sizeof(p), NULL, NULL, CMD_TIMEOUT_MS, false)) {
-		return 0;
-	}
-	if (!uart_set_baud(baud)) {
-		return 0;
-	}
-	sleep_ms(10);
-	fifo_reset();
-	link_baud = baud;
-	if (!hci(HCI_READ_LOCAL_VERSION, NULL, 0, ret, &rl, CMD_TIMEOUT_MS, false) || !hci_local_version(ret, rl, &v)) {
-		say("bt: 6: fc18 %u answered, but the chip does not answer at that rate\n", baud);
-		return -1;
-	}
-	say("bt: 6: early fc18 took: the patch records go at %u baud (LMP subversion %04x, HCI revision %04x)\n", baud,
-	    v.lmp_subver, v.hci_rev);
-	return 1;
-}
-
-/*
- * gl886: after Launch_RAM the patched firmware may keep the UART rate, or the ROM may be back at 115200.
- * Try the current rate first, then 115200, so either case comes up.
- */
-static bool
-identify_after_patch(const char *when, struct hci_local_version *v)
-{
-	if (identify(when, v)) {
-		return true;
-	}
-	if (link_baud != BAUD) {
-		say("bt: %s: no answer at %u after the patch: trying %u\n", when, link_baud, BAUD);
-		(void)uart_set_baud(BAUD);
-		link_baud = BAUD;
-		fifo_reset();
-		if (identify(when, v)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 /* an address for the console: its last two bytes only (the phone's own and its neighbours' stay off the logs) */
@@ -1935,12 +1868,12 @@ chip_reinit(void)
 	fifo_reset();
 	/* (hakios, metal 451) patch again, after a longer power-off: metal 450's ROM-only chip could scan LE but not
 	 * the headphones (classic), metal 449's second patch left it in a state bluetoothd would not initialise. */
-	if (!power_on() || !identify("7", &v) || !patch() || !identify_after_patch("7", &v)) {
+	if (!power_on() || !identify("7", &v) || !patch() || !identify("7", &v)) {
 		say("bt: the chip did not come back\n");
 		return false;
 	}
 	running = v;
-	if (link_baud != 4000000 && !raise_baud(4000000)) {
+	if (BAUD != 4000000 && !raise_baud(4000000)) {
 		say("bt: the rate did not take on the second start\n");
 		return false;
 	}
@@ -1963,7 +1896,23 @@ kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinf
 {
 	*unitinfo = NULL;
 	if (!resident) {
-		return ENXIO;
+		/*
+		 * gl887: the "bluetooth" node and this control are published before the 1260 .hcd records are sent
+		 * (publish_early), so bluetoothd's first start and BlueTool come here while the chip is still being
+		 * patched: wait for resident rather than refusing and making bluetoothd say "No bluetooth" and exit.
+		 */
+		uint64_t until = deadline_ms(60000);
+		int pid = proc_pid(current_proc());
+
+		say("bt: com.apple.uart.bluetooth: pid %d waiting for the chip (resident %d)\n", pid, resident ? 1 : 0);
+		while (!resident && !bt_failed && mach_absolute_time() < until) {
+			sleep_ms(10);
+		}
+		if (!resident) {
+			say("bt: com.apple.uart.bluetooth: pid %d gave up waiting (bt_failed %d)\n", pid, bt_failed ? 1 : 0);
+			return ENXIO;
+		}
+		say("bt: com.apple.uart.bluetooth: pid %d: the chip is up\n", pid);
 	}
 	if (kctl_owns) {
 		/* the newest client has it: BlueTool keeps its socket after its script, and bluetoothd comes next */
@@ -2426,6 +2375,71 @@ set_own_address(void)
 	say("bt: 7: Write_BD_ADDR (0xFC01) %s from %s\n", a, from);
 }
 
+#if !__has_include(<vm/vm_kern_xnu.h>)   /* xnu-8796: the phone's EFS partition, read only */
+static bool
+read_efs_addr(uint8_t want[6])
+{
+	const uint8_t *data = NULL;
+	uint64_t size = 0;
+
+#ifdef EXYNOS_GPIO_CMGP_PA
+	if (hakios_partition_file("efs", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+	    addr_parse((const char *)data, (size_t)size, want)) {
+		return true;
+	}
+	if (hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+	    addr_parse((const char *)data, (size_t)size, want)) {
+		return true;
+	}
+	return false;
+#else
+	return hakios_partition_file("EFS", "/efs", "/bluetooth/bt_addr", 64, &data, &size) == 0 && data != NULL &&
+	    addr_parse((const char *)data, (size_t)size, want);
+#endif
+}
+#endif
+
+/*
+ * gl887: publish the "bluetooth" node and the UART control before the 1260 .hcd records (about 20 s at 115200).
+ * Without this the node only appears at stage7; bluetoothd's earlier starts say "No bluetooth on this device."
+ * and exit, and a Settings page opened meanwhile shows Bluetooth grey ("unavailable") and does not refresh
+ * when the node finally arrives. The node carries the address from EFS, as stage7 sets it; kctl_connect waits
+ * for resident, so BlueTool/bluetoothd block there until the chip is patched instead of failing. The S10 only
+ * (CMGP BT_EN); the S9 keeps publishing at stage7.
+ */
+static void
+publish_early(void)
+{
+#ifdef EXYNOS_GPIO_CMGP_PA
+#if !__has_include(<vm/vm_kern_xnu.h>)
+	static bool done;
+	uint32_t tty = 0;
+	uint8_t want[6];
+	char a[20];
+
+	if (done) {
+		return;
+	}
+	if (PE_parse_boot_argn("bt_tty", &tty, sizeof(tty)) && tty == 0) {
+		return;
+	}
+	done = true;
+	bt_tty_publish();               /* com.apple.uart.bluetooth + /dev/cu.bluetooth, the pump thread */
+	for (int tries = 0; tries < 50; tries++) {
+		if (read_efs_addr(want)) {
+			memcpy(own_addr, want, sizeof(own_addr));
+			addr_text(own_addr, a, sizeof(a));
+			HakiosBTNodeStart(own_addr, 4000000);
+			say("bt: early: \"bluetooth\" node published with address %s, transport-speed 4000000, before the patch\n", a);
+			return;
+		}
+		sleep_ms(20);
+	}
+	say("bt: early: EFS address not read yet: the node will be published at stage 7 as before\n");
+#endif
+#endif
+}
+
 /* bt=7, after the patch: the rate raised, the address read, the chip kept for the console */
 static bool
 stage7(void)
@@ -2435,7 +2449,7 @@ stage7(void)
 	char a[20];
 
 	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
-	if (baud != BAUD && link_baud != baud && !raise_baud(baud)) {
+	if (baud != BAUD && !raise_baud(baud)) {
 		struct hci_local_version v;
 
 		/* the chip may be at the new rate while the UART is not: restart and patch the chip, and stay at 115200 */
@@ -2445,7 +2459,7 @@ stage7(void)
 		(void)uart_set_baud(BAUD);
 		link_baud = BAUD;
 		fifo_reset();
-		if (!power_on() || !identify("7", &v) || !patch() || !identify_after_patch("7", &running)) {
+		if (!power_on() || !identify("7", &v) || !patch() || !identify("7", &running)) {
 			return false;
 		}
 	}
@@ -2526,6 +2540,7 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (!power_on() || steps < 5) {
 		goto done;
 	}
+	publish_early();                /* gl887: "bluetooth" node + UART control up before the ~20 s patch download */
 	if (!identify("5", &rom)) {
 		/*
 		 * gl885: after a normal restart the chip may still be running the patched firmware at 4 Mbaud and not
@@ -2544,22 +2559,7 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (steps < 6) {
 		goto done;
 	}
-	if (!patch()) {
-		if (!early_baud_failed) {
-			goto done;
-		}
-		/* gl886: fc18 was taken but the chip did not answer at 4 Mbaud: off 1 s, then patch at 115200 */
-		say("bt: 6: the chip did not answer at 4 Mbaud after fc18: off 1 s, patched again at %u\n", BAUD);
-		early_baud_disabled = true;
-		power_off("early 4 Mbaud failed");
-		sleep_ms(1000);
-		(void)uart_set_baud(BAUD);
-		link_baud = BAUD;
-		fifo_reset();
-		if (!power_on() || !identify("5", &rom) || !patch() || !identify_after_patch("6", &patched)) {
-			goto done;
-		}
-	} else if (!identify_after_patch("6", &patched)) {
+	if (!patch() || !identify("6", &patched)) {
 		goto done;
 	}
 	say("bt: 6: before the patch %u.%u.%u build %u, after it %u.%u.%u build %u (as btbcm.c:497-499 prints them: the LMP "
@@ -2578,6 +2578,9 @@ done:
 		power_off("the steps are done");
 	}
 out:
+	if (!resident) {
+		bt_failed = true;
+	}
 	say("bt: done (%u receive errors, %u bytes not a packet)\n", rx_errors, rx.dropped_bytes);
 	thread_terminate(current_thread());
 }
