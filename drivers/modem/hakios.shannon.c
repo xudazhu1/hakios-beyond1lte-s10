@@ -2693,6 +2693,57 @@ SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     "the modem's state for user space: registration, technology, bars, dBm, operator code, SIM, phone state, data");
 SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, addr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cp_addr_sysctl, "A",
     "the data context's address and DNS servers (root only; empty without one)");
+#if CP_S5000AP
+/*
+ * kern.hakios.cellular_*: the names the status bar hook (userland/src/inject_sb.c) and telephonyd
+ * read from the redwood modem driver (hakios.mpss.c). Published once the S5000AP is registered;
+ * its wire RAT 33 (LTE) is reported as 8, the QMI radio number the status bar and telephonyd expect.
+ */
+static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+static char cellular_operator[40];
+
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
+    "the modem runs and its network access service answers");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_registered, 0,
+    "registered with a network");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
+    "the serving network: its name as the modem gives it; empty when none");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_dbm, 0, "signal, dBm; 0: none read");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
+    "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
+
+static void
+cellular_sync(void)
+{
+	bool reg = cp.normal_asked && cp.phone_state == 2 && cp.registered_ms != 0 &&
+	    (cp.reg_state == 2 || cp.reg_state == 6);
+
+	cellular_registered = reg ? 1 : 0;
+	cellular_up = reg ? 1 : 0;
+	cellular_bars = reg ? cp.bars : 0;
+	cellular_dbm = (reg && cp.dbm < 0 && cp.dbm > -200) ? cp.dbm : 0;
+	cellular_radio = (reg && cp.tech == 33) ? 8 : 0;
+	if (reg) {
+		/* China Telecom (PLMN 46011, and its older 46003): show its name in the status bar */
+		if (strcmp(cp.oper, "46011") == 0 || strcmp(cp.oper, "46003") == 0) {
+			snprintf(cellular_operator, sizeof(cellular_operator), "\xe4\xb8\xad\xe5\x9b\xbd\xe7\x94\xb5\xe4\xbf\xa1");
+		} else {
+			snprintf(cellular_operator, sizeof(cellular_operator), "%s", cp.oper);
+		}
+	} else {
+		cellular_operator[0] = 0;
+	}
+}
+
+static void
+cellular_clear(void)
+{
+	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+	cellular_operator[0] = 0;
+}
+#endif
+
 
 static void
 data_received(uint8_t ch, const uint8_t *p, uint32_t n)
@@ -3435,6 +3486,8 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 #if CP_S5000AP
 	uint64_t net_poll_ms = 0;
 	bool net_auto_sent = false;
+
+	cellular_clear();
 #endif
 	/* watching: everything the CP says, until the time is up or we are told to stop */
 	until = now_ms() + (uint64_t)cp.wait_s * 1000;
@@ -3443,6 +3496,16 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 
 		alive = poll_once();
 #if CP_S5000AP
+		{
+			static uint32_t last_gen = ~0u;
+			static int last_phone = -1;
+
+			if (cp.gen != last_gen || cp.phone_state != last_phone) {
+				last_gen = cp.gen;
+				last_phone = cp.phone_state;
+				cellular_sync();
+			}
+		}
 		/*
 		 * The S5000AP selects and registers on the network once NORMAL is confirmed: automatic
 		 * selection (NET 8/2 type 3), CS+PS domain, LTE/WCDMA/GSM auto, PS-only voice domain and
@@ -3648,6 +3711,9 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			IOSleep(1);
 		}
 	}
+#if CP_S5000AP
+	cellular_clear();
+#endif
 	if (cp.normal_asked) {
 		cp_say("cp: STAGE 5 SUMMARY: normal mode asked; registered: %s; last registration state %d; %u changes of it; %u "
 		    "signal reports; low power again: %s; NV writes the CP asked for and that were dropped: %u\n",
