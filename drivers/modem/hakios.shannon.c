@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl880-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl880-diag] " __VA_ARGS__)
+/* Driver status messages go to the kernel log without a per-image diagnostic tag. */
+#define cp_say(...)             say(__VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -409,9 +409,6 @@ static struct {
 	uint64_t normal_ms, registered_ms, back_ms, sim_ms;
 	uint32_t reg_changes, signals, writes_dropped;
 	uint32_t oes_requests;          /* OES start-up requests answered (at most 3) */
-	uint8_t reg_raw[20], serv_raw[12];
-	uint8_t reg_raw_len, serv_raw_len;
-	bool reg_raw_valid, serv_raw_valid;
 	uint32_t sim_probe;             /* cp_sim=1 */
 	bool sim_asked;
 	/* stage 6 */
@@ -454,7 +451,7 @@ static struct {
 	char oper[8];                   /* the serving network's operator code (country + network: the same for everyone on it) */
 	uint32_t gen;                   /* bumped on every change of the above */
 	uint32_t rfs_open, rfs_opens;   /* cp_rfs=1: the CP's file opens answered "not there" (from RAM: nothing is read) */
-	/* gl874-diag: one EFS file read into RAM read-only for the CP's RFS OPEN FILE (FLL.bin), served as fd 1 */
+	/* one EFS file read into RAM read-only for the CP's RFS OPEN FILE (FLL.bin), served as fd 1 */
 	uint8_t *efs_file;
 	uint32_t efs_file_size, efs_file_pos;
 	bool efs_file_loaded, efs_file_open;
@@ -1574,55 +1571,25 @@ print_text(const char *what, const uint8_t *p, uint32_t n)
 }
 
 #if CP_S5000AP
-/* gl880-diag: print at most 24 bytes of a diagnostic payload as hex (no identity is printed here) */
-static void
-print_hex(const char *what, const uint8_t *p, uint32_t n)
-{
-	static const char hx[] = "0123456789abcdef";
-	char text[3 * 24 + 1];
-	uint32_t lim = n > 24 ? 24 : n, k = 0;
-
-	for (uint32_t i = 0; i < lim; i++) {
-		text[k++] = hx[p[i] >> 4];
-		text[k++] = hx[p[i] & 0xf];
-		if (i + 1 != lim) {
-			text[k++] = ' ';
-		}
-	}
-	text[k] = 0;
-	cp_say("cp:   %s (%u bytes): %s%s\n", what, n, text, n > lim ? " ..." : "");
-}
-
-/*
- * OES start-up request. The CP sends group 0x26 number 0x01 type 0x01 (4 bytes) once
- * at start-up; Nuxel radiod.c's OesManager::OnOesDrkCpInfo answers it with OES confirm (0x26/1
- * type 4, empty) and the existing device certificate /DAK/sakeccert0.der from EFS, sent unchanged
- * in 700-byte pieces (0x26/1 type 5, payload {len+2 LE, result, index, data...}, frame payload
- * fixed at 704 bytes). When the certificate is absent, Nuxel sends result 1 with no data; this
- * driver does the same. EFS is read only and the certificate bytes are never logged.
- */
 #define OES_CERT_CAP        (32u * 1024u)
 #define OES_CERT_CHUNK      700u
 
 static void
-oes_respond(const uint8_t *p, uint32_t n)
+oes_respond(void)
 {
 	uint8_t payload[4 + OES_CERT_CHUNK];
 	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
 	uint8_t *buf = NULL;
-	uint64_t got = 0, t0 = now_ms();
+	uint64_t got = 0;
 	int e = 0;
 	bool read_ok = false;
 	uint32_t sent = 0;
 	uint8_t idx = 0;
 
 	if (cp.oes_requests >= 3) {
-		cp_say("cp:   OES request again after 3 answers: ignored\n");
 		return;
 	}
 	cp.oes_requests++;
-	cp_say("cp:   OES request (group 0x26/1 type 1, %u bytes): %02x %02x %02x %02x -> OES confirm and certificate\n",
-	    n, n > 0 ? p[0] : 0, n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0);
 	(void)fmt_send(0x26, 0x01, 0x04, NULL, 0);       /* OES confirm */
 
 	buf = kalloc_data(OES_CERT_CAP, Z_WAITOK | Z_ZERO);
@@ -1651,9 +1618,6 @@ oes_respond(const uint8_t *p, uint32_t n)
 	}
 
 	if (read_ok) {
-		cp_say("cp:   OES certificate: EFS's /DAK/sakeccert0.der read READ-ONLY (%u bytes, CRC-32 %04x..., %llu ms); "
-		    "sending in %u-byte pieces\n", (uint32_t)got, crc32_of(buf, (uint32_t)got) >> 16, now_ms() - t0,
-		    OES_CERT_CHUNK);
 		while (sent < (uint32_t)got) {
 			uint32_t part = (uint32_t)got - sent;
 			uint16_t wire;
@@ -1669,7 +1633,7 @@ oes_respond(const uint8_t *p, uint32_t n)
 			payload[3] = idx;
 			memcpy(payload + 4, buf + sent, part);
 			if (!fmt_send(0x26, 0x01, 0x05, payload, (uint16_t)(4 + OES_CERT_CHUNK))) {
-				cp_say("cp:   OES certificate piece %u not sent\n", idx);
+				cp_say("cp: OES certificate piece %u not sent\n", idx);
 				break;
 			}
 			sent += part;
@@ -1681,7 +1645,7 @@ oes_respond(const uint8_t *p, uint32_t n)
 		payload[1] = 0;
 		payload[2] = 1;                         /* result: certificate unavailable */
 		payload[3] = 0;
-		cp_say("cp:   OES certificate not read from EFS (errno %d, size %u, cap %u): answering \"unavailable\"\n",
+		cp_say("cp: OES certificate not read from EFS (errno %d, size %u, cap %u): answering \"unavailable\"\n",
 		    e, (uint32_t)got, OES_CERT_CAP);
 		(void)fmt_send(0x26, 0x01, 0x05, payload, (uint16_t)(4 + OES_CERT_CHUNK));
 	}
@@ -1711,40 +1675,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 	    type == 3 ? "notification" : "?", m[2], m[3], n - 7, len);
 #if CP_S5000AP
 	if (group == 0x26 && index == 0x01 && type == 0x01 && n >= 7 + 4) {
-		oes_respond(m + 7, n - 7);
-	}
-	if (group == 0x27 && index == 0x01 && type == 0x03 && n <= 7 + 12) {
-		print_hex("UNKNOWN 0x27/0x01 notification", m + 7, n - 7);
-	}
-	if (group == 0x08 && index == 0x19 && type == 0x03 && n <= 7 + 24) {
-		print_hex("NET 8/0x19 notification", m + 7, n - 7);
-	}
-	if (group == 0x0d && index == 0x19 && type == 0x03 && n <= 7 + 8) {
-		print_hex("GPRS 13/0x19 notification", m + 7, n - 7);
-	}
-	if (group == 0x0a && index == 0x52) {
-		char text[33];
-		uint32_t k, lim = n > 7 ? MIN(n - 7, sizeof(text) - 1) : 0;
-
-		for (k = 0; k < lim; k++) {
-			text[k] = (m[7 + k] >= 0x20 && m[7 + k] < 0x7f) ? (char)m[7 + k] : '.';
-		}
-		text[k] = 0;
-		cp_say("cp:   MISC 0x52 text (%u bytes): \"%s\"\n", n - 7, text);
-	}
-	if (group == 0x0b && index == 0x0d) {
-		cp_say("cp:   SVC 0x0d notification (%u bytes): first 8 bytes %02x %02x %02x %02x %02x %02x %02x %02x\n", n - 7,
-		    n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0, n > 10 ? m[10] : 0, n > 11 ? m[11] : 0,
-		    n > 12 ? m[12] : 0, n > 13 ? m[13] : 0, n > 14 ? m[14] : 0);
-	}
-	if (group == 0x08 && index == 0x08 && type == 2 && n >= 7 + 1) {
-		cp_say("cp:   NET 8/8 response: service domain byte %#x\n", m[7]);
-	}
-	if (group == 0x08 && index == 0x0a && type == 2 && n >= 7 + 1) {
-		cp_say("cp:   NET 8/10 response: preferred network byte %#x\n", m[7]);
-	}
-	if (group == 0x0d && index == 0x03 && type == 2 && n >= 7 + 2) {
-		cp_say("cp:   GPRS 13/3 response: PS attach bytes %02x %02x\n", m[7], m[8]);
+		oes_respond();
 	}
 #endif
 	if (group == 0x0a && index == 0x01 && type == 2 && n >= 7 + 64) {
@@ -1836,28 +1767,13 @@ fmt_received(const uint8_t *m, uint32_t n)
 		 * 6 roaming). The cell's numbers after them are not logged. */
 #if CP_S5000AP
 		{
-			/* gl875-diag: the S5000AP NET_REGIST state byte is its own wire enum (vendor IpcRxNetRegState:
+			/* the S5000AP NET_REGIST state byte is its own wire enum (vendor IpcRxNetRegState:
 			 * 1 NOT_REGISTERED, 2 REGISTERED_HOME, 3 SEARCHING, 4 DENIED, 5 UNKNOWN, 6 REGISTERED_ROAMING) */
 			static const char *const reg_names[] = { "UNKNOWN", "NOT_REGISTERED", "REGISTERED_HOME", "SEARCHING",
 			    "DENIED", "UNKNOWN", "REGISTERED_ROAMING", "UNKNOWN", "NOT_REGISTERED", "DENIED", "UNKNOWN" };
 
 			cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9],
 			    m[9] < sizeof(reg_names) / sizeof(reg_names[0]) ? reg_names[m[9]] : "UNKNOWN");
-		}
-		/* gl880-diag: the vendor IpcRxNetRegState payload carries the reject cause at payload[10]
-		 * (m[17]) and LAC/TAC at payload[4..5]; print those and the payload hex whenever it changes. */
-		if (n >= 7 + 11) {
-			cp_say("cp:   REGISTRATION reject cause %u, lac/tac %#x\n", m[17],
-			    (uint32_t)m[11] | (uint32_t)m[12] << 8);
-		}
-		{
-			uint32_t plen = n - 7 > sizeof(cp.reg_raw) ? (uint32_t)sizeof(cp.reg_raw) : n - 7;
-			if (!cp.reg_raw_valid || plen != cp.reg_raw_len || memcmp(cp.reg_raw, m + 7, plen) != 0) {
-				cp.reg_raw_valid = true;
-				cp.reg_raw_len = (uint8_t)plen;
-				memcpy(cp.reg_raw, m + 7, plen);
-				print_hex("REGISTRATION payload", m + 7, n - 7);
-			}
 		}
 #else
 		cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9], m[9] == 1 ? "none" :
@@ -1903,25 +1819,12 @@ fmt_received(const uint8_t *m, uint32_t n)
 			cp.gen++;
 		}
 		cp_say("cp:   SERVING NETWORK: operator code %s (of %u bytes)\n", k != 0 ? code : "not found in it", n - 7);
-#if CP_S5000AP
-		{
-			uint32_t plen = n - 7 > sizeof(cp.serv_raw) ? (uint32_t)sizeof(cp.serv_raw) : n - 7;
-			if (!cp.serv_raw_valid || plen != cp.serv_raw_len || memcmp(cp.serv_raw, m + 7, plen) != 0) {
-				cp.serv_raw_valid = true;
-				cp.serv_raw_len = (uint8_t)plen;
-				memcpy(cp.serv_raw, m + 7, plen);
-				cp_say("cp:   SERVING NETWORK: rat_wire %u, state %u, flag %#x\n", m[7], n > 8 ? m[8] : 0,
-				    n > 9 ? m[9] : 0);
-				print_hex("SERVING NETWORK payload", m + 7, n - 7);
-			}
-		}
-#endif
 	} else if (group == 0x07 && index == 0x06 && n >= 7 + 4) {
 #if CP_S5000AP
 		/*
-		 * gl880-diag: this CP's DISP_RSSI_INFO (7/6) frames have 18-byte payloads, not the 12-byte
-		 * Nuxel layout gl875 assumed (those offsets read nonsense RSRP/RAT in gl878). Parse the
-		 * 12-byte form only when the payload is exactly 12 bytes; log the 18-byte form raw.
+		 * The S5000AP DISP_RSSI_INFO (7/6) frames here carry 18-byte payloads. Parse the 12-byte
+		 * Nuxel layout only when the payload is exactly 12 bytes; otherwise payload[0] is the RSSI
+		 * magnitude (the 18-byte layout's RSRP offset is not known yet).
 		 */
 		if (n == 7 + 12) {
 			uint32_t rssi = m[7];
@@ -1943,8 +1846,9 @@ fmt_received(const uint8_t *m, uint32_t n)
 		} else {
 			cp.signals++;
 			cp.gen++;
-			if (cp.signals <= 12) {
-				print_hex("SIGNAL 7/6 raw", m + 7, n - 7);
+			cp.dbm = -(int)m[7];
+			if (cp.signals <= 6 || cp.signals % 10 == 0) {
+				cp_say("cp:   SIGNAL (strength, the %uth): RSSI -%u dBm\n", cp.signals, (uint32_t)m[7]);
 			}
 		}
 #else
@@ -2112,7 +2016,7 @@ rfs_print_path(const uint8_t *m, uint32_t n)
 }
 
 /*
- * gl874-diag: the path of an OPEN FILE request (command 0x11): int32 flags at m[6..9], int32 path_len at
+ * the path of an OPEN FILE request (command 0x11): int32 flags at m[6..9], int32 path_len at
  * m[10..13], the path bytes at m[14..]. True and NUL-terminated in out when it is all printable and fits;
  * a trailing NUL in the request is dropped.
  */
@@ -2152,11 +2056,11 @@ rfs_req_fd(const uint8_t *m)
 	return (int32_t)((uint32_t)m[6] | (uint32_t)m[7] << 8 | (uint32_t)m[8] << 16 | (uint32_t)m[9] << 24);
 }
 
-#define RFS_FILE_MAX        (1u << 20)  /* gl874-diag: the one EFS file served is small; a larger one is not served */
+#define RFS_FILE_MAX        (1u << 20)  /* the one EFS file served is small; a larger one is not served */
 #define RFS_FD_EFS_FILE     1           /* the fd given to the CP when it opens that EFS file */
 
 /*
- * gl874-diag: /FLL.bin of the EFS partition into cp.efs_file, read-only (hakios.ext4ro.h over
+ * /FLL.bin of the EFS partition into cp.efs_file, read-only (hakios.ext4ro.h over
  * hakios_ufs_read_partition("EFS"); never mounted, never written). gl873-diag showed the S5000AP
  * opening FLL.bin by RFS in stage 5 and, answered ENOENT, sent no registration or signal report.
  * Logged: size and the first four hex digits of CRC-32 only.
@@ -2301,7 +2205,7 @@ rfs_received(const uint8_t *m, uint32_t n)
 		    cp.rfs_requests, id, len, cp.rfs_opens);
 	} else if (cp.rfs_open != 0 && cp.efs_file_open && n >= 10 && rfs_req_fd(m) == RFS_FD_EFS_FILE &&
 	    ((cmd == 0x03 && n >= 14) || (cmd == 0x05 && n >= 18) || cmd == 0x06)) {
-		/* gl874-diag: the CP reads, seeks or closes the one EFS file served to it (FLL.bin), all from RAM */
+		/* the CP reads, seeks or closes the one EFS file served to it (FLL.bin), all from RAM */
 		uint8_t body[8 + 1024];
 		int32_t ret, err = 0;
 
@@ -3530,7 +3434,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 
 #if CP_S5000AP
 	uint64_t net_poll_ms = 0;
-	bool net_auto_sent = false, net_readback_sent = false, attach_sent = false;
+	bool net_auto_sent = false;
 #endif
 	/* watching: everything the CP says, until the time is up or we are told to stop */
 	until = now_ms() + (uint64_t)cp.wait_s * 1000;
@@ -3540,21 +3444,19 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		alive = poll_once();
 #if CP_S5000AP
 		/*
-		 * gl875-diag: in gl873/874-diag the S5000AP gave "PHONE STATE 2" but sent no registration or
-		 * signal report in 90 s. The Nuxel S5000AP driver (fmt_tx.c/radiod.c) selects the network
-		 * with NET 8/2 type 3 and polls NET_REGIST (8/5 type 2, payload { 0xff, 0x03 }), NET_SERVING_NETWORK
-		 * (8/3 type 2) and GPRS_PS (13/3 type 2, PS attach state): do the same once NORMAL is confirmed.
+		 * The S5000AP selects and registers on the network once NORMAL is confirmed: automatic
+		 * selection (NET 8/2 type 3), CS+PS domain, LTE/WCDMA/GSM auto, PS-only voice domain and
+		 * the ctnet LTE attach profile, then NET_REGIST (8/5 type 2, payload { 0xff, 0x03 }) and
+		 * NET_SERVING_NETWORK (8/3 type 2) are polled every 3 s.
 		 */
 		if (cp.normal_asked && !cp.back_asked && cp.phone_state == 2) {
 			static const uint8_t auto_sel[8] = { 2, 0, 0, 0, 0, 0, 0, 0xff };
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
 
 			if (!net_auto_sent) {
-				/* gl880-diag: match what the stock Android system shows for this CTC (46011) SIM:
-				 * CS+PS service domain (NET 8/8 wire 1), LTE/WCDMA/GSM auto (NET 8/10 wire 0x0b,
-				 * Android preferred mode 9), PS-only voice domain (MISC 10/45 {1,1}), and the ctnet
-				 * LTE attach profile/data profile/PDP written up front (GPRS 13/27/20/1/34); the
-				 * CP's OES startup request is answered as it arrives by oes_respond(). */
+				/* CS+PS service domain, LTE/WCDMA/GSM auto, PS-only voice domain, ctnet LTE
+				 * attach/data profile and automatic network selection; the CP's OES start-up
+				 * request is answered by oes_respond(). */
 				static const uint8_t svc_cs_ps[1] = { 1 };
 				static const uint8_t pref_lte_auto[1] = { 0x0b };
 				static const uint8_t cap_ps_only[2] = { 1, 1 };
@@ -3567,9 +3469,8 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				if (alen > 100) {
 					alen = 0;
 				}
-				cp_say("cp: STAGE 5: CS+PS domain (NET 8/8 wire 1), LTE/WCDMA/GSM auto (NET 8/10 wire 0x0b), automatic "
-				    "selection (NET 8/2); PS-only voice domain (MISC 10/45 {1,1}); GPRS ctnet profile for APN %s; polling "
-				    "registration, serving network and PS attach state every 3 s\n", alen != 0 ? cp.apn : "(none)");
+				cp_say("cp: STAGE 5: CS+PS domain, LTE/WCDMA/GSM auto, PS-only voice domain, ctnet LTE attach profile, "
+				    "automatic selection\n");
 				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
 				(void)fmt_send(0x08, 0x08, 0x03, svc_cs_ps, sizeof(svc_cs_ps));
 				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_auto, sizeof(pref_lte_auto));
@@ -3603,33 +3504,10 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				(void)fmt_send(0x0d, 0x22, 0x03, always_on, sizeof(always_on));
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
-				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
-			} else if (!attach_sent && cp.oper[0] != 0 && strcmp(cp.oper, "000000") != 0) {
-				/* gl880-diag: the CP has found a serving PLMN (46011): send PS attach once now that the
-				 * ctnet attach profile is already in place; the poll loop then watches NET_REGIST and
-				 * GPRS 13/3 for the result. */
-				static const uint8_t ps_on[3] = { 1, 0, 0 };       /* GPRS 13/3: attach, suspend 0, reason 0 */
-
-				attach_sent = true;
-				cp_say("cp: STAGE 5: serving network %s seen (registration state %d): sending PS attach (GPRS 13/3), "
-				    "then polling\n", cp.oper, cp.reg_state);
-				(void)fmt_send(0x0d, 0x03, 0x03, ps_on, sizeof(ps_on));
-				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
-				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
-				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
-				net_poll_ms = now_ms() + 3000;
 			} else if (now_ms() >= net_poll_ms) {
 				net_poll_ms = now_ms() + 3000;
-				if (!net_readback_sent) {
-					/* read the two settings back after the first 3 s, not in the same burst:
-					 * gl877's immediate readback was answered before the set's response arrived */
-					net_readback_sent = true;
-					(void)fmt_send(0x08, 0x08, 0x02, NULL, 0);
-					(void)fmt_send(0x08, 0x0a, 0x02, NULL, 0);
-				}
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
-				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
 			}
 		}
 #endif
@@ -3687,7 +3565,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			/* stage 5, steps 2 and 3: registered for two minutes, or not in time, then low power again */
 			const char *back = NULL;
 
-			if (cp.registered_ms != 0 && now_ms() - cp.registered_ms > 120000 && !cp.if_on) {
+			if (!CP_S5000AP && cp.registered_ms != 0 && now_ms() - cp.registered_ms > 120000 && !cp.if_on) {
 				back = "registered for two minutes";
 			} else if (cp.registered_ms == 0 && now_ms() - cp.normal_ms > 90000) {
 				back = "NOT registered 90 s after normal mode was asked for";
