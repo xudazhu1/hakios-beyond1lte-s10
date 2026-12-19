@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl877-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl877-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl878-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl878-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -408,6 +408,7 @@ static struct {
 	bool normal_asked, back_asked;  /* "normal" was asked for; then "low power" again */
 	uint64_t normal_ms, registered_ms, back_ms, sim_ms;
 	uint32_t reg_changes, signals, writes_dropped;
+	uint32_t oes_requests;          /* gl878-diag: OES start-up requests answered (at most 3) */
 	uint32_t sim_probe;             /* cp_sim=1 */
 	bool sim_asked;
 	/* stage 6 */
@@ -1501,7 +1502,7 @@ ring_send(uint32_t i, const uint8_t *frame, uint32_t n, bool tell, uint32_t tag)
 static bool
 fmt_send(uint8_t group, uint8_t index, uint8_t type, const uint8_t *data, uint16_t n)
 {
-	uint8_t frame[384];
+	uint8_t frame[1024];
 	uint16_t len = (uint16_t)(7 + n);
 
 	if (!cp.link || n > sizeof(frame) - 11) {       /* (cp.link is set before INIT_END is sent) */
@@ -1569,6 +1570,105 @@ print_text(const char *what, const uint8_t *p, uint32_t n)
 	cp_say("cp:   %s \"%s\"\n", what, text);
 }
 
+#if CP_S5000AP
+/*
+ * gl878-diag: OES start-up request. The CP sends group 0x26 number 0x01 type 0x01 (4 bytes) once
+ * at start-up; Nuxel radiod.c's OesManager::OnOesDrkCpInfo answers it with OES confirm (0x26/1
+ * type 4, empty) and the existing device certificate /DAK/sakeccert0.der from EFS, sent unchanged
+ * in 700-byte pieces (0x26/1 type 5, payload {len+2 LE, result, index, data...}, frame payload
+ * fixed at 704 bytes). When the certificate is absent, Nuxel sends result 1 with no data; this
+ * driver does the same. EFS is read only and the certificate bytes are never logged.
+ */
+#define OES_CERT_CAP        (32u * 1024u)
+#define OES_CERT_CHUNK      700u
+
+static void
+oes_respond(const uint8_t *p, uint32_t n)
+{
+	uint8_t payload[4 + OES_CERT_CHUNK];
+	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
+	uint8_t *buf = NULL;
+	uint64_t got = 0, t0 = now_ms();
+	int e = 0;
+	bool read_ok = false;
+	uint32_t sent = 0;
+	uint8_t idx = 0;
+
+	if (cp.oes_requests >= 3) {
+		cp_say("cp:   OES request again after 3 answers: ignored\n");
+		return;
+	}
+	cp.oes_requests++;
+	cp_say("cp:   OES request (group 0x26/1 type 1, %u bytes): %02x %02x %02x %02x -> OES confirm and certificate\n",
+	    n, n > 0 ? p[0] : 0, n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0);
+	(void)fmt_send(0x26, 0x01, 0x04, NULL, 0);       /* OES confirm */
+
+	buf = kalloc_data(OES_CERT_CAP, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		e = ENOMEM;
+	} else if ((e = ext4ro_open(&fs)) == 0) {
+		fs.blk = kalloc_data(fs.block_size, Z_WAITOK);
+		fs.blk2 = kalloc_data(fs.block_size, Z_WAITOK);
+		if (fs.blk == NULL || fs.blk2 == NULL) {
+			e = ENOMEM;
+		} else {
+			e = ext4ro_read_file(&fs, "/DAK/sakeccert0.der", buf, OES_CERT_CAP, &got);
+			if (e != 0) {
+				e = ext4ro_read_file(&fs, "/dak/sakeccert0.der", buf, OES_CERT_CAP, &got);
+			}
+			if (e == 0 && got > 0) {
+				read_ok = true;
+			}
+		}
+		if (fs.blk != NULL) {
+			kfree_data(fs.blk, fs.block_size);
+		}
+		if (fs.blk2 != NULL) {
+			kfree_data(fs.blk2, fs.block_size);
+		}
+	}
+
+	if (read_ok) {
+		cp_say("cp:   OES certificate: EFS's /DAK/sakeccert0.der read READ-ONLY (%u bytes, CRC-32 %04x..., %llu ms); "
+		    "sending in %u-byte pieces\n", (uint32_t)got, crc32_of(buf, (uint32_t)got) >> 16, now_ms() - t0,
+		    OES_CERT_CHUNK);
+		while (sent < (uint32_t)got) {
+			uint32_t part = (uint32_t)got - sent;
+			uint16_t wire;
+
+			if (part > OES_CERT_CHUNK) {
+				part = OES_CERT_CHUNK;
+			}
+			wire = (uint16_t)(part + 2);
+			memset(payload, 0, sizeof(payload));
+			payload[0] = (uint8_t)wire;
+			payload[1] = (uint8_t)(wire >> 8);
+			payload[2] = 0;                 /* result: certificate data follows */
+			payload[3] = idx;
+			memcpy(payload + 4, buf + sent, part);
+			if (!fmt_send(0x26, 0x01, 0x05, payload, (uint16_t)(4 + OES_CERT_CHUNK))) {
+				cp_say("cp:   OES certificate piece %u not sent\n", idx);
+				break;
+			}
+			sent += part;
+			idx++;
+		}
+	} else {
+		memset(payload, 0, sizeof(payload));
+		payload[0] = 2;                         /* wire length: result and index only */
+		payload[1] = 0;
+		payload[2] = 1;                         /* result: certificate unavailable */
+		payload[3] = 0;
+		cp_say("cp:   OES certificate not read from EFS (errno %d, size %u, cap %u): answering \"unavailable\"\n",
+		    e, (uint32_t)got, OES_CERT_CAP);
+		(void)fmt_send(0x26, 0x01, 0x05, payload, (uint16_t)(4 + OES_CERT_CHUNK));
+	}
+	if (buf != NULL) {
+		kfree_data(buf, OES_CERT_CAP);
+	}
+}
+#endif
+
 static void
 fmt_received(const uint8_t *m, uint32_t n)
 {
@@ -1588,6 +1688,9 @@ fmt_received(const uint8_t *m, uint32_t n)
 	    "bytes of data (its length word %u)\n", group, index, type, type == 1 ? "indication" : type == 2 ? "response" :
 	    type == 3 ? "notification" : "?", m[2], m[3], n - 7, len);
 #if CP_S5000AP
+	if (group == 0x26 && index == 0x01 && type == 0x01 && n >= 7 + 4) {
+		oes_respond(m + 7, n - 7);
+	}
 	if (group == 0x0a && index == 0x52) {
 		char text[33];
 		uint32_t k, lim = n > 7 ? MIN(n - 7, sizeof(text) - 1) : 0;
@@ -3360,8 +3463,8 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	}
 
 #if CP_S5000AP
-	uint64_t net_poll_ms = 0, net_cfg_ms = 0;
-	bool net_auto_sent = false, net_cfg_sent = false;
+	uint64_t net_poll_ms = 0;
+	bool net_auto_sent = false, net_readback_sent = false;
 #endif
 	/* watching: everything the CP says, until the time is up or we are told to stop */
 	until = now_ms() + (uint64_t)cp.wait_s * 1000;
@@ -3381,88 +3484,35 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
 
 			if (!net_auto_sent) {
-				/* gl877-diag: this is an LTE-only Korean (LGU) S10 with a Chinese Telecom SIM (VoLTE only,
-				 * no native CS voice): PS-only service domain (NET 8/8 wire 3) and LTE-only mode (NET 8/10
-				 * mask 0x08), automatic network selection (NET 8/2). */
+				/* gl878-diag: the OES startup request (group 0x26/1) is answered as it arrives
+				 * (oes_respond). This is an LTE-only Korean (LGU) S10 with a Chinese Telecom SIM
+				 * (VoLTE only, no native CS voice): PS-only service domain (NET 8/8 wire 3), LTE-only
+				 * mode (NET 8/10 mask 0x08), automatic network selection (NET 8/2). No GPRS
+				 * profile/attach frame is sent before registration: Nuxel's data session starts
+				 * only once PS is registered, and gl877's early frames got 13/29 result 0x8003 and
+				 * 13/3 result 0x8005. */
 				static const uint8_t svc_ps_only[1] = { 3 };
 				static const uint8_t pref_lte_only[1] = { 0x08 };
 
 				net_auto_sent = true;
 				net_poll_ms = now_ms() + 3000;
-				net_cfg_ms = now_ms() + 1000;
 				cp_say("cp: STAGE 5: PS-only domain (NET 8/8 wire 3), LTE-only mode (NET 8/10 mask 0x08), automatic "
-				    "selection (NET 8/2), then the GPRS data/attach profile for APN %s (in 1 s)\n",
-				    cp.apn[0] ? cp.apn : "(none)");
+				    "selection (NET 8/2); polling registration, serving network and PS attach state every 3 s\n");
 				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
 				(void)fmt_send(0x08, 0x08, 0x03, svc_ps_only, sizeof(svc_ps_only));
 				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_only, sizeof(pref_lte_only));
-				(void)fmt_send(0x08, 0x08, 0x02, NULL, 0);
-				(void)fmt_send(0x08, 0x0a, 0x02, NULL, 0);
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
 				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
-			} else if (!net_cfg_sent && now_ms() >= net_cfg_ms) {
-				/*
-				 * gl877-diag: one second later, the GPRS profile/attach part of the Nuxel
-				 * data_session_emit sequence, with cp_apn as the IPv4 default profile APN (profile 1,
-				 * attach CID 1, auth none, protocol wire 0x05): SetMobileDataSetting (13/29), SetDataProfile
-				 * (13/27, 196 bytes), SetLteAttachProfile (13/20, 194 bytes), DefinePdpContext (13/1, 127
-				 * bytes), SetAlwaysOnPdn (13/34), PS attach (13/3). Frames are built here.
-				 */
-				static const uint8_t mobile_on[2] = { 1, 1 };      /* GPRS 13/29 type 3 */
-				static const uint8_t always_on[2] = { 1, 1 };      /* GPRS 13/34 type 3: {enable 1, profile 1} */
-				static const uint8_t ps_on[3] = { 1, 0, 0 };       /* GPRS 13/3 type 3: attach, suspend 0, reason 0 */
-				uint8_t cfg[196];
-				uint32_t alen = cp.apn[0] ? (uint32_t)strlen(cp.apn) : 0;
-
-				net_cfg_sent = true;
-				if (alen > 100) {
-					alen = 0;
-				}
-				if (alen == 0) {
-					cp_say("cp: STAGE 5: no usable cp_apn: GPRS data/attach profile and PDP definition not sent; only "
-					    "mobile-data on, always-on PDN and PS attach\n");
-				} else {
-					cp_say("cp: STAGE 5: GPRS data profile (APN %s, IPv4, auth none, profile/CID 1), LTE attach profile "
-					    "(flag 1, CID 1), PDP definition, always-on PDN and PS attach\n", cp.apn);
-				}
-				(void)fmt_send(0x0d, 0x1d, 0x03, mobile_on, sizeof(mobile_on));
-				if (alen != 0) {
-					/* 13/27 SetDataProfile, 196 bytes: [0] profile 1, [1..12] label, [21] protocol (IPv4 0x05),
-					 * [22..] APN, [187] auth (none 0), [188] P-CSCF request 0, [189] enabled (0 = enabled). */
-					memset(cfg, 0, 196);
-					cfg[0] = 1;
-					memcpy(cfg + 1, "lte_internet", 12);
-					cfg[21] = 0x05;
-					memcpy(cfg + 22, cp.apn, alen);
-					cfg[187] = 0;
-					(void)fmt_send(0x0d, 0x1b, 0x03, cfg, 196);
-					/* 13/20 SetLteAttachProfile, 194 bytes: [0] flag 1 (initial profile), [1] CID 1, [2] protocol,
-					 * [3..] APN, [191] auth 0, [192] protocol. */
-					memset(cfg, 0, 194);
-					cfg[0] = 1;
-					cfg[1] = 1;
-					cfg[2] = 0x05;
-					memcpy(cfg + 3, cp.apn, alen);
-					cfg[191] = 0;
-					cfg[192] = 0x05;
-					(void)fmt_send(0x0d, 0x14, 0x03, cfg, 194);
-					/* 13/1 DefinePdpContext, 127 bytes: [0] 1, [1] CID 1, [2] protocol, [3..] APN. */
-					memset(cfg, 0, 127);
-					cfg[0] = 1;
-					cfg[1] = 1;
-					cfg[2] = 0x05;
-					memcpy(cfg + 3, cp.apn, alen);
-					(void)fmt_send(0x0d, 0x01, 0x03, cfg, 127);
-				}
-				(void)fmt_send(0x0d, 0x22, 0x03, always_on, sizeof(always_on));
-				(void)fmt_send(0x0d, 0x03, 0x03, ps_on, sizeof(ps_on));
-				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
-				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
-				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
-				net_poll_ms = now_ms() + 3000;
 			} else if (now_ms() >= net_poll_ms) {
 				net_poll_ms = now_ms() + 3000;
+				if (!net_readback_sent) {
+					/* read the two settings back after the first 3 s, not in the same burst:
+					 * gl877's immediate readback was answered before the set's response arrived */
+					net_readback_sent = true;
+					(void)fmt_send(0x08, 0x08, 0x02, NULL, 0);
+					(void)fmt_send(0x08, 0x0a, 0x02, NULL, 0);
+				}
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
 				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
