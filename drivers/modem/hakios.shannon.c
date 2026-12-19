@@ -209,6 +209,8 @@
 #include <net/if_dl.h>
 #include <netinet/in.h>
 #include <netinet/in_var.h>
+#include <netinet6/in6_var.h>
+#include <netinet6/nd6.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/kpi_socket.h>
 #include <sys/sockio.h>
@@ -2699,7 +2701,7 @@ static struct {
 	uint16_t len[PDP_QUEUE];
 	uint8_t pkt[PDP_QUEUE][DATA_MAX];
 	uint64_t in, in_bytes, out, out_bytes, dropped_in, dropped_out;
-	bool addressed, routed, capped;
+	bool addressed, addressed6, routed, capped, plumber;
 } pdp;
 
 /* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped */
@@ -2757,7 +2759,10 @@ pdp_drain(void)
 		memcpy(b, pdp.pkt[pdp.head], n);
 		pdp.head = (uint16_t)((pdp.head + 1) % PDP_QUEUE);
 		lck_mtx_unlock(&pdp_lock);
-		if ((b[0] >> 4) != 4 || pdp_over_budget(n) || !ring_send(RING_DATA, b, n, true, (CH_PDP0 + DATA_CID - 1u) << 16)) {
+		uint8_t version = b[0] >> 4;
+
+		if ((version != 4 && version != 6) || pdp_over_budget(n) ||
+		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + DATA_CID - 1u) << 16)) {
 			pdp.dropped_out++;
 		} else {
 			pdp.out++;
@@ -2800,7 +2805,14 @@ pdp_input(const uint8_t *p, uint32_t n)
 static errno_t
 pdp_demux(__unused ifnet_t ifp, __unused mbuf_t m, __unused char *frame_header, protocol_family_t *protocol)
 {
+#if CP_S5000AP
+	/* raw IP frames: IPv6 is delivered to inet6 when the bearer has an IPv6 address */
+	const uint8_t *p = m != NULL ? mbuf_data(m) : NULL;
+
+	*protocol = (p != NULL && (p[0] >> 4) == 6) ? PF_INET6 : PF_INET;
+#else
 	*protocol = PF_INET;
+#endif
 	return 0;
 }
 
@@ -2808,7 +2820,11 @@ static errno_t
 pdp_add_proto(__unused ifnet_t ifp, protocol_family_t protocol, __unused const struct ifnet_demux_desc *d,
     __unused u_int32_t n)
 {
+#if CP_S5000AP
+	return (protocol == PF_INET || protocol == PF_INET6) ? 0 : ENOPROTOOPT;
+#else
 	return protocol == PF_INET ? 0 : ENOPROTOOPT;
+#endif
 }
 
 static errno_t
@@ -2854,6 +2870,21 @@ pdp_proto_pre_output(__unused ifnet_t ifp, protocol_family_t protocol, __unused 
 	return 0;
 }
 
+#if CP_S5000AP
+/* PF_INET6's plumber for a cellular interface: inet6's SIOCPROTOATTACH_IN6/SIOCAIFADDR_IN6 look this up by
+ * interface family; without it proto_plumb answers ENXIO and the IPv6 address cannot be added. */
+static errno_t
+pdp_plumb_inet6(ifnet_t ifp, protocol_family_t protocol)
+{
+	struct ifnet_attach_proto_param proto;
+
+	bzero(&proto, sizeof(proto));
+	proto.input = pdp_proto_input;
+	proto.pre_output = pdp_proto_pre_output;
+	return ifnet_attach_protocol(ifp, protocol, &proto);
+}
+#endif
+
 /* pdp_ip0 made and attached once, the context's address put on it, a default route if asked and there is none */
 static void
 pdp_attach(void)
@@ -2880,6 +2911,15 @@ pdp_attach(void)
 	ifnet_t ifp = NULL;
 	errno_t e;
 
+#if CP_S5000AP
+	if (!pdp.plumber) {
+		pdp.plumber = true;
+		if ((e = proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, pdp_plumb_inet6, NULL)) != 0 &&
+		    e != EEXIST) {
+			cp_say("cp: pdp_ip0: the IPv6 plumber cannot be registered: error %d\n", e);
+		}
+	}
+#endif
 	if (pdp.ifp == NULL) {
 		if ((e = ifnet_allocate_extended(&init, &ifp)) != 0) {
 			cp_say("cp: pdp_ip0 cannot be made: error %d\n", e);
@@ -2904,10 +2944,11 @@ pdp_attach(void)
 			cp_say("cp: pdp_ip0: IPv4 cannot be attached: error %d\n", e);
 		}
 		pdp.ifp = ifp;
-		cp_say("cp: pdp_ip0 attached (IPv4, point to point, MTU %u): the data context %u's packets go through it\n", PDP_MTU,
+		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+		cp_say("cp: pdp_ip0 attached (raw IP, point to point, MTU %u): the data context %u's packets go through it\n", PDP_MTU,
 		    DATA_CID);
 	}
-	if (!pdp.addressed && sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
+	if (cp.have4 && !pdp.addressed && sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
 		struct sockaddr_in *a = (struct sockaddr_in *)&ifra.ifra_addr;
 		struct sockaddr_in *d = (struct sockaddr_in *)&ifra.ifra_broadaddr;
 		struct sockaddr_in *m = (struct sockaddr_in *)&ifra.ifra_mask;
@@ -2958,7 +2999,56 @@ pdp_attach(void)
 		cp_say("cp: pdp_ip0: an IPv4 default route through it: %s (%d)\n", e == 0 ? "added" :
 		    e == EEXIST ? "there is one already (Wi-Fi's?): none added" : "FAILED", e);
 		sock_close(so);
+		so = NULL;
 	}
+#if CP_S5000AP
+	/* The S5000AP's LTE bearer can be IPv6-only (flags 0x40): attach inet6 like the XNU tests do (proto attach,
+	 * no DAD on a point-to-point bearer, link-local), then add the context's global IPv6 address as a /64. */
+	if (cp.have6 && !pdp.addressed6 && sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
+		struct in6_aliasreq ifra6, proto6;
+		struct in6_ndireq nd;
+		struct sockaddr_in6 *a6 = &ifra6.ifra_addr;
+		struct sockaddr_in6 *m6 = &ifra6.ifra_prefixmask;
+		errno_t plumb, nodad = -1, ll;
+
+		bzero(&proto6, sizeof(proto6));
+		strlcpy(proto6.ifra_name, "pdp_ip0", sizeof(proto6.ifra_name));
+		plumb = sock_ioctl(so, SIOCPROTOATTACH_IN6, &proto6);
+		if (plumb == EEXIST) {
+			plumb = 0;
+		}
+		if (plumb == 0) {
+			bzero(&nd, sizeof(nd));
+			strlcpy(nd.ifname, "pdp_ip0", sizeof(nd.ifname));
+			if (sock_ioctl(so, SIOCGIFINFO_IN6, &nd) == 0) {
+				nd.ndi.flags &= ~(uint32_t)ND6_IFF_DAD;
+				nodad = sock_ioctl(so, SIOCSIFINFO_FLAGS, &nd);
+			}
+			ll = sock_ioctl(so, SIOCLL_START, &proto6);
+			if (ll == EEXIST) {
+				ll = 0;
+			}
+			bzero(&ifra6, sizeof(ifra6));
+			strlcpy(ifra6.ifra_name, "pdp_ip0", sizeof(ifra6.ifra_name));
+			a6->sin6_len = m6->sin6_len = sizeof(struct sockaddr_in6);
+			a6->sin6_family = m6->sin6_family = AF_INET6;
+			memcpy(&a6->sin6_addr, cp.ip6, sizeof(cp.ip6));
+			memset(&m6->sin6_addr, 0xff, 8);        /* the LTE address is a /64 */
+			ifra6.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
+			ifra6.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
+			e = sock_ioctl(so, SIOCAIFADDR_IN6, &ifra6);
+			if (e == 0) {
+				pdp.addressed6 = true;
+			}
+			cp_say("cp: pdp_ip0: IPv6 attached (link-local %d, no DAD %d): the context's IPv6 address put on it: %s (%d)\n",
+			    ll, nodad, e == 0 ? "done" : "FAILED", e);
+		} else {
+			cp_say("cp: pdp_ip0: PF_INET6 cannot be attached: error %d\n", plumb);
+		}
+		sock_close(so);
+		so = NULL;
+	}
+#endif
 }
 
 /* kern.hakios.cp.info: the modem's state as one line for user space (scion-celld, the status bar's library):
@@ -2972,7 +3062,7 @@ cp_info_sysctl SYSCTL_HANDLER_ARGS
 
 	snprintf(line, sizeof(line), "stage=%u state=%u reg=%d tech=%d bars=%d dbm=%d oper=%s sim=%d phone=%d data=%d used=%llu "
 	    "budget=%llu gen=%u", cp.stage, cp.state, cp.reg_state, cp.tech, cp.bars, cp.dbm, cp.oper[0] != 0 ? cp.oper : "-",
-	    cp.sim_status, cp.phone_state, pdp.addressed && cp.data_step == 3 ? 1 : 0, pdp.in_bytes + pdp.out_bytes,
+	    cp.sim_status, cp.phone_state, (pdp.addressed || pdp.addressed6) && cp.data_step == 3 ? 1 : 0, pdp.in_bytes + pdp.out_bytes,
 	    (uint64_t)cp.if_kb * 1024, cp.gen);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
@@ -3004,6 +3094,41 @@ SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     "the modem's state for user space: registration, technology, bars, dBm, operator code, SIM, phone state, data");
 SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, addr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cp_addr_sysctl, "A",
     "the data context's address and DNS servers (root only; empty without one)");
+#if CP_S5000AP
+/* kern.hakios.cp.addr6: "IPV6 DNS61 DNS62" of the active context, root only (empty while there is none): what
+ * scion-celld gives configd for an IPv6-only bearer. Never logged. */
+static int
+cp_addr6_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct in6_addr a6, d16, d26;
+	char line[160] = "", a[64], d1[64], d2[64];
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (pdp.addressed6 && cp.have6 && cp.data_step == 3) {
+		memcpy(&a6, cp.ip6, sizeof(a6));
+		memcpy(&d16, cp.dns6[0], sizeof(d16));
+		memcpy(&d26, cp.dns6[1], sizeof(d26));
+		strlcpy(a, ip6_sprintf(&a6), sizeof(a));
+		strlcpy(d1, ip6_sprintf(&d16), sizeof(d1));
+		strlcpy(d2, ip6_sprintf(&d26), sizeof(d2));
+		snprintf(line, sizeof(line), "%s %s %s", a, d1, d2);
+	}
+	int e = SYSCTL_OUT(req, line, strlen(line) + 1);
+	bzero(line, sizeof(line));
+	bzero(a, sizeof(a));
+	bzero(d1, sizeof(d1));
+	bzero(d2, sizeof(d2));
+	return e;
+}
+SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, addr6, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cp_addr6_sysctl, "A",
+    "the data context's IPv6 address and DNS servers (root only; empty without one)");
+#endif
 #if CP_S5000AP
 /*
  * kern.hakios.cellular_*: the names the status bar hook (userland/src/inject_sb.c) and telephonyd
@@ -3097,6 +3222,11 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 	}
 	if (version == 6 && n >= 40) {
 		cp.data_v6++;
+#if CP_S5000AP
+		if (pdp.ifp != NULL && cp.have6 && cp.data_step == 3) {
+			pdp_input(p, n);
+		}
+#endif
 		return;
 	}
 	ihl = (p[0] & 0xfu) * 4u;
@@ -3657,12 +3787,13 @@ data_stage(void)
 		cp.data_ms = now;
 		return NULL;
 	case 3:
-		if (cp.if_on && cp.have4) {
+		if (cp.if_on && (cp.have4 || cp.have6)) {
 			/* cp_if=1: the context stays; its packets go through pdp_ip0 until asked to stop */
 			static uint64_t next_try, next_say;
+			bool need_if = pdp.ifp == NULL || (cp.have4 && !pdp.addressed) || (cp.have6 && !pdp.addressed6);
+			bool need_route = cp.route_on && cp.have4 && !pdp.routed && now - cp.data_ms < 60000;
 
-			if ((pdp.ifp == NULL || !pdp.addressed || (cp.route_on && !pdp.routed && now - cp.data_ms < 60000)) &&
-			    now - cp.data_ms >= 1000 && now >= next_try) {
+			if ((need_if || need_route) && now - cp.data_ms >= 1000 && now >= next_try) {
 				next_try = now + 5000;
 				pdp_attach();
 			}

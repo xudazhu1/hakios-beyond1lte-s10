@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT-0
 /*
- * scion-celld: the Galaxy S9's cellular data context (scion-kernel drivers/modem/hakios.shannon.c, cp_if=1: pdp_ip0)
- * made a network service iOS knows, so that names resolve and iOS routes over cellular when nothing better is up.
+ * scion-celld: the Galaxy S9/S10's cellular data context (scion-kernel drivers/modem/hakios.shannon.c, cp_if=1:
+ * pdp_ip0) made a network service iOS knows, so that names resolve and iOS routes over cellular when nothing better is up.
  *
- * It reads two of the kernel's sysctls every few seconds:
- *   kern.hakios.cp.info  one line: stage, registration, technology, bars, dBm, operator code, SIM, data (1: pdp_ip0 up)
- *   kern.hakios.cp.addr  root only: "ADDRESS DNS1 DNS2" of the active context, empty without one
+ * It reads three of the kernel's sysctls every few seconds:
+ *   kern.hakios.cp.info   one line: stage, registration, technology, bars, dBm, operator code, SIM, data (1: pdp_ip0 up)
+ *   kern.hakios.cp.addr   root only: "ADDRESS DNS1 DNS2" of the active IPv4 context, empty without one
+ *   kern.hakios.cp.addr6  root only: "ADDRESS DNS1 DNS2" of the active IPv6 context, empty without one
  * and, while the context is up, publishes into configd's dynamic store (what CommCenter does on an iPhone):
  *   State:/Network/Service/<ID>        PrimaryRank = Last  (Wi-Fi, or anything else with a default route, wins)
  *   State:/Network/Service/<ID>/IPv4   Addresses, InterfaceName pdp_ip0, Router = the address (point to point: every
  *                                      route goes straight out of the interface)
- *   State:/Network/Service/<ID>/DNS    ServerAddresses = the context's DNS servers
+ *   State:/Network/Service/<ID>/IPv6   Addresses, DestAddresses, PrefixLength 64, Flags 0, InterfaceName, Router
+ *   State:/Network/Service/<ID>/DNS    ServerAddresses = the context's DNS servers (IPv4 and IPv6)
  * IPMonitor then makes the default route, the resolver configuration and the network state from them as for any
  * service. When the context goes away the keys are removed. Nothing else is touched; no Apple file is changed.
  *
@@ -20,6 +22,7 @@
  *   scion-celld          the daemon
  *   scion-celld -d       one look: the kernel's line and configd's global IPv4 and DNS state, then exit
  */
+#include <arpa/inet.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -75,18 +78,22 @@ read_line(const char *name, char *out, size_t n)
 
 	out[0] = 0;
 	if (fake != NULL) {
-		/* a model run off the phone: the file's first line stands for kern.hakios.cp.info, its second for .addr */
+		/* a model run off the phone: the file's three lines stand for cp.info, cp.addr and cp.addr6 */
 		FILE *f = fopen(fake, "r");
-		char l1[256] = "", l2[256] = "";
+		char l1[256] = "", l2[256] = "", l3[256] = "";
+		const char *pick;
 
 		if (f == NULL) {
 			return false;
 		}
 		if (fgets(l1, sizeof(l1), f) != NULL) {
-			(void)fgets(l2, sizeof(l2), f);
+			if (fgets(l2, sizeof(l2), f) != NULL) {
+				(void)fgets(l3, sizeof(l3), f);
+			}
 		}
 		fclose(f);
-		strlcpy(out, strstr(name, ".addr") != NULL ? l2 : l1, n);
+		pick = strstr(name, ".addr6") != NULL ? l3 : strstr(name, ".addr") != NULL ? l2 : l1;
+		strlcpy(out, pick, n);
 		out[strcspn(out, "\n")] = 0;
 		return true;
 	}
@@ -120,8 +127,17 @@ is_addr(const char *s)
 	unsigned a, b, c, d;
 	char x;
 
-	return sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &x) == 4 && a > 0 && a < 224 && a != 127 && b < 256 && c < 256 &&
-	       d < 256;
+	return s != NULL && sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &x) == 4 && a > 0 && a < 224 && a != 127 &&
+	       b < 256 && c < 256 && d < 256;
+}
+
+static bool
+is_addr6(const char *s)
+{
+	struct in6_addr a;
+
+	return s != NULL && inet_pton(AF_INET6, s, &a) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&a) &&
+	       !IN6_IS_ADDR_LOOPBACK(&a) && !IN6_IS_ADDR_MULTICAST(&a) && !IN6_IS_ADDR_LINKLOCAL(&a);
 }
 
 static CFStringRef
@@ -137,65 +153,128 @@ key(const char *entity)
 	       CFStringCreateWithFormat(NULL, NULL, CFSTR("State:/Network/Service/" SERVICE_ID "/%s"), entity);
 }
 
-static bool
-publish(SCDynamicStoreRef store, const char *ip, const char *dns1, const char *dns2)
+static void
+add_dns(CFMutableArrayRef servers, const char *s, const char *seen[], unsigned *nseen)
+{
+	for (unsigned i = 0; i < *nseen; i++) {
+		if (strcmp(seen[i], s) == 0) {
+			return;
+		}
+	}
+	if (*nseen < 4) {
+		seen[(*nseen)++] = s;
+		CFStringRef t = str(s);
+
+		if (t != NULL) {
+			CFArrayAppendValue(servers, t);
+			CFRelease(t);
+		}
+	}
+}
+
+static Boolean
+publish(SCDynamicStoreRef store, const char *ip, const char *dns1, const char *dns2,
+    const char *ip6, const char *dns61, const char *dns62)
 {
 	CFMutableDictionaryRef all = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	CFMutableDictionaryRef svc = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
-	CFMutableDictionaryRef v4 = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	CFMutableDictionaryRef dns = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
 	CFMutableArrayRef servers = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-	CFStringRef a = str(ip), k1 = key(NULL), k2 = key("IPv4"), k3 = key("DNS"), t;
-	CFArrayRef addrs = CFArrayCreate(NULL, (const void **)&a, 1, &kCFTypeArrayCallBacks);
+	const char *seen[4];
+	unsigned nseen = 0;
+	CFStringRef a = is_addr(ip) ? str(ip) : NULL;
+	CFStringRef a6 = is_addr6(ip6) ? str(ip6) : NULL;
+	CFStringRef k1 = key(NULL), k2 = key("IPv4"), k6 = key("IPv6"), k3 = key("DNS");
+	CFStringRef ifname = getenv("SCION_CELLD_IF") != NULL ? str(getenv("SCION_CELLD_IF")) : str("pdp_ip0");
 	Boolean ok;
 
+	if (a == NULL && a6 == NULL) {
+		CFRelease(all); CFRelease(svc); CFRelease(servers); CFRelease(k1); CFRelease(k2); CFRelease(k6);
+		CFRelease(k3); CFRelease(ifname);
+		return false;
+	}
 	CFDictionarySetValue(svc, CFSTR("PrimaryRank"), CFSTR("Last"));
 	CFDictionarySetValue(svc, CFSTR("UserDefinedName"), CFSTR("Cellular (scion-celld)"));
-	CFDictionarySetValue(v4, CFSTR("Addresses"), addrs);
-	CFDictionarySetValue(v4, CFSTR("DestAddresses"), addrs);
-	CFDictionarySetValue(v4, CFSTR("InterfaceName"), getenv("SCION_CELLD_IF") != NULL ? str(getenv("SCION_CELLD_IF")) :
-	    CFSTR("pdp_ip0"));      /* (SCION_CELLD_IF: the model run's stand-in interface; leaks one string, once) */
-	CFDictionarySetValue(v4, CFSTR("Router"), a);
-	if (is_addr(dns1)) {
-		t = str(dns1);
-		CFArrayAppendValue(servers, t);
-		CFRelease(t);
-	}
-	if (is_addr(dns2) && strcmp(dns1, dns2) != 0) {
-		t = str(dns2);
-		CFArrayAppendValue(servers, t);
-		CFRelease(t);
-	}
-	CFDictionarySetValue(dns, CFSTR("ServerAddresses"), servers);
 	CFDictionarySetValue(all, k1, svc);
-	CFDictionarySetValue(all, k2, v4);
+	if (a != NULL) {
+		CFMutableDictionaryRef v4 = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		CFArrayRef addrs = CFArrayCreate(NULL, (const void **)&a, 1, &kCFTypeArrayCallBacks);
+
+		CFDictionarySetValue(v4, CFSTR("Addresses"), addrs);
+		CFDictionarySetValue(v4, CFSTR("DestAddresses"), addrs);
+		CFDictionarySetValue(v4, CFSTR("InterfaceName"), ifname);
+		CFDictionarySetValue(v4, CFSTR("Router"), a);
+		CFDictionarySetValue(all, k2, v4);
+		CFRelease(addrs);
+		CFRelease(v4);
+	}
+	if (a6 != NULL) {
+		CFMutableDictionaryRef v6 = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		CFArrayRef addrs = CFArrayCreate(NULL, (const void **)&a6, 1, &kCFTypeArrayCallBacks);
+		int bits = 64, flags = 0;
+		CFNumberRef nbits = CFNumberCreate(NULL, kCFNumberIntType, &bits);
+		CFNumberRef nflags = CFNumberCreate(NULL, kCFNumberIntType, &flags);
+		CFArrayRef lens = CFArrayCreate(NULL, (const void **)&nbits, 1, &kCFTypeArrayCallBacks);
+		CFArrayRef fl = CFArrayCreate(NULL, (const void **)&nflags, 1, &kCFTypeArrayCallBacks);
+
+		CFDictionarySetValue(v6, CFSTR("Addresses"), addrs);
+		CFDictionarySetValue(v6, CFSTR("DestAddresses"), addrs);
+		CFDictionarySetValue(v6, CFSTR("PrefixLength"), lens);
+		CFDictionarySetValue(v6, CFSTR("Flags"), fl);
+		CFDictionarySetValue(v6, CFSTR("InterfaceName"), ifname);
+		CFDictionarySetValue(v6, CFSTR("Router"), a6);
+		CFDictionarySetValue(all, k6, v6);
+		CFRelease(addrs); CFRelease(v6); CFRelease(nbits); CFRelease(nflags); CFRelease(lens); CFRelease(fl);
+	}
+	if (is_addr(dns1)) {
+		add_dns(servers, dns1, seen, &nseen);
+	}
+	if (is_addr(dns2)) {
+		add_dns(servers, dns2, seen, &nseen);
+	}
+	if (is_addr6(dns61)) {
+		add_dns(servers, dns61, seen, &nseen);
+	}
+	if (is_addr6(dns62)) {
+		add_dns(servers, dns62, seen, &nseen);
+	}
 	if (CFArrayGetCount(servers) != 0) {
+		CFMutableDictionaryRef dns = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+
+		CFDictionarySetValue(dns, CFSTR("ServerAddresses"), servers);
 		CFDictionarySetValue(all, k3, dns);
+		CFRelease(dns);
 	}
 	ok = SCDynamicStoreSetMultiple(store, all, NULL, NULL);
 	if (!ok) {
 		say("configd refused the service: %s", SCErrorString(SCError()));
 	}
-	CFRelease(all); CFRelease(svc); CFRelease(v4); CFRelease(dns); CFRelease(servers); CFRelease(a); CFRelease(addrs);
-	CFRelease(k1); CFRelease(k2); CFRelease(k3);
+	CFRelease(all); CFRelease(svc); CFRelease(servers); CFRelease(k1); CFRelease(k2); CFRelease(k6); CFRelease(k3);
+	CFRelease(ifname);
+	if (a != NULL) {
+		CFRelease(a);
+	}
+	if (a6 != NULL) {
+		CFRelease(a6);
+	}
 	return ok;
 }
 
 static void
 withdraw(SCDynamicStoreRef store)
 {
-	CFStringRef keys[3] = { key(NULL), key("IPv4"), key("DNS") };
-	CFArrayRef gone = CFArrayCreate(NULL, (const void **)keys, 3, &kCFTypeArrayCallBacks);
+	CFStringRef keys[4] = { key(NULL), key("IPv4"), key("IPv6"), key("DNS") };
+	CFArrayRef gone = CFArrayCreate(NULL, (const void **)keys, 4, &kCFTypeArrayCallBacks);
 
 	if (!SCDynamicStoreSetMultiple(store, NULL, gone, NULL)) {
 		say("configd refused the removal: %s", SCErrorString(SCError()));
 	}
 	CFRelease(gone);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		CFRelease(keys[i]);
 	}
 }
@@ -222,7 +301,7 @@ int
 main(int argc, char **argv)
 {
 	SCDynamicStoreRef store;
-	char info[256], addr[96], last[96] = "";
+	char info[256], addr[96], addr6[160], last[320] = "";
 	bool up = false;
 	long gen = -1;
 
@@ -232,6 +311,8 @@ main(int argc, char **argv)
 		printf("kern.hakios.cp.info = %s\n", info[0] ? info : "(none)");
 		read_line("kern.hakios.cp.addr", addr, sizeof(addr));
 		printf("kern.hakios.cp.addr = %s\n", addr[0] ? "(set; not shown)" : "(empty)");
+		read_line("kern.hakios.cp.addr6", addr6, sizeof(addr6));
+		printf("kern.hakios.cp.addr6 = %s\n", addr6[0] ? "(set; not shown)" : "(empty)");
 		if (store == NULL) {
 			printf("configd: no session\n");
 			return 1;
@@ -239,6 +320,7 @@ main(int argc, char **argv)
 		show(store, "State:/Network/Global/IPv4");
 		show(store, "State:/Network/Global/DNS");
 		show(store, "State:/Network/Service/" SERVICE_ID "/IPv4");
+		show(store, "State:/Network/Service/" SERVICE_ID "/IPv6");
 		return 0;
 	}
 	if (!read_line("kern.hakios.cp.info", info, sizeof(info)) || field(info, "stage", 0) == 0) {
@@ -266,16 +348,25 @@ main(int argc, char **argv)
 			}
 		}
 		read_line("kern.hakios.cp.addr", addr, sizeof(addr));
-		if (data == 1 && addr[0] != 0) {
-			if (!up || strcmp(addr, last) != 0) {
-				char ip[32] = "", d1[32] = "", d2[32] = "";
+		read_line("kern.hakios.cp.addr6", addr6, sizeof(addr6));
+		if (data == 1 && (addr[0] != 0 || addr6[0] != 0)) {
+			char ip[32] = "", d1[32] = "", d2[32] = "", v6[64] = "", e1[64] = "", e2[64] = "", now[320];
 
+			if (addr[0] != 0) {
 				sscanf(addr, "%31s %31s %31s", ip, d1, d2);
-				if (is_addr(ip) && publish(store, ip, d1, d2)) {
+			}
+			if (addr6[0] != 0) {
+				sscanf(addr6, "%63s %63s %63s", v6, e1, e2);
+			}
+			snprintf(now, sizeof(now), "%s|%s", addr, addr6);
+			if (!up || strcmp(now, last) != 0) {
+				if (publish(store, ip, d1, d2, v6, e1, e2)) {
 					up = true;
-					strlcpy(last, addr, sizeof(last));
-					say("pdp_ip0 published to configd as service " SERVICE_ID " (rank Last, %s DNS)",
-					    is_addr(d1) ? (is_addr(d2) ? "two" : "one") : "no");
+					strlcpy(last, now, sizeof(last));
+					say("pdp_ip0 published to configd as service " SERVICE_ID " (%s; DNS: %s%s%s)",
+					    is_addr(ip) ? (is_addr6(v6) ? "IPv4+IPv6" : "IPv4") : (is_addr6(v6) ? "IPv6" : ""),
+					    is_addr(d1) || is_addr(d2) ? "4" : "", is_addr6(e1) || is_addr6(e2) ? "6" : "",
+					    is_addr(d1) || is_addr(d2) || is_addr6(e1) || is_addr6(e2) ? "" : "none");
 				}
 			}
 		} else if (up) {
