@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl874-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl874-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl875-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl875-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1587,6 +1587,23 @@ fmt_received(const uint8_t *m, uint32_t n)
 	cp_say("cp: from the CP on channel 235: group %#x number %#x type %#x (%s), its sequence %u answering ours %u, %u "
 	    "bytes of data (its length word %u)\n", group, index, type, type == 1 ? "indication" : type == 2 ? "response" :
 	    type == 3 ? "notification" : "?", m[2], m[3], n - 7, len);
+#if CP_S5000AP
+	if (group == 0x0a && index == 0x52) {
+		char text[33];
+		uint32_t k, lim = n > 7 ? MIN(n - 7, sizeof(text) - 1) : 0;
+
+		for (k = 0; k < lim; k++) {
+			text[k] = (m[7 + k] >= 0x20 && m[7 + k] < 0x7f) ? (char)m[7 + k] : '.';
+		}
+		text[k] = 0;
+		cp_say("cp:   MISC 0x52 text (%u bytes): \"%s\"\n", n - 7, text);
+	}
+	if (group == 0x0b && index == 0x0d) {
+		cp_say("cp:   SVC 0x0d notification (%u bytes): first 8 bytes %02x %02x %02x %02x %02x %02x %02x %02x\n", n - 7,
+		    n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0, n > 10 ? m[10] : 0, n > 11 ? m[11] : 0,
+		    n > 12 ? m[12] : 0, n > 13 ? m[13] : 0, n > 14 ? m[14] : 0);
+	}
+#endif
 	if (group == 0x0a && index == 0x01 && type == 2 && n >= 7 + 64) {
 		/* the version answer: text fields of 32 bytes: software, hardware, calibration date (no identity in them) */
 		cp_say("cp: THE MODEM ANSWERED THE VERSION QUESTION (%u bytes):\n", n - 7);
@@ -1674,8 +1691,20 @@ fmt_received(const uint8_t *m, uint32_t n)
 	} else if (group == 0x08 && index == 0x05 && n >= 7 + 3) {
 		/* the registration state: technology, domain, state (1 none, 2 home, 3 searching, 4 emergency only, 5 unknown,
 		 * 6 roaming). The cell's numbers after them are not logged. */
+#if CP_S5000AP
+		{
+			/* gl875-diag: the S5000AP NET_REGIST state byte is its own wire enum (vendor IpcRxNetRegState:
+			 * 1 NOT_REGISTERED, 2 REGISTERED_HOME, 3 SEARCHING, 4 DENIED, 5 UNKNOWN, 6 REGISTERED_ROAMING) */
+			static const char *const reg_names[] = { "UNKNOWN", "NOT_REGISTERED", "REGISTERED_HOME", "SEARCHING",
+			    "DENIED", "UNKNOWN", "REGISTERED_ROAMING", "UNKNOWN", "NOT_REGISTERED", "DENIED", "UNKNOWN" };
+
+			cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9],
+			    m[9] < sizeof(reg_names) / sizeof(reg_names[0]) ? reg_names[m[9]] : "UNKNOWN");
+		}
+#else
 		cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9], m[9] == 1 ? "none" :
 		    m[9] == 2 ? "HOME" : m[9] == 3 ? "SEARCHING" : m[9] == 4 ? "EMERGENCY ONLY" : m[9] == 6 ? "ROAMING" : "?");
+#endif
 		if (m[9] != (uint8_t)cp.reg_state) {
 			cp.reg_changes++;
 		}
@@ -1716,18 +1745,50 @@ fmt_received(const uint8_t *m, uint32_t n)
 			cp.gen++;
 		}
 		cp_say("cp:   SERVING NETWORK: operator code %s (of %u bytes)\n", k != 0 ? code : "not found in it", n - 7);
-	} else if (group == 0x07 && (index == 0x01 || index == 0x06) && n >= 7 + 4) {
-		/* signal: the display group's icon (number 1) and strength (number 6) words: levels, no identity */
+	} else if (group == 0x07 && index == 0x06 && n >= 7 + 4) {
+#if CP_S5000AP
+		/*
+		 * gl875-diag: S5000AP DISP_RSSI_INFO (main 7 sub 6), live layout (Nuxel fmt_rx_rssi_info):
+		 * payload[0] RSSI magnitude, payload[6] signed RSRP, payload[8] RAT wire (0x0e/0x0f LTE).
+		 */
+		if (n >= 7 + 12) {
+			uint32_t rssi = m[7];
+			int rsrp = (int)(int8_t)m[13];
+			uint8_t ratw = m[15];
+			bool lte = ratw == 0x0e || ratw == 0x0f;
+
+			cp.signals++;
+			cp.gen++;
+			if (lte && rsrp >= -160 && rsrp <= -30) {
+				cp.dbm = rsrp;
+			} else {
+				cp.dbm = -(int)rssi;
+			}
+			if (cp.signals <= 6 || cp.signals % 10 == 0) {
+				cp_say("cp:   SIGNAL (strength, the %uth): RSSI -%u dBm, RSRP %d dBm, RAT wire %#x\n", cp.signals, rssi,
+				    rsrp, ratw);
+			}
+		}
+#else
+		/* signal strength (S9): the display group's strength word: minus dBm */
 		cp.signals++;
-		if (index == 1 && (m[7] & 1) != 0) {
+		cp.dbm = -(int)m[7];
+		cp.gen++;
+		if (cp.signals <= 6 || cp.signals % 10 == 0) {
+			cp_say("cp:   SIGNAL (strength, the %uth): %02x %02x %02x %02x %02x %02x\n", cp.signals, m[7], m[8], m[9],
+			    m[10], n > 11 ? m[11] : 0, n > 12 ? m[12] : 0);
+		}
+#endif
+	} else if (group == 0x07 && index == 0x01 && n >= 7 + 4) {
+		/* signal: the display group's icon word: levels, no identity */
+		cp.signals++;
+		if ((m[7] & 1) != 0) {
 			cp.bars = m[8];         /* the icon's flags (bit 0: the signal's part is valid), then its bars */
-		} else if (index == 6) {
-			cp.dbm = -(int)m[7];    /* the strength report: minus dBm */
 		}
 		cp.gen++;
 		if (cp.signals <= 6 || cp.signals % 10 == 0) {
-			cp_say("cp:   SIGNAL (%s, the %uth): %02x %02x %02x %02x %02x %02x\n", index == 1 ? "icons" : "strength",
-			    cp.signals, m[7], m[8], m[9], m[10], n > 11 ? m[11] : 0, n > 12 ? m[12] : 0);
+			cp_say("cp:   SIGNAL (icons, the %uth): %02x %02x %02x %02x %02x %02x\n", cp.signals, m[7], m[8], m[9], m[10],
+			    n > 11 ? m[11] : 0, n > 12 ? m[12] : 0);
 		}
 	}
 	/* everything else: the header above and the length only (a message may carry an identity) */
@@ -3289,12 +3350,44 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		return;
 	}
 
+#if CP_S5000AP
+	uint64_t net_poll_ms = 0;
+	bool net_auto_sent = false;
+#endif
 	/* watching: everything the CP says, until the time is up or we are told to stop */
 	until = now_ms() + (uint64_t)cp.wait_s * 1000;
 	while (alive) {
 		int go = cp_go;
 
 		alive = poll_once();
+#if CP_S5000AP
+		/*
+		 * gl875-diag: in gl873/874-diag the S5000AP gave "PHONE STATE 2" but sent no registration or
+		 * signal report in 90 s. The Nuxel S5000AP driver (fmt_tx.c/radiod.c) selects the network
+		 * with NET 8/2 type 3 and polls NET_REGIST (8/5 type 2, payload { 0xff, 0x03 }), NET_SERVING_NETWORK
+		 * (8/3 type 2) and GPRS_PS (13/3 type 2, PS attach state): do the same once NORMAL is confirmed.
+		 */
+		if (cp.normal_asked && !cp.back_asked && cp.phone_state == 2) {
+			static const uint8_t auto_sel[8] = { 2, 0, 0, 0, 0, 0, 0, 0xff };
+			static const uint8_t reg_get[2] = { 0xff, 0x03 };
+
+			if (!net_auto_sent) {
+				net_auto_sent = true;
+				net_poll_ms = now_ms() + 3000;
+				cp_say("cp: STAGE 5: asking the CP for automatic network selection (NET 8/2 type 3) and polling "
+				    "registration, serving network and PS attach state (read-only queries)\n");
+				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
+				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
+				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
+				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
+			} else if (now_ms() >= net_poll_ms) {
+				net_poll_ms = now_ms() + 3000;
+				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
+				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
+				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
+			}
+		}
+#endif
 		if (cp.stop && (!cp.normal_asked || cp.back_asked)) {
 			why = "it was not in low power mode, or reported a registration state";
 			break;
