@@ -1158,6 +1158,63 @@ reset_home_state_once(void)
 	}
 }
 
+/*
+ * MobileGestalt keeps its answers (HasBaseband, cellular-data, telephony ...) on the data volume,
+ * in com.apple.MobileGestalt.plist under its system group container, as long as the system build
+ * is the same.  A volume first started before the kernel published /baseband keeps answering
+ * "no baseband", and iOS then leaves out Settings' Cellular pane and the cellular indicators
+ * however well the modem works.  Remove the kept answers before Darwin's first process runs, so
+ * MobileGestalt asks this boot's device tree again.
+ */
+static void
+forget_mobilegestalt_cache(void)
+{
+	static const char *const groups = "/private/var/containers/Shared/SystemGroup";
+	static const char *const direct = "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist";
+	static const char suffix[] = "/Library/Caches/com.apple.MobileGestalt.plist";
+	char buf[4096], path[512];
+	int fd = open(groups, O_RDONLY | O_DIRECTORY, 0), removed = 0, pass;
+	off_t position = 0;
+	ssize_t n;
+
+	for (pass = 0; fd >= 0 && pass < 4; pass++) {
+		int this_pass = 0;
+
+		lseek(fd, 0, 0);
+		position = 0;
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				size_t glen = strlen(groups), nlen = strlen(name);
+
+				if (name[0] == '.' || glen + 1 + nlen + sizeof(suffix) > sizeof(path)) {
+					continue;
+				}
+				memcpy(path, groups, glen);
+				path[glen] = '/';
+				memcpy(path + glen + 1, name, nlen);
+				memcpy(path + glen + 1 + nlen, suffix, sizeof(suffix));
+				if (unlink(path) == 0) {
+					removed++;
+					this_pass++;
+				}
+			}
+		}
+		if (this_pass == 0) {
+			break;
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	if (unlink(direct) == 0) {
+		removed++;
+	}
+	if (removed > 0) {
+		printf("  MobileGestalt cache: %d kept answer file(s) removed; the device tree is read again\n", removed);
+	}
+}
+
 static void
 mount_writable(void)
 {
@@ -1244,6 +1301,7 @@ mount_writable(void)
 	if (var_kept) {
 		show_kept_volume();
 		forget_launchservices_on_new_image();
+		forget_mobilegestalt_cache();
 	}
 
 	/*

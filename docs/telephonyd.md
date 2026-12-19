@@ -181,3 +181,15 @@ MobileGestalt interposers (first four calls for cellular-data/HasBaseband in bot
 generic hook in libhakios.tweaks for every class declaring `capabilityBoolAnswer:`; that method returns YES for
 cellular-data/HasBaseband/CellularTelephonyCapability and logs the class and hit. This is diagnostic so the next capture
 shows whether Preferences evaluates capabilities through MobileGestalt or through PSCapabilityManager/capabilityBoolAnswer.
+
+### gl894 capture and gl895 native MobileGestalt capability
+
+gl894 confirmed that Preferences calls `PSCapabilityManager -capabilityBoolAnswer:` (the hook returned YES for
+cellular-data) yet the Cellular row is still absent, and Preferences still only registers for notifications with
+telephonyd; the MobileGestalt interposers were never hit. The upstream OnePlus 8 port shows the native row comes
+from an IODeviceTree `/baseband` node, and that MobileGestalt caches HasBaseband/cellular-data on the kept
+`/private/var` volume (`com.apple.MobileGestalt.plist`). gl895 removes the diagnostic MG/capability hooks, publishes
+`/baseband` and `/arm-io/baseband` from XNU's IODeviceTreeSupport (name/device_type baseband, compatible
+`baseband,hackios`), and has init remove the kept MobileGestalt cache before Darwin's launchd starts. A
+UIStatusBarServer +postStatusBarData:withActions: patch (from the Mi 10 port's umi_cell_settings.m, 0xf28-byte
+20F66 layout) fills the signal and service fields so Control Center and the lock screen can show them too.

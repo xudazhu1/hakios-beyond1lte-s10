@@ -70,65 +70,6 @@
 
 static void csay(const char *format, ...);
 
-/*
- * MobileGestalt answers HasBaseband / cellular-data from the hardware Darwin sees.  This port has no
- * Apple baseband PCI device, so both are false and Settings refuses to load its Cellular pane (and
- * Control Center / the lock screen hide cellular indicators).  Report the modem this port serves.
- */
-extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
-extern bool MGGetBoolAnswer(CFStringRef key);
-
-static const char *
-hakios_cellular_gestalt_key(CFStringRef key)
-{
-	if (key == NULL) {
-		return NULL;
-	}
-	if (CFEqual(key, CFSTR("cellular-data"))) {
-		return "cellular-data";
-	}
-	if (CFEqual(key, CFSTR("HasBaseband"))) {
-		return "HasBaseband";
-	}
-	return NULL;
-}
-
-static CFTypeRef
-hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
-{
-	const char *name = hakios_cellular_gestalt_key(key);
-
-	if (name != NULL) {
-		static int said;
-		if (said++ < 4) {
-			csay("hakios: cellular: MGCopyAnswer(%s) -> true\n", name);
-		}
-		return CFRetain(kCFBooleanTrue);
-	}
-	return MGCopyAnswer(key, options);
-}
-
-static bool
-hakios_MGGetBoolAnswer(CFStringRef key)
-{
-	const char *name = hakios_cellular_gestalt_key(key);
-
-	if (name != NULL) {
-		static int said;
-		if (said++ < 4) {
-			csay("hakios: cellular: MGGetBoolAnswer(%s) -> true\n", name);
-		}
-		return true;
-	}
-	return MGGetBoolAnswer(key);
-}
-
-__attribute__((used)) static const struct { const void *replacement; const void *replacee; } hakios_gestalt_interposers[]
-    __attribute__((section("__DATA,__interpose"))) = {
-	{ (const void *)hakios_MGCopyAnswer, (const void *)MGCopyAnswer },
-	{ (const void *)hakios_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
-};
-
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
@@ -764,6 +705,127 @@ signal_view_hook(void)
 	}
 }
 
+/* ---- UIStatusBarServer's published status data: Control Center and the lock screen read it ---- */
+/*
+ * iOS 16.5's UIStatusBarServer +postStatusBarData:withActions: copies an opaque 0xf28-byte structure
+ * (UIKitCore 20F66); its cellular converter reads these offsets for the signal and service fields
+ * (the Xiaomi Mi 10 port's umi_cell_settings.m reads the same 20F66 offsets). Write the kernel's
+ * modem state into the copy SpringBoard posts, so Control Center and the lock screen show the
+ * signal strength and carrier name that the status bar items already show.
+ */
+#define SB_DATA_BYTES 0xf28
+enum {
+	SB_DATA_SIGNAL_ENABLED = 4,
+	SB_DATA_SERVICE_ENABLED = 6,
+	SB_DATA_SIGNAL_DBM = 0x1b0,
+	SB_DATA_SIGNAL_BARS = 0x1b8,
+	SB_DATA_SERVICE = 0x1c0,
+	SB_DATA_SERVICE_CROSSFADE = 0x288,
+	SB_DATA_SERVICE_TYPE = 0x818,
+	SB_DATA_SERVICE_LENGTH = 100
+};
+static void (*original_post_status_data)(id, SEL, const uint8_t *, int);
+static uint8_t sb_last_status[SB_DATA_BYTES];
+static int sb_have_last_status;
+static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered;
+static char sb_applied_operator[48];
+
+static void
+status_bar_fill(uint8_t *data)
+{
+	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
+	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
+	char operator[48] = "";
+	size_t operator_size = sizeof(operator) - 1;
+
+	if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
+		operator[0] = '\0';
+	}
+	if (up <= 0 && registered <= 0) {
+		return;
+	}
+	if (bars > 0 || dbm < 0) {
+		uint32_t shown = (uint32_t)(bars > 5 ? 5 : bars), value = (uint32_t)dbm;
+
+		if (shown == 0 && dbm < 0) {
+			shown = (uint32_t)(dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1);
+		}
+		data[SB_DATA_SIGNAL_ENABLED] = 1;
+		memcpy(data + SB_DATA_SIGNAL_DBM, &value, sizeof(value));
+		memcpy(data + SB_DATA_SIGNAL_BARS, &shown, sizeof(shown));
+	}
+	if (registered > 0 && operator[0] != '\0') {
+		uint32_t type = 0;
+
+		data[SB_DATA_SERVICE_ENABLED] = 1;
+		memcpy(data + SB_DATA_SERVICE_TYPE, &type, sizeof(type));
+		strlcpy((char *)data + SB_DATA_SERVICE, operator, SB_DATA_SERVICE_LENGTH);
+		strlcpy((char *)data + SB_DATA_SERVICE_CROSSFADE, operator, SB_DATA_SERVICE_LENGTH);
+	}
+}
+
+static void
+post_status_data(id server, SEL cmd, const uint8_t *status, int actions)
+{
+	uint8_t updated[SB_DATA_BYTES];
+
+	if (status == NULL) {
+		original_post_status_data(server, cmd, status, actions);
+		return;
+	}
+	memcpy(updated, status, sizeof(updated));
+	memcpy(sb_last_status, status, sizeof(sb_last_status));
+	sb_have_last_status = 1;
+	status_bar_fill(updated);
+	original_post_status_data(server, cmd, updated, actions);
+}
+
+static void
+status_bar_data_hook(void)
+{
+	Class server = objc_getClass("UIStatusBarServer");
+	Method method = server ? class_getClassMethod(server, sel_registerName("postStatusBarData:withActions:")) : NULL;
+	char type[128];
+
+	if (method == NULL || method_getNumberOfArguments(method) != 4) {
+		return;
+	}
+	method_getArgumentType(method, 2, type, sizeof(type));
+	if (strstr(type, "[46B][64c][64c][256c]iiii[100c][100c]") == NULL) {
+		return;
+	}
+	original_post_status_data = (void (*)(id, SEL, const uint8_t *, int))method_getImplementation(method);
+	method_setImplementation(method, (IMP)post_status_data);
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+	dispatch_source_set_event_handler(timer, ^{
+		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		int dbm = sysctl_int("kern.hakios.cellular_dbm");
+		char operator[48] = "";
+		size_t operator_size = sizeof(operator) - 1;
+		uint8_t updated[SB_DATA_BYTES];
+
+		if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
+			operator[0] = '\0';
+		}
+		if (!sb_have_last_status || ((uint32_t)dbm == sb_applied_dbm && (uint32_t)bars == sb_applied_bars &&
+		    (uint32_t)registered == sb_applied_registered && strcmp(operator, sb_applied_operator) == 0)) {
+			return;
+		}
+		sb_applied_dbm = (uint32_t)dbm;
+		sb_applied_bars = (uint32_t)bars;
+		sb_applied_registered = (uint32_t)registered;
+		snprintf(sb_applied_operator, sizeof(sb_applied_operator), "%s", operator);
+		memcpy(updated, sb_last_status, sizeof(updated));
+		status_bar_fill(updated);
+		if (original_post_status_data != NULL) {
+			original_post_status_data(server, sel_registerName("postStatusBarData:withActions:"), updated, 0);
+		}
+	});
+	dispatch_resume(timer);
+}
+
 static void
 cellular_hook(void)
 {
@@ -864,6 +926,9 @@ cellular_hook(void)
 		}
 	});
 	dispatch_resume(timer);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		status_bar_data_hook();
+	});
 }
 
 /* UIDevice.batteryLevel: 0.0..1.0; -1.0 if monitoring not enabled */
