@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl873-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl873-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl874-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl874-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -450,6 +450,10 @@ static struct {
 	char oper[8];                   /* the serving network's operator code (country + network: the same for everyone on it) */
 	uint32_t gen;                   /* bumped on every change of the above */
 	uint32_t rfs_open, rfs_opens;   /* cp_rfs=1: the CP's file opens answered "not there" (from RAM: nothing is read) */
+	/* gl874-diag: one EFS file read into RAM read-only for the CP's RFS OPEN FILE (FLL.bin), served as fd 1 */
+	uint8_t *efs_file;
+	uint32_t efs_file_size, efs_file_pos;
+	bool efs_file_loaded, efs_file_open;
 	uint64_t busy_ms;               /* the last time something came from the CP or waited to go to it */
 	uint64_t lost_ms;               /* when a registration was lost (0: registered, or never was) */
 } cp;
@@ -1868,6 +1872,101 @@ rfs_print_path(const uint8_t *m, uint32_t n)
 	cp_say("cp:   path_len %u, first %u bytes: \"%s\"\n", plen, lim, text);
 }
 
+/*
+ * gl874-diag: the path of an OPEN FILE request (command 0x11): int32 flags at m[6..9], int32 path_len at
+ * m[10..13], the path bytes at m[14..]. True and NUL-terminated in out when it is all printable and fits;
+ * a trailing NUL in the request is dropped.
+ */
+static bool
+rfs_open_path(const uint8_t *m, uint32_t n, char *out, uint32_t outsz)
+{
+	uint32_t plen, lim, k;
+
+	if (n < 14) {
+		return false;
+	}
+	plen = (uint32_t)m[10] | (uint32_t)m[11] << 8 | (uint32_t)m[12] << 16 | (uint32_t)m[13] << 24;
+	if (plen == 0 || plen > n - 14) {
+		return false;
+	}
+	lim = plen;
+	if (m[14 + lim - 1] == 0) {
+		lim--;
+	}
+	if (lim == 0 || lim >= outsz) {
+		return false;
+	}
+	for (k = 0; k < lim; k++) {
+		if (m[14 + k] < 0x20 || m[14 + k] >= 0x7f) {
+			return false;
+		}
+		out[k] = (char)m[14 + k];
+	}
+	out[lim] = 0;
+	return true;
+}
+
+/* the first int32 of a READ FILE, LSEEK FILE or CLOSE FILE request: the fd the CP got from OPEN FILE */
+static int32_t
+rfs_req_fd(const uint8_t *m)
+{
+	return (int32_t)((uint32_t)m[6] | (uint32_t)m[7] << 8 | (uint32_t)m[8] << 16 | (uint32_t)m[9] << 24);
+}
+
+#define RFS_FILE_MAX        (1u << 20)  /* gl874-diag: the one EFS file served is small; a larger one is not served */
+#define RFS_FD_EFS_FILE     1           /* the fd given to the CP when it opens that EFS file */
+
+/*
+ * gl874-diag: /FLL.bin of the EFS partition into cp.efs_file, read-only (hakios.ext4ro.h over
+ * hakios_ufs_read_partition("EFS"); never mounted, never written). gl873-diag showed the S5000AP
+ * opening FLL.bin by RFS in stage 5 and, answered ENOENT, sent no registration or signal report.
+ * Logged: size and the first four hex digits of CRC-32 only.
+ */
+static bool
+efs_file_load(void)
+{
+	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
+	uint64_t got = 0, t0 = now_ms();
+	uint8_t *buf = NULL;
+	int e;
+
+	if (cp.efs_file_loaded) {
+		return true;
+	}
+	if ((e = ext4ro_open(&fs)) != 0) {
+		cp_say("cp: gl874: EFS is no ext4 this reader knows (errno %d): FLL.bin not served\n", e);
+		return false;
+	}
+	fs.blk = kalloc_data(fs.block_size, Z_WAITOK);
+	fs.blk2 = kalloc_data(fs.block_size, Z_WAITOK);
+	buf = kalloc_data(RFS_FILE_MAX, Z_WAITOK | Z_ZERO);
+	if (fs.blk == NULL || fs.blk2 == NULL || buf == NULL) {
+		e = ENOMEM;
+	} else {
+		e = ext4ro_read_file(&fs, "/FLL.bin", buf, RFS_FILE_MAX, &got);
+	}
+	if (fs.blk != NULL) {
+		kfree_data(fs.blk, fs.block_size);
+	}
+	if (fs.blk2 != NULL) {
+		kfree_data(fs.blk2, fs.block_size);
+	}
+	if (e != 0 || got == 0) {
+		cp_say("cp: gl874: EFS's /FLL.bin not read (errno %d, size %llu, cap %u): not served\n", e, got, RFS_FILE_MAX);
+		if (buf != NULL) {
+			kfree_data(buf, RFS_FILE_MAX);
+		}
+		return false;
+	}
+	cp.efs_file = buf;
+	cp.efs_file_size = (uint32_t)got;
+	cp.efs_file_loaded = true;
+	cp.efs_file_pos = 0;
+	cp_say("cp: NV: EFS's /FLL.bin read READ-ONLY (%u bytes, CRC-32 %04x..., %llu ms): kept in RAM only, served to the CP\n",
+	    cp.efs_file_size, crc32_of(cp.efs_file, cp.efs_file_size) >> 16, now_ms() - t0);
+	return true;
+}
+
 /* a file request of the CP: logged; with cp_nv=2 an NV read or write is answered from the RAM copy, nothing else is */
 static void
 rfs_received(const uint8_t *m, uint32_t n)
@@ -1940,15 +2039,95 @@ rfs_received(const uint8_t *m, uint32_t n)
 		return;
 	}
 	if (cmd == 0x11 && cp.rfs_open != 0 && cp.nv_ram != NULL) {
-		/* cp_rfs=1: an OPEN FILE answered from RAM: the file is not there. The confirmation is the RFS header and two
-		 * 32-bit words, the handle (-1) and errno (2, ENOENT): 14 bytes, as Samsung's file server sends it. Nothing is
-		 * read or opened anywhere */
+		/* cp_rfs=1: OPEN FILE: FLL.bin is served read-only from EFS (gl874-diag); any other name is not there
+		 * (handle -1, errno 2, ENOENT). The confirmation is the RFS header and two 32-bit words. */
 		static const int32_t none[2] = { -1, 2 };
+		char path[64];
 
 		cp.rfs_opens++;
+		if (rfs_open_path(m, n, path, sizeof(path)) &&
+		    (strcmp(path, "FLL.bin") == 0 || strcmp(path, "/FLL.bin") == 0 || strcmp(path, "/efs/FLL.bin") == 0) &&
+		    efs_file_load()) {
+			int32_t fd_ok[2] = { RFS_FD_EFS_FILE, 0 };
+
+			cp.efs_file_open = true;
+			cp.efs_file_pos = 0;
+			(void)rfs_answer(0x11, id, (const uint8_t *)fd_ok, sizeof(fd_ok));
+			cp_say("cp: FILE REQUEST %u from the CP: OPEN FILE %s (id %u, %u bytes): answered fd %d, read-only EFS file "
+			    "(%u bytes in RAM)\n", cp.rfs_requests, path, id, len, RFS_FD_EFS_FILE, cp.efs_file_size);
+			return;
+		}
 		(void)rfs_answer(0x11, id, (const uint8_t *)none, sizeof(none));
 		cp_say("cp: FILE REQUEST %u from the CP: OPEN FILE (id %u, %u bytes): answered \"not there\" (ENOENT), the %uth\n",
 		    cp.rfs_requests, id, len, cp.rfs_opens);
+	} else if (cp.rfs_open != 0 && cp.efs_file_open && n >= 10 && rfs_req_fd(m) == RFS_FD_EFS_FILE &&
+	    ((cmd == 0x03 && n >= 14) || (cmd == 0x05 && n >= 18) || cmd == 0x06)) {
+		/* gl874-diag: the CP reads, seeks or closes the one EFS file served to it (FLL.bin), all from RAM */
+		uint8_t body[8 + 1024];
+		int32_t ret, err = 0;
+
+		if (cmd == 0x03) {
+			uint32_t want = (uint32_t)m[10] | (uint32_t)m[11] << 8 | (uint32_t)m[12] << 16 | (uint32_t)m[13] << 24;
+			uint32_t req = want, left = cp.efs_file_size - cp.efs_file_pos;
+
+			if (want > left) {
+				want = left;
+			}
+			if (want > 1024) {
+				want = 1024;            /* one frame: 4 + 6 + 8 + 1024 well under the 2048 buffer */
+			}
+			ret = (int32_t)want;
+			memcpy(body, &ret, 4);
+			memcpy(body + 4, &err, 4);
+			if (want != 0) {
+				memcpy(body + 8, cp.efs_file + cp.efs_file_pos, want);
+			}
+			(void)rfs_answer(0x03, id, body, 8 + want);
+			cp_say("cp: FILE REQUEST %u from the CP: READ FILE fd %d, %u bytes asked: at offset %u, read %u, file %u "
+			    "bytes (RAM copy only)\n", cp.rfs_requests, RFS_FD_EFS_FILE, req, cp.efs_file_pos, want,
+			    cp.efs_file_size);
+			cp.efs_file_pos += want;
+			return;
+		}
+		if (cmd == 0x05) {
+			int32_t off = (int32_t)((uint32_t)m[10] | (uint32_t)m[11] << 8 | (uint32_t)m[12] << 16 | (uint32_t)m[13] << 24);
+			int32_t whence = (int32_t)((uint32_t)m[14] | (uint32_t)m[15] << 8 | (uint32_t)m[16] << 16 | (uint32_t)m[17] << 24);
+			int64_t np = -1;
+
+			if (whence == 0) {
+				np = off;
+			} else if (whence == 1) {
+				np = (int64_t)cp.efs_file_pos + off;
+			} else if (whence == 2) {
+				np = (int64_t)cp.efs_file_size + off;
+			}
+			if (np < 0 || np > (int64_t)cp.efs_file_size) {
+				ret = -1;
+				err = EINVAL;
+				cp_say("cp: FILE REQUEST %u from the CP: LSEEK FILE fd %d, offset %d, whence %d: refused (EINVAL)\n",
+				    cp.rfs_requests, RFS_FD_EFS_FILE, off, whence);
+			} else {
+				cp.efs_file_pos = (uint32_t)np;
+				ret = (int32_t)np;
+				cp_say("cp: FILE REQUEST %u from the CP: LSEEK FILE fd %d, offset %d, whence %d: position %u\n",
+				    cp.rfs_requests, RFS_FD_EFS_FILE, off, whence, cp.efs_file_pos);
+			}
+			memcpy(body, &ret, 4);
+			memcpy(body + 4, &err, 4);
+			(void)rfs_answer(0x05, id, body, 8);
+			return;
+		}
+		if (cmd == 0x06) {
+			cp.efs_file_open = false;
+			cp.efs_file_pos = 0;
+			ret = 0;
+			memcpy(body, &ret, 4);
+			memcpy(body + 4, &err, 4);
+			(void)rfs_answer(0x06, id, body, 8);
+			cp_say("cp: FILE REQUEST %u from the CP: CLOSE FILE fd %d: answered (RAM copy only)\n", cp.rfs_requests,
+			    RFS_FD_EFS_FILE);
+			return;
+		}
 	} else if (cp.rfs_open != 0 && cp.nv_ram != NULL && rfs_file_cmd_name(cmd) != NULL) {
 		/* gl872-diag: a file-level command the CP may wait for. Nothing on EFS is touched; answer the
 		 * generic { ret = -1, err = ENOENT } as cp_rfs's open does, so the CP's file client goes on. */
