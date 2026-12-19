@@ -172,3 +172,12 @@ item on every remembered SBStatusBarStateAggregator instance (weak array, up to 
 bar hosts update once the modem registers. The non-failed zero/nil answers for `isPNRSupported:`, `isNetworkReselectionNeeded:`,
 `isUnconditionalCallForwardingActive:` and `getStewieSupport:` are moved out of the `NSNumber` class branch so BOOL-only
 replies no longer report FAILED.
+
+### gl893 capture and gl894 diagnostics
+
+gl893 registered normally, refreshed the status-bar service item and removed all FAILED BOOL replies, but Preferences still
+did not query CoreTelephony (it only registered notifications), so Settings still had no Cellular row. gl894 adds logging in the
+MobileGestalt interposers (first four calls for cellular-data/HasBaseband in both libhakios.tweaks and libhakios.sb) and a
+generic hook in libhakios.tweaks for every class declaring `capabilityBoolAnswer:`; that method returns YES for
+cellular-data/HasBaseband/CellularTelephonyCapability and logs the class and hit. This is diagnostic so the next capture
+shows whether Preferences evaluates capabilities through MobileGestalt or through PSCapabilityManager/capabilityBoolAnswer.

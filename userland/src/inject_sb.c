@@ -68,6 +68,8 @@
 #include "scion_bootline.h"
 #include <unistd.h>
 
+static void csay(const char *format, ...);
+
 /*
  * MobileGestalt answers HasBaseband / cellular-data from the hardware Darwin sees.  This port has no
  * Apple baseband PCI device, so both are false and Settings refuses to load its Cellular pane (and
@@ -76,16 +78,31 @@
 extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 extern bool MGGetBoolAnswer(CFStringRef key);
 
-static bool
+static const char *
 hakios_cellular_gestalt_key(CFStringRef key)
 {
-	return key != NULL && (CFEqual(key, CFSTR("cellular-data")) || CFEqual(key, CFSTR("HasBaseband")));
+	if (key == NULL) {
+		return NULL;
+	}
+	if (CFEqual(key, CFSTR("cellular-data"))) {
+		return "cellular-data";
+	}
+	if (CFEqual(key, CFSTR("HasBaseband"))) {
+		return "HasBaseband";
+	}
+	return NULL;
 }
 
 static CFTypeRef
 hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
 {
-	if (hakios_cellular_gestalt_key(key)) {
+	const char *name = hakios_cellular_gestalt_key(key);
+
+	if (name != NULL) {
+		static int said;
+		if (said++ < 4) {
+			csay("hakios: cellular: MGCopyAnswer(%s) -> true\n", name);
+		}
 		return CFRetain(kCFBooleanTrue);
 	}
 	return MGCopyAnswer(key, options);
@@ -94,7 +111,13 @@ hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
 static bool
 hakios_MGGetBoolAnswer(CFStringRef key)
 {
-	if (hakios_cellular_gestalt_key(key)) {
+	const char *name = hakios_cellular_gestalt_key(key);
+
+	if (name != NULL) {
+		static int said;
+		if (said++ < 4) {
+			csay("hakios: cellular: MGGetBoolAnswer(%s) -> true\n", name);
+		}
 		return true;
 	}
 	return MGGetBoolAnswer(key);

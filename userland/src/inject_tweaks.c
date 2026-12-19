@@ -35,9 +35,12 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static void say(const char *format, ...);
 
 /*
  * MobileGestalt answers HasBaseband / cellular-data from the hardware Darwin sees.  This port has no
@@ -47,16 +50,31 @@
 extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
 extern bool MGGetBoolAnswer(CFStringRef key);
 
-static bool
+static const char *
 hakios_cellular_gestalt_key(CFStringRef key)
 {
-	return key != NULL && (CFEqual(key, CFSTR("cellular-data")) || CFEqual(key, CFSTR("HasBaseband")));
+	if (key == NULL) {
+		return NULL;
+	}
+	if (CFEqual(key, CFSTR("cellular-data"))) {
+		return "cellular-data";
+	}
+	if (CFEqual(key, CFSTR("HasBaseband"))) {
+		return "HasBaseband";
+	}
+	return NULL;
 }
 
 static CFTypeRef
 hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
 {
-	if (hakios_cellular_gestalt_key(key)) {
+	const char *name = hakios_cellular_gestalt_key(key);
+
+	if (name != NULL) {
+		static int said;
+		if (said++ < 4) {
+			say("hakios: tweaks: MGCopyAnswer(%s) -> true\n", name);
+		}
 		return CFRetain(kCFBooleanTrue);
 	}
 	return MGCopyAnswer(key, options);
@@ -65,7 +83,13 @@ hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
 static bool
 hakios_MGGetBoolAnswer(CFStringRef key)
 {
-	if (hakios_cellular_gestalt_key(key)) {
+	const char *name = hakios_cellular_gestalt_key(key);
+
+	if (name != NULL) {
+		static int said;
+		if (said++ < 4) {
+			say("hakios: tweaks: MGGetBoolAnswer(%s) -> true\n", name);
+		}
 		return true;
 	}
 	return MGGetBoolAnswer(key);
@@ -76,6 +100,89 @@ __attribute__((used)) static const struct { const void *replacement; const void 
 	{ (const void *)hakios_MGCopyAnswer, (const void *)MGCopyAnswer },
 	{ (const void *)hakios_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
 };
+
+/* Settings evaluates the root plist's requiredCapabilities through a CapabilityManager method; answer the
+ * cellular capability true there too, in case the framework's answer does not go through the interposers. */
+#define MAX_CAPABILITY_HOOKS 8
+static struct { Class owner; IMP original; } capability_hooks[MAX_CAPABILITY_HOOKS];
+static int capability_hook_count;
+
+static BOOL
+hakios_capabilityBoolAnswer(id self, SEL cmd, id key)
+{
+	Class owner = object_getClass(self);
+	IMP original = NULL;
+
+	for (Class c = owner; c != Nil && original == NULL; c = class_getSuperclass(c)) {
+		for (int i = 0; i < capability_hook_count; i++) {
+			if (capability_hooks[i].owner == c) {
+				original = capability_hooks[i].original;
+				break;
+			}
+		}
+	}
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		const char *name = NULL;
+
+		if (CFEqual((CFTypeRef)key, CFSTR("cellular-data"))) {
+			name = "cellular-data";
+		} else if (CFEqual((CFTypeRef)key, CFSTR("HasBaseband"))) {
+			name = "HasBaseband";
+		} else if (CFEqual((CFTypeRef)key, CFSTR("CellularTelephonyCapability"))) {
+			name = "CellularTelephonyCapability";
+		}
+		if (name != NULL) {
+			say("hakios: tweaks: capabilityBoolAnswer: %s -> YES (%s)\n", name, class_getName(owner));
+			return YES;
+		}
+	}
+	return original != NULL ? ((BOOL (*)(id, SEL, id))original)(self, cmd, key) : NO;
+}
+
+static void
+hook_capability_method(const char *selector_name)
+{
+	SEL selector = sel_registerName(selector_name);
+	int count = objc_getClassList(NULL, 0);
+
+	if (count <= 0) {
+		return;
+	}
+	Class *classes = malloc((size_t)count * sizeof(Class));
+	if (classes == NULL) {
+		return;
+	}
+	count = objc_getClassList(classes, count);
+	for (int i = 0; i < count && capability_hook_count < MAX_CAPABILITY_HOOKS; i++) {
+		Class owners[2] = { classes[i], object_getClass(classes[i]) };   /* instance and class method */
+
+		for (int k = 0; k < 2; k++) {
+			unsigned mcount = 0;
+			Method *methods = class_copyMethodList(owners[k], &mcount);
+
+			for (unsigned j = 0; j < mcount; j++) {
+				if (method_getName(methods[j]) != selector) {
+					continue;
+				}
+				if (capability_hook_count < MAX_CAPABILITY_HOOKS) {
+					const char *types = method_getTypeEncoding(methods[j]);
+
+					capability_hooks[capability_hook_count].owner = owners[k];
+					capability_hooks[capability_hook_count].original = method_setImplementation(methods[j],
+					    (IMP)hakios_capabilityBoolAnswer);
+					capability_hook_count++;
+					say("hakios: tweaks: hooked [%s %s] (%s)\n", class_getName(classes[i]), selector_name,
+					    types != NULL ? types : "?");
+				}
+			}
+			if (methods != NULL) {
+				free(methods);
+			}
+		}
+	}
+	free(classes);
+	say("hakios: tweaks: %s hooks %d\n", selector_name, capability_hook_count);
+}
 
 /*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
@@ -378,6 +485,7 @@ hakios_tweaks_init(void)
 	done = true;
 	if (executable_name() != NULL && strcmp(executable_name(), "Preferences") == 0) {
 		location_services_row();
+		hook_capability_method("capabilityBoolAnswer:");
 	}
 	load_the_tweaks();
 }
