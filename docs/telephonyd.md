@@ -109,3 +109,23 @@ A SpringBoard that started before the service existed keeps failing, so the fix 
 - Settings > Privacy & Security still shows Location Services ("On").
 
 **telephonyd:** 0.1 s of CPU in 15 minutes.
+
+## gl889: one subscription from the S5000AP SIM state
+
+The S5000AP driver (`drivers/modem/hakios.shannon.c`, `#if CP_S5000AP`) now publishes
+`kern.hakios.cellular_sim` (1 when `cp.sim_status` is 0x82 or 0x83) and `kern.hakios.cellular_plmn`
+(the serving operator code, e.g. `46011`, only while registered). `modem_read()` reads both;
+`have_subscription()` is true when the sysctl is published and `sim != 0`.
+
+With a SIM, `answer_for()` builds the CoreTelephony 16.5 private objects at run time
+(`CTXPCServiceSubscriptionContext` slot 1 with a fixed UUID, `CTXPCServiceSubscriptionInfo`,
+`CTXPCContexts` with `CTXPCContextInfo`, `CTServiceDescriptor`/`CTServiceDescriptorContainer` for the
+requested domain, `CTSignalStrengthInfo`, `CTRegistrationDisplayStatus`, `CTSimLabel`) and answers the
+common operator/MCC/MNC/PLMN/registration/RAT/SIM-status string methods and boolean/NSNumber queries.
+Selectors change between releases, so every setter is checked with `respondsToSelector:`; returned
+objects are held with `CFBridgingRetain` until the reply block returns. Without a SIM (or with a kernel
+that does not publish `cellular_sim`) the original no-SIM answers above are unchanged.
+
+The service still sends no notifications unasked: clients that cached no-SIM before the CP reports
+SIM ready re-query when Settings is opened; pushing subscription/SIM-state changes to registered
+clients is a later step.

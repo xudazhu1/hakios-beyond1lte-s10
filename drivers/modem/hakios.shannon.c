@@ -1095,16 +1095,55 @@ efs_read(__unused void *ctx, uint64_t off, void *dst, uint32_t len)
 	return hakios_ufs_read_partition("EFS", off, dst, len, NULL);
 }
 
+struct efs_list {
+	struct ext4ro *fs;
+	int count;
+};
+
+static void
+efs_nv_dirent(void *vctx, const char *name, uint8_t name_len, uint32_t ino)
+{
+	struct efs_list *l = vctx;
+	uint8_t inode[256];
+	char clean[65];
+	uint32_t k, lim = name_len < sizeof(clean) - 1 ? name_len : (uint32_t)(sizeof(clean) - 1);
+	uint16_t mode;
+	uint64_t sz;
+
+	if (l->count >= 48) {
+		return;
+	}
+	for (k = 0; k < lim; k++) {
+		clean[k] = (name[k] >= 0x20 && name[k] < 0x7f) ? name[k] : '?';
+	}
+	clean[lim] = 0;
+	if (ext4ro_inode(l->fs, ino, inode) == 0) {
+		mode = ext4ro_le16(inode) & 0xF000;
+		sz = mode == 0x8000 ? ext4ro_size(inode) : 0;
+		cp_say("cp: EFS root: /%s (%s, %llu bytes)\n", clean, mode == 0x8000 ? "file" : mode == 0x4000 ? "dir" : "other", sz);
+	} else {
+		cp_say("cp: EFS root: /%s (inode %u, not readable)\n", clean, ino);
+	}
+	l->count++;
+}
+
 /*
  * cp_nv=2: /nv_data.bin of the EFS partition into cp.nv_ram (size bytes, the NV place's size), read-only. EFS is not
  * mounted and nothing is ever written to it: the reader has no write path, and the copy stays in kernel memory for the
  * run. Logged: sizes, and the first four hex digits of the copy's CRC-32. Nothing of its bytes.
+ *
+ * gl889: Android writes EFS/nv_data.bin while it runs (its NV map); after that the CP given this copy by the driver
+ * stayed silent (NORMAL accepted, no radio-mode notification, 0 signal reports in 90 s). The EFS directory and any
+ * NV backup are checked read-only; if a backup exists with the NV size and a different CRC, only the RAM copy handed
+ * to the CP is taken from the backup (EFS itself is never touched).
  */
 static bool
 nv_from_efs(uint32_t size)
 {
 	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
 	uint64_t part = 0, got = 0, t0 = now_ms();
+	static const char *const backups[] = { "/nv_data.bin.bak", "/nv_data.bin.bak2", "/nv_data.bin.old", NULL };
+	uint32_t cur_crc = 0;
 	int e;
 
 	if ((e = hakios_ufs_read_partition("EFS", 0, NULL, 0, &part)) != 0) {
@@ -1123,6 +1162,44 @@ nv_from_efs(uint32_t size)
 	} else {
 		e = ext4ro_read_file(&fs, "/nv_data.bin", cp.nv_ram, size, &got);
 	}
+	if (e == 0 && got == size) {
+		uint8_t *chosen = NULL;
+		const char *chosen_name = NULL;
+
+		cur_crc = crc32_of(cp.nv_ram, size);
+		cp_say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, CRC-32 "
+		    "%04x..., %llu ms): kept in RAM only\n", part, fs.block_size, size, cur_crc >> 16, now_ms() - t0);
+		for (int i = 0; backups[i] != NULL; i++) {
+			uint8_t *cand = kalloc_data(size, Z_WAITOK | Z_ZERO);
+			uint64_t cgot = 0;
+			int ce = cand != NULL ? ext4ro_read_file(&fs, backups[i], cand, size, &cgot) : ENOMEM;
+
+			if (ce == 0 && cgot == size) {
+				uint32_t cc = crc32_of(cand, size);
+
+				cp_say("cp: NV: EFS's %s read READ-ONLY (%u bytes, CRC-32 %04x...): %s /nv_data.bin\n", backups[i],
+				    size, cc >> 16, cc == cur_crc ? "same as" : "DIFFERENT from");
+				if (cc != cur_crc && chosen == NULL) {
+					chosen = cand;
+					cand = NULL;
+					chosen_name = backups[i];
+				}
+			}
+			if (cand != NULL) {
+				kfree_data(cand, size);
+			}
+		}
+		{
+			struct efs_list l = { .fs = &fs, .count = 0 };
+
+			(void)ext4ro_read_dir(&fs, EXT4RO_ROOT_INO, efs_nv_dirent, &l);
+		}
+		if (chosen != NULL) {
+			kfree_data(cp.nv_ram, size);
+			cp.nv_ram = chosen;
+			cp_say("cp: NV: gl889: RAM copy uses EFS's %s (a different CRC); EFS itself is not changed\n", chosen_name);
+		}
+	}
 	if (fs.blk != NULL) {
 		kfree_data(fs.blk, fs.block_size);
 	}
@@ -1140,8 +1217,6 @@ nv_from_efs(uint32_t size)
 		return false;
 	}
 	cp.nv_ram_size = size;
-	cp_say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, CRC-32 %04x..., "
-	    "%llu ms): kept in RAM only\n", part, fs.block_size, size, crc32_of(cp.nv_ram, size) >> 16, now_ms() - t0);
 	return true;
 }
 
@@ -2699,9 +2774,13 @@ SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, addr, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
  * read from the redwood modem driver (hakios.mpss.c). Published once the S5000AP is registered;
  * its wire RAT 33 (LTE) is reported as 8, the QMI radio number the status bar and telephonyd expect.
  */
-static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
-static char cellular_operator[40];
+static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio, cellular_sim;
+static char cellular_operator[40], cellular_plmn[8];
 
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim, 0,
+    "a SIM is ready in the modem (status 0x82 or 0x83)");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_plmn, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_plmn, 0,
+    "the registered network's operator code, digits; empty when not registered");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_up, 0,
     "the modem runs and its network access service answers");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_registered, 0,
@@ -2717,17 +2796,19 @@ static void
 cellular_sync(void)
 {
 	static bool said;
-	static int last_up = -1, last_reg = -1, last_bars = -1, last_dbm = -1, last_radio = -1;
-	static char last_oper[40];
+	static int last_up = -1, last_reg = -1, last_bars = -1, last_dbm = -1, last_radio = -1, last_sim = -1;
+	static char last_oper[40], last_plmn[8];
 	bool reg = cp.normal_asked && cp.phone_state == 2 && cp.registered_ms != 0 &&
 	    (cp.reg_state == 2 || cp.reg_state == 6);
 
+	cellular_sim = (cp.sim_status == 0x82 || cp.sim_status == 0x83) ? 1 : 0;
 	cellular_registered = reg ? 1 : 0;
 	cellular_up = reg ? 1 : 0;
 	cellular_bars = reg ? cp.bars : 0;
 	cellular_dbm = (reg && cp.dbm < 0 && cp.dbm > -200) ? cp.dbm : 0;
 	cellular_radio = (reg && cp.tech == 33) ? 8 : 0;
 	if (reg) {
+		strlcpy(cellular_plmn, cp.oper, sizeof(cellular_plmn));
 		/* China Telecom (PLMN 46011, and its older 46003): show its name in the status bar */
 		if (strcmp(cp.oper, "46011") == 0 || strcmp(cp.oper, "46003") == 0) {
 			snprintf(cellular_operator, sizeof(cellular_operator), "\xe4\xb8\xad\xe5\x9b\xbd\xe7\x94\xb5\xe4\xbf\xa1");
@@ -2736,10 +2817,12 @@ cellular_sync(void)
 		}
 	} else {
 		cellular_operator[0] = 0;
+		cellular_plmn[0] = 0;
 	}
 	/* gl883-diag: one line for every change of what the status bar reads from these sysctls */
 	if (said && last_up == cellular_up && last_reg == cellular_registered && last_bars == cellular_bars &&
-	    last_dbm == cellular_dbm && last_radio == cellular_radio && strcmp(last_oper, cellular_operator) == 0) {
+	    last_dbm == cellular_dbm && last_radio == cellular_radio && last_sim == cellular_sim &&
+	    strcmp(last_oper, cellular_operator) == 0 && strcmp(last_plmn, cellular_plmn) == 0) {
 		return;
 	}
 	said = true;
@@ -2748,16 +2831,19 @@ cellular_sync(void)
 	last_bars = cellular_bars;
 	last_dbm = cellular_dbm;
 	last_radio = cellular_radio;
+	last_sim = cellular_sim;
 	strlcpy(last_oper, cellular_operator, sizeof(last_oper));
-	cp_say("cp: cellular: up %d registered %d bars %d dbm %d radio %d operator \"%s\"\n", cellular_up, cellular_registered,
-	    cellular_bars, cellular_dbm, cellular_radio, cellular_operator);
+	strlcpy(last_plmn, cellular_plmn, sizeof(last_plmn));
+	cp_say("cp: cellular: sim %d up %d registered %d bars %d dbm %d radio %d plmn \"%s\" operator \"%s\"\n", cellular_sim,
+	    cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio, cellular_plmn, cellular_operator);
 }
 
 static void
 cellular_clear(void)
 {
-	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = cellular_sim = 0;
 	cellular_operator[0] = 0;
+	cellular_plmn[0] = 0;
 }
 #endif
 
@@ -3502,7 +3588,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 
 #if CP_S5000AP
 	uint64_t net_poll_ms = 0;
-	bool net_auto_sent = false;
+	bool net_auto_sent = false, net_repoke = false;
 
 	cellular_clear();
 #endif
@@ -3532,14 +3618,15 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		if (cp.normal_asked && !cp.back_asked && cp.phone_state == 2) {
 			static const uint8_t auto_sel[8] = { 2, 0, 0, 0, 0, 0, 0, 0xff };
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
+			static const uint8_t svc_cs_ps[1] = { 1 };
+			static const uint8_t pref_lte_auto[1] = { 0x0b };
+			static const uint8_t cap_ps_only[2] = { 1, 1 };
+			static const uint8_t mobile_data[2] = { 1, 1 };      /* GPRS 13/29: enable, extra */
 
 			if (!net_auto_sent) {
 				/* CS+PS service domain, LTE/WCDMA/GSM auto, PS-only voice domain, ctnet LTE
 				 * attach/data profile and automatic network selection; the CP's OES start-up
 				 * request is answered by oes_respond(). */
-				static const uint8_t svc_cs_ps[1] = { 1 };
-				static const uint8_t pref_lte_auto[1] = { 0x0b };
-				static const uint8_t cap_ps_only[2] = { 1, 1 };
 				static const uint8_t always_on[2] = { 1, 1 };      /* GPRS 13/34: enable, profile 1 */
 				uint8_t cfg[196];
 				uint32_t alen = cp.apn[0] ? (uint32_t)strlen(cp.apn) : 0;
@@ -3584,6 +3671,20 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				(void)fmt_send(0x0d, 0x22, 0x03, always_on, sizeof(always_on));
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
+			} else if (!net_repoke && cp.registered_ms == 0 && cp.signals == 0 && cp.reg_state == 1 &&
+			    now_ms() - cp.normal_ms > 15000) {
+				/* gl889: a CP given the current EFS NV copy accepted all of the above but never raised its
+				 * radio mode or sent a signal report; send the configuration and NORMAL again once. */
+				net_repoke = true;
+				net_poll_ms = now_ms() + 3000;
+				cp_say("cp: STAGE 5: 15 s after normal mode and no radio-mode notification or signal report: "
+				    "resending the configuration and NORMAL\n");
+				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
+				(void)fmt_send(0x08, 0x08, 0x03, svc_cs_ps, sizeof(svc_cs_ps));
+				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_auto, sizeof(pref_lte_auto));
+				(void)fmt_send(0x0a, 0x2d, 0x03, cap_ps_only, sizeof(cap_ps_only));
+				(void)fmt_send(0x0d, 0x1d, 0x03, mobile_data, sizeof(mobile_data));
+				ask_phone_state(2);
 			} else if (now_ms() >= net_poll_ms) {
 				net_poll_ms = now_ms() + 3000;
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));

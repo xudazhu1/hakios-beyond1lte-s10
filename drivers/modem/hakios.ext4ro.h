@@ -281,6 +281,58 @@ ext4ro_lookup(struct ext4ro *fs, uint32_t dir_ino, const char *name, size_t name
 	return ENOENT;
 }
 
+/* a directory entry: its name (not NUL-terminated, name_len bytes) and inode number */
+typedef void (*ext4ro_dir_fn)(void *ctx, const char *name, uint8_t name_len, uint32_t ino);
+
+/* call fn for every entry of the directory dir_ino except "." and ".."; read-only like everything here */
+static int
+ext4ro_read_dir(struct ext4ro *fs, uint32_t dir_ino, ext4ro_dir_fn fn, void *ctx)
+{
+	uint8_t inode[256];
+	uint64_t size;
+	int e;
+
+	if ((e = ext4ro_inode(fs, dir_ino, inode)) != 0) {
+		return e;
+	}
+	if ((ext4ro_le16(inode) & 0xF000) != 0x4000) {
+		return ENOTDIR;
+	}
+	size = ext4ro_size(inode);
+	if (size > EXT4RO_MAX_DIR_BYTES) {
+		return EFBIG;
+	}
+	for (uint32_t lblk = 0; (uint64_t)lblk * fs->block_size < size; lblk++) {
+		uint64_t pblk;
+
+		if ((e = ext4ro_map(fs, inode, lblk, &pblk)) != 0) {
+			return e;
+		}
+		if (pblk == 0) {
+			continue;
+		}
+		if ((e = ext4ro_read_block(fs, pblk, fs->blk)) != 0) {
+			return e;
+		}
+		for (uint32_t off = 0; off + 8 <= fs->block_size;) {
+			const uint8_t *d = fs->blk + off;
+			uint32_t entry = ext4ro_le32(d);
+			uint16_t rec = ext4ro_le16(d + 4);
+			uint8_t nl = d[6];
+
+			if (rec < 8 || off + rec > fs->block_size) {
+				break;
+			}
+			if (entry != 0 && nl != 0 && 8u + nl <= rec &&
+			    !(nl == 1 && d[8] == '.') && !(nl == 2 && d[8] == '.' && d[9] == '.')) {
+				fn(ctx, (const char *)(d + 8), nl, entry);
+			}
+			off += rec;
+		}
+	}
+	return 0;
+}
+
 /*
  * The regular file at path (e.g. "/nv_data.bin") into dst, at most cap bytes; *size gets its size. ENOSPC when it is
  * bigger than cap (nothing read then). fs->blk and fs->blk2 must point at the caller's scratch blocks.

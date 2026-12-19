@@ -173,8 +173,10 @@ say_counts(void)
 
 struct modem {
 	bool published;                 /* the kernel has kern.hakios.cellular_* at all */
+	int sim;                        /* gl889: kern.hakios.cellular_sim: a SIM is ready in the modem */
 	int up, registered, bars, dbm, radio;
-	char operator_[48];             /* "MCC MNC name" of the serving network, "" when none */
+	char plmn[8];                   /* gl889: kern.hakios.cellular_plmn ("46011"), "" when not registered */
+	char operator_[48];             /* the serving network's name, "" when none */
 };
 
 static int
@@ -201,23 +203,27 @@ modem_read(struct modem *m)
 	m->bars = sysctl_int("kern.hakios.cellular_bars", &m->published);
 	m->dbm = sysctl_int("kern.hakios.cellular_dbm", &m->published);
 	m->radio = sysctl_int("kern.hakios.cellular_radio", &m->published);
+	m->sim = sysctl_int("kern.hakios.cellular_sim", &m->published);
+	size = sizeof(m->plmn) - 1;
+	if (sysctlbyname("kern.hakios.cellular_plmn", m->plmn, &size, NULL, 0) != 0) {
+		m->plmn[0] = '\0';
+	}
+	size = sizeof(m->operator_) - 1;
 	if (sysctlbyname("kern.hakios.cellular_operator", m->operator_, &size, NULL, 0) != 0) {
 		m->operator_[0] = '\0';
 	}
 }
 
 /*
- * Whether there is a subscription (a SIM) to tell the clients about. The kernel publishes the modem's
- * registration and signal, not a SIM's identity or state, so the answer is no for now: every client sees a
- * device with no SIM. When the kernel publishes the SIM (and telephonyd can say its slot, its ICCID-less
- * context and its home network), this is the switch, and getSubscriptionInfo: / getActiveContexts: below
- * are where the subscription is described.
+ * Whether there is a subscription (a SIM) to tell the clients about. gl889: the S5000AP driver publishes
+ * kern.hakios.cellular_sim (1 once its SIM status is 0x82 or 0x83); with it, getSubscriptionInfo: /
+ * getActiveContexts: / getDescriptorsForDomain: describe one subscription in slot 1. Without a SIM, or with a
+ * kernel that has no cellular_sim, every client still sees a device with no SIM.
  */
 static bool
 have_subscription(const struct modem *m)
 {
-	(void)m;
-	return false;
+	return m->published && m->sim != 0;
 }
 
 /* ---- com.apple.commcenter.xpc: _CTServerConnection ---------------------------------------------------- */
@@ -392,50 +398,517 @@ learn_protocol(Protocol *protocol)
 
 /* What a method is answered with: the reply's first object that is not the error, its first number or BOOL, and whether it is an error. */
 struct answer {
-	__unsafe_unretained id object;
+	void *object;                   /* an object held with +1 (CFBridgingRetain), or NULL; the caller releases it */
 	long number;
 	bool failed;
 };
 
+static struct answer
+object_answer(id object)
+{
+	return (struct answer){ (void *)CFBridgingRetain(object), 0, false };
+}
+
 static int dual_sim_not_supported;
 
+/* gl889: one subscription on this single-SIM device, for the private CoreTelephony classes (iOS 16.5) */
+#define CT_OPERATOR_CN "\xe4\xb8\xad\xe5\x9b\xbd\xe7\x94\xb5\xe4\xbf\xa1"
+#define CT_SUBSCRIPTION_UUID "00000000-0000-4000-8000-000000000001"
+
+static bool
+reply_wants_class(TelephonyMethod *m, const char *class_name)
+{
+	if (m == nil) {
+		return false;
+	}
+	for (int i = 0; i < m->replyCount; i++) {
+		if (m->replyType[i] == '@' && m->replyClass[i] != nil &&
+		    strcmp(m->replyClass[i].UTF8String, class_name) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static BOOL
+name_has(NSString *name, const char *part)
+{
+	return strstr(name.UTF8String, part) != NULL;
+}
+
+static BOOL
+ct_has(id object, const char *selector)
+{
+	return object != nil && [object respondsToSelector:sel_registerName(selector)];
+}
+
+static void
+ct_set_object(id object, const char *selector, id value)
+{
+	if (ct_has(object, selector)) {
+		((void (*)(id, SEL, id))objc_msgSend)(object, sel_registerName(selector), value);
+	}
+}
+
+static void
+ct_set_long(id object, const char *selector, long long value)
+{
+	if (ct_has(object, selector)) {
+		((void (*)(id, SEL, long long))objc_msgSend)(object, sel_registerName(selector), value);
+	}
+}
+
+static void
+ct_set_bool(id object, const char *selector, BOOL value)
+{
+	if (ct_has(object, selector)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(object, sel_registerName(selector), value);
+	}
+}
+
+static NSString *
+operator_name(const struct modem *m)
+{
+	if (m->operator_[0] != '\0') {
+		return [NSString stringWithUTF8String:m->operator_];
+	}
+	return [NSString stringWithUTF8String:CT_OPERATOR_CN];
+}
+
+static void
+operator_mcc_mnc(const struct modem *m, NSString **mcc, NSString **mnc)
+{
+	const char *p = m->plmn;
+	size_t n = strlen(p);
+
+	*mcc = @"460";
+	*mnc = @"11";
+	if ((n == 5 || n == 6) && p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' &&
+	    p[2] >= '0' && p[2] <= '9' && p[3] >= '0' && p[3] <= '9' && p[4] >= '0' && p[4] <= '9') {
+		*mcc = [[NSString alloc] initWithBytes:p length:3 encoding:NSUTF8StringEncoding];
+		*mnc = [[NSString alloc] initWithBytes:p + 3 length:n - 3 encoding:NSUTF8StringEncoding];
+	}
+}
+
+static id
+make_subscription_context(const struct modem *m, NSUUID *uuid)
+{
+	Class cls = objc_getClass("CTXPCServiceSubscriptionContext");
+	id ctx;
+	NSString *label;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	ctx = [cls alloc];
+	SEL init_uuid = sel_registerName("initWithUUID:andSlot:");
+	SEL init_slot = sel_registerName("initWithSlot:");
+
+	if ([ctx respondsToSelector:init_uuid]) {
+		ctx = ((id (*)(id, SEL, id, long long))objc_msgSend)(ctx, init_uuid, uuid, 1);
+	} else if ([ctx respondsToSelector:init_slot]) {
+		ctx = ((id (*)(id, SEL, long long))objc_msgSend)(ctx, init_slot, 1);
+	} else {
+		ctx = [ctx init];
+	}
+	if (ctx == nil) {
+		return nil;
+	}
+	ct_set_object(ctx, "setUuid:", uuid);
+	ct_set_long(ctx, "setSlotId:", 1);
+	ct_set_long(ctx, "setSlot:", 1);
+	@try {
+		[ctx setValue:uuid forKey:@"uuid"];
+		[ctx setValue:@1 forKey:@"slotID"];
+	} @catch (__unused NSException *e) {
+	}
+	label = operator_name(m);
+	ct_set_object(ctx, "setLabelID:", @"1");
+	ct_set_object(ctx, "setLabel:", label);
+	ct_set_object(ctx, "setPhoneNumber:", @"");
+	ct_set_object(ctx, "setUserDataPreferred:", @YES);
+	ct_set_object(ctx, "setUserDefaultVoice:", @YES);
+	ct_set_bool(ctx, "setIsSimPresent:", YES);
+	ct_set_bool(ctx, "setIsSimGood:", YES);
+	ct_set_bool(ctx, "setIsSimHidden:", NO);
+	ct_set_bool(ctx, "setIsSimDataOnly:", NO);
+	return ctx;
+}
+
+static id
+make_context_info(const struct modem *m, NSUUID *uuid)
+{
+	Class cls = objc_getClass("CTXPCContextInfo");
+	id info;
+	NSString *label;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	info = [cls alloc];
+	SEL init_sel;
+	init_sel = sel_registerName("initWithUUID:andAccountID:andSlot:");
+	if ([info respondsToSelector:init_sel]) {
+		info = ((id (*)(id, SEL, id, id, long long))objc_msgSend)(info, init_sel, uuid, @"1", 1);
+	} else {
+		info = [info init];
+	}
+	if (info == nil) {
+		return nil;
+	}
+	label = operator_name(m);
+	ct_set_object(info, "setLabelID:", @"1");
+	ct_set_object(info, "setLabel:", label);
+	ct_set_object(info, "setPhoneNumber:", @"");
+	@try {
+		[info setValue:uuid forKey:@"uuid"];
+		[info setValue:@"1" forKey:@"accountID"];
+		[info setValue:@1 forKey:@"slotID"];
+	} @catch (__unused NSException *e) {
+	}
+	return info;
+}
+
+static id
+make_descriptor(long long domain, NSNumber *instance)
+{
+	Class cls = objc_getClass("CTServiceDescriptor");
+	id desc;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	desc = [cls alloc];
+	SEL init_sel = sel_registerName("initWithDomain:instance:");
+	if ([desc respondsToSelector:init_sel]) {
+		desc = ((id (*)(id, SEL, long long, id))objc_msgSend)(desc, init_sel, domain, instance);
+	} else {
+		desc = [desc init];
+		ct_set_long(desc, "setDomain:", domain);
+		ct_set_object(desc, "setInstance:", instance);
+	}
+	return desc;
+}
+
+static id
+make_descriptor_container(long long domain)
+{
+	Class cls = objc_getClass("CTServiceDescriptorContainer");
+	id desc = make_descriptor(domain, @1);
+	id container;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	container = [cls alloc];
+	SEL init_sel = sel_registerName("initWithDescriptors:");
+	if ([container respondsToSelector:init_sel]) {
+		return ((id (*)(id, SEL, id))objc_msgSend)(container, init_sel, desc != nil ? @[desc] : @[]);
+	}
+	container = [container init];
+	ct_set_object(container, "setDescriptors:", desc != nil ? @[desc] : @[]);
+	return container;
+}
+
+static id
+make_subscription_info(const struct modem *m, NSUUID *uuid)
+{
+	Class cls = objc_getClass("CTXPCServiceSubscriptionInfo");
+	id ctx = make_subscription_context(m, uuid);
+	id info;
+
+	if (cls == Nil || ctx == nil) {
+		return nil;
+	}
+	info = [cls new];
+	ct_set_object(info, "setSubscriptions:", @[ctx]);
+	ct_set_object(info, "setSubscriptionsInUse:", @[ctx]);
+	ct_set_object(info, "setSubscriptionsValid:", @[ctx]);
+	return info;
+}
+
+static id
+make_contexts(const struct modem *m, NSUUID *uuid)
+{
+	Class cls = objc_getClass("CTXPCContexts");
+	id info = make_context_info(m, uuid);
+	id all;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	all = [cls new];
+	ct_set_object(all, "setSubscriptions:", info != nil ? @[info] : @[]);
+	ct_set_object(all, "setDataPreferred:", uuid);
+	ct_set_object(all, "setVoicePreferred:", uuid);
+	return all;
+}
+
+static id
+make_signal_strength(const struct modem *m)
+{
+	Class cls = objc_getClass("CTSignalStrengthInfo");
+	id signal;
+	long bars = m->bars;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	if (bars < 0) {
+		bars = 0;
+	}
+	if (bars > 5) {
+		bars = 5;
+	}
+	signal = [cls new];
+	ct_set_object(signal, "setBars:", @(bars));
+	ct_set_object(signal, "setDisplayBars:", @(bars > 4 ? 4 : bars));
+	ct_set_object(signal, "setMaxDisplayBars:", @4);
+	return signal;
+}
+
+static NSString *
+registration_status_string(const struct modem *m)
+{
+	if (m->registered) {
+		return @"kCTRegistrationStatusRegisteredHome";
+	}
+	return @"kCTRegistrationStatusNotRegistered";
+}
+
+static id
+make_registration_display_status(const struct modem *m)
+{
+	Class cls = objc_getClass("CTRegistrationDisplayStatus");
+	id status;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	status = [cls new];
+	ct_set_object(status, "setRegistrationDisplayStatus:", registration_status_string(m));
+	ct_set_bool(status, "setIsInHomeCountry:", YES);
+	ct_set_bool(status, "setChangedDueToSimRemoval:", NO);
+	ct_set_bool(status, "setIsRegistrationForcedHome:", NO);
+	return status;
+}
+
+static id
+make_sim_label(const struct modem *m)
+{
+	Class cls = objc_getClass("CTSimLabel");
+	id label;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	label = [cls alloc];
+	SEL init_sel = sel_registerName("initWithId:andText:andDidSetup:");
+	if ([label respondsToSelector:init_sel]) {
+		label = ((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(label, init_sel, @"1", operator_name(m), YES);
+	} else {
+		label = [label init];
+		ct_set_object(label, "setUnique_id:", @"1");
+		ct_set_object(label, "setText:", operator_name(m));
+		ct_set_bool(label, "setDidSetup:", YES);
+	}
+	return label;
+}
+
+static long long
+first_integer_argument(NSInvocation *invocation)
+{
+	NSMethodSignature *sig;
+	const char *type;
+	union {
+		long long q;
+		int i;
+		unsigned int ui;
+		long l;
+		unsigned long ul;
+	} value;
+
+	if (invocation == nil || invocation.methodSignature.numberOfArguments <= 2) {
+		return 0;
+	}
+	sig = invocation.methodSignature;
+	type = [sig getArgumentTypeAtIndex:2];
+	while (*type == 'r' || *type == 'n' || *type == 'N' || *type == 'o' || *type == 'O' || *type == 'R' ||
+	       *type == 'V') {
+		type++;
+	}
+	if (*type == '@') {
+		__unsafe_unretained id object = nil;
+
+		[invocation getArgument:&object atIndex:2];
+		if (object == nil) {
+			return 0;
+		}
+		if ([object respondsToSelector:@selector(longLongValue)]) {
+			return [object longLongValue];
+		}
+		return 0;
+	}
+	memset(&value, 0, sizeof(value));
+	[invocation getArgument:&value atIndex:2];
+	switch (*type) {
+	case 'i':
+		return value.i;
+	case 'I':
+		return (long long)value.ui;
+	case 'l':
+		return value.l;
+	case 'L':
+		return (long long)value.ul;
+	case 'q':
+	case 'Q':
+	default:
+		return value.q;
+	}
+}
+
 /*
- * The answers that say "no SIM" in full. A method not named here is about a subscription, a carrier, a
- * network or a call, which this device has none of: no value and an error.
+ * The answers for the one subscription when the kernel says a SIM is ready (gl889): the context classes
+ * CoreTelephony 16.5 decodes over NSXPC are filled in from the driver's cellular_* sysctls. The classes
+ * changed across releases, so every setter is checked at run time. With no SIM, the old "no SIM"
+ * answers below stand.
  */
 static struct answer
-answer_for(NSString *name, const struct modem *modem)
+answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, NSInvocation *invocation)
 {
-	static id subscription_info, contexts, descriptors;
+	static id no_subscription_info, no_contexts, no_descriptors;
 	static dispatch_once_t once;
-	struct answer answer = { nil, 0, true };
+	struct answer answer = { NULL, 0, true };
 
-	if (have_subscription(modem)) {
-		/* never yet: a subscription's answers (its context, its SIM, its network) are to be written here */
+	if (!have_subscription(modem)) {
+		dispatch_once(&once, ^{
+			id info = [objc_getClass("CTXPCServiceSubscriptionInfo") new];
+			id all = [objc_getClass("CTXPCContexts") new];
+
+			((void (*)(id, SEL, id))objc_msgSend)(info, @selector(setSubscriptions:), @[]);
+			((void (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("setSubscriptionsInUse:"), @[]);
+			((void (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("setSubscriptionsValid:"), @[]);
+			((void (*)(id, SEL, id))objc_msgSend)(all, @selector(setSubscriptions:), @[]);
+			no_subscription_info = info;
+			no_contexts = all;
+			no_descriptors = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("CTServiceDescriptorContainer") alloc],
+			    sel_registerName("initWithDescriptors:"), @[]);
+		});
+		if ([name isEqualToString:@"ping:"] || [name isEqualToString:@"registerForNotifications:completion:"]) {
+			answer.failed = false;
+		} else if ([name isEqualToString:@"getSubscriptionInfo:"]) {
+			answer = object_answer(no_subscription_info);
+		} else if ([name isEqualToString:@"getActiveContexts:"]) {
+			answer = object_answer(no_contexts);
+		} else if ([name isEqualToString:@"getDescriptorsForDomain:completion:"]) {
+			answer = object_answer(no_descriptors);
+		} else if ([name isEqualToString:@"getDualSimCapability:"]) {
+			answer = (struct answer){ NULL, dual_sim_not_supported, false };
+		}
+		return answer;
 	}
-	dispatch_once(&once, ^{
-		id info = [objc_getClass("CTXPCServiceSubscriptionInfo") new];
-		id all = [objc_getClass("CTXPCContexts") new];
 
-		((void (*)(id, SEL, id))objc_msgSend)(info, @selector(setSubscriptions:), @[]);
-		((void (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("setSubscriptionsInUse:"), @[]);
-		((void (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("setSubscriptionsValid:"), @[]);
-		((void (*)(id, SEL, id))objc_msgSend)(all, @selector(setSubscriptions:), @[]);
-		subscription_info = info;
-		contexts = all;
-		descriptors = ((id (*)(id, SEL, id))objc_msgSend)([objc_getClass("CTServiceDescriptorContainer") alloc],
-		    sel_registerName("initWithDescriptors:"), @[]);
-	});
 	if ([name isEqualToString:@"ping:"] || [name isEqualToString:@"registerForNotifications:completion:"]) {
-		answer.failed = false;
-	} else if ([name isEqualToString:@"getSubscriptionInfo:"]) {
-		answer = (struct answer){ subscription_info, 0, false };
-	} else if ([name isEqualToString:@"getActiveContexts:"]) {
-		answer = (struct answer){ contexts, 0, false };
-	} else if ([name isEqualToString:@"getDescriptorsForDomain:completion:"]) {
-		answer = (struct answer){ descriptors, 0, false };
-	} else if ([name isEqualToString:@"getDualSimCapability:"]) {
-		answer = (struct answer){ nil, dual_sim_not_supported, false };
+		return (struct answer){ NULL, 0, false };
+	}
+	if ([name isEqualToString:@"getDualSimCapability:"]) {
+		return (struct answer){ NULL, dual_sim_not_supported, false };
+	}
+
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:@"00000000-0000-4000-8000-000000000001"];
+	long long domain = first_integer_argument(invocation);
+
+	if (domain == 0) {
+		domain = 1;
+	}
+	if (reply_wants_class(method, "CTXPCServiceSubscriptionInfo") || [name isEqualToString:@"getSubscriptionInfo:"]) {
+		id info = make_subscription_info(modem, uuid);
+
+		if (info != nil) {
+			return object_answer(info);
+		}
+	} else if (reply_wants_class(method, "CTXPCContexts") || [name isEqualToString:@"getActiveContexts:"]) {
+		id contexts = make_contexts(modem, uuid);
+
+		if (contexts != nil) {
+			return object_answer(contexts);
+		}
+	} else if (reply_wants_class(method, "CTServiceDescriptorContainer") ||
+	           [name isEqualToString:@"getDescriptorsForDomain:completion:"]) {
+		id container = make_descriptor_container(domain);
+
+		if (container != nil) {
+			return object_answer(container);
+		}
+	} else if (reply_wants_class(method, "CTXPCServiceSubscriptionContext")) {
+		id ctx = make_subscription_context(modem, uuid);
+
+		if (ctx != nil) {
+			return object_answer(ctx);
+		}
+	} else if (reply_wants_class(method, "CTServiceDescriptor")) {
+		id desc = make_descriptor(domain, @(1));
+
+		if (desc != nil) {
+			return object_answer(desc);
+		}
+	} else if (reply_wants_class(method, "CTSignalStrengthInfo")) {
+		id signal = make_signal_strength(modem);
+
+		if (signal != nil) {
+			return object_answer(signal);
+		}
+	} else if (reply_wants_class(method, "CTRegistrationDisplayStatus")) {
+		id status = make_registration_display_status(modem);
+
+		if (status != nil) {
+			return object_answer(status);
+		}
+	} else if (reply_wants_class(method, "CTSimLabel")) {
+		id label = make_sim_label(modem);
+
+		if (label != nil) {
+			return object_answer(label);
+		}
+	} else if (reply_wants_class(method, "NSString")) {
+		NSString *mcc, *mnc;
+		NSString *text = nil;
+
+		operator_mcc_mnc(modem, &mcc, &mnc);
+		if (name_has(name, "OperatorName") || name_has(name, "LocalizedOperatorName") ||
+		    name_has(name, "AbbreviatedOperatorName") || name_has(name, "copyLabel") ||
+		    name_has(name, "ShortLabel") || name_has(name, "UserFacingName")) {
+			text = operator_name(modem);
+		} else if (name_has(name, "MobileCountryCode")) {
+			text = mcc;
+		} else if (name_has(name, "MobileNetworkCode") || name_has(name, "MobileSubscriberNetworkCode")) {
+			text = mnc;
+		} else if (name_has(name, "ServingPlmn")) {
+			text = modem->plmn[0] != '\0' ? [NSString stringWithUTF8String:modem->plmn] :
+			    [NSString stringWithFormat:@"%@%@", mcc, mnc];
+		} else if (name_has(name, "RegistrationStatus")) {
+			text = registration_status_string(modem);
+		} else if (name_has(name, "RadioAccessTechnology") || name_has(name, "WirelessTechnology") ||
+		           name_has(name, "CurrentRat")) {
+			text = (modem->radio == 8 && modem->registered) ? @"LTE" : @"";
+		} else if (name_has(name, "SIMStatus")) {
+			text = @"kCTSIMSupportSIMStatusReady";
+		} else if (name_has(name, "MobileSubscriberCountryCode")) {
+			text = mcc;
+		}
+		if (text != nil) {
+			return object_answer(text);
+		}
+	} else if (reply_wants_class(method, "NSNumber")) {
+		if (name_has(name, "AnySimReady") || name_has(name, "SimReady") || name_has(name, "SIMReady")) {
+			return (struct answer){ NULL, 1, false };
+		}
+		if (name_has(name, "IsInHomeCountry")) {
+			return (struct answer){ NULL, 1, false };
+		}
+		if (name_has(name, "RejectCauseCode")) {
+			return (struct answer){ NULL, 0, false };
+		}
 	}
 	return answer;
 }
@@ -475,6 +948,7 @@ struct block_layout {
 	__unsafe_unretained id block = nil;
 	struct modem modem;
 	struct answer answer;
+	id answer_object = nil;
 	NSError *error = nil;
 	long arguments[MAX_REPLY_ARGS] = { 0 };
 	bool object_given = false, number_given = false;
@@ -488,7 +962,8 @@ struct block_layout {
 		return;
 	}
 	modem_read(&modem);
-	answer = answer_for(name, &modem);
+	answer = answer_for(name, &modem, m, invocation);
+	answer_object = answer.object != NULL ? CFBridgingRelease(answer.object) : nil;
 	if (answer.failed) {
 		error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODEV
 		                        userInfo:@{ NSLocalizedDescriptionKey: @"No cellular service on this device (telephonyd)" }];
@@ -499,7 +974,7 @@ struct block_layout {
 				arguments[i] = (long)(__bridge void *)error;
 			} else if (!object_given) {
 				object_given = true;
-				arguments[i] = (long)(__bridge void *)answer.object;
+				arguments[i] = (long)(__bridge void *)answer_object;
 			}
 		} else if (!number_given) {
 			number_given = true;
@@ -606,10 +1081,12 @@ main(void)
 		dispatch_resume(usr1);
 
 		modem_read(&modem);
-		say("serving com.apple.commcenter.xpc and com.apple.commcenter.coretelephony.xpc (%lu methods): no SIM; "
+		say("serving com.apple.commcenter.xpc and com.apple.commcenter.coretelephony.xpc (%lu methods): %s; "
 		    "the kernel's modem: %s", (unsigned long)methods.count,
+		    have_subscription(&modem) ? "one subscription (SIM ready)" : "no SIM",
 		    !modem.published ? "not published" :
-		    [NSString stringWithFormat:@"up %d, registered %d, %d bars", modem.up, modem.registered, modem.bars].UTF8String);
+		    [NSString stringWithFormat:@"sim %d, up %d, registered %d, %d bars, plmn \"%s\", operator \"%s\"",
+		     modem.sim, modem.up, modem.registered, modem.bars, modem.plmn, modem.operator_].UTF8String);
 	}
 	dispatch_main();
 }
