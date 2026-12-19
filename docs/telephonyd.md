@@ -148,3 +148,15 @@ yet Settings still had no Cellular row. gl891 only adds diagnostics: the first C
 MobilePhone is logged (`telephonyd: call <selector> <- <proc> ok|FAILED -> <object or number>`), and the first plain-XPC ctserver request from those
 processes is logged with its keys (`telephonyd: ctserver <request> <- <proc> keys <keys>`). The answer logic is unchanged from gl890; the logs tell
 which ctserver property keys or CoreTelephony methods Settings is missing.
+
+### gl891 second capture and gl892 fixes
+
+gl891-2 (after the carrier restriction cleared) registered the modem normally: LTE 46011 REGISTERED_HOME, 4 bars, RSSI -63 dBm,
+`cp: cellular: sim 1 up 1 registered 1 bars 4 dbm -63 radio 8 plmn "46011"`. The capture exposed a SpringBoard crash once the modem
+was registered: `inject_sb.c` invoked the serviceStringSetter block with `(data, string)`, but that block takes only the string, so
+SpringBoard raised `-[STTelephonyStatusDomainData getCString:maxLength:encoding:]: unrecognized selector` and aborted every launch.
+The barsSetter block likewise takes only the bars value. gl892 fixes `update_service_item` to pass `string` only and
+`update_signal_item` to pass `shown` only; it also builds `CTMobileEquipmentInfo` / `CTMobileEquipmentInfoList` (slot 1, empty identity
+fields) for `copyMobileEquipmentInfo:`, and answers `isPNRSupported:`, `isNetworkReselectionNeeded:`,
+`isUnconditionalCallForwardingActive:` and `getStewieSupport:` with a non-failed zero/nil. The operator string in the serial log looks
+garbled only because UTF-8 bytes lose the high bit in the 7-bit console capture; the actual NSString is 中国电信.

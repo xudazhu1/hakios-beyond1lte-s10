@@ -738,6 +738,54 @@ make_sim_label(const struct modem *m)
 	return label;
 }
 
+static id
+make_mobile_equipment_info(const struct modem *m)
+{
+	Class cls = objc_getClass("CTMobileEquipmentInfo");
+	id info;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	info = [cls new];
+	ct_set_long(info, "setSlotId:", 1);
+	ct_set_object(info, "setIMEI:", @"");
+	ct_set_object(info, "setMEID:", @"");
+	ct_set_object(info, "setICCID:", @"");
+	ct_set_object(info, "setIMSI:", @"");
+	ct_set_object(info, "setCSN:", @"");
+	ct_set_object(info, "setEUIMID:", @"");
+	ct_set_object(info, "setMIN:", @"");
+	ct_set_object(info, "setNAI:", @"");
+	ct_set_object(info, "setBaseId:", @"");
+	ct_set_object(info, "setBaseProfile:", @"");
+	ct_set_object(info, "setBaseVersion:", @"");
+	ct_set_object(info, "setDisplayCSN:", @"");
+	ct_set_object(info, "setEffectiveICCID:", @"");
+	ct_set_object(info, "setCurrentMobileId:", @"");
+	ct_set_object(info, "setCurrentSubscriberId:", @"");
+	ct_set_object(info, "setCdmaIMSI:", @"");
+	ct_set_object(info, "setCarrierName:", operator_name(m));
+	ct_set_object(info, "setERIVersion:", @0);
+	ct_set_object(info, "setPRLVersion:", @0);
+	return info;
+}
+
+static id
+make_mobile_equipment_info_list(const struct modem *m)
+{
+	Class cls = objc_getClass("CTMobileEquipmentInfoList");
+	id info = make_mobile_equipment_info(m);
+	id list;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	list = [cls new];
+	ct_set_object(list, "setMeInfoList:", info != nil ? @[info] : @[]);
+	return list;
+}
+
 static void
 debug_answer(NSString *name, id object)
 {
@@ -886,6 +934,20 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		if (desc != nil) {
 			return object_answer(desc);
 		}
+	} else if (reply_wants_class(method, "CTMobileEquipmentInfoList") || [name isEqualToString:@"copyMobileEquipmentInfo:"]) {
+		id list = make_mobile_equipment_info_list(modem);
+
+		if (list != nil) {
+			debug_answer(name, list);
+			return object_answer(list);
+		}
+	} else if (reply_wants_class(method, "CTMobileEquipmentInfo") || name_has(name, "getMobileEquipmentInfo")) {
+		id info = make_mobile_equipment_info(modem);
+
+		if (info != nil) {
+			debug_answer(name, info);
+			return object_answer(info);
+		}
 	} else if (reply_wants_class(method, "CTSignalStrengthInfo") || name_has(name, "getSignalStrengthInfo")) {
 		id signal = make_signal_strength(modem);
 
@@ -942,6 +1004,11 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 			return (struct answer){ NULL, 1, false };
 		}
 		if (name_has(name, "RejectCauseCode")) {
+			return (struct answer){ NULL, 0, false };
+		}
+		if (name_has(name, "PNRSupported") || name_has(name, "NetworkReselectionNeeded") ||
+		    name_has(name, "UnconditionalCallForwardingActive") || name_has(name, "StewieSupport") ||
+		    name_has(name, "getStewieSupport")) {
 			return (struct answer){ NULL, 0, false };
 		}
 	}
