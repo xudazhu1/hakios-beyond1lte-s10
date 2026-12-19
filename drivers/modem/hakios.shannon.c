@@ -4024,23 +4024,29 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				(void)fmt_send(0x0a, 0x2d, 0x02, NULL, 0);                 /* MISC GetDeviceCapa */
 				(void)fmt_send(0x0a, 0x2d, 0x03, cap_ps_only, sizeof(cap_ps_only)); /* SetDeviceCapa PS-only */
 				if (alen != 0) {
-					/* 13/27 SetDataProfile: profile 1, label lte_internet, IPv4 0x05, APN, auth none, enabled */
+					/* gl901: ask the CP's data profile for IPV4V6 (wire 0x04; IP=0x05, IPV6=0x06), as the
+					 * official Android does for CTNET (APN Setting protocol IPV4V6, DataCallResponse
+					 * 10.122.169.110/24 + 240e:45d:.../64). gl897/gl899 sent IPv4 (0x05) here and the CP
+					 * answered GPRS_IP_CONFIGURATION with flags 0x2340 (IPv6 only, IPv4 none).
+					 * 13/27 SetDataProfile: profile 1, label lte_internet, IPV4V6 0x04, APN, auth none, enabled */
 					memset(cfg, 0, 196);
 					cfg[0] = 1;
 					memcpy(cfg + 1, "lte_internet", 12);
-					cfg[21] = 0x05;
+					cfg[21] = 0x04;
 					memcpy(cfg + 22, cp.apn, alen);
 					(void)fmt_send(0x0d, 0x1b, 0x03, cfg, 196);
-					/* 13/20 SetLteAttachProfile: flag 1, CID 1, IPv4 0x05, APN, auth none, IPv4 0x05 */
+					/* 13/20 SetLteAttachProfile: flag 1, CID 1, IPV4V6 0x04, APN, auth none, IPV4V6 0x04 */
 					memset(cfg, 0, 194);
 					cfg[0] = 1;
 					cfg[1] = 1;
-					cfg[2] = 0x05;
+					cfg[2] = 0x04;
 					memcpy(cfg + 3, cp.apn, alen);
 					cfg[191] = 0;
-					cfg[192] = 0x05;
+					cfg[192] = 0x04;
 					(void)fmt_send(0x0d, 0x14, 0x03, cfg, 194);
-					/* 13/1 DefinePdpContext: [0] 1, [1] CID 1, [2] IPv4, [3..] APN */
+					/* 13/1 DefinePdpContext: [0] 1, [1] CID 1, [2] IP 0x05, [3..] APN. Nuxel: the CP takes
+					 * only PDP wire types IP/IPV6 (0x05/0x06) here, and a dual-stack request defines IPv4;
+					 * the dual-stack family is carried by SetDataProfile/SetLteAttachProfile above. */
 					memset(cfg, 0, 127);
 					cfg[0] = 1;
 					cfg[1] = 1;
