@@ -66,7 +66,9 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
@@ -80,9 +82,12 @@ typedef const struct _xpc_type_s *xpc_type_t;
 typedef void (^xpc_handler_t)(xpc_object_t);
 typedef bool (^xpc_dictionary_applier_t)(const char *, xpc_object_t);
 extern const struct _xpc_type_s _xpc_type_connection, _xpc_type_dictionary, _xpc_type_error;
+extern const struct _xpc_type_s _xpc_type_bool, _xpc_type_int64;
 #define XPC_TYPE_CONNECTION (&_xpc_type_connection)
 #define XPC_TYPE_DICTIONARY (&_xpc_type_dictionary)
 #define XPC_TYPE_ERROR (&_xpc_type_error)
+#define XPC_TYPE_BOOL (&_xpc_type_bool)
+#define XPC_TYPE_INT64 (&_xpc_type_int64)
 #define XPC_CONNECTION_MACH_SERVICE_LISTENER (1 << 0)
 xpc_connection_t xpc_connection_create_mach_service(const char *, dispatch_queue_t, uint64_t);
 void xpc_connection_set_event_handler(xpc_connection_t, xpc_handler_t);
@@ -93,6 +98,12 @@ xpc_type_t xpc_get_type(xpc_object_t);
 void xpc_release(xpc_object_t);
 xpc_object_t xpc_dictionary_create_reply(xpc_object_t);
 const char *xpc_dictionary_get_string(xpc_object_t, const char *);
+xpc_object_t xpc_dictionary_get_value(xpc_object_t, const char *);
+void xpc_dictionary_set_value(xpc_object_t, const char *, xpc_object_t);
+void xpc_dictionary_set_bool(xpc_object_t, const char *, bool);
+void xpc_dictionary_set_int64(xpc_object_t, const char *, int64_t);
+bool xpc_dictionary_get_bool(xpc_object_t, const char *);
+int64_t xpc_dictionary_get_int64(xpc_object_t, const char *);
 bool xpc_dictionary_apply(xpc_object_t, xpc_dictionary_applier_t);
 
 /* libobjc's, as the runtime has it: a protocol method's types with the class names and the blocks' own signatures */
@@ -179,6 +190,7 @@ struct modem {
 	int up, registered, bars, dbm, radio;
 	char plmn[8];                   /* gl889: kern.hakios.cellular_plmn ("46011"), "" when not registered */
 	char operator_[48];             /* the serving network's name, "" when none */
+	bool data_active;               /* gl899: kern.hakios.cp.info data=1 (an Internet context is up) */
 };
 
 static int
@@ -214,6 +226,22 @@ modem_read(struct modem *m)
 	if (sysctlbyname("kern.hakios.cellular_operator", m->operator_, &size, NULL, 0) != 0) {
 		m->operator_[0] = '\0';
 	}
+	{
+		char info[256] = "";
+		const char *p;
+
+		size = sizeof(info) - 1;
+		if (sysctlbyname("kern.hakios.cp.info", info, &size, NULL, 0) == 0) {
+			info[size < sizeof(info) ? size : sizeof(info) - 1] = '\0';
+			p = strstr(info, "data=");
+			while (p != NULL && !(p == info || p[-1] == ' ')) {
+				p = strstr(p + 1, "data=");
+			}
+			if (p != NULL) {
+				m->data_active = strtol(p + 5, NULL, 10) == 1;
+			}
+		}
+	}
 }
 
 /*
@@ -232,15 +260,70 @@ have_subscription(const struct modem *m)
 /* ---- com.apple.commcenter.xpc: _CTServerConnection ---------------------------------------------------- */
 
 /*
- * The answer to one request. Empty is "no value" for every property a request can ask for (see the top of
- * this file); requests that need more than that go here.
+ * gl899: Settings' Cellular Data switch reads and writes the old _CTServerConnection requests
+ * kPacketGetProperty / kPacketSetPropertyWithReply with kEnableCellularData (gl898's log: Preferences
+ * asked kPacketGetProperty kEnableCellularData at 02:20:43 and kPacketSetPropertyWithReply
+ * kEnableCellularData at 02:20:47). With empty replies the switch always read off and a tap never
+ * stuck. The bearer is always there, so it reads on by default and its writes are kept for the run;
+ * replies use the type of the value in the request. Every other request still gets an empty reply
+ * ("no value", see the top of this file).
  */
+static bool cellular_data_enabled = true;
+
+static const char *const data_enabled_keys[] = {
+	"kEnableCellularData", "kEnableCellularDataEx", "kCellularDataEnabled",
+};
+
+static void
+reply_bool_or_int(xpc_object_t message, xpc_object_t reply, const char *key, bool on)
+{
+	xpc_object_t value = xpc_dictionary_get_value(message, key);
+
+	if (value == NULL) {
+		return;
+	}
+	if (xpc_get_type(value) == XPC_TYPE_BOOL) {
+		xpc_dictionary_set_bool(reply, key, on);
+	} else {
+		xpc_dictionary_set_int64(reply, key, on ? 1 : 0);
+	}
+}
+
 static void
 serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 {
-	(void)request;
-	(void)message;
-	(void)reply;
+	xpc_object_t value;
+	size_t i;
+
+	if (strcmp(request, "kPacketSetPropertyWithReply") == 0) {
+		for (i = 0; i < sizeof(data_enabled_keys) / sizeof(data_enabled_keys[0]); i++) {
+			const char *key = data_enabled_keys[i];
+
+			value = xpc_dictionary_get_value(message, key);
+			if (value == NULL) {
+				continue;
+			}
+			if (xpc_get_type(value) == XPC_TYPE_BOOL) {
+				cellular_data_enabled = xpc_dictionary_get_bool(message, key);
+			} else {
+				cellular_data_enabled = xpc_dictionary_get_int64(message, key) != 0;
+			}
+			xpc_dictionary_set_value(reply, key, value);
+			say("telephonyd: cellular data %s (kPacketSetPropertyWithReply %s)",
+			    cellular_data_enabled ? "on" : "off", key);
+		}
+		return;
+	}
+	if (strcmp(request, "kPacketGetProperty") != 0) {
+		return;
+	}
+	for (i = 0; i < sizeof(data_enabled_keys) / sizeof(data_enabled_keys[0]); i++) {
+		reply_bool_or_int(message, reply, data_enabled_keys[i], cellular_data_enabled);
+	}
+	reply_bool_or_int(message, reply, "kCellularDataCapable", true);
+	reply_bool_or_int(message, reply, "kAirplaneMode", false);
+	reply_bool_or_int(message, reply, "kCellularDataHideIndicator", false);
+	reply_bool_or_int(message, reply, "kCellularDataHideRatIndicator", false);
 }
 
 static void
@@ -690,6 +773,60 @@ make_signal_strength(const struct modem *m)
 	return signal;
 }
 
+/* gl899: CoreTelephony's data status objects (the classes' properties differ a little by release, so set each by key) */
+static void
+ct_kvc(id object, NSString *key, id value)
+{
+	@try {
+		[object setValue:value forKey:key];
+	} @catch (__unused NSException *e) {
+	}
+}
+
+static id
+make_data_status(const struct modem *m)
+{
+	Class cls = objc_getClass("CTDataStatus");
+	id status;
+	bool sim = m->sim != 0 || m->registered != 0;
+	bool data = m->data_active;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	status = [cls new];
+	ct_kvc(status, @"attached", @(m->registered != 0 || data));
+	ct_kvc(status, @"dataSim", @(sim));
+	ct_kvc(status, @"indicator", @(m->registered != 0 ? 7 : 0));
+	ct_kvc(status, @"radioTechnology", @(m->registered != 0 ? 7 : 0));
+	ct_kvc(status, @"dataBearerTechnology", @(m->registered != 0 ? 4 : 0));
+	ct_kvc(status, @"cellularDataPossible", @YES);
+	ct_kvc(status, @"roamAllowed", @NO);
+	ct_kvc(status, @"inHomeCountry", @YES);
+	ct_kvc(status, @"activeContexts", @(data ? 1 : 0));
+	ct_kvc(status, @"totalActiveContexts", @(data ? 1 : 0));
+	return status;
+}
+
+static id
+make_data_connection_status(const struct modem *m)
+{
+	Class cls = objc_getClass("CTDataConnectionStatus");
+	id status;
+
+	if (cls == Nil) {
+		return nil;
+	}
+	status = [cls new];
+	ct_kvc(status, @"pdp", @0);
+	ct_kvc(status, @"interfaceName", @"pdp_ip0");
+	ct_kvc(status, @"state", @(m->data_active ? 2 : 0));
+	ct_kvc(status, @"ipFamily", @1);
+	ct_kvc(status, @"suspended", @NO);
+	ct_kvc(status, @"publicNetAllowed", @YES);
+	return status;
+}
+
 static NSString *
 registration_status_string(const struct modem *m)
 {
@@ -947,6 +1084,19 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		if (info != nil) {
 			debug_answer(name, info);
 			return object_answer(info);
+		}
+	} else if (reply_wants_class(method, "CTDataStatus") || [name isEqualToString:@"getDataStatus:completion:"]) {
+		id status = make_data_status(modem);
+
+		if (status != nil) {
+			return object_answer(status);
+		}
+	} else if (reply_wants_class(method, "CTDataConnectionStatus") ||
+	           [name isEqualToString:@"getConnectionState:connectionType:completion:"]) {
+		id status = make_data_connection_status(modem);
+
+		if (status != nil) {
+			return object_answer(status);
 		}
 	} else if (reply_wants_class(method, "CTSignalStrengthInfo") || name_has(name, "getSignalStrengthInfo")) {
 		id signal = make_signal_strength(modem);

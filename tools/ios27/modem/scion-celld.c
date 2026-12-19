@@ -24,15 +24,26 @@
  */
 #include <arpa/inet.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef IPV6_BOUND_IF
+#define IPV6_BOUND_IF 125
+#endif
 
 /* SystemConfiguration's dynamic store (public C API; declared here because the iPhoneOS SDK does not ship its header) */
 typedef const struct __SCDynamicStore *SCDynamicStoreRef;
@@ -279,6 +290,239 @@ withdraw(SCDynamicStoreRef store)
 	}
 }
 
+/* gl899 diagnostic (removed once the network service is proven): what IPMonitor elected, what the resolver has,
+ * whether the context's DNS6 answers unbound (the system route) and bound to pdp_ip0. No addresses are printed. */
+static long long
+mono_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return (long long)time(NULL) * 1000;
+	}
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void
+diag_global(SCDynamicStoreRef store, const char *k, bool *present, bool *ours, char *ifname, size_t n)
+{
+	CFStringRef key = str(k);
+	CFPropertyListRef v = key != NULL ? SCDynamicStoreCopyValue(store, key) : NULL;
+	bool svc_ours = false;
+
+	*present = false;
+	ifname[0] = 0;
+	if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+		CFTypeRef val;
+
+		*present = true;
+		val = CFDictionaryGetValue(v, CFSTR("PrimaryInterface"));
+		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+			CFStringGetCString(val, ifname, n, kCFStringEncodingUTF8);
+		}
+		val = CFDictionaryGetValue(v, CFSTR("PrimaryService"));
+		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+			char svc[64] = "";
+
+			if (CFStringGetCString(val, svc, sizeof(svc), kCFStringEncodingUTF8)) {
+				svc_ours = strcmp(svc, SERVICE_ID) == 0;
+			}
+		}
+	}
+	*ours = svc_ours;
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	if (key != NULL) {
+		CFRelease(key);
+	}
+}
+
+static void
+diag_dns_count(SCDynamicStoreRef store, int *total, int *v6)
+{
+	CFStringRef key = str("State:/Network/Global/DNS");
+	CFPropertyListRef dns = key != NULL ? SCDynamicStoreCopyValue(store, key) : NULL;
+
+	*total = 0;
+	*v6 = 0;
+	if (dns != NULL && CFGetTypeID(dns) == CFDictionaryGetTypeID()) {
+		CFTypeRef val = CFDictionaryGetValue(dns, CFSTR("ServerAddresses"));
+
+		if (val != NULL && CFGetTypeID(val) == CFArrayGetTypeID()) {
+			CFIndex n = CFArrayGetCount((CFArrayRef)val);
+
+			for (CFIndex i = 0; i < n; i++) {
+				CFTypeRef s = CFArrayGetValueAtIndex((CFArrayRef)val, i);
+				char buf[64] = "";
+
+				if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID() &&
+				    CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+					(*total)++;
+					if (strchr(buf, ':') != NULL) {
+						(*v6)++;
+					}
+				}
+			}
+		}
+	}
+	if (dns != NULL) {
+		CFRelease(dns);
+	}
+	if (key != NULL) {
+		CFRelease(key);
+	}
+}
+
+static int
+diag_pdp_global_v6(void)
+{
+	struct ifaddrs *list = NULL, *ifa;
+	int n = 0;
+
+	if (getifaddrs(&list) != 0) {
+		return -1;
+	}
+	for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
+		if (ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_INET6 &&
+		    strcmp(ifa->ifa_name, "pdp_ip0") == 0) {
+			const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)(const void *)ifa->ifa_addr;
+
+			if (!IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr)) {
+				n++;
+			}
+		}
+	}
+	freeifaddrs(list);
+	return n;
+}
+
+static int
+dns_question(unsigned char *b, size_t cap, size_t *len)
+{
+	static const char name[] = "www.qq.com";
+	size_t p = 12, i = 0, n = sizeof(name) - 1;
+
+	if (cap < 80) {
+		return -1;
+	}
+	bzero(b, 12);
+	b[0] = 0x6a;
+	b[1] = 0x89;
+	b[2] = 0x01;
+	b[3] = 0x00;
+	b[5] = 1;
+	while (i < n) {
+		size_t j = i;
+
+		while (j < n && name[j] != '.') {
+			j++;
+		}
+		if (j == i || j - i > 63 || p + 1 + (j - i) + 5 > cap) {
+			return -1;
+		}
+		b[p++] = (unsigned char)(j - i);
+		memcpy(b + p, name + i, j - i);
+		p += j - i;
+		i = j < n ? j + 1 : j;
+	}
+	b[p++] = 0;
+	b[p++] = 0;
+	b[p++] = 28;            /* AAAA */
+	b[p++] = 0;
+	b[p++] = 1;             /* IN */
+	*len = p;
+	return 0;
+}
+
+static int
+dns_probe(const char *server, bool bind_pdp, int timeout_ms, int *rcode, int *answers)
+{
+	struct sockaddr_in6 to;
+	struct timeval tv;
+	unsigned char q[512], r[512];
+	unsigned int ifindex;
+	size_t qlen = 0;
+	ssize_t n;
+	int fd, e;
+
+	bzero(&to, sizeof(to));
+	to.sin6_len = sizeof(to);
+	to.sin6_family = AF_INET6;
+	to.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, server, &to.sin6_addr) != 1 || dns_question(q, sizeof(q), &qlen) != 0) {
+		return -EINVAL;
+	}
+	if ((fd = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+		return -errno;
+	}
+	if (bind_pdp) {
+		ifindex = if_nametoindex("pdp_ip0");
+		if (ifindex == 0 || setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifindex, sizeof(ifindex)) != 0) {
+			e = errno;
+			close(fd);
+			return -(e != 0 ? e : ENXIO);
+		}
+	}
+	tv.tv_sec = timeout_ms / 1000;
+	tv.tv_usec = (timeout_ms % 1000) * 1000;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (sendto(fd, q, qlen, 0, (struct sockaddr *)(void *)&to, sizeof(to)) < 0) {
+		e = errno;
+		close(fd);
+		return -e;
+	}
+	n = recv(fd, r, sizeof(r), 0);
+	if (n < 0) {
+		e = errno;
+		close(fd);
+		return -e;
+	}
+	close(fd);
+	if (n < 12) {
+		return -EPROTO;
+	}
+	*rcode = r[3] & 0x0f;
+	*answers = (r[6] << 8) | r[7];
+	return 0;
+}
+
+static void
+probe_text(int r, int rcode, int answers, char *out, size_t n)
+{
+	if (r == 0) {
+		snprintf(out, n, "ok(rcode %d, answers %d)", rcode, answers);
+	} else if (r == -EAGAIN) {
+		snprintf(out, n, "timeout");
+	} else {
+		snprintf(out, n, "err %d", -r);
+	}
+}
+
+static void
+diag_dns_probe(const char *addr6)
+{
+	char v6[64] = "", e1[64] = "", e2[64] = "", a[64], b[64];
+	const char *server = NULL;
+	int r1, r2, rc1 = -1, an1 = -1, rc2 = -1, an2 = -1;
+
+	(void)sscanf(addr6, "%63s %63s %63s", v6, e1, e2);
+	if (is_addr6(e1)) {
+		server = e1;
+	} else if (is_addr6(e2)) {
+		server = e2;
+	}
+	if (server == NULL) {
+		say("diag: cp DNS6 none");
+		return;
+	}
+	r1 = dns_probe(server, false, 1500, &rc1, &an1);
+	r2 = dns_probe(server, true, 1500, &rc2, &an2);
+	probe_text(r1, rc1, an1, a, sizeof(a));
+	probe_text(r2, rc2, an2, b, sizeof(b));
+	say("diag: cp DNS6 www.qq.com: unbound=%s bound(pdp_ip0)=%s", a, b);
+}
+
 static void
 show(SCDynamicStoreRef store, const char *k)
 {
@@ -304,6 +548,8 @@ main(int argc, char **argv)
 	char info[256], addr[96], addr6[160], last[320] = "";
 	bool up = false;
 	long gen = -1;
+	long long next_diag = 0, next_probe = 0;
+	char last_diag[240] = "";
 
 	store = SCDynamicStoreCreate(NULL, CFSTR("scion-celld"), NULL, NULL);
 	if (argc > 1 && strcmp(argv[1], "-d") == 0) {
@@ -374,6 +620,38 @@ main(int argc, char **argv)
 			up = false;
 			last[0] = 0;
 			say("the data context is gone: service withdrawn (%s)", info);
+		}
+		if (data == 1 && (addr[0] != 0 || addr6[0] != 0)) {
+			long long now = mono_ms();
+
+			if (next_diag == 0) {
+				next_diag = now;
+			}
+			if (now >= next_diag) {
+				bool g6p, g6ours, g4p, g4ours;
+				char g6if[32] = "", g4if[32] = "", line[240];
+				int dns_total = 0, dns_v6 = 0, pdp6 = diag_pdp_global_v6();
+
+				diag_global(store, "State:/Network/Global/IPv6", &g6p, &g6ours, g6if, sizeof(g6if));
+				diag_global(store, "State:/Network/Global/IPv4", &g4p, &g4ours, g4if, sizeof(g4if));
+				diag_dns_count(store, &dns_total, &dns_v6);
+				snprintf(line, sizeof(line),
+				    "global6=%s%s if=%s; global4-if=%s; DNS servers=%d (IPv6 %d); pdp_ip0 global IPv6=%d",
+				    g6p ? "yes" : "no", g6p ? (g6ours ? " (this service)" : " (other service)") : "",
+				    g6p && g6if[0] != 0 ? g6if : "-", g4p && g4if[0] != 0 ? g4if : "-", dns_total, dns_v6,
+				    pdp6);
+				if (strcmp(line, last_diag) != 0 || next_probe == 0 || now >= next_probe) {
+					say("diag: %s", line);
+					strlcpy(last_diag, line, sizeof(last_diag));
+					diag_dns_probe(addr6);
+					next_probe = now + 30000;
+				}
+				next_diag = now + 5000;
+			}
+		} else {
+			next_diag = 0;
+			next_probe = 0;
+			last_diag[0] = 0;
 		}
 		if (state >= 100) {
 			say("the modem's run is over (%s): exiting", info);
