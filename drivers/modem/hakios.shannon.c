@@ -422,6 +422,10 @@ static struct {
 	/* stage 7: the context's addresses are here for the run only and are never logged */
 	uint8_t ip4[4], dns4[4], ping4[4];
 	bool have4, ping_given;
+	uint8_t ip6[16], dns6[2][16];
+	bool have6;
+	uint8_t prefix4;
+	uint16_t ip_mtu;
 	uint16_t zc_alloc, zc_pre;      /* the zero-copy ring: the next slot to offer, the next to take: ours, never read back */
 	uint16_t dns_port, dns_id;
 	uint64_t ping_sent_ms, ping_ms, dns_sent_ms, dns_ms;
@@ -1944,8 +1948,76 @@ fmt_received(const uint8_t *m, uint32_t n)
 		cp_say("cp:   DATA CALL STATUS: context %u, state %u, then %02x %02x %02x (of %u)\n", m[7], m[8], n > 9 ? m[9] : 0,
 		    n > 10 ? m[10] : 0, n > 11 ? m[11] : 0, n - 7);
 	} else if (group == 0x0d && index == 0x09 && n >= 7 + 4) {
-		/* the context's address configuration: its length, context, flag byte and one octet; the addresses are not
-		 * logged */
+		/* the context's address configuration (GPRS_IP_CONFIGURATION): its context, flags and addresses; the
+		 * addresses are not logged */
+#if CP_S5000AP
+		/*
+		 * The S5000AP layout (Nuxel fmt_rx_ip, recovered from IpcRxIpConfiguration): [cid][flags u16 LE]
+		 * then for bit 0 IPv4 + DNS4 (p+3..14), optional gateway4 (bit 3, p+15..18), optional mask
+		 * (bit 4, p+19..22); for bit 6 IPv6 + DNS6 (p+35..130); for bit 13 a u32 MTU (p+152..155).
+		 */
+		const uint8_t *p = m + 7;
+		uint32_t plen = n - 7;
+		uint8_t cid = p[0];
+		uint16_t flags = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+		bool v4 = false, v6 = false;
+		uint8_t ip4[4] = { 0 }, dns4a[4] = { 0 }, dns4b[4] = { 0 }, prefix4 = 32;
+		uint16_t mtu = 0;
+
+		cp.data_configs++;
+		if ((flags & 1u) && plen >= 15) {
+			memcpy(ip4, p + 3, 4);
+			memcpy(dns4a, p + 7, 4);
+			memcpy(dns4b, p + 11, 4);
+			v4 = ip4[0] != 0 && ip4[0] != 127 && ip4[0] < 224;
+			if ((flags & (1u << 4)) && plen >= 23) {
+				uint8_t bits = 0;
+				bool zero = false, bad = false;
+
+				for (unsigned b = 0; b < 32; b++) {
+					bool bit = (p[19 + b / 8] & (0x80u >> (b % 8))) != 0;
+
+					if (bit && zero) {
+						bad = true;
+					}
+					if (bit) {
+						bits++;
+					} else {
+						zero = true;
+					}
+				}
+				if (!bad) {
+					prefix4 = bits;
+				}
+			}
+		}
+		if ((flags & (1u << 6)) && plen >= 131) {
+			memcpy(cp.ip6, p + 35, 16);
+			memcpy(cp.dns6[0], p + 99, 16);
+			memcpy(cp.dns6[1], p + 115, 16);
+			v6 = cp.ip6[0] != 0 && cp.ip6[0] != 0xff;
+		}
+		if ((flags & (1u << 13)) && plen >= 156) {
+			mtu = (uint16_t)(p[152] | ((uint16_t)p[153] << 8) | ((uint16_t)p[154] << 16) | ((uint16_t)p[155] << 24));
+		}
+		cp_say("cp:   GPRS_IP_CONFIGURATION: context %u, flags %#x, IPv4 %s (first octet %u, prefix %u), IPv6 %s, MTU %u "
+		    "(%u bytes)\n", cid, flags, v4 ? "valid" : "none", v4 ? ip4[0] : 0, prefix4, v6 ? "valid" : "none", mtu, plen);
+		if (cid == DATA_CID && cp.data_step != 0) {
+			cp.have4 = v4;
+			cp.have6 = v6;
+			cp.prefix4 = prefix4;
+			cp.ip_mtu = mtu;
+			if (v4) {
+				memcpy(cp.ip4, ip4, 4);
+				memcpy(cp.dns4, dns4a, 4);
+				memcpy(cp.dns4b, dns4b, 4);
+				if (!cp.ping_given) {
+					memcpy(cp.ping4, dns4a, 4);
+				}
+			}
+			cp.gen++;
+		}
+#else
 		cp.data_configs++;
 		uint32_t set = 0;
 
@@ -1969,6 +2041,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 				memcpy(cp.ping4, cp.dns4, 4);
 			}
 		}
+#endif
 	} else if (group == 0x0d) {
 		cp.data_notes++;
 	} else if (group == 0x01 && index == 0x07 && n >= 7 + 1) {
@@ -3527,10 +3600,15 @@ data_stage(void)
 		if (now - cp.registered_ms < 5000) {
 			return NULL;
 		}
-		/* the context defined: enable, the context's number, type 2, the access point's name in 124 bytes */
+		/* the context defined: enable, the context's number, protocol (S5000AP IPv4 wire byte 0x05; the S9's
+		 * older type 2), the access point's name in 124 bytes */
 		d[0] = 1;
 		d[1] = DATA_CID;
+#if CP_S5000AP
+		d[2] = 0x05;
+#else
 		d[2] = 2;
+#endif
 		strlcpy((char *)d + 3, cp.apn, 124);
 		cp_say("cp: STAGE 6: defining data context %u with the builder's access point name (%u characters)\n", DATA_CID,
 		    (uint32_t)strlen(cp.apn));
@@ -3555,7 +3633,11 @@ data_stage(void)
 		d[1] = DATA_CID;
 		cp_say("cp: STAGE 6: the definition is accepted; asking for the context's activation\n");
 		cp.data_result = -1;
+#if CP_S5000AP
+		if (!fmt_send(0x0d, 0x04, 0x03, d, 105)) {
+#else
 		if (!fmt_send(0x0d, 0x04, 0x03, d, 101)) {
+#endif
 			return "the activation could not be sent";
 		}
 		cp.data_seq = cp.mseq;
@@ -3617,7 +3699,11 @@ data_stage(void)
 		    "from the CP): asking for its deactivation\n", (now - cp.data_ms) / 1000, cp.data_notes, cp.data_configs,
 		    cp.data_packets, cp.data_bytes);
 		cp.data_result = -1;
+#if CP_S5000AP
+		if (!fmt_send(0x0d, 0x04, 0x03, d, 105)) {
+#else
 		if (!fmt_send(0x0d, 0x04, 0x03, d, 101)) {
+#endif
 			return "the deactivation could not be sent";
 		}
 		cp.data_seq = cp.mseq;
