@@ -1132,17 +1132,19 @@ efs_nv_dirent(void *vctx, const char *name, uint8_t name_len, uint32_t ino)
  * mounted and nothing is ever written to it: the reader has no write path, and the copy stays in kernel memory for the
  * run. Logged: sizes, and the first four hex digits of the copy's CRC-32. Nothing of its bytes.
  *
- * gl889: Android writes EFS/nv_data.bin while it runs (its NV map); after that the CP given this copy by the driver
- * stayed silent (NORMAL accepted, no radio-mode notification, 0 signal reports in 90 s). The EFS directory and any
- * NV backup are checked read-only; if a backup exists with the NV size and a different CRC, only the RAM copy handed
- * to the CP is taken from the backup (EFS itself is never touched).
+ * gl889/gl890: Android writes EFS/nv_data.bin while it runs (its NV map); after that the CP given this copy by the
+ * driver stayed silent (NORMAL accepted, no radio-mode notification, 0 signal reports in 90 s). gl889's EFS listing
+ * showed the real backup names are hidden: /.nv_data.bak (1048576 bytes) and /.nv_data.bak.md5. The EFS directory
+ * and any NV backup are checked read-only; if a backup exists with the NV size and a different CRC, only the RAM copy
+ * handed to the CP is taken from the backup (EFS itself is never touched).
  */
 static bool
 nv_from_efs(uint32_t size)
 {
 	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
 	uint64_t part = 0, got = 0, t0 = now_ms();
-	static const char *const backups[] = { "/nv_data.bin.bak", "/nv_data.bin.bak2", "/nv_data.bin.old", NULL };
+	static const char *const backups[] = { "/.nv_data.bak", "/.nv_data.bak2", "/nv_data.bin.bak", "/nv_data.bin.bak2",
+	    "/nv_data.bin.old", NULL };
 	uint32_t cur_crc = 0;
 	int e;
 
@@ -1197,7 +1199,7 @@ nv_from_efs(uint32_t size)
 		if (chosen != NULL) {
 			kfree_data(cp.nv_ram, size);
 			cp.nv_ram = chosen;
-			cp_say("cp: NV: gl889: RAM copy uses EFS's %s (a different CRC); EFS itself is not changed\n", chosen_name);
+			cp_say("cp: NV: gl890: RAM copy uses EFS's %s (a different CRC); EFS itself is not changed\n", chosen_name);
 		}
 	}
 	if (fs.blk != NULL) {

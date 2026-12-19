@@ -215,15 +215,16 @@ modem_read(struct modem *m)
 }
 
 /*
- * Whether there is a subscription (a SIM) to tell the clients about. gl889: the S5000AP driver publishes
- * kern.hakios.cellular_sim (1 once its SIM status is 0x82 or 0x83); with it, getSubscriptionInfo: /
- * getActiveContexts: / getDescriptorsForDomain: describe one subscription in slot 1. Without a SIM, or with a
- * kernel that has no cellular_sim, every client still sees a device with no SIM.
+ * Whether there is a subscription (a SIM) to tell the clients about. gl890: the S5000AP driver publishes
+ * kern.hakios.cellular_sim only after the CP gets to its SIM (~42 s), while geod/SpringBoard first ask
+ * getSubscriptionInfo:/getActiveContexts: at ~35-40 s and cache the empty answer; so with the driver present one
+ * subscription is described from boot (the phone has its SIM in slot 1). Without the cellular sysctls (no
+ * S5000AP driver), every client still sees a device with no SIM.
  */
 static bool
 have_subscription(const struct modem *m)
 {
-	return m->published && m->sim != 0;
+	return m->published;
 }
 
 /* ---- com.apple.commcenter.xpc: _CTServerConnection ---------------------------------------------------- */
@@ -715,6 +716,12 @@ make_sim_label(const struct modem *m)
 	return label;
 }
 
+static void
+debug_answer(NSString *name, id object)
+{
+	say("telephonyd: answer %s -> %s", name.UTF8String, object != nil ? [object description].UTF8String : "(nil)");
+}
+
 static long long
 first_integer_argument(NSInvocation *invocation)
 {
@@ -825,12 +832,14 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id info = make_subscription_info(modem, uuid);
 
 		if (info != nil) {
+			debug_answer(name, info);
 			return object_answer(info);
 		}
 	} else if (reply_wants_class(method, "CTXPCContexts") || [name isEqualToString:@"getActiveContexts:"]) {
 		id contexts = make_contexts(modem, uuid);
 
 		if (contexts != nil) {
+			debug_answer(name, contexts);
 			return object_answer(contexts);
 		}
 	} else if (reply_wants_class(method, "CTServiceDescriptorContainer") ||
@@ -838,33 +847,37 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id container = make_descriptor_container(domain);
 
 		if (container != nil) {
+			debug_answer(name, container);
 			return object_answer(container);
 		}
-	} else if (reply_wants_class(method, "CTXPCServiceSubscriptionContext")) {
+	} else if (reply_wants_class(method, "CTXPCServiceSubscriptionContext") ||
+	           name_has(name, "SubscriptionContext")) {
 		id ctx = make_subscription_context(modem, uuid);
 
 		if (ctx != nil) {
 			return object_answer(ctx);
 		}
-	} else if (reply_wants_class(method, "CTServiceDescriptor")) {
+	} else if (reply_wants_class(method, "CTServiceDescriptor") ||
+	           (name_has(name, "ServiceDescriptor") && !name_has(name, "Container"))) {
 		id desc = make_descriptor(domain, @(1));
 
 		if (desc != nil) {
 			return object_answer(desc);
 		}
-	} else if (reply_wants_class(method, "CTSignalStrengthInfo")) {
+	} else if (reply_wants_class(method, "CTSignalStrengthInfo") || name_has(name, "getSignalStrengthInfo")) {
 		id signal = make_signal_strength(modem);
 
 		if (signal != nil) {
 			return object_answer(signal);
 		}
-	} else if (reply_wants_class(method, "CTRegistrationDisplayStatus")) {
+	} else if (reply_wants_class(method, "CTRegistrationDisplayStatus") ||
+	           name_has(name, "RegistrationDisplayStatus")) {
 		id status = make_registration_display_status(modem);
 
 		if (status != nil) {
 			return object_answer(status);
 		}
-	} else if (reply_wants_class(method, "CTSimLabel")) {
+	} else if (reply_wants_class(method, "CTSimLabel") || name_has(name, "SimLabel")) {
 		id label = make_sim_label(modem);
 
 		if (label != nil) {
@@ -964,6 +977,18 @@ struct block_layout {
 	modem_read(&modem);
 	answer = answer_for(name, &modem, m, invocation);
 	answer_object = answer.object != NULL ? CFBridgingRelease(answer.object) : nil;
+	if (answer.failed && have_subscription(&modem)) {
+		static NSMutableSet<NSString *> *noted;
+		static dispatch_once_t once_noted;
+
+		dispatch_once(&once_noted, ^{ noted = [NSMutableSet set]; });
+		@synchronized(noted) {
+			if (![noted containsObject:name]) {
+				[noted addObject:name];
+				say("telephonyd: subscription query not answered yet: %s (reply types %s)", name.UTF8String, m->types);
+			}
+		}
+	}
 	if (answer.failed) {
 		error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODEV
 		                        userInfo:@{ NSLocalizedDescriptionKey: @"No cellular service on this device (telephonyd)" }];
@@ -1083,7 +1108,7 @@ main(void)
 		modem_read(&modem);
 		say("serving com.apple.commcenter.xpc and com.apple.commcenter.coretelephony.xpc (%lu methods): %s; "
 		    "the kernel's modem: %s", (unsigned long)methods.count,
-		    have_subscription(&modem) ? "one subscription (SIM ready)" : "no SIM",
+		    have_subscription(&modem) ? "one subscription (slot 1)" : "no SIM",
 		    !modem.published ? "not published" :
 		    [NSString stringWithFormat:@"sim %d, up %d, registered %d, %d bars, plmn \"%s\", operator \"%s\"",
 		     modem.sim, modem.up, modem.registered, modem.bars, modem.plmn, modem.operator_].UTF8String);

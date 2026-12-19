@@ -129,3 +129,14 @@ that does not publish `cellular_sim`) the original no-SIM answers above are unch
 The service still sends no notifications unasked: clients that cached no-SIM before the CP reports
 SIM ready re-query when Settings is opened; pushing subscription/SIM-state changes to registered
 clients is a later step.
+
+### gl890: subscription from boot and temporary answer logs
+
+The CP reports SIM ready only about 42 s after boot, after geod (35 s) and SpringBoard (40 s) have already asked
+`getSubscriptionInfo:` / `getActiveContexts:` and cached the empty answer, and Settings still showed no Cellular row.
+gl890 therefore makes `have_subscription()` true as soon as the S5000AP driver's `cellular_*` sysctls exist
+(`isSimPresent`/`isSimGood` YES, slot 1), so the subscription exists from the first client query. Temporary M1
+diagnostics print `telephonyd: answer <selector> -> <object description>` for `getSubscriptionInfo:`,
+`getActiveContexts:` and `getDescriptorsForDomain:completion:`, and log the first still-unanswered subscription
+selector with its reply types (`subscription query not answered yet`) so missing methods can be added. These logs
+are to be removed when M1 is finalized.
