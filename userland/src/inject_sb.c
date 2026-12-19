@@ -74,7 +74,23 @@ static int say_fd = 2;
 static void
 say(const char *format, ...)
 {
-	(void)format;
+	char line[512];
+	va_list ap;
+	int n;
+
+	/* gl883-diag: only the cellular status-bar diagnostics are written (the rest stay quiet) */
+	if (strncmp(format, "hakios: cellular:", 17) != 0) {
+		return;
+	}
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	if (n > 0) {
+		if (n > (int)sizeof(line) - 1) {
+			n = (int)sizeof(line) - 1;
+		}
+		(void)write(say_fd, line, (size_t)n);
+	}
 }
 
 /*

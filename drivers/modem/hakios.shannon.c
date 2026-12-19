@@ -2716,6 +2716,9 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, 
 static void
 cellular_sync(void)
 {
+	static bool said;
+	static int last_up = -1, last_reg = -1, last_bars = -1, last_dbm = -1, last_radio = -1;
+	static char last_oper[40];
 	bool reg = cp.normal_asked && cp.phone_state == 2 && cp.registered_ms != 0 &&
 	    (cp.reg_state == 2 || cp.reg_state == 6);
 
@@ -2734,6 +2737,20 @@ cellular_sync(void)
 	} else {
 		cellular_operator[0] = 0;
 	}
+	/* gl883-diag: one line for every change of what the status bar reads from these sysctls */
+	if (said && last_up == cellular_up && last_reg == cellular_registered && last_bars == cellular_bars &&
+	    last_dbm == cellular_dbm && last_radio == cellular_radio && strcmp(last_oper, cellular_operator) == 0) {
+		return;
+	}
+	said = true;
+	last_up = cellular_up;
+	last_reg = cellular_registered;
+	last_bars = cellular_bars;
+	last_dbm = cellular_dbm;
+	last_radio = cellular_radio;
+	strlcpy(last_oper, cellular_operator, sizeof(last_oper));
+	cp_say("cp: cellular: up %d registered %d bars %d dbm %d radio %d operator \"%s\"\n", cellular_up, cellular_registered,
+	    cellular_bars, cellular_dbm, cellular_radio, cellular_operator);
 }
 
 static void
