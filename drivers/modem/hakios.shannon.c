@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl876-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl876-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl877-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl877-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1501,7 +1501,7 @@ ring_send(uint32_t i, const uint8_t *frame, uint32_t n, bool tell, uint32_t tag)
 static bool
 fmt_send(uint8_t group, uint8_t index, uint8_t type, const uint8_t *data, uint16_t n)
 {
-	uint8_t frame[160];
+	uint8_t frame[384];
 	uint16_t len = (uint16_t)(7 + n);
 
 	if (!cp.link || n > sizeof(frame) - 11) {       /* (cp.link is set before INIT_END is sent) */
@@ -3360,8 +3360,8 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 	}
 
 #if CP_S5000AP
-	uint64_t net_poll_ms = 0;
-	bool net_auto_sent = false;
+	uint64_t net_poll_ms = 0, net_cfg_ms = 0;
+	bool net_auto_sent = false, net_cfg_sent = false;
 #endif
 	/* watching: everything the CP says, until the time is up or we are told to stop */
 	until = now_ms() + (uint64_t)cp.wait_s * 1000;
@@ -3379,24 +3379,88 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		if (cp.normal_asked && !cp.back_asked && cp.phone_state == 2) {
 			static const uint8_t auto_sel[8] = { 2, 0, 0, 0, 0, 0, 0, 0xff };
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
-			static const uint8_t svc_domain[1] = { 1 };            /* CS+PS: vendor IpcTxNetSetServiceDomain CS_PS -> wire 1 */
-			static const uint8_t pref_net[1] = { 0x0b };           /* LTE/WCDMA/GSM auto: vendor preferred-net mask */
-			static const uint8_t ps_attach[3] = { 1, 0, 0 };       /* GPRS_PS attach (vendor IpcTxPsAttach true) */
 
 			if (!net_auto_sent) {
+				/* gl877-diag: this is an LTE-only Korean (LGU) S10 with a Chinese Telecom SIM (VoLTE only,
+				 * no native CS voice): PS-only service domain (NET 8/8 wire 3) and LTE-only mode (NET 8/10
+				 * mask 0x08), automatic network selection (NET 8/2). */
+				static const uint8_t svc_ps_only[1] = { 3 };
+				static const uint8_t pref_lte_only[1] = { 0x08 };
+
 				net_auto_sent = true;
 				net_poll_ms = now_ms() + 3000;
-				cp_say("cp: STAGE 5: NET 8/2 automatic selection, then once CS+PS domain (NET 8/8), LTE/WCDMA/GSM auto "
-				    "(NET 8/10) and PS attach (GPRS 13/3); polling registration, serving network and PS attach state\n");
+				net_cfg_ms = now_ms() + 1000;
+				cp_say("cp: STAGE 5: PS-only domain (NET 8/8 wire 3), LTE-only mode (NET 8/10 mask 0x08), automatic "
+				    "selection (NET 8/2), then the GPRS data/attach profile for APN %s (in 1 s)\n",
+				    cp.apn[0] ? cp.apn : "(none)");
 				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
-				(void)fmt_send(0x08, 0x08, 0x03, svc_domain, sizeof(svc_domain));
-				(void)fmt_send(0x08, 0x0a, 0x03, pref_net, sizeof(pref_net));
-				(void)fmt_send(0x0d, 0x03, 0x03, ps_attach, sizeof(ps_attach));
+				(void)fmt_send(0x08, 0x08, 0x03, svc_ps_only, sizeof(svc_ps_only));
+				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_only, sizeof(pref_lte_only));
 				(void)fmt_send(0x08, 0x08, 0x02, NULL, 0);
 				(void)fmt_send(0x08, 0x0a, 0x02, NULL, 0);
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
 				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
+			} else if (!net_cfg_sent && now_ms() >= net_cfg_ms) {
+				/*
+				 * gl877-diag: one second later, the GPRS profile/attach part of the Nuxel
+				 * data_session_emit sequence, with cp_apn as the IPv4 default profile APN (profile 1,
+				 * attach CID 1, auth none, protocol wire 0x05): SetMobileDataSetting (13/29), SetDataProfile
+				 * (13/27, 196 bytes), SetLteAttachProfile (13/20, 194 bytes), DefinePdpContext (13/1, 127
+				 * bytes), SetAlwaysOnPdn (13/34), PS attach (13/3). Frames are built here.
+				 */
+				static const uint8_t mobile_on[2] = { 1, 1 };      /* GPRS 13/29 type 3 */
+				static const uint8_t always_on[2] = { 1, 1 };      /* GPRS 13/34 type 3: {enable 1, profile 1} */
+				static const uint8_t ps_on[3] = { 1, 0, 0 };       /* GPRS 13/3 type 3: attach, suspend 0, reason 0 */
+				uint8_t cfg[196];
+				uint32_t alen = cp.apn[0] ? (uint32_t)strlen(cp.apn) : 0;
+
+				net_cfg_sent = true;
+				if (alen > 100) {
+					alen = 0;
+				}
+				if (alen == 0) {
+					cp_say("cp: STAGE 5: no usable cp_apn: GPRS data/attach profile and PDP definition not sent; only "
+					    "mobile-data on, always-on PDN and PS attach\n");
+				} else {
+					cp_say("cp: STAGE 5: GPRS data profile (APN %s, IPv4, auth none, profile/CID 1), LTE attach profile "
+					    "(flag 1, CID 1), PDP definition, always-on PDN and PS attach\n", cp.apn);
+				}
+				(void)fmt_send(0x0d, 0x1d, 0x03, mobile_on, sizeof(mobile_on));
+				if (alen != 0) {
+					/* 13/27 SetDataProfile, 196 bytes: [0] profile 1, [1..12] label, [21] protocol (IPv4 0x05),
+					 * [22..] APN, [187] auth (none 0), [188] P-CSCF request 0, [189] enabled (0 = enabled). */
+					memset(cfg, 0, 196);
+					cfg[0] = 1;
+					memcpy(cfg + 1, "lte_internet", 12);
+					cfg[21] = 0x05;
+					memcpy(cfg + 22, cp.apn, alen);
+					cfg[187] = 0;
+					(void)fmt_send(0x0d, 0x1b, 0x03, cfg, 196);
+					/* 13/20 SetLteAttachProfile, 194 bytes: [0] flag 1 (initial profile), [1] CID 1, [2] protocol,
+					 * [3..] APN, [191] auth 0, [192] protocol. */
+					memset(cfg, 0, 194);
+					cfg[0] = 1;
+					cfg[1] = 1;
+					cfg[2] = 0x05;
+					memcpy(cfg + 3, cp.apn, alen);
+					cfg[191] = 0;
+					cfg[192] = 0x05;
+					(void)fmt_send(0x0d, 0x14, 0x03, cfg, 194);
+					/* 13/1 DefinePdpContext, 127 bytes: [0] 1, [1] CID 1, [2] protocol, [3..] APN. */
+					memset(cfg, 0, 127);
+					cfg[0] = 1;
+					cfg[1] = 1;
+					cfg[2] = 0x05;
+					memcpy(cfg + 3, cp.apn, alen);
+					(void)fmt_send(0x0d, 0x01, 0x03, cfg, 127);
+				}
+				(void)fmt_send(0x0d, 0x22, 0x03, always_on, sizeof(always_on));
+				(void)fmt_send(0x0d, 0x03, 0x03, ps_on, sizeof(ps_on));
+				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
+				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
+				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
+				net_poll_ms = now_ms() + 3000;
 			} else if (now_ms() >= net_poll_ms) {
 				net_poll_ms = now_ms() + 3000;
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
