@@ -68,6 +68,44 @@
 #include "scion_bootline.h"
 #include <unistd.h>
 
+/*
+ * MobileGestalt answers HasBaseband / cellular-data from the hardware Darwin sees.  This port has no
+ * Apple baseband PCI device, so both are false and Settings refuses to load its Cellular pane (and
+ * Control Center / the lock screen hide cellular indicators).  Report the modem this port serves.
+ */
+extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
+extern bool MGGetBoolAnswer(CFStringRef key);
+
+static bool
+hakios_cellular_gestalt_key(CFStringRef key)
+{
+	return key != NULL && (CFEqual(key, CFSTR("cellular-data")) || CFEqual(key, CFSTR("HasBaseband")));
+}
+
+static CFTypeRef
+hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	if (hakios_cellular_gestalt_key(key)) {
+		return CFRetain(kCFBooleanTrue);
+	}
+	return MGCopyAnswer(key, options);
+}
+
+static bool
+hakios_MGGetBoolAnswer(CFStringRef key)
+{
+	if (hakios_cellular_gestalt_key(key)) {
+		return true;
+	}
+	return MGGetBoolAnswer(key);
+}
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; } hakios_gestalt_interposers[]
+    __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)hakios_MGCopyAnswer, (const void *)MGCopyAnswer },
+	{ (const void *)hakios_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
+};
+
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
@@ -511,8 +549,38 @@ battery_power_source(void)
  * to update itself every few seconds while the kernel's state changes.
  */
 static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
-static id cellular_aggregator;
+#define CELLULAR_AGGREGATORS 4
+static id cellular_aggregators[CELLULAR_AGGREGATORS];     /* weak: objc_storeWeak/objc_loadWeakRetained */
 static int cellular_last_bars = -2, cellular_said;
+extern id objc_loadWeakRetained(id *location);
+extern void objc_release(id object);
+
+static void
+remember_cellular_aggregator(id aggregator)
+{
+	for (int i = 0; i < CELLULAR_AGGREGATORS; i++) {
+		id seen = objc_loadWeakRetained(&cellular_aggregators[i]);
+
+		if (seen != nil) {
+			bool same = seen == aggregator;
+
+			objc_release(seen);
+			if (same) {
+				return;
+			}
+		}
+	}
+	for (int i = 0; i < CELLULAR_AGGREGATORS; i++) {
+		id seen = objc_loadWeakRetained(&cellular_aggregators[i]);
+
+		if (seen != nil) {
+			objc_release(seen);
+			continue;
+		}
+		objc_storeWeak(&cellular_aggregators[i], aggregator);
+		return;
+	}
+}
 
 /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
 struct block_layout {
@@ -529,7 +597,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
 	int shown;
 
-	cellular_aggregator = self;
+	remember_cellular_aggregator(self);
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
 	}
@@ -600,6 +668,7 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	size_t size = sizeof(name) - 1;
 	int registered = sysctl_int("kern.hakios.cellular_registered");
 
+	remember_cellular_aggregator(self);
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
@@ -729,22 +798,45 @@ cellular_hook(void)
 		}
 		free(list);
 	}
-	/* every 3 s: when the kernel's registration or bars change, the item is asked to update itself */
+	/* every 3 s: when the kernel's registration, bars or operator change, signal and service items update */
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		static int last_registered = -2, last_bars = -2;
+		static char last_operator[48];
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		char operator[48] = "";
+		size_t operator_size = sizeof(operator) - 1;
 
-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
-			SEL update = sel_registerName("_updateSignalStrengthItem");
-
+		if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
+			operator[0] = '\0';
+		}
+		if (registered != last_registered || bars != last_bars || strcmp(operator, last_operator) != 0) {
 			last_registered = registered;
 			last_bars = bars;
-			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
-				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
-				csay("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+			snprintf(last_operator, sizeof(last_operator), "%s", operator);
+			for (int i = 0; i < CELLULAR_AGGREGATORS; i++) {
+				id aggregator = objc_loadWeakRetained(&cellular_aggregators[i]);
+				SEL signal_update = sel_registerName("_updateSignalStrengthItem");
+				SEL service_update = sel_registerName("_updateServiceItem");
+
+				if (aggregator == nil) {
+					continue;
+				}
+				Class cls = object_getClass(aggregator);
+				if (class_getInstanceMethod(cls, signal_update) != NULL) {
+					((void (*)(id, SEL))objc_msgSend)(aggregator, signal_update);
+					if (i == 0) {
+						csay("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+					}
+				}
+				if (class_getInstanceMethod(cls, service_update) != NULL) {
+					((void (*)(id, SEL))objc_msgSend)(aggregator, service_update);
+					csay("hakios: cellular: the service item asked to update (registered %d, operator \"%s\")\n", registered,
+					    operator);
+				}
+				objc_release(aggregator);
 			}
 		}
 	});

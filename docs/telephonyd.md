@@ -160,3 +160,15 @@ The barsSetter block likewise takes only the bars value. gl892 fixes `update_ser
 fields) for `copyMobileEquipmentInfo:`, and answers `isPNRSupported:`, `isNetworkReselectionNeeded:`,
 `isUnconditionalCallForwardingActive:` and `getStewieSupport:` with a non-failed zero/nil. The operator string in the serial log looks
 garbled only because UTF-8 bytes lose the high bit in the 7-bit console capture; the actual NSString is 中国电信.
+
+### gl892 capture and gl893 fixes
+
+gl892 fixed the SpringBoard crash; the modem registered in 1900 ms and the status bar showed four bars. Preferences, however,
+never asked CoreTelephony for subscription info: the log showed MobileGestalt answering `cellular-data=false` and
+`HasBaseband=false` (no Apple baseband PCI device), and Settings checks `cellular-data` before loading its Cellular pane.
+gl893 interposes `MGCopyAnswer`/`MGGetBoolAnswer` in libhakios.sb.dylib (SpringBoard) and libhakios.tweaks.dylib (Preferences)
+to answer true for `cellular-data` and `HasBaseband`. It also makes the status-bar timer refresh both the signal and the service
+item on every remembered SBStatusBarStateAggregator instance (weak array, up to four), so the operator name and other status
+bar hosts update once the modem registers. The non-failed zero/nil answers for `isPNRSupported:`, `isNetworkReselectionNeeded:`,
+`isUnconditionalCallForwardingActive:` and `getStewieSupport:` are moved out of the `NSNumber` class branch so BOOL-only
+replies no longer report FAILED.

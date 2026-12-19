@@ -1006,11 +1006,9 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		if (name_has(name, "RejectCauseCode")) {
 			return (struct answer){ NULL, 0, false };
 		}
-		if (name_has(name, "PNRSupported") || name_has(name, "NetworkReselectionNeeded") ||
-		    name_has(name, "UnconditionalCallForwardingActive") || name_has(name, "StewieSupport") ||
-		    name_has(name, "getStewieSupport")) {
-			return (struct answer){ NULL, 0, false };
-		}
+	} else if (name_has(name, "PNRSupported") || name_has(name, "NetworkReselectionNeeded") ||
+	           name_has(name, "UnconditionalCallForwardingActive") || name_has(name, "StewieSupport")) {
+		return (struct answer){ NULL, 0, false };
 	}
 	return answer;
 }

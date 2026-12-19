@@ -40,6 +40,44 @@
 #include <unistd.h>
 
 /*
+ * MobileGestalt answers HasBaseband / cellular-data from the hardware Darwin sees.  This port has no
+ * Apple baseband PCI device, so both are false and Settings refuses to load its Cellular pane.  Report
+ * the modem this port serves.
+ */
+extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
+extern bool MGGetBoolAnswer(CFStringRef key);
+
+static bool
+hakios_cellular_gestalt_key(CFStringRef key)
+{
+	return key != NULL && (CFEqual(key, CFSTR("cellular-data")) || CFEqual(key, CFSTR("HasBaseband")));
+}
+
+static CFTypeRef
+hakios_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	if (hakios_cellular_gestalt_key(key)) {
+		return CFRetain(kCFBooleanTrue);
+	}
+	return MGCopyAnswer(key, options);
+}
+
+static bool
+hakios_MGGetBoolAnswer(CFStringRef key)
+{
+	if (hakios_cellular_gestalt_key(key)) {
+		return true;
+	}
+	return MGGetBoolAnswer(key);
+}
+
+__attribute__((used)) static const struct { const void *replacement; const void *replacee; } hakios_gestalt_interposers[]
+    __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)hakios_MGCopyAnswer, (const void *)MGCopyAnswer },
+	{ (const void *)hakios_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
+};
+
+/*
  * Both places a package may put a tweak: the one ElleKit uses now, and the one Cydia Substrate used,
  * which is a symbolic link to it on a phone -- but a package unpacked on this machine can leave it a
  * real directory, and some packages still write there. Looking in both costs nothing.
