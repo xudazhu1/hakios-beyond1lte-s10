@@ -39,3 +39,14 @@
   - 仅针对 `bluetoothd` 的全局 `StackMutex`（`bluetoothd_base + 0x84b010`）维护 `_Thread_local int stack_lock_depth` 实现线程级可重入保护；
   - 不修改原生 `pthread_mutex_t` 结构类型，因此 `TxLoop` 的 `pthread_cond_wait` 与看门狗的跨线程 `pthread_mutex_trylock` 均保持原生行为。
 - **踩坑记录（`gl783` → `gl784`）**：`gl783` 误用 `_dyld_get_image_header(0)` 获取主镜像基址，在 `DYLD_INSERT_LIBRARIES` 注入下拿到了 dylib 自身基址导致地址错位；`gl784` 改为遍历 `_dyld_image_count()` 按 `filetype == MH_EXECUTE` 精确匹配 `bluetoothd` 主镜像基址，一次验证通过。
+## 问题 3：普通重启后蓝牙不可用（`gl885` 修复，待实机验证）
+
+- **现象（用户反馈）**：Odin 刷机/断电后的第一次开机蓝牙可用；之后普通重启开机特别快（像安卓软重启），但蓝牙变成不可用。gl884 的 `logs/usb-console-gl884.txt` 中 BlueTool 没有成功记录（`marconi-bt: Unable to match bluetooth service in device tree.` / `Not a valid MAC address (all 00s).`），且 bt 驱动日志当时被 `hakios_noop_say` 静音，看不到卡在哪一步。
+- **原因分析**：S10 的 loader（`xnuloader/platforms/beyond1lte.c`）没有 `recovery_pmu`/`pmu_swreset`，重启走 `loader_return()` → `platform_restart()` → UEFI `ResetSystem(EfiResetCold)`；`xnu-src/.../osfmk/arm64/loader_return.c` 的 quiesce 序列有 Wi-Fi/Modem/audio/camera/PCIe 等，但**没有蓝牙**，重启时 `BT_EN`（CMGP gpm8-0）保持高，BCM4375 继续运行已下载 patch 的 4 Mbaud 固件。下次启动 `hakios.bcm4361_bt.c` 的 `bt_thread` 把 UART 设回 115200，`power_on()` 只把 `BT_EN` 拉低 10 ms 再拉高（不足以让芯片掉电复位），`identify("5")` 在 115200 发 `HCI_Reset` 无应答 → `bt_thread` 走 `done:` 关掉芯片并放弃，`HakiosBTNodeStart` 未调用，`bluetoothd` 报无蓝牙；而 Odin 刷机/第一次开机前芯片已断电，回到 ROM 默认 115200，所以首次可用。
+- **修复（gl885）**：
+  1. `drivers/bluetooth/bcm4361/hakios.bcm4361_bt.c`：新增 `hakios_bcm4361_bt_quiesce()`（S10：`BT_EN_OUTPUT_LOW()`、`BT_WAKE` gpg2-0 拉低、`powered=false`；S9 分支空函数不动 expander）；`BT_EN` 低电平时间 `10 ms` → 新增 `#define BT_EN_OFF_MS 500`（`power_on()` 拉低 500 ms 后再拉高）；`bt_thread` 中首次 `identify("5", &rom)` 失败时 `power_off()` → `sleep_ms(1000)` → `uart_set_baud(BAUD)`/`link_baud=BAUD`/`fifo_reset()` → `power_on()` 再试一次；临时恢复 `bt:` 诊断日志（去掉 `#undef say`/`hakios_noop_say`，`say` 使用 `hakios_say`，验证后按规矩恢复静音）。
+  2. `drivers/core/hakios.stubs.c`：`#ifndef HAKIOS_BCM4361_BT` 下补 `void hakios_bcm4361_bt_quiesce(void) {}`。
+  3. XNU `osfmk/arm64/loader_return.c`：声明 `extern void hakios_bcm4361_bt_quiesce(void);` 并在 quiesce 序列 `hakios_wifi_quiesce()` 之后调用 `hakios_bcm4361_bt_quiesce();`（重启前给 S10 蓝牙芯片断电）。
+- **产物**：镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl885.tar`，SHA-256 `f8d37471b615f48865bb39d075b8cc0744c33c32b986daf110d40c9ed688a8b9`；kernel 16916768 字节；基底 `gl884-base.tar`（ramdisk/loader 与 gl884 相同）；cmdline 519 字节（`cp=5 cp_nv=2 cp_rfs=1 cp_apn=ctnet cp_delay=10`，无 `autounlock`）。
+- **验证**：刷 gl885 后①第一次开机确认蓝牙可用；②普通重启 2–3 次，确认每次开机都很快且蓝牙仍可用；串口日志中每次启动应出现 `bt: 4: BT_EN an output, low; 500 ms ...`、`bt: 7: the chip's address ... kept powered`，若有 `bt: 5: no answer at 115200` 应能看到 1 s 重试后成功。验证通过后清理 `bt:` 诊断打印、恢复 `hakios_noop_say`，再打包提交。
+

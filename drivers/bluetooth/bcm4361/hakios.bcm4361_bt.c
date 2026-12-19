@@ -159,9 +159,10 @@
 #include "hakios.ext4ro.h"
 #endif
 #include <sys/hakios.log.h>
-#undef say
-static inline int __printflike(1, 2) hakios_noop_say(const char *fmt __unused, ...) { return 0; }
-#define say hakios_noop_say
+/*
+ * gl885-diag: say() is hakios_say again (not the noop) so that the bt: lines show how a boot after a normal
+ * restart gets on; the noop goes back once the restart test has passed.
+ */
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
 
@@ -244,6 +245,7 @@ static const struct { uint16_t off; const char *name; } uart_gates[] = {
 #define UART_PINS_PUD           0x3333u
 
 #define BT_POWER_MS             100     /* bcm43xx.c:99 */
+#define BT_EN_OFF_MS            500     /* gl885: BT_EN low this long so a warm-restarted chip is off and resets to BAUD */
 #define MINIDRV_MS              50      /* btbcm.c:126 */
 #define LAUNCH_MS               250     /* btbcm.c:162 */
 #define CMD_TIMEOUT_MS          3000
@@ -642,11 +644,12 @@ power_on(void)
 {
 	say("bt: 4: BT_WAKE (gpg2-0) an output, high\n");
 	pin_output(peric0, BANK_GPG2, PIN_BT_WAKE, true);
-	say("bt: 4: BT_EN an output, low, as Android's probe leaves it; 10 ms\n");
+	say("bt: 4: BT_EN an output, low; %u ms (the chip off long enough to reset to %u baud even after a warm restart)\n",
+	    BT_EN_OFF_MS, BAUD);
 	if (!BT_EN_OUTPUT_LOW()) {
 		return false;
 	}
-	sleep_ms(10);
+	sleep_ms(BT_EN_OFF_MS);
 	say("bt: 4: BT_EN high: the chip powered; %u ms\n", BT_POWER_MS);
 	powered = true;
 	if (!BT_EN_OUTPUT_HIGH()) {
@@ -2455,7 +2458,22 @@ bt_thread(void *arg, wait_result_t wr_unused)
 	if (!power_on() || steps < 5) {
 		goto done;
 	}
-	if (!identify("5", &rom) || steps < 6) {
+	if (!identify("5", &rom)) {
+		/*
+		 * gl885: after a normal restart the chip may still be running the patched firmware at 4 Mbaud and not
+		 * hear a command at 115200. One more power cycle, off for a full second, is the cure.
+		 */
+		say("bt: 5: no answer at %u: the chip off for 1 s, then powered and asked again\n", BAUD);
+		power_off("HCI_Reset at 115200 unanswered");
+		sleep_ms(1000);
+		(void)uart_set_baud(BAUD);
+		link_baud = BAUD;
+		fifo_reset();
+		if (!power_on() || !identify("5", &rom)) {
+			goto done;
+		}
+	}
+	if (steps < 6) {
 		goto done;
 	}
 	if (!patch() || !identify("6", &patched)) {
@@ -2499,4 +2517,25 @@ hakios_bcm4361_bt_init(void)
 	if (kernel_thread_start(bt_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+}
+
+/*
+ * gl885: on the way back to the loader (reboot or halt, osfmk/arm64/loader_return.c), the S10's BT_EN (CMGP
+ * gpm8-0) and BT_WAKE are driven low, so the BCM4375 is powered off before the SoC resets. Without this a normal
+ * restart left the chip running the patched firmware at 4 Mbaud and the next boot's HCI_Reset at 115200 got no
+ * answer, so Bluetooth came back "unavailable" (the first boot after Odin worked because the chip had been off).
+ * The S9's expander-powered BT_EN is left alone.
+ */
+void
+hakios_bcm4361_bt_quiesce(void)
+{
+#ifdef EXYNOS_GPIO_CMGP_PA
+	if (cmgp != 0) {
+		(void)BT_EN_OUTPUT_LOW();
+		powered = false;
+	}
+	if (peric0 != 0 && pin_con(peric0, BANK_GPG2, PIN_BT_WAKE) == 1) {
+		pin_output(peric0, BANK_GPG2, PIN_BT_WAKE, false);
+	}
+#endif
 }
