@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl875-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl875-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl876-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl876-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1602,6 +1602,15 @@ fmt_received(const uint8_t *m, uint32_t n)
 		cp_say("cp:   SVC 0x0d notification (%u bytes): first 8 bytes %02x %02x %02x %02x %02x %02x %02x %02x\n", n - 7,
 		    n > 7 ? m[7] : 0, n > 8 ? m[8] : 0, n > 9 ? m[9] : 0, n > 10 ? m[10] : 0, n > 11 ? m[11] : 0,
 		    n > 12 ? m[12] : 0, n > 13 ? m[13] : 0, n > 14 ? m[14] : 0);
+	}
+	if (group == 0x08 && index == 0x08 && type == 2 && n >= 7 + 1) {
+		cp_say("cp:   NET 8/8 response: service domain byte %#x\n", m[7]);
+	}
+	if (group == 0x08 && index == 0x0a && type == 2 && n >= 7 + 1) {
+		cp_say("cp:   NET 8/10 response: preferred network byte %#x\n", m[7]);
+	}
+	if (group == 0x0d && index == 0x03 && type == 2 && n >= 7 + 2) {
+		cp_say("cp:   GPRS 13/3 response: PS attach bytes %02x %02x\n", m[7], m[8]);
 	}
 #endif
 	if (group == 0x0a && index == 0x01 && type == 2 && n >= 7 + 64) {
@@ -3370,13 +3379,21 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 		if (cp.normal_asked && !cp.back_asked && cp.phone_state == 2) {
 			static const uint8_t auto_sel[8] = { 2, 0, 0, 0, 0, 0, 0, 0xff };
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
+			static const uint8_t svc_domain[1] = { 1 };            /* CS+PS: vendor IpcTxNetSetServiceDomain CS_PS -> wire 1 */
+			static const uint8_t pref_net[1] = { 0x0b };           /* LTE/WCDMA/GSM auto: vendor preferred-net mask */
+			static const uint8_t ps_attach[3] = { 1, 0, 0 };       /* GPRS_PS attach (vendor IpcTxPsAttach true) */
 
 			if (!net_auto_sent) {
 				net_auto_sent = true;
 				net_poll_ms = now_ms() + 3000;
-				cp_say("cp: STAGE 5: asking the CP for automatic network selection (NET 8/2 type 3) and polling "
-				    "registration, serving network and PS attach state (read-only queries)\n");
+				cp_say("cp: STAGE 5: NET 8/2 automatic selection, then once CS+PS domain (NET 8/8), LTE/WCDMA/GSM auto "
+				    "(NET 8/10) and PS attach (GPRS 13/3); polling registration, serving network and PS attach state\n");
 				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
+				(void)fmt_send(0x08, 0x08, 0x03, svc_domain, sizeof(svc_domain));
+				(void)fmt_send(0x08, 0x0a, 0x03, pref_net, sizeof(pref_net));
+				(void)fmt_send(0x0d, 0x03, 0x03, ps_attach, sizeof(ps_attach));
+				(void)fmt_send(0x08, 0x08, 0x02, NULL, 0);
+				(void)fmt_send(0x08, 0x0a, 0x02, NULL, 0);
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
 				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
