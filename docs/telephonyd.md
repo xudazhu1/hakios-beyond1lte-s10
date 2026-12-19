@@ -140,3 +140,11 @@ diagnostics print `telephonyd: answer <selector> -> <object description>` for `g
 `getActiveContexts:` and `getDescriptorsForDomain:completion:`, and log the first still-unanswered subscription
 selector with its reply types (`subscription query not answered yet`) so missing methods can be added. These logs
 are to be removed when M1 is finalized.
+
+### gl891: first-call logs from Preferences/SpringBoard and ctserver
+
+gl890's subscription answers were correct objects (`CTXPCServiceSubscriptionContext` slotID=CTSubscriptionSlotOne with uuid/label/`isSimPresent=YES`),
+yet Settings still had no Cellular row. gl891 only adds diagnostics: the first CoreTelephony method call per process from Preferences, SpringBoard and
+MobilePhone is logged (`telephonyd: call <selector> <- <proc> ok|FAILED -> <object or number>`), and the first plain-XPC ctserver request from those
+processes is logged with its keys (`telephonyd: ctserver <request> <- <proc> keys <keys>`). The answer logic is unchanged from gl890; the logs tell
+which ctserver property keys or CoreTelephony methods Settings is missing.

@@ -130,6 +130,8 @@ process_name(pid_t pid)
 
 static NSMutableDictionary<NSString *, NSNumber *> *asked;            /* "service what" -> count */
 static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *askers;  /* "service what" -> process names */
+static NSMutableSet<NSString *> *settings_calls;                       /* gl891: first calls from Preferences/SpringBoard */
+static NSMutableSet<NSString *> *ctserver_settings;                    /* gl891: first ctserver requests from them */
 
 static void
 count(const char *service, NSString *what, pid_t pid)
@@ -273,6 +275,26 @@ listen_ctserver(dispatch_queue_t queue)
 				count(service, [NSString stringWithFormat:@"%s%s%@", request ? request : "(no kRequest)",
 				                keys.count ? " " : "", [keys componentsJoinedByString:@","]],
 				      xpc_connection_get_pid(peer));
+				{
+					NSString *who = process_name(xpc_connection_get_pid(peer));
+					NSString *key = [NSString stringWithFormat:@"%@ %s", who, request ? request : ""];
+
+					if ([who hasPrefix:@"Preferences"] || [who hasPrefix:@"SpringBoard"] ||
+					    [who hasPrefix:@"MobilePhone"]) {
+						bool first = false;
+
+						@synchronized(ctserver_settings) {
+							first = ![ctserver_settings containsObject:key];
+							if (first) {
+								[ctserver_settings addObject:key];
+							}
+						}
+						if (first) {
+							say("telephonyd: ctserver %s <- %s keys %s", request ? request : "(none)",
+							    who.UTF8String, [keys componentsJoinedByString:@","].UTF8String);
+						}
+					}
+				}
 			}
 			reply = xpc_dictionary_create_reply(message);
 			if (reply == NULL) {
@@ -965,8 +987,10 @@ struct block_layout {
 	NSError *error = nil;
 	long arguments[MAX_REPLY_ARGS] = { 0 };
 	bool object_given = false, number_given = false;
+	pid_t peer_pid = NSXPCConnection.currentConnection.processIdentifier;
+	NSString *peer_name = process_name(peer_pid);
 
-	count("com.apple.commcenter.coretelephony.xpc", name, NSXPCConnection.currentConnection.processIdentifier);
+	count("com.apple.commcenter.coretelephony.xpc", name, peer_pid);
 	if (m == nil || m->reply < 0) {
 		return;                         /* SIMUnlockProcedureDidComplete: told, not asked */
 	}
@@ -987,6 +1011,24 @@ struct block_layout {
 				[noted addObject:name];
 				say("telephonyd: subscription query not answered yet: %s (reply types %s)", name.UTF8String, m->types);
 			}
+		}
+	}
+	if ([peer_name hasPrefix:@"Preferences"] || [peer_name hasPrefix:@"SpringBoard"] ||
+	    [peer_name hasPrefix:@"MobilePhone"]) {
+		NSString *key = [NSString stringWithFormat:@"%d %@", (int)peer_pid, name];
+		bool first = false;
+
+		@synchronized(settings_calls) {
+			first = ![settings_calls containsObject:key];
+			if (first) {
+				[settings_calls addObject:key];
+			}
+		}
+		if (first) {
+			say("telephonyd: call %s <- %s %s -> %s", name.UTF8String, peer_name.UTF8String,
+			    answer.failed ? "FAILED" : "ok",
+			    answer_object != nil ? [answer_object description].UTF8String :
+			    (answer.failed ? "(no object)" : [NSString stringWithFormat:@"number %ld", answer.number].UTF8String));
 		}
 	}
 	if (answer.failed) {
@@ -1081,6 +1123,8 @@ main(void)
 		asked = [NSMutableDictionary dictionary];
 		askers = [NSMutableDictionary dictionary];
 		methods = [NSMutableDictionary dictionary];
+		settings_calls = [NSMutableSet set];
+		ctserver_settings = [NSMutableSet set];
 		if (protocol == NULL || objc_getClass("CTXPCServiceSubscriptionInfo") == Nil) {
 			say("CoreTelephony has no CTXPCServiceInterface: nothing to serve");
 			return 1;

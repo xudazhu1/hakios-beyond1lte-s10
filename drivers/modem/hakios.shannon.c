@@ -1127,25 +1127,160 @@ efs_nv_dirent(void *vctx, const char *name, uint8_t name_len, uint32_t ino)
 	l->count++;
 }
 
+/* MD5, gl891 diagnostic only: compare the EFS NV image with the .md5 sidecar Android keeps */
+static uint32_t
+md5_rol(uint32_t x, uint32_t n)
+{
+	return (x << n) | (x >> (32 - n));
+}
+
+static void
+md5_block(uint32_t st[4], const uint8_t *p)
+{
+	static const uint32_t k[64] = {
+		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+		0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+		0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+		0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+		0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+		0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+		0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+	static const uint8_t s[64] = {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21 };
+	uint32_t m[16], a = st[0], b = st[1], c = st[2], d = st[3];
+
+	for (uint32_t i = 0; i < 16; i++) {
+		m[i] = ext4ro_le32(p + 4 * i);
+	}
+	for (uint32_t i = 0; i < 64; i++) {
+		uint32_t f, g, t;
+
+		if (i < 16) {
+			f = (b & c) | (~b & d);
+			g = i;
+		} else if (i < 32) {
+			f = (d & b) | (~d & c);
+			g = (5 * i + 1) & 15;
+		} else if (i < 48) {
+			f = b ^ c ^ d;
+			g = (3 * i + 5) & 15;
+		} else {
+			f = c ^ (b | ~d);
+			g = (7 * i) & 15;
+		}
+		t = d;
+		d = c;
+		c = b;
+		b = b + md5_rol(a + f + k[i] + m[g], s[i]);
+		a = t;
+	}
+	st[0] += a;
+	st[1] += b;
+	st[2] += c;
+	st[3] += d;
+}
+
+static void
+md5_hex(const uint8_t *data, uint32_t len, char out[33])
+{
+	uint32_t st[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+	uint8_t tail[64];
+	uint64_t bits = (uint64_t)len * 8;
+	uint32_t rem = len & 63;
+	static const char hx[] = "0123456789abcdef";
+
+	for (uint32_t off = 0; off + 64 <= len; off += 64) {
+		md5_block(st, data + off);
+	}
+	bzero(tail, sizeof(tail));
+	if (rem != 0) {
+		memcpy(tail, data + (len - rem), rem);
+	}
+	tail[rem] = 0x80;
+	if (rem >= 56) {
+		md5_block(st, tail);
+		bzero(tail, sizeof(tail));
+	}
+	for (int i = 0; i < 8; i++) {
+		tail[56 + i] = (uint8_t)(bits >> (8 * i));
+	}
+	md5_block(st, tail);
+	for (int i = 0; i < 4; i++) {
+		for (int j = 0; j < 4; j++) {
+			uint8_t b = (uint8_t)(st[i] >> (8 * j));
+			out[(i * 4 + j) * 2] = hx[b >> 4];
+			out[(i * 4 + j) * 2 + 1] = hx[b & 15];
+		}
+	}
+	out[32] = 0;
+}
+
+static bool
+md5_text_matches(const char *text, const char *sum)
+{
+	size_t n = strlen(text), m = strlen(sum);
+
+	for (size_t i = 0; i + m <= n; i++) {
+		size_t j;
+
+		for (j = 0; j < m; j++) {
+			char c = text[i + j];
+
+			if (c >= 'A' && c <= 'Z') {
+				c = (char)(c - 'A' + 'a');
+			}
+			if (c != sum[j]) {
+				break;
+			}
+		}
+		if (j == m) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+efs_md5_sidecar(struct ext4ro *fs, const char *path, const char *sum)
+{
+	char p[80], txt[129];
+	uint8_t buf[128];
+	uint64_t got = 0;
+	uint32_t k, j = 0;
+
+	snprintf(p, sizeof(p), "%s.md5", path);
+	if (ext4ro_read_file(fs, p, buf, sizeof(buf) - 1, &got) != 0 || got == 0) {
+		return;
+	}
+	for (k = 0; k < got && j < sizeof(txt) - 1; k++) {
+		if (buf[k] >= 0x20 && buf[k] < 0x7f) {
+			txt[j++] = (char)buf[k];
+		}
+	}
+	txt[j] = 0;
+	cp_say("cp: EFS: %s = \"%s\" (%s computed MD5)\n", p, txt, md5_text_matches(txt, sum) ? "MATCHES" : "DIFFERS FROM");
+}
+
 /*
  * cp_nv=2: /nv_data.bin of the EFS partition into cp.nv_ram (size bytes, the NV place's size), read-only. EFS is not
  * mounted and nothing is ever written to it: the reader has no write path, and the copy stays in kernel memory for the
- * run. Logged: sizes, and the first four hex digits of the copy's CRC-32. Nothing of its bytes.
+ * run. Logged: sizes, CRC-32 prefix, MD5, non-zero bytes, sidecars; never the NV bytes.
  *
- * gl889/gl890: Android writes EFS/nv_data.bin while it runs (its NV map); after that the CP given this copy by the
- * driver stayed silent (NORMAL accepted, no radio-mode notification, 0 signal reports in 90 s). gl889's EFS listing
- * showed the real backup names are hidden: /.nv_data.bak (1048576 bytes) and /.nv_data.bak.md5. The EFS directory
- * and any NV backup are checked read-only; if a backup exists with the NV size and a different CRC, only the RAM copy
- * handed to the CP is taken from the backup (EFS itself is never touched).
+ * gl890's experiment (taking /.nv_data.bak when its CRC differed) made the CP die before PHONE STATE 1: that backup
+ * is not a usable NV for this RADIO. gl891 therefore ALWAYS hands the CP /nv_data.bin (no automatic backup), and
+ * only audits the EFS NV files/MD5 sidecars read-only to find out whether /nv_data.bin matches Android's checksum.
  */
 static bool
 nv_from_efs(uint32_t size)
 {
 	struct ext4ro fs = { .read = efs_read, .ctx = NULL };
 	uint64_t part = 0, got = 0, t0 = now_ms();
-	static const char *const backups[] = { "/.nv_data.bak", "/.nv_data.bak2", "/nv_data.bin.bak", "/nv_data.bin.bak2",
-	    "/nv_data.bin.old", NULL };
-	uint32_t cur_crc = 0;
+	static const char *const nv_paths[] = { "/nv_data.bin", "/.nv_data.bak", "/.nv_data.bak2", "/nv_data.bin.bak",
+	    "/nv_data.bin.bak2", "/nv_data.bin.old", NULL };
 	int e;
 
 	if ((e = hakios_ufs_read_partition("EFS", 0, NULL, 0, &part)) != 0) {
@@ -1165,41 +1300,66 @@ nv_from_efs(uint32_t size)
 		e = ext4ro_read_file(&fs, "/nv_data.bin", cp.nv_ram, size, &got);
 	}
 	if (e == 0 && got == size) {
-		uint8_t *chosen = NULL;
-		const char *chosen_name = NULL;
+		char sum[33];
+		uint32_t cur_crc = crc32_of(cp.nv_ram, size), nz = 0;
+		uint8_t *cand;
+		uint8_t state[16];
+		uint64_t sgot = 0;
 
-		cur_crc = crc32_of(cp.nv_ram, size);
-		cp_say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, CRC-32 "
-		    "%04x..., %llu ms): kept in RAM only\n", part, fs.block_size, size, cur_crc >> 16, now_ms() - t0);
-		for (int i = 0; backups[i] != NULL; i++) {
-			uint8_t *cand = kalloc_data(size, Z_WAITOK | Z_ZERO);
+		for (uint32_t i = 0; i < size; i++) {
+			if (cp.nv_ram[i] != 0) {
+				nz++;
+			}
+		}
+		md5_hex(cp.nv_ram, size, sum);
+		cp_say("cp: NV: EFS's /nv_data.bin read READ-ONLY (EFS %llu bytes, ext4 blocks of %u; the file %u bytes, "
+		    "CRC-32 %04x..., MD5 %s, %u non-zero bytes, %llu ms): kept in RAM only\n", part, fs.block_size, size,
+		    cur_crc >> 16, sum, nz, now_ms() - t0);
+		efs_md5_sidecar(&fs, "/nv_data.bin", sum);
+
+		/* diagnostic only: the backups' checksums (never loaded into the CP; gl890 showed /.nv_data.bak
+		 * kills this CP at boot) */
+		cand = kalloc_data(size, Z_WAITOK | Z_ZERO);
+		for (int i = 1; cand != NULL && nv_paths[i] != NULL; i++) {
 			uint64_t cgot = 0;
-			int ce = cand != NULL ? ext4ro_read_file(&fs, backups[i], cand, size, &cgot) : ENOMEM;
+			int ce = ext4ro_read_file(&fs, nv_paths[i], cand, size, &cgot);
 
 			if (ce == 0 && cgot == size) {
-				uint32_t cc = crc32_of(cand, size);
+				uint32_t cc = crc32_of(cand, size), cnz = 0;
+				char csum[33];
 
-				cp_say("cp: NV: EFS's %s read READ-ONLY (%u bytes, CRC-32 %04x...): %s /nv_data.bin\n", backups[i],
-				    size, cc >> 16, cc == cur_crc ? "same as" : "DIFFERENT from");
-				if (cc != cur_crc && chosen == NULL) {
-					chosen = cand;
-					cand = NULL;
-					chosen_name = backups[i];
+				for (uint32_t j = 0; j < size; j++) {
+					if (cand[j] != 0) {
+						cnz++;
+					}
 				}
+				md5_hex(cand, size, csum);
+				cp_say("cp: NV: EFS's %s READ-ONLY (%u bytes, CRC-32 %04x..., MD5 %s, %u non-zero bytes): "
+				    "%s /nv_data.bin (not loaded)\n", nv_paths[i], size, cc >> 16, csum, cnz,
+				    cc == cur_crc ? "same as" : "DIFFERENT from");
+				efs_md5_sidecar(&fs, nv_paths[i], csum);
 			}
-			if (cand != NULL) {
-				kfree_data(cand, size);
+		}
+		if (cand != NULL) {
+			kfree_data(cand, size);
+		}
+		if (ext4ro_read_file(&fs, "/.nv_state", state, sizeof(state), &sgot) == 0 && sgot > 0) {
+			char hex[33];
+			uint32_t k = 0, lim = sgot < 12 ? (uint32_t)sgot : 12;
+
+			for (uint32_t i = 0; i < lim; i++) {
+				static const char hx[] = "0123456789abcdef";
+
+				hex[k++] = hx[state[i] >> 4];
+				hex[k++] = hx[state[i] & 15];
 			}
+			hex[k] = 0;
+			cp_say("cp: EFS: /.nv_state %u bytes: %s\n", (uint32_t)sgot, hex);
 		}
 		{
 			struct efs_list l = { .fs = &fs, .count = 0 };
 
 			(void)ext4ro_read_dir(&fs, EXT4RO_ROOT_INO, efs_nv_dirent, &l);
-		}
-		if (chosen != NULL) {
-			kfree_data(cp.nv_ram, size);
-			cp.nv_ram = chosen;
-			cp_say("cp: NV: gl890: RAM copy uses EFS's %s (a different CRC); EFS itself is not changed\n", chosen_name);
 		}
 	}
 	if (fs.blk != NULL) {
