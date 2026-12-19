@@ -512,8 +512,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.sb.dylib src/inject_sb.c
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
-			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c
+		$DYN -fobjc-arc -c src/cellular_settings.m -o obj/cellular_settings.o
+		$DYN -c src/inject_tweaks.c -o obj/inject_tweaks.o
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework Foundation -framework CoreFoundation -lobjc \
+			-o obj/libhakios.tweaks.dylib obj/inject_tweaks.o obj/cellular_settings.o
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c

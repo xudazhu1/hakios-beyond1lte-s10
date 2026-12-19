@@ -414,6 +414,7 @@ static struct {
 	/* stage 6 */
 	char apn[64];                   /* cp_apn: letters, digits, '.' and '-' only */
 	uint32_t data_step;             /* 0 not begun, 1 defined (asked), 2 activation asked, 3 active (watched), 4 deactivation asked, 5 over */
+	bool data_over;                 /* S5000AP: the data stage ended; keep the network up and do not start it again */
 	uint64_t data_ms;
 	int data_result;                /* the general response's result word to the request waited for, -1 none yet */
 	uint8_t data_seq;               /* that request's sequence */
@@ -3921,8 +3922,17 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			} else if (cp.stop || go == 2) {
 				back = "asked to stop";
 			}
-			if (back == NULL && cp.stage >= 6 && cp.apn[0] != 0 && cp.registered_ms != 0) {
+			if (back == NULL && cp.stage >= 6 && cp.apn[0] != 0 && cp.registered_ms != 0 && !cp.data_over) {
 				back = data_stage();
+#if CP_S5000AP
+				/* The S10's data stage is experimental: its end or refusal must not take the
+				 * registered network down while the cellular UI and voice work depend on it. */
+				if (back != NULL) {
+					cp_say("cp: STAGE 6: %s (the network stays up)\n", back);
+					cp.data_over = true;
+					back = NULL;
+				}
+#endif
 			}
 			if (back != NULL) {
 				cp_say("cp: STAGE 5: %s (last registration state %d, %u changes, %u signal reports): asking for LOW POWER MODE\n",
