@@ -74,14 +74,22 @@ static int say_fd = 2;
 static void
 say(const char *format, ...)
 {
+	(void)format;
+}
+
+/*
+ * gl884-diag: only the cellular status-bar diagnostics are written, through csay. say() stays the
+ * empty function the verified gl870 build had, so the compiler drops every other say() call and
+ * its arguments (restoring a non-empty say() made all of them evaluate again and SpringBoard did
+ * not come up: gl883's black screen).
+ */
+static void
+csay(const char *format, ...)
+{
 	char line[512];
 	va_list ap;
 	int n;
 
-	/* gl883-diag: only the cellular status-bar diagnostics are written (the rest stay quiet) */
-	if (strncmp(format, "hakios: cellular:", 17) != 0) {
-		return;
-	}
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
@@ -526,7 +534,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
 	}
 	if (cellular_said++ < 8) {
-		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
+		csay("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
 		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
 	}
 	/*
@@ -568,7 +576,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 		if (shown != cellular_last_bars) {
-			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
+			csay("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
 		}
 	}
 	cellular_last_bars = shown;
@@ -597,7 +605,7 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	}
 	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
 	if (said++ < 4) {
-		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
+		csay("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
 		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
 	}
 	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
@@ -608,7 +616,7 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			if (strcmp(shown, name) != 0) {
 				snprintf(shown, sizeof(shown), "%s", name);
-				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
+				csay("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
 			}
 			CFRelease(string);
 		}
@@ -635,7 +643,7 @@ set_signal_mode(id self, SEL sel, long mode)
 
 	if (cellular && mode < 8 && !(said_modes & (1u << mode))) {
 		said_modes |= 1u << mode;
-		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
+		csay("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
 	}
 	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
 		wanted = cellular_active_mode;
@@ -653,12 +661,12 @@ signal_view_hook(void)
 		Method method = cls ? class_getInstanceMethod(cls, sel_registerName("setSignalMode:")) : NULL;
 
 		if (method == NULL) {
-			say("hakios: cellular: no -[%s setSignalMode:]\n", classes[c]);
+			csay("hakios: cellular: no -[%s setSignalMode:]\n", classes[c]);
 			continue;
 		}
 		original_set_signal_mode = (void (*)(id, SEL, long))method_getImplementation(method);
 		method_setImplementation(method, (IMP)set_signal_mode);
-		say("hakios: cellular: -[%s setSignalMode:] replaced (types \"%s\"): active while the kernel says registered\n",
+		csay("hakios: cellular: -[%s setSignalMode:] replaced (types \"%s\"): active while the kernel says registered\n",
 		    classes[c], method_getTypeEncoding(method));
 		return;         /* the base class's method serves the subclasses */
 	}
@@ -676,7 +684,7 @@ cellular_hook(void)
 		Method method = cls ? class_getInstanceMethod(cls, sel_registerName(service_selector)) : NULL;
 
 		if (method) {
-			say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": looked at\n", service_selector,
+			csay("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": looked at\n", service_selector,
 			    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
 			original_update_service_item = (void (*)(id, SEL, long, void *, id, id, void *, void *, void *, void *, void *, void *, void *,
 			    void *))method_getImplementation(method);
@@ -688,10 +696,10 @@ cellular_hook(void)
 	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
 
 	if (method == NULL) {
-		say("hakios: cellular: no -[SBStatusBarStateAggregator %s]\n", selector);
+		csay("hakios: cellular: no -[SBStatusBarStateAggregator %s]\n", selector);
 		return;
 	}
-	say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": replaced\n", selector,
+	csay("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": replaced\n", selector,
 	    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
 	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
 	method_setImplementation(method, (IMP)update_signal_item);
@@ -707,7 +715,7 @@ cellular_hook(void)
 			size_t n = strlen(name);
 
 			if (at + n + 2 > sizeof(line)) {
-				say("hakios: cellular: aggregator methods: %s\n", line);
+				csay("hakios: cellular: aggregator methods: %s\n", line);
 				line[0] = 0;
 				at = 0;
 			}
@@ -717,7 +725,7 @@ cellular_hook(void)
 			line[at] = 0;
 		}
 		if (at) {
-			say("hakios: cellular: aggregator methods: %s\n", line);
+			csay("hakios: cellular: aggregator methods: %s\n", line);
 		}
 		free(list);
 	}
@@ -736,7 +744,7 @@ cellular_hook(void)
 			last_bars = bars;
 			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
 				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
-				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
+				csay("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
 			}
 		}
 	});
@@ -4263,18 +4271,18 @@ hakios_springboard_init(void)
 			Method minus = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
 
 			if (plus) {
-				say("hakios: cellular: +[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
+				csay("hakios: cellular: +[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
 				    (uintptr_t)method_getImplementation(plus) - slide, method_getTypeEncoding(plus));
 			}
 			if (minus) {
-				say("hakios: cellular: -[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
+				csay("hakios: cellular: -[%s %s] at %#lx, types \"%s\"\n", classes[c], selector,
 				    (uintptr_t)method_getImplementation(minus) - slide, method_getTypeEncoding(minus));
 			}
 			if (cls && !plus && !minus) {
-				say("hakios: cellular: %s has no such method\n", classes[c]);
+				csay("hakios: cellular: %s has no such method\n", classes[c]);
 			}
 		}
-		say("hakios: cellular: the kernel says up=%d registered=%d bars=%d dbm=%d radio=%d\n", sysctl_int("kern.hakios.cellular_up"),
+		csay("hakios: cellular: the kernel says up=%d registered=%d bars=%d dbm=%d radio=%d\n", sysctl_int("kern.hakios.cellular_up"),
 		    sysctl_int("kern.hakios.cellular_registered"), sysctl_int("kern.hakios.cellular_bars"),
 		    sysctl_int("kern.hakios.cellular_dbm"), sysctl_int("kern.hakios.cellular_radio"));
 	}
