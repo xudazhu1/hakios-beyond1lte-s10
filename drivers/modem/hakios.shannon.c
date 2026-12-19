@@ -214,8 +214,8 @@
 #include <sys/sockio.h>
 #include <sys/socket.h>
 
-/* Temporary bring-up diagnostics (gl879-diag): every line from this driver carries the image's diag tag. */
-#define cp_say(...)             say("[gl879-diag] " __VA_ARGS__)
+/* Temporary bring-up diagnostics (gl880-diag): every line from this driver carries the image's diag tag. */
+#define cp_say(...)             say("[gl880-diag] " __VA_ARGS__)
 
 /* ---- addresses ---- */
 
@@ -1574,7 +1574,7 @@ print_text(const char *what, const uint8_t *p, uint32_t n)
 }
 
 #if CP_S5000AP
-/* gl879-diag: print at most 24 bytes of a diagnostic payload as hex (no identity is printed here) */
+/* gl880-diag: print at most 24 bytes of a diagnostic payload as hex (no identity is printed here) */
 static void
 print_hex(const char *what, const uint8_t *p, uint32_t n)
 {
@@ -1844,7 +1844,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 			cp_say("cp:   REGISTRATION: technology %u, domain %u, state %u (%s)\n", m[7], m[8], m[9],
 			    m[9] < sizeof(reg_names) / sizeof(reg_names[0]) ? reg_names[m[9]] : "UNKNOWN");
 		}
-		/* gl879-diag: the vendor IpcRxNetRegState payload carries the reject cause at payload[10]
+		/* gl880-diag: the vendor IpcRxNetRegState payload carries the reject cause at payload[10]
 		 * (m[17]) and LAC/TAC at payload[4..5]; print those and the payload hex whenever it changes. */
 		if (n >= 7 + 11) {
 			cp_say("cp:   REGISTRATION reject cause %u, lac/tac %#x\n", m[17],
@@ -1919,7 +1919,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 	} else if (group == 0x07 && index == 0x06 && n >= 7 + 4) {
 #if CP_S5000AP
 		/*
-		 * gl879-diag: this CP's DISP_RSSI_INFO (7/6) frames have 18-byte payloads, not the 12-byte
+		 * gl880-diag: this CP's DISP_RSSI_INFO (7/6) frames have 18-byte payloads, not the 12-byte
 		 * Nuxel layout gl875 assumed (those offsets read nonsense RSRP/RAT in gl878). Parse the
 		 * 12-byte form only when the payload is exactly 12 bytes; log the 18-byte form raw.
 		 */
@@ -3550,45 +3550,31 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 			static const uint8_t reg_get[2] = { 0xff, 0x03 };
 
 			if (!net_auto_sent) {
-				/* gl879-diag: the OES startup request (group 0x26/1) is answered as it arrives
-				 * (oes_respond). This is an LTE-only Korean (LGU) S10 with a Chinese Telecom SIM
-				 * (VoLTE only, no native CS voice): PS-only service domain (NET 8/8 wire 3), LTE-only
-				 * mode (NET 8/10 mask 0x08), automatic network selection (NET 8/2). No GPRS
-				 * profile/attach frame is sent before registration: Nuxel's data session starts
-				 * only once PS is registered, and gl877's early frames got 13/29 result 0x8003 and
-				 * 13/3 result 0x8005. */
-				static const uint8_t svc_ps_only[1] = { 3 };
-				static const uint8_t pref_lte_only[1] = { 0x08 };
-
-				net_auto_sent = true;
-				net_poll_ms = now_ms() + 3000;
-				cp_say("cp: STAGE 5: PS-only domain (NET 8/8 wire 3), LTE-only mode (NET 8/10 mask 0x08), automatic "
-				    "selection (NET 8/2); polling registration, serving network and PS attach state every 3 s\n");
-				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
-				(void)fmt_send(0x08, 0x08, 0x03, svc_ps_only, sizeof(svc_ps_only));
-				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_only, sizeof(pref_lte_only));
-				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
-				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
-				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
-			} else if (!attach_sent && cp.oper[0] != 0 && strcmp(cp.oper, "000000") != 0) {
-				/*
-				 * gl879-diag: the CP has found the serving PLMN (gl878: 46011 at ~36 s, after the OES
-				 * certificate was delivered) and reports NET_REGIST state 7. Configure the ctnet LTE
-				 * data profile and PS attach once (Nuxel data_session_emit's GPRS frames minus the
-				 * unsupported 13/29), to see whether that lets it complete registration/attach.
-				 */
+				/* gl880-diag: match what the stock Android system shows for this CTC (46011) SIM:
+				 * CS+PS service domain (NET 8/8 wire 1), LTE/WCDMA/GSM auto (NET 8/10 wire 0x0b,
+				 * Android preferred mode 9), PS-only voice domain (MISC 10/45 {1,1}), and the ctnet
+				 * LTE attach profile/data profile/PDP written up front (GPRS 13/27/20/1/34); the
+				 * CP's OES startup request is answered as it arrives by oes_respond(). */
+				static const uint8_t svc_cs_ps[1] = { 1 };
+				static const uint8_t pref_lte_auto[1] = { 0x0b };
+				static const uint8_t cap_ps_only[2] = { 1, 1 };
 				static const uint8_t always_on[2] = { 1, 1 };      /* GPRS 13/34: enable, profile 1 */
-				static const uint8_t ps_on[3] = { 1, 0, 0 };       /* GPRS 13/3: attach, suspend 0, reason 0 */
 				uint8_t cfg[196];
 				uint32_t alen = cp.apn[0] ? (uint32_t)strlen(cp.apn) : 0;
 
-				attach_sent = true;
+				net_auto_sent = true;
+				net_poll_ms = now_ms() + 3000;
 				if (alen > 100) {
 					alen = 0;
 				}
-				cp_say("cp: STAGE 5: serving network %s seen (registration state %d): sending GPRS data profile for APN %s, "
-				    "LTE attach profile, PDP definition, always-on PDN and PS attach once\n", cp.oper, cp.reg_state,
-				    alen != 0 ? cp.apn : "(none)");
+				cp_say("cp: STAGE 5: CS+PS domain (NET 8/8 wire 1), LTE/WCDMA/GSM auto (NET 8/10 wire 0x0b), automatic "
+				    "selection (NET 8/2); PS-only voice domain (MISC 10/45 {1,1}); GPRS ctnet profile for APN %s; polling "
+				    "registration, serving network and PS attach state every 3 s\n", alen != 0 ? cp.apn : "(none)");
+				(void)fmt_send(0x08, 0x02, 0x03, auto_sel, sizeof(auto_sel));
+				(void)fmt_send(0x08, 0x08, 0x03, svc_cs_ps, sizeof(svc_cs_ps));
+				(void)fmt_send(0x08, 0x0a, 0x03, pref_lte_auto, sizeof(pref_lte_auto));
+				(void)fmt_send(0x0a, 0x2d, 0x02, NULL, 0);                 /* MISC GetDeviceCapa */
+				(void)fmt_send(0x0a, 0x2d, 0x03, cap_ps_only, sizeof(cap_ps_only)); /* SetDeviceCapa PS-only */
 				if (alen != 0) {
 					/* 13/27 SetDataProfile: profile 1, label lte_internet, IPv4 0x05, APN, auth none, enabled */
 					memset(cfg, 0, 196);
@@ -3615,6 +3601,18 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 					(void)fmt_send(0x0d, 0x01, 0x03, cfg, 127);
 				}
 				(void)fmt_send(0x0d, 0x22, 0x03, always_on, sizeof(always_on));
+				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
+				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);
+				(void)fmt_send(0x0d, 0x03, 0x02, NULL, 0);
+			} else if (!attach_sent && cp.oper[0] != 0 && strcmp(cp.oper, "000000") != 0) {
+				/* gl880-diag: the CP has found a serving PLMN (46011): send PS attach once now that the
+				 * ctnet attach profile is already in place; the poll loop then watches NET_REGIST and
+				 * GPRS 13/3 for the result. */
+				static const uint8_t ps_on[3] = { 1, 0, 0 };       /* GPRS 13/3: attach, suspend 0, reason 0 */
+
+				attach_sent = true;
+				cp_say("cp: STAGE 5: serving network %s seen (registration state %d): sending PS attach (GPRS 13/3), "
+				    "then polling\n", cp.oper, cp.reg_state);
 				(void)fmt_send(0x0d, 0x03, 0x03, ps_on, sizeof(ps_on));
 				(void)fmt_send(0x08, 0x05, 0x02, reg_get, sizeof(reg_get));
 				(void)fmt_send(0x08, 0x03, 0x02, NULL, 0);

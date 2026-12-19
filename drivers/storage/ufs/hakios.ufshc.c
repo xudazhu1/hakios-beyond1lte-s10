@@ -529,7 +529,7 @@ hc_say(const char *format, ...)
 	}
 	va_end(list);
 	printf("%s", line);
-	hakios_say("[gl879-diag] %s", line);        /* gl862..879-diag: also to the console (printf does not reach it) */
+	hakios_say("[gl880-diag] %s", line);        /* gl862..880-diag: also to the console (printf does not reach it) */
 	if (hc_direct) {
 		loader_log_line(line);  /* ufs=3: into the loader's log as it happens (printf does not reach it) */
 		return;
