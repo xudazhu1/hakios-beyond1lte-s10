@@ -290,7 +290,7 @@ reply_bool_or_int(xpc_object_t message, xpc_object_t reply, const char *key, boo
 }
 
 static void
-serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
+serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply, pid_t from)
 {
 	xpc_object_t value;
 	size_t i;
@@ -298,19 +298,19 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 	if (strcmp(request, "kPacketSetPropertyWithReply") == 0) {
 		for (i = 0; i < sizeof(data_enabled_keys) / sizeof(data_enabled_keys[0]); i++) {
 			const char *key = data_enabled_keys[i];
+			bool type_bool;
 
 			value = xpc_dictionary_get_value(message, key);
 			if (value == NULL) {
 				continue;
 			}
-			if (xpc_get_type(value) == XPC_TYPE_BOOL) {
-				cellular_data_enabled = xpc_dictionary_get_bool(message, key);
-			} else {
-				cellular_data_enabled = xpc_dictionary_get_int64(message, key) != 0;
-			}
+			type_bool = xpc_get_type(value) == XPC_TYPE_BOOL;
+			cellular_data_enabled = type_bool ? xpc_dictionary_get_bool(message, key) :
+			    xpc_dictionary_get_int64(message, key) != 0;
 			xpc_dictionary_set_value(reply, key, value);
-			say("telephonyd: cellular data %s (kPacketSetPropertyWithReply %s)",
-			    cellular_data_enabled ? "on" : "off", key);
+			/* gl900 diagnostic: every switch write, its request type and the value stored */
+			say("telephonyd: cellular data %s <- pid %d %s (%s request)", cellular_data_enabled ? "on" : "off",
+			    (int)from, key, type_bool ? "bool" : "int");
 		}
 		return;
 	}
@@ -318,7 +318,16 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 		return;
 	}
 	for (i = 0; i < sizeof(data_enabled_keys) / sizeof(data_enabled_keys[0]); i++) {
-		reply_bool_or_int(message, reply, data_enabled_keys[i], cellular_data_enabled);
+		const char *key = data_enabled_keys[i];
+
+		if (xpc_dictionary_get_value(message, key) != NULL) {
+			const char *type = xpc_get_type(xpc_dictionary_get_value(message, key)) == XPC_TYPE_BOOL ? "bool" : "int";
+
+			reply_bool_or_int(message, reply, key, cellular_data_enabled);
+			/* gl900 diagnostic: every switch read and what was answered */
+			say("telephonyd: cellular data get %s <- pid %d (%s request) -> %s", key, (int)from, type,
+			    cellular_data_enabled ? "on" : "off");
+		}
 	}
 	reply_bool_or_int(message, reply, "kCellularDataCapable", true);
 	reply_bool_or_int(message, reply, "kAirplaneMode", false);
@@ -383,7 +392,7 @@ listen_ctserver(dispatch_queue_t queue)
 			if (reply == NULL) {
 				return;                 /* a message that wants no answer (kWhois, kRegisterNotification, ...) */
 			}
-			serve_ctserver(request ? request : "", message, reply);
+			serve_ctserver(request ? request : "", message, reply, xpc_connection_get_pid(peer));
 			xpc_connection_send_message(peer, reply);
 			xpc_release(reply);
 		});
@@ -1089,6 +1098,7 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id status = make_data_status(modem);
 
 		if (status != nil) {
+			debug_answer(name, status);
 			return object_answer(status);
 		}
 	} else if (reply_wants_class(method, "CTDataConnectionStatus") ||
@@ -1096,6 +1106,7 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id status = make_data_connection_status(modem);
 
 		if (status != nil) {
+			debug_answer(name, status);
 			return object_answer(status);
 		}
 	} else if (reply_wants_class(method, "CTSignalStrengthInfo") || name_has(name, "getSignalStrengthInfo")) {

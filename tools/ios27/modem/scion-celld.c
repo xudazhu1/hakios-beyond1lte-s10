@@ -11,7 +11,12 @@
  *   State:/Network/Service/<ID>        PrimaryRank = Last  (Wi-Fi, or anything else with a default route, wins)
  *   State:/Network/Service/<ID>/IPv4   Addresses, InterfaceName pdp_ip0, Router = the address (point to point: every
  *                                      route goes straight out of the interface)
- *   State:/Network/Service/<ID>/IPv6   Addresses, DestAddresses, PrefixLength 64, Flags 0, InterfaceName, Router
+ *   State:/Network/Service/<ID>/IPv6   Addresses, DestAddresses, PrefixLength 64, Flags 0, InterfaceName, Router = fe80::1
+ *                                      (gl900: a link-local router, not the context's own address: IPMonitor gives
+ *                                      Router to SIOCDRADD_IN6 as the default router, and the kernel's route lookup
+ *                                      for a gateway that is our own address finds the default route itself and
+ *                                      answers EHOSTUNREACH; the link-local gateway resolves through pdp_ip0's
+ *                                      fe80::/64 link-local route, and the CP needs no neighbour discovery)
  *   State:/Network/Service/<ID>/DNS    ServerAddresses = the context's DNS servers (IPv4 and IPv6)
  * IPMonitor then makes the default route, the resolver configuration and the network state from them as for any
  * service. When the context goes away the keys are removed. Nothing else is touched; no Apple file is changed.
@@ -54,6 +59,7 @@ extern int SCError(void);
 extern const char *SCErrorString(int);
 
 #define SERVICE_ID      "5C10D000-CE11-4A7A-9000-5C1000000001"
+#define PDP_ROUTER6     "fe80::1"
 #define LOG             "/private/var/log/scion-celld.log"
 
 static void
@@ -236,7 +242,10 @@ publish(SCDynamicStoreRef store, const char *ip, const char *dns1, const char *d
 		CFDictionarySetValue(v6, CFSTR("PrefixLength"), lens);
 		CFDictionarySetValue(v6, CFSTR("Flags"), fl);
 		CFDictionarySetValue(v6, CFSTR("InterfaceName"), ifname);
-		CFDictionarySetValue(v6, CFSTR("Router"), a6);
+		/* IPMonitor's default router for pdp_ip0: the context's own address as gateway makes the kernel's gateway
+		 * route lookup find the default route itself (routing loop -> EHOSTUNREACH); fe80::1 resolves through the
+		 * interface's link-local /64 and pdp_proto_pre_output needs no neighbour for it. */
+		CFDictionarySetValue(v6, CFSTR("Router"), CFSTR(PDP_ROUTER6));
 		CFDictionarySetValue(all, k6, v6);
 		CFRelease(addrs); CFRelease(v6); CFRelease(nbits); CFRelease(nflags); CFRelease(lens); CFRelease(fl);
 	}
