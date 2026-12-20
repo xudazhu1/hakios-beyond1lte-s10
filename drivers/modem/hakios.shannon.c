@@ -4203,7 +4203,7 @@ ims_probe(void)
 	struct in6_addr a6;
 	const char *lip_s;
 	char lip[48];
-	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104], ppi[128] = "";
+	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104], authhdr[256];
 	char req[1600];
 	unsigned variant, rnd;
 	int rl;
@@ -4225,7 +4225,7 @@ ims_probe(void)
 	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready) {
 		return;
 	}
-	if (imsp.probes >= 3 || (imsp.next_probe_ms != 0 && now_ms() < imsp.next_probe_ms)) {
+	if (imsp.probes >= 2 || (imsp.next_probe_ms != 0 && now_ms() < imsp.next_probe_ms)) {
 		return;
 	}
 	variant = imsp.probes++;
@@ -4242,9 +4242,12 @@ ims_probe(void)
 	snprintf(dom, sizeof(dom), "ims.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc);
 	snprintf(impi, sizeof(impi), "%s@%s", (const char *)cp.imsi, dom);
 	snprintf(impu, sizeof(impu), "sip:%s", impi);
-	if (variant == 2) {
-		snprintf(ppi, sizeof(ppi), "P-Preferred-Identity: <%s>\r\n", impu);
-	}
+	/* TS 24.229 5.1.1.2.2(a) / Nuxel send_register_mode(auth=false): the first REGISTER
+	 * carries empty AKA credentials naming the IMPI; the I-CSCF uses the Authorization
+	 * username to locate the subscriber's S-CSCF/HSS. */
+	snprintf(authhdr, sizeof(authhdr),
+	    "Authorization: Digest username=\"%s\", realm=\"%s\", uri=\"sip:%s\", nonce=\"\", response=\"\"\r\n",
+	    impi, dom, dom);
 	rnd = (unsigned)(now_ms() ^ (0x5a17u + variant * 0x101u));
 	rl = snprintf(req, sizeof(req),
 	    "REGISTER sip:%s SIP/2.0\r\n"
@@ -4263,8 +4266,9 @@ ims_probe(void)
 	    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 	    "Content-Length: 0\r\n\r\n",
 	    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip,
+	    authhdr,
 	    variant == 1 ? "Require: sec-agree\r\nProxy-Require: sec-agree\r\n" : "",
-	    ppi, variant == 1 ? sec_multi : sec_single);
+	    variant == 1 ? sec_multi : sec_single);
 	if (rl <= 0 || (size_t)rl >= sizeof(req)) {
 		say("cp: ims: probe REGISTER v%u build failed (%d)\n", variant + 1, rl);
 		return;
