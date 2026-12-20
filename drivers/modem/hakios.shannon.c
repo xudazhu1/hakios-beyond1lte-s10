@@ -3291,6 +3291,23 @@ ims_log_blob(const char *tag, const uint8_t *b, size_t n)
 	}
 }
 
+static void
+ims_log_hex(const char *tag, const uint8_t *b, size_t n)
+{
+	char line[128];
+
+	for (size_t off = 0; off < n && off < 512; off += 32) {
+		size_t c = n - off < 32 ? n - off : 32, o = 0;
+
+		o += (size_t)snprintf(line + o, sizeof(line) - o, "%04x:", (uint32_t)off);
+		for (size_t k = 0; k < c && o + 3 < sizeof(line); k++) {
+			o += (size_t)snprintf(line + o, sizeof(line) - o, " %02x", b[off + k]);
+		}
+		line[o] = 0;
+		say("cp: ims: %s %s\n", tag, line);
+	}
+}
+
 static bool
 ims_hdr_copy(const uint8_t *b, size_t n, const char *name, char *out, size_t cap)
 {
@@ -4923,6 +4940,59 @@ ims_sms_send_test(const char *lip, uint64_t now)
 }
 
 static void
+ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
+{
+	char via[320], from[200], to[200], callid[200], cseq[80], tofull[240];
+	const uint8_t *body = NULL;
+	size_t blen = 0;
+
+	for (size_t i = 0; i + 4 <= n; i++) {
+		if (b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n') {
+			body = b + i + 4;
+			blen = n - (size_t)(body - b);
+			break;
+		}
+	}
+	if (body == NULL) {
+		say("cp: ims: sms incoming malformed (no header end)\n");
+		return;
+	}
+	say("cp: ims: sms incoming body %u bytes\n", (uint32_t)blen);
+	ims_log_hex("sms body", body, blen);
+	if (!ims_hdr_copy(b, n, "via", via, sizeof(via)) ||
+	    !ims_hdr_copy(b, n, "from", from, sizeof(from)) ||
+	    !ims_hdr_copy(b, n, "to", to, sizeof(to)) ||
+	    !ims_hdr_copy(b, n, "call-id", callid, sizeof(callid)) ||
+	    !ims_hdr_copy(b, n, "cseq", cseq, sizeof(cseq))) {
+		say("cp: ims: sms incoming missing header\n");
+		return;
+	}
+	if (ims_find(to, ";tag=") == NULL) {
+		snprintf(tofull, sizeof(tofull), "%s;tag=hakios%08x", to, (unsigned)(now ^ 0x7a11u));
+	} else {
+		strlcpy(tofull, to, sizeof(tofull));
+	}
+	{
+		static char resp[1024];
+		int rl = snprintf(resp, sizeof(resp),
+		    "SIP/2.0 200 OK\r\n"
+		    "Via: %s\r\n"
+		    "From: %s\r\n"
+		    "To: %s\r\n"
+		    "Call-ID: %s\r\n"
+		    "CSeq: %s\r\n"
+		    "Content-Length: 0\r\n\r\n",
+		    via, from, tofull, callid, cseq);
+
+		if (rl > 0 && (size_t)rl < sizeof(resp)) {
+			int e = (int)ims_udp_xchg(resp, (size_t)rl, 5070, cp.ims_srv_port_s);
+
+			say("cp: ims: sms 200 ok sent (%d, %u bytes) cseq %s\n", e, (uint32_t)rl, cseq);
+		}
+	}
+}
+
+static void
 ims_probe(void)
 {
 	uint64_t now = now_ms();
@@ -5293,6 +5363,8 @@ ims_probe(void)
 				ims_log_blob("sms rsp", rbuf8, rl);
 				if (strncmp(line, "SIP/2.0 202", 11) == 0 || strncmp(line, "SIP/2.0 200", 11) == 0) {
 					cp.ims_sms_ack = true;
+				} else if (rl >= 8 && memcmp(rbuf8, "MESSAGE ", 8) == 0) {
+					ims_sms_handle_request(rbuf8, rl, now);
 				}
 			}
 		}
