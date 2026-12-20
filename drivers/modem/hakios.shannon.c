@@ -455,13 +455,11 @@ static struct {
 	bool ims_registered;
 	uint8_t ims_renew_round;        /* fresh client port/SPI offered on each renewal REGISTER */
 	bool ims_queried;
-	/* SMS over IMS (temporary diagnostic: one test submit to 10000) */
+	/* SMS over IMS: SMSC address from the CP, registered public identity and Service-Route */
 	uint8_t smsc[12], smsc_len, smsc_tries;
 	uint64_t smsc_ms;
 	bool smsc_asked;
 	char ims_service_route[384], ims_public_impu[160];
-	bool ims_sms_tried, ims_sms_ack;
-	uint64_t ims_sms_ms;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
 	uint8_t ip4[4], dns4[4], ping4[4];
 	bool have4, ping_given;
@@ -513,6 +511,7 @@ static int cp_state_out;
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_NODE(_kern_hakios, OID_AUTO, cp, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the cellular modem (Shannon; hakios.shannon.c, cp=N)");
+SYSCTL_NODE(_kern_hakios_cp, OID_AUTO, ims, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "IMS registration and SMS over IMS (hakios.shannon.c)");
 SYSCTL_INT(_kern_hakios_cp, OID_AUTO, state, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &cp_state_out, 0, "the stage reached (1 looked, 2 loaded and checked, 3 the CP up, 4 the link up), 100 + the stage that failed, 200 stopped");
 SYSCTL_INT(_kern_hakios_cp, OID_AUTO, go, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &cp_go, 0, "set: 1 the state printed, 2 the CP stopped, 3 the version asked");
 
@@ -1837,7 +1836,6 @@ fmt_received(const uint8_t *m, uint32_t n)
 		const uint8_t *p = m + 7;
 		uint32_t plen = n - 7;
 
-		say("cp: ims: smsc reply payload %u\n", plen);
 		if (plen >= 1 && p[0] <= 11 && plen >= 1u + p[0]) {
 			uint32_t sl = 1u + p[0];
 			bool ok = sl >= 2 && (p[1] & 0x80) != 0 && (p[1] & 0x70) != 0x50;
@@ -1850,18 +1848,8 @@ fmt_received(const uint8_t *m, uint32_t n)
 				}
 			}
 			if (ok) {
-				char hx[40];
-				size_t o = 0;
-
 				memcpy(cp.smsc, p, sl);
 				cp.smsc_len = (uint8_t)sl;
-				for (uint32_t k = 0; k < sl && o + 3 < sizeof(hx); k++) {
-					o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", cp.smsc[k]);
-				}
-				hx[o] = 0;
-				say("cp: ims: smsc saved len %u raw %s\n", cp.smsc_len, hx);
-			} else {
-				say("cp: ims: smsc reply invalid\n");
 			}
 		}
 	} else if (group == 0x05 && index == 0x09 && type == 2) {
@@ -3262,52 +3250,6 @@ ims_parse_expires(const uint8_t *b, size_t n)
 	return 0;
 }
 
-static void
-ims_log_blob(const char *tag, const uint8_t *b, size_t n)
-{
-	char chunk[221];
-	size_t off = 0;
-
-	while (off < n) {
-		size_t c = n - off, k;
-
-		if (c > 220) {
-			c = 220;
-		}
-		for (k = 0; k < c; k++) {
-			uint8_t ch = b[off + k];
-
-			if (ch == '\r' || ch == '\n' || ch == '\t') {
-				chunk[k] = ' ';
-			} else if (ch >= 0x20 && ch < 0x7f) {
-				chunk[k] = (char)ch;
-			} else {
-				chunk[k] = '.';
-			}
-		}
-		chunk[c] = 0;
-		say("cp: ims: %s [%u] %s\n", tag, (uint32_t)off, chunk);
-		off += c;
-	}
-}
-
-static void
-ims_log_hex(const char *tag, const uint8_t *b, size_t n)
-{
-	char line[128];
-
-	for (size_t off = 0; off < n && off < 512; off += 32) {
-		size_t c = n - off < 32 ? n - off : 32, o = 0;
-
-		o += (size_t)snprintf(line + o, sizeof(line) - o, "%04x:", (uint32_t)off);
-		for (size_t k = 0; k < c && o + 3 < sizeof(line); k++) {
-			o += (size_t)snprintf(line + o, sizeof(line) - o, " %02x", b[off + k]);
-		}
-		line[o] = 0;
-		say("cp: ims: %s %s\n", tag, line);
-	}
-}
-
 static bool
 ims_hdr_copy(const uint8_t *b, size_t n, const char *name, char *out, size_t cap)
 {
@@ -3410,7 +3352,6 @@ ims_save_reg_hdrs(const uint8_t *b, size_t n)
 			strlcpy(cp.ims_public_impu, uri, sizeof(cp.ims_public_impu));
 		}
 	}
-	say("cp: ims: reg hdrs route %s public %s\n", cp.ims_service_route, cp.ims_public_impu);
 }
 
 static bool
@@ -4873,70 +4814,62 @@ ims_udp_xchg(const char *req, size_t rl, uint16_t sport, uint16_t dport)
 	return ec;
 }
 
-static int
-ims_sms_send_test(const char *lip, uint64_t now)
-{
-	static const uint8_t tpdu[] = {
-		0x21, 0x00,                     /* SMS-SUBMIT (status report requested), TP-MR 0 */
-		0x05, 0x81, 0x01, 0x00, 0xf0,   /* TP-DA: 10000, national numbering */
-		0x00, 0x08,                     /* TP-PID 0, TP-DCS UCS-2 */
-		0x06,                           /* TP-UDL: 3 UCS-2 characters (6 bytes) */
-		0x67, 0xe5, 0x8b, 0xdd, 0x8d, 0x39 /* "查话费" */
-	};
-	static char msg[1200];
-	static uint8_t mbody[256];
-	char to[32];
-	unsigned rnd = (unsigned)(now ^ 0x6d73u);
-	size_t rn, ml, mlen;
-	int n;
+/* ---- SMS over IMS: userland interface ----
+ * kern.hakios.cp.ims.status   "reg=.. ready=.. refresh_ms=.. smsc_uri=.. impu=.. pending=.. busy=.."
+ * kern.hakios.cp.ims.sms_tx   write a hex TP-DU (SMS-SUBMIT/COMMAND) to send on the IMS bearer
+ * kern.hakios.cp.ims.sms_rx   read and consume one pending event:
+ *                                "tpdu:<hex>"          TPDU of an incoming RP-DATA (SMS-DELIVER/STATUS-REPORT)
+ *                                "ack:<ref>"           RP-ACK from the network
+ *                                "err:<code>:<ref>"    send failed (SIP status) or timed out (code 0)
+ * The TP-DU codec (GSM 7-bit/UCS-2, concatenation, SMS-DELIVER decoding) lives in userland. */
+#define IMS_SMS_EVQ 16
+struct ims_sms_ev {
+	uint8_t kind;                   /* 1 TPDU, 2 RP-ACK, 3 error */
+	uint8_t ref, code, len;
+	uint8_t data[256];
+};
+static struct ims_sms_ev ims_sms_evq[IMS_SMS_EVQ];
+static uint8_t ims_sms_ev_head, ims_sms_ev_tail;
+static uint8_t ims_tx_buf[256], ims_tx_len, ims_tx_pending, ims_tx_active, ims_tx_ref, ims_sms_mr;
+static uint64_t ims_tx_ms;
 
-	if (cp.smsc_len == 0 || cp.ims_public_impu[0] == 0 || cp.ims_service_route[0] == 0) {
-		say("cp: ims: sms test prerequisites missing (smsc %u impu %u route %u)\n",
-		    cp.smsc_len, cp.ims_public_impu[0] != 0, cp.ims_service_route[0] != 0);
-		return -1;
+static void
+ims_sms_enqueue_locked(uint8_t kind, uint8_t code, uint8_t ref, const uint8_t *data, size_t len)
+{
+	uint8_t next = (uint8_t)((ims_sms_ev_tail + 1u) % IMS_SMS_EVQ);
+	struct ims_sms_ev *ev;
+
+	if (next == ims_sms_ev_head || len > sizeof(ims_sms_evq[0].data)) {
+		return;
 	}
-	if (!ims_smsc_uri(cp.smsc, cp.smsc_len, to, sizeof(to))) {
-		say("cp: ims: sms test smsc uri failed (len %u toa %02x)\n", cp.smsc_len,
-		    cp.smsc_len > 1 ? cp.smsc[1] : 0);
-		return -1;
+	ev = &ims_sms_evq[ims_sms_ev_tail];
+	bzero(ev, sizeof(*ev));
+	ev->kind = kind;
+	ev->code = code;
+	ev->ref = ref;
+	ev->len = (uint8_t)len;
+	if (len != 0 && data != NULL) {
+		memcpy(ev->data, data, len);
 	}
-	mbody[0] = 0; mbody[1] = 0; mbody[2] = 0;   /* RP-DATA MS->N, MR 0, empty originator */
-	memcpy(mbody + 3, cp.smsc, cp.smsc_len);
-	mbody[3 + cp.smsc_len] = (uint8_t)sizeof(tpdu);
-	memcpy(mbody + 4 + cp.smsc_len, tpdu, sizeof(tpdu));
-	rn = (size_t)4 + cp.smsc_len + sizeof(tpdu);
-	if (ims_auth_rx_open() != 0) {
-		say("cp: ims: sms test rx socket failed\n");
-		return -1;
+	ims_sms_ev_tail = next;
+}
+
+static void
+ims_sms_handle_sip_reply(int code)
+{
+	if (code < 200) {
+		return;
 	}
-	ml = (size_t)snprintf(msg, sizeof(msg),
-	    "MESSAGE %s SIP/2.0\r\n"
-	    "Via: SIP/2.0/UDP [%s]:5071;branch=z9hG4bKhakios%08x\r\n"
-	    "Max-Forwards: 70\r\n"
-	    "From: <%s>;tag=hakios%08x\r\n"
-	    "To: <%s>\r\n"
-	    "Call-ID: hakios-sms-%08x@[%s]\r\n"
-	    "CSeq: 1 MESSAGE\r\n"
-	    "Route: %s\r\n"
-	    "P-Preferred-Identity: <%s>\r\n"
-	    "Content-Type: application/vnd.3gpp.sms\r\n"
-	    "Content-Length: %u\r\n\r\n",
-	    to, lip, rnd, cp.ims_public_impu, rnd ^ 0x3c3cu, to, rnd ^ 0x9e37u, lip,
-	    cp.ims_service_route, cp.ims_public_impu, (uint32_t)rn);
-	if (ml == 0 || ml + rn >= sizeof(msg)) {
-		ims_auth_rx_close();
-		say("cp: ims: sms test build failed\n");
-		return -1;
+	lck_mtx_lock(&pdp_lock);
+	if (ims_tx_active) {
+		if (code >= 200 && code < 300) {
+			/* accepted by the network: the RP-ACK event completes the submission */
+		} else {
+			ims_sms_enqueue_locked(3, (uint8_t)(code > 255 ? 255 : code), ims_tx_ref, NULL, 0);
+			ims_tx_active = 0;
+		}
 	}
-	memcpy(msg + ml, mbody, rn);
-	mlen = ml + rn;
-	msg[mlen] = 0;
-	say("cp: ims: sms test send smsc_uri %s public %s route %s len %u\n",
-	    to, cp.ims_public_impu, cp.ims_service_route, (uint32_t)mlen);
-	ims_log_blob("sms req", (const uint8_t *)msg, mlen);
-	n = (int)ims_udp_xchg(msg, mlen, 5070, cp.ims_srv_port_s);
-	say("cp: ims: sms test udp xchg %d\n", n);
-	return n == 0 ? 0 : -1;
+	lck_mtx_unlock(&pdp_lock);
 }
 
 static void
@@ -4953,18 +4886,50 @@ ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 			break;
 		}
 	}
-	if (body == NULL) {
-		say("cp: ims: sms incoming malformed (no header end)\n");
-		return;
+	if (body != NULL && blen >= 2) {
+		uint8_t rp = body[0];
+
+		if (rp == 0x03) {       /* RP-ACK, network to MS */
+			lck_mtx_lock(&pdp_lock);
+			ims_sms_enqueue_locked(2, 0, body[1], NULL, 0);
+			if (ims_tx_active && ims_tx_ref == body[1]) {
+				ims_tx_active = 0;
+			}
+			lck_mtx_unlock(&pdp_lock);
+		} else if (rp == 0x01) {        /* RP-DATA, network to MS */
+			size_t i = 2;
+
+			if (i < blen) {
+				i += 1 + (size_t)body[i];       /* RP-Originator Address */
+			}
+			if (i < blen) {
+				i += 1 + (size_t)body[i];       /* RP-Destination Address */
+			}
+			if (i < blen) {
+				size_t tlen = body[i++];
+
+				if (tlen != 0 && i + tlen <= blen) {
+					lck_mtx_lock(&pdp_lock);
+					ims_sms_enqueue_locked(1, 0, 0, body + i, tlen);
+					lck_mtx_unlock(&pdp_lock);
+				}
+			}
+		} else if (rp == 0x05) {        /* RP-ERROR, network to MS */
+			uint8_t cause = blen >= 4 ? (uint8_t)(body[3] & 0x7f) : 0;
+
+			lck_mtx_lock(&pdp_lock);
+			ims_sms_enqueue_locked(3, cause, body[1], NULL, 0);
+			if (ims_tx_active && ims_tx_ref == body[1]) {
+				ims_tx_active = 0;
+			}
+			lck_mtx_unlock(&pdp_lock);
+		}
 	}
-	say("cp: ims: sms incoming body %u bytes\n", (uint32_t)blen);
-	ims_log_hex("sms body", body, blen);
 	if (!ims_hdr_copy(b, n, "via", via, sizeof(via)) ||
 	    !ims_hdr_copy(b, n, "from", from, sizeof(from)) ||
 	    !ims_hdr_copy(b, n, "to", to, sizeof(to)) ||
 	    !ims_hdr_copy(b, n, "call-id", callid, sizeof(callid)) ||
 	    !ims_hdr_copy(b, n, "cseq", cseq, sizeof(cseq))) {
-		say("cp: ims: sms incoming missing header\n");
 		return;
 	}
 	if (ims_find(to, ";tag=") == NULL) {
@@ -4985,12 +4950,312 @@ ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 		    via, from, tofull, callid, cseq);
 
 		if (rl > 0 && (size_t)rl < sizeof(resp)) {
-			int e = (int)ims_udp_xchg(resp, (size_t)rl, 5070, cp.ims_srv_port_s);
-
-			say("cp: ims: sms 200 ok sent (%d, %u bytes) cseq %s\n", e, (uint32_t)rl, cseq);
+			(void)ims_udp_xchg(resp, (size_t)rl, 5070, cp.ims_srv_port_s);
 		}
 	}
 }
+
+static int
+ims_sms_send_tpdu(const char *lip, uint64_t now, uint8_t ref, const uint8_t *tpdu, size_t tlen)
+{
+	static char msg[1200];
+	static uint8_t mbody[320];
+	char to[32];
+	unsigned rnd = (unsigned)(now ^ ((unsigned)ref << 9) ^ 0x6d73u);
+	size_t rn, ml, mlen;
+
+	if (cp.smsc_len == 0 || tlen == 0 || tlen > 255 || cp.ims_public_impu[0] == 0 ||
+	    cp.ims_service_route[0] == 0) {
+		return -1;
+	}
+	if (!ims_smsc_uri(cp.smsc, cp.smsc_len, to, sizeof(to))) {
+		return -1;
+	}
+	mbody[0] = 0;                   /* RP-DATA MS -> network */
+	mbody[1] = ref;
+	mbody[2] = 0;                   /* empty RP-Originator Address */
+	memcpy(mbody + 3, cp.smsc, cp.smsc_len);
+	mbody[3 + cp.smsc_len] = (uint8_t)tlen;
+	memcpy(mbody + 4 + cp.smsc_len, tpdu, tlen);
+	rn = (size_t)4 + cp.smsc_len + tlen;
+	ml = (size_t)snprintf(msg, sizeof(msg),
+	    "MESSAGE %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=z9hG4bKhakios%08x\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=hakios%08x\r\n"
+	    "To: <%s>\r\n"
+	    "Call-ID: hakios-sms-%08x@[%s]\r\n"
+	    "CSeq: 1 MESSAGE\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "Content-Type: application/vnd.3gpp.sms\r\n"
+	    "Content-Length: %u\r\n\r\n",
+	    to, lip, rnd, cp.ims_public_impu, rnd ^ 0x3c3cu, to, rnd ^ 0x9e37u, lip,
+	    cp.ims_service_route, cp.ims_public_impu, (uint32_t)rn);
+	if (ml == 0 || ml + rn >= sizeof(msg)) {
+		return -1;
+	}
+	memcpy(msg + ml, mbody, rn);
+	mlen = ml + rn;
+	msg[mlen] = 0;
+	return ims_udp_xchg(msg, mlen, 5070, cp.ims_srv_port_s) == 0 ? 0 : -1;
+}
+
+static void
+ims_sms_tx_poll(const char *lip, uint64_t now)
+{
+	uint8_t tpdu[256], ref = 0;
+	size_t tlen = 0;
+	bool send = false;
+
+	lck_mtx_lock(&pdp_lock);
+	if (ims_tx_active && now - ims_tx_ms > 20000) {
+		ims_sms_enqueue_locked(3, 0, ims_tx_ref, NULL, 0);
+		ims_tx_active = 0;
+	}
+	if (!ims_tx_active && ims_tx_pending && cp.ims_registered && cp.smsc_len != 0 &&
+	    cp.ims_public_impu[0] != 0 && cp.ims_service_route[0] != 0) {
+		tlen = ims_tx_len;
+		memcpy(tpdu, ims_tx_buf, tlen);
+		ref = ++ims_sms_mr;
+		ims_tx_pending = 0;
+		send = true;
+	}
+	lck_mtx_unlock(&pdp_lock);
+	if (!send) {
+		return;
+	}
+	if (ims_sms_send_tpdu(lip, now, ref, tpdu, tlen) == 0) {
+		lck_mtx_lock(&pdp_lock);
+		ims_tx_active = 1;
+		ims_tx_ref = ref;
+		ims_tx_ms = now;
+		lck_mtx_unlock(&pdp_lock);
+	} else {
+		lck_mtx_lock(&pdp_lock);
+		ims_sms_enqueue_locked(3, 0xff, ref, NULL, 0);
+		lck_mtx_unlock(&pdp_lock);
+	}
+	bzero(tpdu, sizeof(tpdu));
+}
+
+static void
+ims_rx_drain(uint64_t now, int *reg_code)
+{
+	static uint8_t b[1500];
+
+	if (ims_rx_so == NULL) {
+		return;
+	}
+	for (int i = 0; i < 32; i++) {
+		struct msghdr mh;
+		struct iovec iov;
+		size_t rl = 0;
+		errno_t re;
+
+		bzero(&mh, sizeof(mh));
+		bzero(&iov, sizeof(iov));
+		iov.iov_base = b;
+		iov.iov_len = sizeof(b);
+		mh.msg_iov = &iov;
+		mh.msg_iovlen = 1;
+		re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
+		if (re != 0 || rl < 12) {
+			break;
+		}
+		if (rl >= 8 && memcmp(b, "MESSAGE ", 8) == 0) {
+			ims_sms_handle_request(b, rl, now);
+			continue;
+		}
+		if (memcmp(b, "SIP/2.0 ", 8) == 0 && b[8] >= '1' && b[8] <= '6' &&
+		    b[9] >= '0' && b[9] <= '9' && b[10] >= '0' && b[10] <= '9') {
+			int code = (b[8] - '0') * 100 + (b[9] - '0') * 10 + (b[10] - '0');
+			char cseq[96];
+			bool is_reg, is_msg;
+
+			if (code < 200) {
+				continue;       /* provisional response */
+			}
+			is_reg = ims_hdr_copy(b, rl, "cseq", cseq, sizeof(cseq)) &&
+			    ims_find(cseq, "REGISTER") != NULL;
+			is_msg = ims_hdr_copy(b, rl, "cseq", cseq, sizeof(cseq)) &&
+			    ims_find(cseq, "MESSAGE") != NULL;
+			if (reg_code != NULL && is_reg) {
+				if (code == 200) {
+					uint32_t exp = ims_parse_expires(b, rl);
+
+					ims_save_reg_hdrs(b, rl);
+					if (exp == 0) {
+						exp = cp.ims_expires_s != 0 ? cp.ims_expires_s : 600;
+					}
+					cp.ims_expires_s = exp;
+					cp.ims_registered = true;
+					cp.ims_refresh_ms = now + (uint64_t)exp * 800u;
+				} else {
+					cp.ims_refresh_ms = now + 30000u;
+				}
+				*reg_code = code;
+			} else if (is_msg) {
+				ims_sms_handle_sip_reply(code);
+			}
+		}
+	}
+	bzero(b, sizeof(b));
+}
+
+static int
+ims_hexval(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+static int
+ims_sms_status_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[256], uri[32] = "";
+	uint8_t pending, active;
+	bool ready;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (cp.smsc_len != 0 && ims_smsc_uri(cp.smsc, cp.smsc_len, uri, sizeof(uri))) {
+		/* uri is the SMSC as a tel: URI */
+	} else {
+		uri[0] = 0;
+	}
+	lck_mtx_lock(&pdp_lock);
+	pending = ims_tx_pending;
+	active = ims_tx_active;
+	lck_mtx_unlock(&pdp_lock);
+	ready = cp.ims_registered && uri[0] != 0 && cp.ims_public_impu[0] != 0 && cp.ims_service_route[0] != 0;
+	snprintf(line, sizeof(line), "reg=%d ready=%d refresh_ms=%llu smsc_uri=%s impu=%s pending=%u busy=%u",
+	    cp.ims_registered ? 1 : 0, ready ? 1 : 0, (unsigned long long)cp.ims_refresh_ms,
+	    uri[0] != 0 ? uri : "-", cp.ims_public_impu[0] != 0 ? cp.ims_public_impu : "-", pending, active);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+static int
+ims_sms_tx_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char hex[520];
+	uint8_t tmp[256];
+	size_t len, n;
+	int e;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, "", 1);
+	}
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newlen == 0 || req->newlen >= sizeof(hex)) {
+		return EINVAL;
+	}
+	bzero(hex, sizeof(hex));
+	e = SYSCTL_IN(req, hex, req->newlen);
+	if (e != 0) {
+		return e;
+	}
+	hex[req->newlen] = 0;
+	len = strlen(hex);
+	while (len > 0 && (hex[len - 1] == '\n' || hex[len - 1] == '\r' || hex[len - 1] == ' ' ||
+	    hex[len - 1] == '\t')) {
+		hex[--len] = 0;
+	}
+	if (len == 0 || (len & 1u) != 0 || len > 510) {
+		return EINVAL;
+	}
+	n = len / 2;
+	for (size_t i = 0; i < n; i++) {
+		int hi = ims_hexval(hex[2 * i]), lo = ims_hexval(hex[2 * i + 1]);
+
+		if (hi < 0 || lo < 0) {
+			return EINVAL;
+		}
+		tmp[i] = (uint8_t)((hi << 4) | lo);
+	}
+	lck_mtx_lock(&pdp_lock);
+	if (ims_tx_pending || ims_tx_active) {
+		lck_mtx_unlock(&pdp_lock);
+		bzero(tmp, sizeof(tmp));
+		bzero(hex, sizeof(hex));
+		return EAGAIN;
+	}
+	memcpy(ims_tx_buf, tmp, n);
+	ims_tx_len = (uint8_t)n;
+	ims_tx_pending = 1;
+	lck_mtx_unlock(&pdp_lock);
+	bzero(tmp, sizeof(tmp));
+	bzero(hex, sizeof(hex));
+	return 0;
+}
+
+static int
+ims_sms_rx_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[600];
+	uint8_t have = 0;
+	int e;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		return EPERM;
+	}
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	line[0] = 0;
+	lck_mtx_lock(&pdp_lock);
+	if (ims_sms_ev_head != ims_sms_ev_tail) {
+		struct ims_sms_ev *ev = &ims_sms_evq[ims_sms_ev_head];
+
+		have = 1;
+		if (ev->kind == 1) {
+			size_t o = (size_t)snprintf(line, sizeof(line), "tpdu:");
+
+			for (size_t i = 0; i < ev->len && o + 3 < sizeof(line); i++) {
+				o += (size_t)snprintf(line + o, sizeof(line) - o, "%02x", ev->data[i]);
+			}
+		} else if (ev->kind == 2) {
+			snprintf(line, sizeof(line), "ack:%u", (unsigned)ev->ref);
+		} else {
+			snprintf(line, sizeof(line), "err:%u:%u", (unsigned)ev->code, (unsigned)ev->ref);
+		}
+	}
+	lck_mtx_unlock(&pdp_lock);
+	e = SYSCTL_OUT(req, line, strlen(line) + 1);
+	if (e == 0 && have && req->oldptr != USER_ADDR_NULL) {
+		lck_mtx_lock(&pdp_lock);
+		if (ims_sms_ev_head != ims_sms_ev_tail) {
+			bzero(&ims_sms_evq[ims_sms_ev_head], sizeof(ims_sms_evq[0]));
+			ims_sms_ev_head = (uint8_t)((ims_sms_ev_head + 1u) % IMS_SMS_EVQ);
+		}
+		lck_mtx_unlock(&pdp_lock);
+	}
+	return e;
+}
+
+SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ims_sms_status_sysctl, "A", "IMS registration and SMS readiness (root only)");
+SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_tx, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    ims_sms_tx_sysctl, "A", "write a hex TP-DU to submit over IMS SMS (root only)");
+SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ims_sms_rx_sysctl, "A", "read one pending IMS SMS event: tpdu:<hex>, ack:<ref> or err:<code>:<ref> (root only)");
 
 static void
 ims_probe(void)
@@ -5199,8 +5464,10 @@ ims_probe(void)
 			}
 		}
 		if (cp.ims_esp_rx) {
-			ims_auth_rx_close();
 			cp.ims_phase = cp.ims_registered ? 6 : 5;
+			if (!cp.ims_registered) {
+				ims_auth_rx_close();
+			}
 		} else if (now - cp.ims_phase_ms > 12000) {
 			ims_auth_rx_close();
 			cp.ims_phase = 5;
@@ -5208,20 +5475,16 @@ ims_probe(void)
 		return;
 	}
 	if (cp.ims_phase == 6) {
-		if (cp.ims_registered && !cp.ims_sms_tried && cp.smsc_len != 0 &&
-		    cp.ims_public_impu[0] != 0 && cp.ims_service_route[0] != 0) {
-			cp.ims_sms_tried = true;
-			if (ims_sms_send_test(lip, now) == 0) {
-				cp.ims_phase = 8;
-				cp.ims_sms_ms = now;
-				return;
-			}
-		}
-		if (!cp.ims_registered || now < cp.ims_refresh_ms) {
+		if (!cp.ims_registered) {
 			return;
 		}
-		if (ims_auth_rx_open() != 0) {
+		if (ims_rx_so == NULL && ims_auth_rx_open() != 0) {
 			cp.ims_refresh_ms = now + 30000u;
+			return;
+		}
+		ims_rx_drain(now, NULL);
+		ims_sms_tx_poll(lip, now);
+		if (now < cp.ims_refresh_ms) {
 			return;
 		}
 		{
@@ -5239,14 +5502,12 @@ ims_probe(void)
 			    "spi-c=%u;spi-s=%u;port-c=%u;port-s=5071\r\n",
 			    rspic, rspis, rsportc, rspic, rspis, rsportc);
 			if (n <= 0 || (size_t)n >= sizeof(sec_flush)) {
-				ims_auth_rx_close();
 				cp.ims_refresh_ms = now + 30000u;
 				return;
 			}
 			snprintf(uri, sizeof(uri), "sip:%s", dom);
 			n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
 			if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
-				ims_auth_rx_close();
 				cp.ims_refresh_ms = now + 30000u;
 				return;
 			}
@@ -5283,90 +5544,24 @@ ims_probe(void)
 			    cp.ims_cseq, cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
 			    cp.ims_sec_server, sec_flush);
 			if (rl <= 0 || (size_t)rl >= sizeof(req)) {
-				ims_auth_rx_close();
 				cp.ims_refresh_ms = now + 30000u;
 				return;
 			}
 			(void)ims_udp_xchg(req, (size_t)rl, 5070, cp.ims_srv_port_s);
-			cp.ims_esp_rx = false;
 			cp.ims_phase = 7;
 			cp.ims_phase_ms = now;
 		}
 		return;
 	}
 	if (cp.ims_phase == 7) {
-		if (ims_rx_so != NULL) {
-			struct msghdr mh;
-			struct iovec iov;
-			static uint8_t rbuf7[1200];
-			size_t rl = 0;
-			errno_t re;
+		int reg_code = 0;
 
-			bzero(&mh, sizeof(mh));
-			bzero(&iov, sizeof(iov));
-			iov.iov_base = rbuf7;
-			iov.iov_len = sizeof(rbuf7);
-			mh.msg_iov = &iov;
-			mh.msg_iovlen = 1;
-			re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
-			if (re == 0 && rl >= 12) {
-				if (rl >= 11 && memcmp(rbuf7, "SIP/2.0 200", 11) == 0) {
-					uint32_t exp = ims_parse_expires(rbuf7, rl);
-
-					ims_save_reg_hdrs(rbuf7, rl);
-					if (exp == 0) {
-						exp = cp.ims_expires_s ? cp.ims_expires_s : 600;
-					}
-					cp.ims_expires_s = exp;
-					cp.ims_registered = true;
-					cp.ims_refresh_ms = now + (uint64_t)exp * 800u;
-				} else {
-					cp.ims_refresh_ms = now + 30000u;
-				}
-				cp.ims_esp_rx = true;
-			}
-		}
-		if (cp.ims_esp_rx) {
-			ims_auth_rx_close();
+		ims_rx_drain(now, &reg_code);
+		if (reg_code != 0) {
 			cp.ims_phase = 6;
 		} else if (now - cp.ims_phase_ms > 12000) {
-			ims_auth_rx_close();
 			cp.ims_refresh_ms = now + 30000u;
 			cp.ims_phase = 6;
-		}
-		return;
-	}
-	if (cp.ims_phase == 8) {
-		if (ims_rx_so != NULL) {
-			struct msghdr mh;
-			struct iovec iov;
-			static uint8_t rbuf8[1600];
-			size_t rl = 0;
-			errno_t re;
-
-			bzero(&mh, sizeof(mh));
-			bzero(&iov, sizeof(iov));
-			iov.iov_base = rbuf8;
-			iov.iov_len = sizeof(rbuf8);
-			mh.msg_iov = &iov;
-			mh.msg_iovlen = 1;
-			re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
-			if (re == 0 && rl >= 12) {
-				char line[128];
-				size_t c = rl < 110 ? rl : 110, k;
-
-				for (k = 0; k < c && rbuf8[k] != '\r' && rbuf8[k] != '\n'; k++) {
-					line[k] = (rbuf8[k] >= 0x20 && rbuf8[k] < 0x7f) ? (char)rbuf8[k] : '.';
-				}
-				line[k] = 0;
-				say("cp: ims: sms rx %.90s (%u bytes)\n", line, (uint32_t)rl);
-				ims_log_blob("sms rsp", rbuf8, rl);
-				if (strncmp(line, "SIP/2.0 202", 11) == 0 || strncmp(line, "SIP/2.0 200", 11) == 0) {
-					cp.ims_sms_ack = true;
-				} else if (rl >= 8 && memcmp(rbuf8, "MESSAGE ", 8) == 0) {
-					ims_sms_handle_request(rbuf8, rl, now);
-				}
-			}
 		}
 		return;
 	}
@@ -5395,13 +5590,11 @@ ims_stage(void)
 		cp.smsc_asked = true;
 		cp.smsc_ms = now;
 		cp.smsc_tries = 1;
-		say("cp: ims: sms ready + smsc query sent\n");
 		(void)fmt_send(0x04, 0x07, 0x03, NULL, 0);
 		(void)fmt_send(0x04, 0x0a, 0x02, NULL, 0);
 	} else if (cp.smsc_len == 0 && cp.smsc_tries < 5 && now - cp.smsc_ms > 3000) {
 		cp.smsc_tries++;
 		cp.smsc_ms = now;
-		say("cp: ims: smsc query retry %u\n", cp.smsc_tries);
 		(void)fmt_send(0x04, 0x0a, 0x02, NULL, 0);
 	}
 	if (cp.ims_step == 0) {

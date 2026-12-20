@@ -68,7 +68,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
+#include "sms_pdu.h"
 
 /* ---- libxpc: the SDK carries no headers for it, the library is in libSystem (as in gnssd.m) ---------------- */
 
@@ -1166,6 +1168,191 @@ listen_coretelephony(TelephonyService *service)
 	[listener resume];
 }
 
+/*
+ * [gl943-diag] Temporary userland exercise of the formal kernel SMS over IMS interface
+ * (kern.hakios.cp.ims.status / sms_tx / sms_rx): waits until IMS is registered, submits
+ * one test SMS to 10000 ("查话费") encoded here by sms_pdu.c, then decodes and prints
+ * RP-ACK/errors and incoming SMS-DELIVER TPDUs (with concatenated SMS reassembly).
+ * This diagnostic thread is removed when CommCenter's SMS bridge for Messages replaces it.
+ */
+static int
+sms_diag_get(const char *name, char *buf, size_t cap)
+{
+	size_t len = cap;
+
+	if (sysctlbyname(name, buf, &len, NULL, 0) != 0 || len == 0) {
+		return -1;
+	}
+	buf[len < cap ? len : cap - 1] = 0;
+	return 0;
+}
+
+static int
+sms_diag_hexval(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+static void
+sms_diag_thread(void)
+{
+	struct {
+		bool used;
+		uint16_t ref;
+		uint8_t total, mask;
+		char sender[40];
+		char text[8][600];
+	} reasm[4];
+	bool sent = false, ready_logged = false;
+
+	memset(reasm, 0, sizeof(reasm));
+	for (;;) {
+		char st[512] = "";
+
+		if (sms_diag_get("kern.hakios.cp.ims.status", st, sizeof(st)) == 0) {
+			if (!ready_logged && strstr(st, "ready=1") != NULL) {
+				ready_logged = true;
+				fprintf(stderr, "[gl943-diag] sms status: %s\n", st);
+			}
+			if (!sent && strstr(st, "ready=1") != NULL) {
+				struct sms_encoded enc;
+				char hex[2 * SMS_MAX_PDU + 1];
+				static const char hx[] = "0123456789abcdef";
+
+				memset(&enc, 0, sizeof(enc));
+				if (sms_encode_utf8("10000", "查话费", 0, 0, &enc) && enc.count == 1) {
+					for (size_t i = 0; i < enc.parts[0].len; i++) {
+						hex[2 * i] = hx[enc.parts[0].data[i] >> 4];
+						hex[2 * i + 1] = hx[enc.parts[0].data[i] & 15];
+					}
+					hex[2 * enc.parts[0].len] = 0;
+					if (sysctlbyname("kern.hakios.cp.ims.sms_tx", NULL, NULL, hex,
+					    strlen(hex)) == 0) {
+						sent = true;
+						fprintf(stderr, "[gl943-diag] sms tx submitted (%zu bytes)\n",
+						    enc.parts[0].len);
+					} else if (errno != EAGAIN) {
+						fprintf(stderr, "[gl943-diag] sms tx failed errno %d\n",
+						    errno);
+					}
+				} else {
+					fprintf(stderr, "[gl943-diag] sms encode failed (parts %zu)\n",
+					    enc.count);
+				}
+			}
+		}
+		for (int k = 0; k < 8; k++) {
+			char ev[700];
+
+			if (sms_diag_get("kern.hakios.cp.ims.sms_rx", ev, sizeof(ev)) != 0 || ev[0] == 0) {
+				break;
+			}
+			if (strncmp(ev, "ack:", 4) == 0 || strncmp(ev, "err:", 4) == 0) {
+				fprintf(stderr, "[gl943-diag] sms rx %s\n", ev);
+			} else if (strncmp(ev, "tpdu:", 5) == 0) {
+				const char *h = ev + 5;
+				size_t hn = strlen(h), n = hn / 2;
+				uint8_t tpdu[SMS_MAX_PDU];
+				char sender[40] = "", text[600] = "", stamp[40] = "";
+				bool concat = false;
+				uint16_t ref = 0;
+				uint8_t part = 0, total = 0;
+
+				if ((hn & 1u) != 0 || n == 0 || n > SMS_MAX_PDU) {
+					continue;
+				}
+				for (size_t i = 0; i < n; i++) {
+					int hi = sms_diag_hexval(h[2 * i]), lo = sms_diag_hexval(h[2 * i + 1]);
+
+					if (hi < 0 || lo < 0) {
+						n = 0;
+						break;
+					}
+					tpdu[i] = (uint8_t)((hi << 4) | lo);
+				}
+				if (n != 0) {
+					fprintf(stderr, "[gl943-diag] sms rx tpdu (%zu bytes): %s\n", n, h);
+				}
+				if (n == 0 || !sms_decode_deliver(tpdu, n, sender, sizeof(sender), text,
+				    sizeof(text), &concat, &ref, &part, &total, stamp, sizeof(stamp))) {
+					fprintf(stderr, "[gl943-diag] sms rx tpdu decode failed (%zu bytes)\n",
+					    n);
+					continue;
+				}
+				if (!concat) {
+					fprintf(stderr, "[gl943-diag] sms rx from %s at %s: %s\n", sender,
+					    stamp, text);
+					continue;
+				}
+				{
+					int slot = -1;
+
+					for (int i = 0; i < 4; i++) {
+						if (reasm[i].used && reasm[i].ref == ref &&
+						    reasm[i].total == total) {
+							slot = i;
+							break;
+						}
+					}
+					if (slot < 0) {
+						for (int i = 0; i < 4; i++) {
+							if (!reasm[i].used) {
+								slot = i;
+								break;
+							}
+						}
+					}
+					if (slot < 0) {
+						continue;
+					}
+					if (!reasm[slot].used || reasm[slot].ref != ref ||
+					    reasm[slot].total != total) {
+						memset(&reasm[slot], 0, sizeof(reasm[slot]));
+						reasm[slot].used = true;
+						reasm[slot].ref = ref;
+						reasm[slot].total = total;
+						strlcpy(reasm[slot].sender, sender, sizeof(reasm[slot].sender));
+					}
+					if (part >= 1 && part <= total && part <= 8 &&
+					    (reasm[slot].mask & (1u << (part - 1))) == 0) {
+						uint8_t full = total >= 8 ? 0xFF :
+						    (uint8_t)((1u << total) - 1u);
+
+						strlcpy(reasm[slot].text[part - 1], text,
+						    sizeof(reasm[slot].text[0]));
+						reasm[slot].mask |= (uint8_t)(1u << (part - 1));
+						fprintf(stderr, "[gl943-diag] sms rx part %u/%u from %s\n",
+						    part, total, sender);
+						if ((reasm[slot].mask & full) == full) {
+							char all[2048] = "";
+
+							for (int i = 0; i < total && i < 8; i++) {
+								strlcat(all, reasm[slot].text[i],
+								    sizeof(all));
+							}
+							fprintf(stderr, "[gl943-diag] sms rx from %s (concat %u): %s\n",
+							    reasm[slot].sender, ref, all);
+							reasm[slot].used = false;
+						}
+					}
+				}
+			} else {
+				fprintf(stderr, "[gl943-diag] sms rx event: %s\n", ev);
+			}
+		}
+		sleep(1);
+	}
+}
+
 int
 main(void)
 {
@@ -1191,7 +1378,9 @@ main(void)
 		service = [TelephonyService new];
 		listen_ctserver(dispatch_queue_create("com.hakios.telephonyd.ctserver", DISPATCH_QUEUE_SERIAL));
 		listen_coretelephony(service);
-
+		dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+			sms_diag_thread();
+		});
 	}
 	dispatch_main();
 }
