@@ -395,6 +395,7 @@ static struct {
 	volatile uint32_t state;
 	vm_offset_t pmu, mbox, cfg, gicd, mem;
 	uint8_t *ipc;
+	uint8_t *zmb;                   /* S5000AP: the ZMB region behind the IPC map (modem_spare's last 5 MB), mapped once */
 	struct toc_entry toc[16];
 	uint32_t ntoc;
 	const struct toc_entry *boot, *main, *vss, *nv;
@@ -2628,9 +2629,25 @@ rfs_received(const uint8_t *m, uint32_t n)
 #define RING_DATA               8u              /* ring_cfgs' "data": up ordinary buffers, down the zero-copy slots */
 #endif
 #define CH_PDP0                 10u             /* context 1's channel */
+#if CP_S5000AP
+/*
+ * S5000AP zero-copy downlink (Samsung modem_v1: link_rx_zerocopy.c): the "data" ring's downlink (ring 9, 2048
+ * slots of 8 bytes) carries only 64-bit offsets into the ZMB region, not the packets themselves. With
+ * CONFIG_CP_PKTPROC + CONFIG_CP_LINEAR_WA the ZMB region is the last 5 MB of modem_spare (CP 0x51100000, AP
+ * 0xD0000000 + 0x100000 pktproc desc + 0x1000000 pktproc data = 0xD1100000); a slot's cell is
+ * MIF_BUFF_DEFAULT_CELL_SIZE = 2048 + 512 = 2560 bytes, so 2048 slots fill the 5 MB exactly. The offset the CP
+ * expects is relative to the IPC base: sl->shmem_size = 0x500000 (IPC) + 0x4900000 (CONFIG_CP_LINEAR_WA) +
+ * 0x100000 (pktproc desc) + 0x1000000 (pktproc data) = 0x5E00000.
+ */
+#define ZMB_PA                  0xD1100000ULL
+#define ZMB_OFFSET              0x05E00000u
+#define ZMB_BYTES               0x00500000u
+#define ZMB_CELL                2560u
+#else
 #define ZMB_OFFSET              CP_IPC_BYTES    /* the "ZMC" region is right behind the IPC memory */
 #define ZMB_BYTES               0x00b00000u
 #define ZMB_CELL                4096u
+#endif
 #define ZMB_HEADROOM            64u
 #define DATA_MAX                2048u
 #define PING_ID                 0x5339u
@@ -2642,6 +2659,49 @@ zc_offset(uint32_t slot)
 	return ZMB_OFFSET + slot * ZMB_CELL + ZMB_HEADROOM;
 }
 
+/* the bytes of zero-copy slot `slot` (the CP writes the packet there): in the ZMB mapping on the S5000AP, and in
+ * the 11 MB ZMC region behind the IPC map on the S9 */
+static uint8_t *
+zc_data(uint32_t slot)
+{
+#if CP_S5000AP
+	return cp.zmb + slot * ZMB_CELL + ZMB_HEADROOM;
+#else
+	return cp.ipc + ZMB_OFFSET + slot * ZMB_CELL + ZMB_HEADROOM;
+#endif
+}
+
+/* true once the zero-copy downlink ring may be fed: its 2048 8-byte slots hold offsets into the ZMB region */
+static bool
+zc_live(void)
+{
+#if CP_S5000AP
+	static bool tried, failed;
+
+	if (cp.data_step != 3) {
+		return false;
+	}
+	if (cp.zmb != NULL) {
+		return true;
+	}
+	if (failed || tried) {
+		return false;
+	}
+	tried = true;
+	cp.zmb = (uint8_t *)hakios_physmap_wc(ZMB_PA, ZMB_BYTES);
+	if (cp.zmb == NULL) {
+		failed = true;
+		cp_say("cp: data ring: the S5000AP ZMB region (5 MB) cannot be mapped: no downlink packets can arrive\n");
+		return false;
+	}
+	cp_say("cp: data ring: the S5000AP ZMB region mapped (%u slots of %u bytes): the zero-copy downlink is live\n",
+	    (uint32_t)(ZMB_BYTES / ZMB_CELL), ZMB_CELL);
+	return true;
+#else
+	return cp.stage >= 7;
+#endif
+}
+
 /* every free slot of the zero-copy ring offered to the CP */
 static void
 zc_offer(void)
@@ -2649,9 +2709,7 @@ zc_offer(void)
 	struct ring *r = &cp.dl[RING_DATA];
 	uint32_t n = 0;
 
-	/* CP_S5000AP: the S10's data path lives elsewhere (L2B/vparam, not behind the IPC memory): no zero-copy
-	 * slots are offered to the CP by this driver until that path is implemented. */
-	if (CP_S5000AP || cp.stage < 7 || r->len < 2 || r->size != 8 || (uint32_t)r->len * ZMB_CELL > ZMB_BYTES ||
+	if (!zc_live() || r->len < 2 || r->size != 8 || (uint32_t)r->len * ZMB_CELL > ZMB_BYTES ||
 	    cp.zc_alloc >= r->len || cp.zc_pre >= r->len) {
 		return;
 	}
@@ -3291,7 +3349,7 @@ zc_receive(void)
 	uint16_t fill;
 	uint32_t budget = 64;
 
-	if (cp.stage < 7 || r->len < 2 || r->size != 8 || cp.zc_pre >= r->len) {
+	if (!zc_live() || r->len < 2 || r->size != 8 || cp.zc_pre >= r->len) {
 		return;
 	}
 	fill = ipc_rd16(r->wp);
@@ -3311,10 +3369,10 @@ zc_receive(void)
 		word = ipc_rd32(r->size_v + 4u * cp.zc_pre);
 		n = word & 0xffff;
 		memcpy(&offset, cp.ipc + r->buffers + (uint32_t)cp.zc_pre * 8u, 8);
-		if (offset != zc_offset(cp.zc_pre) || n == 0 || n > DATA_MAX) {
+		if (offset != zc_offset(cp.zc_pre) || n == 0 || n > DATA_MAX || n > ZMB_CELL - ZMB_HEADROOM) {
 			cp.data_bad++;          /* the slot's offset is not the one given, or no packet's length */
 		} else {
-			memcpy(packet, cp.ipc + zc_offset(cp.zc_pre), n);
+			memcpy(packet, zc_data(cp.zc_pre), n);
 			data_received((uint8_t)(word >> 16), packet, n);
 			bzero(packet, n);
 		}
@@ -3799,11 +3857,15 @@ data_stage(void)
 			}
 			pdp_drain();
 			if (next_say == 0) {
-				next_say = now + 60000;
+				next_say = now + 10000;
 			} else if (now >= next_say) {
-				next_say = now + 60000;
-				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu up %llu down\n", pdp.out,
-				    pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in);
+				next_say = now + 10000;
+				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
+				    "zc slots %u/%u, zmb %d; ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u)\n",
+				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
+				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
+				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
+				    cp.data_packets, cp.data_v6, cp.data_bad);
 			}
 			return NULL;
 		}
