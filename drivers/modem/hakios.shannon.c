@@ -2947,7 +2947,7 @@ ims_input(const uint8_t *p, uint32_t n)
 	if (imsp.in <= 4) {
 		say("cp: ims: downlink packet %u bytes, next header %u\n", n, n >= 40 ? p[6] : 0);
 	}
-	if (cp.ims_sip_logged < 4 && n >= 48 && p[6] == 17) {
+	if (cp.ims_sip_logged < 8 && n >= 48 && p[6] == 17) {
 		const uint8_t *u = p + 40;
 		uint32_t ulen = (uint32_t)u[4] << 8 | u[5];
 
@@ -2956,7 +2956,7 @@ ims_input(const uint8_t *p, uint32_t n)
 			uint32_t plen = ulen - 8;
 
 			if (plen >= 12 && memcmp(pl, "SIP/2.0 ", 8) == 0) {
-				char first[80] = "", wa[240] = "", sec[320] = "", hdrs[480] = "";
+				char first[80] = "", wa[240] = "", sec[320] = "", warn[360] = "", hdrs[480] = "";
 				size_t pos = 0, hlen = 0;
 
 				cp.ims_sip_logged++;
@@ -2993,6 +2993,14 @@ ims_input(const uint8_t *p, uint32_t n)
 								wa[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
 							}
 							wa[c] = 0;
+						} else if (ll >= 7 && memcmp(pl + pos, "Warning", 7) == 0) {
+							size_t c = ll < sizeof(warn) - 1 ? ll : sizeof(warn) - 1;
+
+							for (size_t k = 0; k < c; k++) {
+								uint8_t ch = pl[pos + k];
+								warn[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+							}
+							warn[c] = 0;
 						} else if (ll > 0) {
 							size_t c = ll < 96 ? ll : 96;
 
@@ -3014,6 +3022,9 @@ ims_input(const uint8_t *p, uint32_t n)
 				}
 				say("cp: ims: sip rx %.72s [WWW-Authenticate %s, Security-Server %s] (%u bytes)\n",
 				    first, wa[0] ? wa : "none", sec[0] ? sec : "none", plen);
+				if (warn[0] != 0) {
+					say("cp: ims: sip warn %s\n", warn);
+				}
 				if (wa[0] == 0 && sec[0] == 0 && hdrs[0] != 0) {
 					say("cp: ims: sip hdrs %s\n", hdrs);
 				}
@@ -4192,17 +4203,33 @@ ims_probe(void)
 	struct in6_addr a6;
 	const char *lip_s;
 	char lip[48];
-	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104];
-	char req[1280];
-	unsigned rnd = (unsigned)(now_ms() ^ 0x5a17u);
+	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104], ppi[128] = "";
+	char req[1600];
+	unsigned variant, rnd;
 	int rl;
 	size_t sent = 0;
 	errno_t ec, es;
+	static const char sec_single[] =
+	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n";
+	static const char sec_multi[] =
+	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
+	    "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
+	    "ipsec-3gpp;alg=hmac-md5-96;ealg=aes-cbc;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
+	    "ipsec-3gpp;alg=hmac-md5-96;ealg=null;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n";
 
-	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready || imsp.probes != 0) {
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready) {
 		return;
 	}
-	imsp.probes++;
+	if (imsp.probes >= 3 || (imsp.next_probe_ms != 0 && now_ms() < imsp.next_probe_ms)) {
+		return;
+	}
+	variant = imsp.probes++;
+	imsp.next_probe_ms = now_ms() + 6000;
 	memcpy(&a6, cp.ims_ip6, 16);
 	lip_s = ip6_sprintf(&a6);
 	strlcpy(lip, lip_s != NULL ? lip_s : "", sizeof(lip));
@@ -4215,6 +4242,10 @@ ims_probe(void)
 	snprintf(dom, sizeof(dom), "ims.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc);
 	snprintf(impi, sizeof(impi), "%s@%s", (const char *)cp.imsi, dom);
 	snprintf(impu, sizeof(impu), "sip:%s", impi);
+	if (variant == 2) {
+		snprintf(ppi, sizeof(ppi), "P-Preferred-Identity: <%s>\r\n", impu);
+	}
+	rnd = (unsigned)(now_ms() ^ (0x5a17u + variant * 0x101u));
 	rl = snprintf(req, sizeof(req),
 	    "REGISTER sip:%s SIP/2.0\r\n"
 	    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
@@ -4224,15 +4255,18 @@ ims_probe(void)
 	    "Call-ID: hakios%08x@[%s]\r\n"
 	    "CSeq: 1 REGISTER\r\n"
 	    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
+	    "%s"
 	    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
-	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
-	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n"
+	    "%s"
+	    "%s"
 	    "Supported: path, outbound, 100rel\r\n"
 	    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 	    "Content-Length: 0\r\n\r\n",
-	    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip);
+	    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip,
+	    variant == 1 ? "Require: sec-agree\r\nProxy-Require: sec-agree\r\n" : "",
+	    ppi, variant == 1 ? sec_multi : sec_single);
 	if (rl <= 0 || (size_t)rl >= sizeof(req)) {
-		say("cp: ims: probe REGISTER build failed (%d)\n", rl);
+		say("cp: ims: probe REGISTER v%u build failed (%d)\n", variant + 1, rl);
 		return;
 	}
 	if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
@@ -4262,7 +4296,8 @@ ims_probe(void)
 		es = sock_send(so, &mh, 0, &sent);
 	}
 	sock_close(so);
-	say("cp: ims: probe P-CSCF:5060 REGISTER connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
+	say("cp: ims: probe P-CSCF:5060 REGISTER v%u connect (%d) send (%d, %u bytes)\n", variant + 1, ec, es,
+	    (uint32_t)sent);
 }
 #endif
 
