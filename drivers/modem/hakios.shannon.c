@@ -2963,343 +2963,269 @@ pdp_input(const uint8_t *p, uint32_t n)
 }
 
 #if CP_S5000AP
-/* Temporary IMS bring-up: minimal SHA-1 / HMAC-SHA-1-96, IPv6 UDP checksum and ESP transport
- * (ealg=null, hmac-sha-1-96, TS 33.203 3GPP ipsec-3gpp). The authentication REGISTER is sent as a
- * hand-built transport-mode ESP packet from a raw IPv6 socket, and the P-CSCF's ESP reply is
- * decapsulated in ims_input() (no XNU IPsec SA registration is needed for the ealg=null case). */
-struct ims_sha1_ctx {
-	uint32_t h[5];
-	uint64_t total;
-	uint8_t buf[64];
-	size_t n;
-};
+#ifndef PF_KEY_V2
+#define PF_KEY_V2 2
+#endif
+/* Temporary IMS bring-up: PF_KEY v2 SA/SPD installation for the XNU IPsec stack. Message layout follows
+ * Samsung's libsec-ims.so IPSecInterface (SADB_ADD: msg/SA/SA2/address SRC/DST/key ENCRYPT/key AUTH;
+ * SADB_X_SPDADD: msg/policy/ipsecrequest/address SRC/DST) and bsd/netkey/key.c requirements:
+ *   - SA auth = SADB_AALG_SHA1HMAC (2), encrypt = SADB_EALG_NULL (3), mode transport (1), reqid 0;
+ *   - the empty encrypt key extension is mandatory for ESP even with ealg=null;
+ *   - key_auth is 20 bytes (IK || 0000) = 160 bits: key_mature requires 160 bits for hmac-sha1, and
+ *     HMAC zero-pads keys to 64 bytes so IK16 and IK16||0000 yield the same ICV;
+ *   - SPDADD must use satype UNSPEC (key_parse rejects ESP satype for SPD*), policy type IPSEC (2),
+ *     level REQUIRE (2) with reqid 0 (matched by the reqid-0 SA), selector prefixes /128. */
+struct ims_pfk_msg { uint8_t version, type, errno, satype; uint16_t len, reserved; uint32_t seq, pid; };
+struct ims_pfk_sa { uint16_t len, exttype; uint32_t spi; uint8_t replay, state, auth, encrypt; uint32_t flags; };
+struct ims_pfk_sa2 { uint16_t len, exttype; uint8_t mode, res1; uint16_t res2; uint32_t seq, reqid; };
+struct ims_pfk_addr { uint16_t len, exttype; uint8_t proto, prefixlen; uint16_t reserved; };
+struct ims_pfk_key { uint16_t len, exttype; uint16_t bits, reserved; };
+struct ims_pfk_policy { uint16_t len, exttype, type; uint8_t dir, reserved; uint32_t id, reserved2; };
+struct ims_pfk_req { uint16_t len, proto; uint8_t mode, level; uint16_t reqid; };
 
-static void
-ims_sha1_block(struct ims_sha1_ctx *c, const uint8_t *p)
+static socket_t ims_rx_so;
+
+static int
+ims_pfk_xchg(uint8_t *buf, size_t len)
 {
-	uint32_t w[80], a, b, cc, d, e, f, k, t;
+	socket_t so = NULL;
+	struct msghdr mh;
+	struct iovec iov;
+	uint8_t rbuf[512];
+	size_t sent = 0, recvd = 0;
+	errno_t e;
+	int ack;
 
-	for (unsigned i = 0; i < 16; i++) {
-		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 |
-		    (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+	e = sock_socket(PF_KEY, SOCK_RAW, PF_KEY_V2, NULL, NULL, &so);
+	if (e != 0) {
+		say("cp: ims: pfkey socket failed (%d)\n", e);
+		return -1;
 	}
-	for (unsigned i = 16; i < 80; i++) {
-		t = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
-		w[i] = (t << 1) | (t >> 31);
+	bzero(&mh, sizeof(mh));
+	bzero(&iov, sizeof(iov));
+	iov.iov_base = buf;
+	iov.iov_len = len;
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	e = sock_send(so, &mh, 0, &sent);
+	if (e != 0 || sent != len) {
+		say("cp: ims: pfkey send failed (%d, sent %u/%u)\n", e, (uint32_t)sent, (uint32_t)len);
+		sock_close(so);
+		return -1;
 	}
-	a = c->h[0];
-	b = c->h[1];
-	cc = c->h[2];
-	d = c->h[3];
-	e = c->h[4];
-	for (unsigned i = 0; i < 80; i++) {
-		if (i < 20) {
-			f = (b & cc) | (~b & d);
-			k = 0x5a827999u;
-		} else if (i < 40) {
-			f = b ^ cc ^ d;
-			k = 0x6ed9eba1u;
-		} else if (i < 60) {
-			f = (b & cc) | (b & d) | (cc & d);
-			k = 0x8f1bbcdcu;
-		} else {
-			f = b ^ cc ^ d;
-			k = 0xca62c1d6u;
-		}
-		t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
-		e = d;
-		d = cc;
-		cc = (b << 30) | (b >> 2);
-		b = a;
-		a = t;
+	bzero(&mh, sizeof(mh));
+	bzero(&iov, sizeof(iov));
+	iov.iov_base = rbuf;
+	iov.iov_len = sizeof(rbuf);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	e = sock_receive(so, &mh, MSG_DONTWAIT, &recvd);
+	sock_close(so);
+	if (e != 0 || recvd < sizeof(struct ims_pfk_msg)) {
+		say("cp: ims: pfkey recv failed (%d, recvd %u)\n", e, (uint32_t)recvd);
+		return -1;
 	}
-	c->h[0] += a;
-	c->h[1] += b;
-	c->h[2] += cc;
-	c->h[3] += d;
-	c->h[4] += e;
+	ack = rbuf[2];          /* sadb_msg_errno */
+	return ack;
+}
+
+static size_t
+ims_pfk_put_addr(uint8_t *buf, size_t off, uint16_t exttype, const uint8_t *addr, uint16_t port)
+{
+	struct ims_pfk_addr a;
+	struct sockaddr_in6 sa6;
+
+	bzero(&a, sizeof(a));
+	a.len = 5;              /* 8-byte header + 28-byte sockaddr_in6 + 4 pad = 40 */
+	a.exttype = exttype;
+	a.proto = 0;
+	a.prefixlen = 128;
+	memcpy(buf + off, &a, sizeof(a));
+	off += sizeof(a);
+	bzero(&sa6, sizeof(sa6));
+	sa6.sin6_len = sizeof(sa6);
+	sa6.sin6_family = AF_INET6;
+	sa6.sin6_port = htons(port);
+	memcpy(&sa6.sin6_addr, addr, 16);
+	memcpy(buf + off, &sa6, sizeof(sa6));
+	return off + 28 + 4;
+}
+
+static int
+ims_pfk_sa_add(uint32_t spi, const uint8_t *src, uint16_t sport, const uint8_t *dst, uint16_t dport, const char *tag)
+{
+	static uint8_t buf[256];
+	static uint32_t seq = 0x100;
+	struct ims_pfk_msg m;
+	struct ims_pfk_sa sa;
+	struct ims_pfk_sa2 sa2;
+	struct ims_pfk_key ke, ka;
+	uint8_t ikpad[20];
+	size_t off = 0;
+	int ack;
+
+	bzero(buf, sizeof(buf));
+	bzero(&m, sizeof(m));
+	m.version = 2;          /* PF_KEY_V2 */
+	m.type = 3;             /* SADB_ADD */
+	m.satype = 3;           /* SADB_SATYPE_ESP */
+	m.len = 21;             /* 168 bytes / 8 */
+	m.seq = ++seq;
+	memcpy(buf + off, &m, sizeof(m));
+	off += sizeof(m);
+	bzero(&sa, sizeof(sa));
+	sa.len = 2;             /* 16 bytes / 8 */
+	sa.exttype = 1;         /* SADB_EXT_SA */
+	sa.spi = htonl(spi);
+	sa.replay = 4;
+	sa.state = 0;
+	sa.auth = 2;            /* SADB_AALG_SHA1HMAC (XNU value) */
+	sa.encrypt = 3;         /* SADB_EALG_NULL (XNU value) */
+	memcpy(buf + off, &sa, sizeof(sa));
+	off += sizeof(sa);
+	bzero(&sa2, sizeof(sa2));
+	sa2.len = 2;            /* 16 bytes / 8 */
+	sa2.exttype = 19;       /* SADB_X_EXT_SA2 */
+	sa2.mode = 1;           /* IPSEC_MODE_TRANSPORT */
+	sa2.seq = 0;
+	sa2.reqid = 0;
+	memcpy(buf + off, &sa2, sizeof(sa2));
+	off += sizeof(sa2);
+	off = ims_pfk_put_addr(buf, off, 5, src, sport);
+	off = ims_pfk_put_addr(buf, off, 6, dst, dport);
+	bzero(&ke, sizeof(ke));
+	ke.len = 1;             /* empty encrypt key extension, 8 bytes / 8 */
+	ke.exttype = 9;         /* SADB_EXT_KEY_ENCRYPT */
+	ke.bits = 0;
+	memcpy(buf + off, &ke, sizeof(ke));
+	off += sizeof(ke);
+	bzero(&ka, sizeof(ka));
+	ka.len = 4;             /* 8-byte header + 20-byte key + 4 pad = 32 */
+	ka.exttype = 8;         /* SADB_EXT_KEY_AUTH */
+	ka.bits = 160;          /* IK || 0000, see comment above */
+	memcpy(buf + off, &ka, sizeof(ka));
+	off += sizeof(ka);
+	bzero(ikpad, sizeof(ikpad));
+	memcpy(ikpad, cp.ims_ik, 16);
+	memcpy(buf + off, ikpad, 20);
+	bzero(ikpad, sizeof(ikpad));
+	off += 20 + 4;
+	if (off != 168) {
+		say("cp: ims: pfkey SA length mismatch (%u)\n", (uint32_t)off);
+		return -1;
+	}
+	ack = ims_pfk_xchg(buf, off);
+	bzero(buf, 32);
+	say("cp: ims: pfkey SA add %s spi %08x ack %d\n", tag, spi, ack);
+	return ack;
+}
+
+static int
+ims_pfk_spd_add(uint8_t dir, const uint8_t *src, uint16_t sport, const uint8_t *dst, uint16_t dport)
+{
+	static uint8_t buf[256];
+	static uint32_t seq = 0x200;
+	struct ims_pfk_msg m;
+	struct ims_pfk_policy p;
+	struct ims_pfk_req r;
+	size_t off = 0;
+	int ack;
+
+	bzero(buf, sizeof(buf));
+	bzero(&m, sizeof(m));
+	m.version = 2;
+	m.type = 14;            /* SADB_X_SPDADD */
+	m.satype = 0;           /* SADB_SATYPE_UNSPEC */
+	m.len = 15;             /* 120 bytes / 8 */
+	m.seq = ++seq;
+	memcpy(buf + off, &m, sizeof(m));
+	off += sizeof(m);
+	bzero(&p, sizeof(p));
+	p.len = 3;              /* 16-byte policy + 8-byte request = 24 / 8 */
+	p.exttype = 18;         /* SADB_X_EXT_POLICY */
+	p.type = 2;             /* IPSEC_POLICY_IPSEC */
+	p.dir = dir;            /* 1 inbound / 2 outbound */
+	memcpy(buf + off, &p, sizeof(p));
+	off += sizeof(p);
+	bzero(&r, sizeof(r));
+	r.len = (uint16_t)sizeof(r);
+	r.proto = 50;           /* IPPROTO_ESP */
+	r.mode = 1;             /* IPSEC_MODE_TRANSPORT */
+	r.level = 2;            /* IPSEC_LEVEL_REQUIRE */
+	r.reqid = 0;
+	memcpy(buf + off, &r, sizeof(r));
+	off += sizeof(r);
+	off = ims_pfk_put_addr(buf, off, 5, src, sport);
+	off = ims_pfk_put_addr(buf, off, 6, dst, dport);
+	if (off != 120) {
+		say("cp: ims: pfkey SPD length mismatch (%u)\n", (uint32_t)off);
+		return -1;
+	}
+	ack = ims_pfk_xchg(buf, off);
+	say("cp: ims: pfkey SPD add dir %u ack %d\n", dir, ack);
+	return ack;
+}
+
+static int
+ims_pfk_install(void)
+{
+	int ack;
+
+	/* Outbound SA: UE port-c 5070 -> P-CSCF port-s; SPI = Security-Server spi-s. */
+	ack = ims_pfk_sa_add(cp.ims_srv_spi_s, cp.ims_ip6, 5070, cp.ims_pcscf6[0], cp.ims_srv_port_s, "out");
+	if (ack != 0) {
+		return -1;
+	}
+	/* Inbound SA: P-CSCF port-c -> UE port-s 5071; SPI = our Security-Client spi-s (10753 = 0x2a01). */
+	ack = ims_pfk_sa_add(0x2a01u, cp.ims_pcscf6[0], cp.ims_srv_port_c, cp.ims_ip6, 5071, "in");
+	if (ack != 0) {
+		return -1;
+	}
+	ack = ims_pfk_spd_add(2, cp.ims_ip6, 5070, cp.ims_pcscf6[0], cp.ims_srv_port_s);
+	if (ack != 0) {
+		return -1;
+	}
+	ack = ims_pfk_spd_add(1, cp.ims_pcscf6[0], cp.ims_srv_port_c, cp.ims_ip6, 5071);
+	if (ack != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+static errno_t
+ims_auth_rx_open(void)
+{
+	socket_t so = NULL;
+	struct sockaddr_in6 local;
+	errno_t e;
+
+	if (ims_rx_so != NULL) {
+		return 0;
+	}
+	e = sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so);
+	if (e != 0) {
+		return e;
+	}
+	bzero(&local, sizeof(local));
+	local.sin6_len = sizeof(local);
+	local.sin6_family = AF_INET6;
+	local.sin6_port = htons(5071);
+	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
+	e = sock_bind(so, (struct sockaddr *)(void *)&local);
+	if (e != 0) {
+		sock_close(so);
+		return e;
+	}
+	ims_rx_so = so;
+	return 0;
 }
 
 static void
-ims_sha1_init(struct ims_sha1_ctx *c)
+ims_auth_rx_close(void)
 {
-	c->h[0] = 0x67452301u;
-	c->h[1] = 0xefcdab89u;
-	c->h[2] = 0x98badcfeu;
-	c->h[3] = 0x10325476u;
-	c->h[4] = 0xc3d2e1f0u;
-	c->total = 0;
-	c->n = 0;
-}
-
-static void
-ims_sha1_update(struct ims_sha1_ctx *c, const uint8_t *p, size_t len)
-{
-	c->total += len;
-	while (len > 0) {
-		size_t take = 64 - c->n;
-
-		if (take > len) {
-			take = len;
-		}
-		memcpy(c->buf + c->n, p, take);
-		c->n += take;
-		p += take;
-		len -= take;
-		if (c->n == 64) {
-			ims_sha1_block(c, c->buf);
-			c->n = 0;
-		}
-	}
-}
-
-static void
-ims_sha1_final(struct ims_sha1_ctx *c, uint8_t out[20])
-{
-	uint64_t bits = c->total * 8;
-	uint8_t pad[72];
-	size_t plen;
-
-	bzero(pad, sizeof(pad));
-	pad[0] = 0x80;
-	plen = (c->n < 56) ? (56 - c->n) : (120 - c->n);
-	ims_sha1_update(c, pad, plen);
-	bzero(pad, sizeof(pad));
-	for (unsigned i = 0; i < 8; i++) {
-		pad[i] = (uint8_t)(bits >> (56 - 8 * i));
-	}
-	ims_sha1_update(c, pad, 8);
-	for (unsigned i = 0; i < 5; i++) {
-		out[4 * i] = (uint8_t)(c->h[i] >> 24);
-		out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
-		out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
-		out[4 * i + 3] = (uint8_t)c->h[i];
-	}
-}
-
-static void
-ims_hmac_sha1_96(const uint8_t *key, size_t keylen, const uint8_t *data, size_t len, uint8_t out[12])
-{
-	struct ims_sha1_ctx c;
-	uint8_t k[64], ip[64], op[64], inner[20], digest[20];
-
-	bzero(k, sizeof(k));
-	if (keylen > 64) {
-		ims_sha1_init(&c);
-		ims_sha1_update(&c, key, keylen);
-		ims_sha1_final(&c, k);
-	} else {
-		memcpy(k, key, keylen);
-	}
-	for (unsigned i = 0; i < 64; i++) {
-		ip[i] = k[i] ^ 0x36;
-		op[i] = k[i] ^ 0x5c;
-	}
-	ims_sha1_init(&c);
-	ims_sha1_update(&c, ip, 64);
-	ims_sha1_update(&c, data, len);
-	ims_sha1_final(&c, inner);
-	ims_sha1_init(&c);
-	ims_sha1_update(&c, op, 64);
-	ims_sha1_update(&c, inner, 20);
-	ims_sha1_final(&c, digest);
-	memcpy(out, digest, 12);
-	bzero(k, sizeof(k));
-	bzero(ip, sizeof(ip));
-	bzero(op, sizeof(op));
-	bzero(inner, sizeof(inner));
-	bzero(digest, sizeof(digest));
-}
-
-static uint32_t
-ims_csum16(uint32_t sum, const uint8_t *p, uint32_t len)
-{
-	while (len >= 2) {
-		sum += ((uint32_t)p[0] << 8) | p[1];
-		p += 2;
-		len -= 2;
-	}
-	if (len != 0) {
-		sum += (uint32_t)p[0] << 8;
-	}
-	return sum;
-}
-
-static uint16_t
-ims_udp6_csum(const uint8_t *src, const uint8_t *dst, const uint8_t *udp, uint32_t ulen)
-{
-	uint32_t sum = 0;
-
-	sum = ims_csum16(sum, src, 16);
-	sum = ims_csum16(sum, dst, 16);
-	sum += (ulen >> 16) & 0xffffu;
-	sum += ulen & 0xffffu;
-	sum += 17;
-	sum = ims_csum16(sum, udp, ulen);
-	while ((sum >> 16) != 0) {
-		sum = (sum & 0xffffu) + (sum >> 16);
-	}
-	sum = ~sum & 0xffffu;
-	return (uint16_t)(sum == 0 ? 0xffffu : sum);
-}
-
-static void
-ims_esp_send(const char *sip, size_t siplen, uint16_t sport, uint16_t dport, uint32_t spi)
-{
-	static uint8_t esp[2048];
-	static uint8_t frag[1500];
-	uint32_t seq = ++cp.ims_esp_seq;
-	uint32_t ulen = (uint32_t)siplen + 8, total, body, padlen, elen;
-	uint32_t frag_id, off = 0;
-	unsigned nfrag = 0;
-	uint16_t usum;
-	bool ok = true;
-
-	total = 8 + ulen + 2;
-	padlen = (4 - (total % 4)) % 4;
-	total += padlen;
-	if (total + 12 > sizeof(esp)) {
-		say("cp: ims: ESP build overflow (%u)\n", total);
-		return;
-	}
-	bzero(esp, total + 12);
-	esp[0] = (uint8_t)(spi >> 24);
-	esp[1] = (uint8_t)(spi >> 16);
-	esp[2] = (uint8_t)(spi >> 8);
-	esp[3] = (uint8_t)spi;
-	esp[4] = (uint8_t)(seq >> 24);
-	esp[5] = (uint8_t)(seq >> 16);
-	esp[6] = (uint8_t)(seq >> 8);
-	esp[7] = (uint8_t)seq;
-	esp[8] = (uint8_t)(sport >> 8);
-	esp[9] = (uint8_t)sport;
-	esp[10] = (uint8_t)(dport >> 8);
-	esp[11] = (uint8_t)dport;
-	esp[12] = (uint8_t)(ulen >> 8);
-	esp[13] = (uint8_t)ulen;
-	esp[14] = 0;
-	esp[15] = 0;
-	memcpy(esp + 16, sip, siplen);
-	usum = ims_udp6_csum(cp.ims_ip6, cp.ims_pcscf6[0], esp + 8, ulen);
-	esp[14] = (uint8_t)(usum >> 8);
-	esp[15] = (uint8_t)usum;
-	for (uint32_t i = 0; i < padlen; i++) {
-		esp[8 + ulen + i] = (uint8_t)(i + 1);
-	}
-	esp[8 + ulen + padlen] = (uint8_t)padlen;
-	esp[8 + ulen + padlen + 1] = 17;
-	body = 8 + ulen + padlen + 2;
-	ims_hmac_sha1_96(cp.ims_ik, 16, esp, body, esp + body);
-	elen = body + 12;
-	/* The kernel raw IPPROTO_ESP socket is owned by XNU's IPsec stack (sock_socket fails), so the
-	 * outer IPv6 header is built here and the transport-mode ESP packet is handed straight to the
-	 * CID-2 data ring: one IPv6 packet when it fits the 1500-byte bearer MTU, otherwise IPv6 source
-	 * fragments on 8-byte boundaries with a Fragment header (Next Header 50 = ESP). */
-	frag_id = (uint32_t)now_ms() ^ (spi << 8) ^ seq;
-	if (40 + elen <= 1500) {
-		bzero(frag, 40);
-		frag[0] = 0x60;
-		frag[4] = (uint8_t)(elen >> 8);
-		frag[5] = (uint8_t)elen;
-		frag[6] = 50;
-		frag[7] = 64;
-		memcpy(frag + 8, cp.ims_ip6, 16);
-		memcpy(frag + 24, cp.ims_pcscf6[0], 16);
-		memcpy(frag + 40, esp, elen);
-		ok = ring_send(RING_DATA, frag, 40 + elen, true, (CH_PDP0 + IMS_CID - 1u) << 16);
-		nfrag = 1;
-	} else {
-		const uint32_t chunk = 1448; /* 40 IPv6 + 8 Fragment + 1448 = 1496 <= 1500, 8-byte aligned */
-
-		while (off < elen) {
-			uint32_t take = elen - off;
-			bool more;
-			uint32_t plen;
-			uint16_t fo;
-
-			if (take > chunk) {
-				take = chunk;
-			}
-			more = (off + take) < elen;
-			plen = 8 + take;
-			bzero(frag, 48);
-			frag[0] = 0x60;
-			frag[4] = (uint8_t)(plen >> 8);
-			frag[5] = (uint8_t)plen;
-			frag[6] = 44;
-			frag[7] = 64;
-			memcpy(frag + 8, cp.ims_ip6, 16);
-			memcpy(frag + 24, cp.ims_pcscf6[0], 16);
-			frag[40] = 50;
-			frag[41] = 0;
-			fo = (uint16_t)((((off >> 3) & 0x1fffu) << 3) | (more ? 1u : 0u));
-			frag[42] = (uint8_t)(fo >> 8);
-			frag[43] = (uint8_t)fo;
-			frag[44] = (uint8_t)(frag_id >> 24);
-			frag[45] = (uint8_t)(frag_id >> 16);
-			frag[46] = (uint8_t)(frag_id >> 8);
-			frag[47] = (uint8_t)frag_id;
-			memcpy(frag + 48, esp + off, take);
-			if (!ring_send(RING_DATA, frag, 48 + take, true, (CH_PDP0 + IMS_CID - 1u) << 16)) {
-				ok = false;
-			}
-			off += take;
-			nfrag++;
-		}
-	}
-	say("cp: ims: ESP send spi %08x seq %u (%u->%u) %u bytes in %u frag(s) ring %s\n", spi, seq, sport, dport,
-	    elen, nfrag, ok ? "ok" : "fail");
-	bzero(esp, sizeof(esp));
-}
-
-static void
-ims_esp_input(const uint8_t *p, uint32_t n)
-{
-	const uint8_t *esp = p + 40;
-	uint32_t elen = n - 40, spi, seq, body, padlen, udp_len, plen;
-	uint8_t want[12];
-	bool ok;
-
-	if (elen < 22) {
-		say("cp: ims: esp rx short (%u bytes)\n", elen);
-		return;
-	}
-	spi = ((uint32_t)esp[0] << 24) | ((uint32_t)esp[1] << 16) | ((uint32_t)esp[2] << 8) | esp[3];
-	seq = ((uint32_t)esp[4] << 24) | ((uint32_t)esp[5] << 16) | ((uint32_t)esp[6] << 8) | esp[7];
-	body = elen - 12;
-	ims_hmac_sha1_96(cp.ims_ik, 16, esp, body, want);
-	ok = memcmp(want, esp + body, 12) == 0;
-	padlen = esp[body - 1];
-	if (padlen + 2 > body - 8) {
-		say("cp: ims: esp rx spi %08x seq %u icv %s bad padlen %u\n", spi, seq, ok ? "ok" : "bad", padlen);
-		return;
-	}
-	udp_len = body - 8 - padlen - 2;
-	{
-		const uint8_t *udp = esp + 8;
-		const uint8_t *pl = udp + 8;
-		uint16_t sport, dport;
-
-		if (udp_len < 8) {
-			say("cp: ims: esp rx spi %08x seq %u icv %s short udp\n", spi, seq, ok ? "ok" : "bad");
-			return;
-		}
-		sport = (uint16_t)((uint16_t)udp[0] << 8 | udp[1]);
-		dport = (uint16_t)((uint16_t)udp[2] << 8 | udp[3]);
-		plen = udp_len - 8;
-		say("cp: ims: esp rx spi %08x seq %u icv %s next %u (udp %u->%u, %u bytes)\n", spi, seq,
-		    ok ? "ok" : "bad", esp[body - 2], sport, dport, plen);
-		cp.ims_esp_rx = true;
-		if (plen >= 12 && memcmp(pl, "SIP/2.0 ", 8) == 0) {
-			char line[120];
-			size_t c = plen < 100 ? (size_t)plen : 100, k;
-
-			for (k = 0; k < c && pl[k] != '\r' && pl[k] != '\n'; k++) {
-				line[k] = (pl[k] >= 0x20 && pl[k] < 0x7f) ? (char)pl[k] : '.';
-			}
-			line[k] = 0;
-			say("cp: ims: esp sip %.100s (total %u bytes)\n", line, plen);
-		}
+	if (ims_rx_so != NULL) {
+		sock_close(ims_rx_so);
+		ims_rx_so = NULL;
 	}
 }
 
@@ -3464,10 +3390,6 @@ ims_input(const uint8_t *p, uint32_t n)
 	unsigned int chunks = 1;
 	mbuf_t m = NULL;
 
-	if (n >= 42 && (p[0] >> 4) == 6 && p[6] == 50) {
-		ims_esp_input(p, n);
-		return;
-	}
 	if (imsp.ifp == NULL || n == 0 || n > DATA_MAX ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, n, &chunks, &m) != 0) {
 		imsp.dropped_in++;
@@ -4769,7 +4691,7 @@ ims_if_attach(void)
 
 /* Send one UDP datagram to P-CSCF:5060 class socket from the IMS IPv6 address (source port 5062). */
 static errno_t
-ims_udp_xchg(const char *req, size_t rl, uint16_t dport, int *pes, size_t *psent)
+ims_udp_xchg(const char *req, size_t rl, uint16_t sport, uint16_t dport, int *pes, size_t *psent)
 {
 	socket_t so = NULL;
 	struct sockaddr_in6 to6, local;
@@ -4785,7 +4707,7 @@ ims_udp_xchg(const char *req, size_t rl, uint16_t dport, int *pes, size_t *psent
 	bzero(&local, sizeof(local));
 	local.sin6_len = sizeof(local);
 	local.sin6_family = AF_INET6;
-	local.sin6_port = htons(5062);
+	local.sin6_port = htons(sport);
 	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
 	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
 	bzero(&to6, sizeof(to6));
@@ -4880,7 +4802,7 @@ ims_probe(void)
 			say("cp: ims: initial REGISTER build failed (%d)\n", rl);
 			return;
 		}
-		ec = ims_udp_xchg(req, (size_t)rl, 5060, &es, &sent);
+		ec = ims_udp_xchg(req, (size_t)rl, 5062, 5060, &es, &sent);
 		cp.ims_phase = 1;
 		cp.ims_phase_ms = now;
 		say("cp: ims: probe REGISTER initial connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
@@ -4984,20 +4906,61 @@ ims_probe(void)
 			say("cp: ims: AUTH REGISTER build failed (%d)\n", rl);
 			return;
 		}
+		if (ims_auth_rx_open() != 0) {
+			cp.ims_phase = 5;
+			say("cp: ims: AUTH rx socket failed\n");
+			return;
+		}
+		if (ims_pfk_install() != 0) {
+			ims_auth_rx_close();
+			cp.ims_phase = 5;
+			say("cp: ims: IPsec setup failed\n");
+			return;
+		}
+		ec = ims_udp_xchg(req, (size_t)rl, 5070, cp.ims_srv_port_s, &es, &sent);
 		cp.ims_auth_logged = cp.ims_sip_logged;
 		cp.ims_esp_rx = false;
 		cp.ims_phase = 4;
 		cp.ims_phase_ms = now;
-		ims_esp_send(req, (size_t)rl, 5070, cp.ims_srv_port_s, cp.ims_srv_spi_s);
+		say("cp: ims: probe AUTH REGISTER connect (%d) send (%d, %u bytes) via IPsec 5070->%u\n", ec, es,
+		    (uint32_t)sent, cp.ims_srv_port_s);
 		return;
 	}
 	if (cp.ims_phase == 4) {
+		if (ims_rx_so != NULL) {
+			struct msghdr mh;
+			struct iovec iov;
+			static uint8_t rbuf[1200];
+			size_t rl = 0;
+			errno_t re;
+
+			bzero(&mh, sizeof(mh));
+			bzero(&iov, sizeof(iov));
+			iov.iov_base = rbuf;
+			iov.iov_len = sizeof(rbuf);
+			mh.msg_iov = &iov;
+			mh.msg_iovlen = 1;
+			re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
+			if (re == 0 && rl >= 12) {
+				char line[128];
+				size_t c = rl < 110 ? rl : 110, k;
+
+				for (k = 0; k < c && rbuf[k] != '\r' && rbuf[k] != '\n'; k++) {
+					line[k] = (rbuf[k] >= 0x20 && rbuf[k] < 0x7f) ? (char)rbuf[k] : '.';
+				}
+				line[k] = 0;
+				say("cp: ims: AUTH REGISTER reply %.110s (%u bytes)\n", line, (uint32_t)rl);
+				cp.ims_esp_rx = true;
+			}
+		}
 		if (cp.ims_esp_rx || cp.ims_sip_logged != cp.ims_auth_logged) {
+			ims_auth_rx_close();
 			cp.ims_phase = 5;
 			say("cp: ims: AUTH REGISTER got a reply\n");
 		} else if (now - cp.ims_phase_ms > 12000) {
+			ims_auth_rx_close();
 			cp.ims_phase = 5;
-			say("cp: ims: AUTH REGISTER no reply (ESP)\n");
+			say("cp: ims: AUTH REGISTER no reply (IPsec)\n");
 		}
 	}
 }
