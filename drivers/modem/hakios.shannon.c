@@ -2848,6 +2848,7 @@ static struct {
 	uint8_t pkt[PDP_QUEUE][DATA_MAX];
 	uint64_t in, in_bytes, out, out_bytes, dropped_in, dropped_out;
 	bool addressed, addressed6, routed, capped, plumber;
+	bool clat;                      /* gl910: iOS CLAT46 is configured on pdp_ip0 for the IPv6-only context */
 } pdp;
 
 /* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped (0: no limit; gl909 made
@@ -3220,6 +3221,131 @@ pdp_attach(void)
 		}
 		sock_close(so);
 		so = NULL;
+	}
+#endif
+#if CP_S5000AP
+	/*
+	 * gl910: the S5000AP's ctnet context is IPv6-only (the CP gives no IPv4 address, while the official Android
+	 * gets IPv4+IPv6 on the same SIM/network). iOS can still carry IPv4 over it with its own CLAT46 (RFC 6877 /
+	 * RFC 6146; XNU dlil_clat46()/dlil_clat64()): IPv4 sockets use 192.0.0.2/32 on pdp_ip0; dlil translates their
+	 * packets to IPv6 to 64:ff9b::<v4> from a CLAT46 address in the context's /64, sent up the data ring, and
+	 * translates the replies addressed to that CLAT46 address back to 192.0.0.2. The XNU pieces are enabled the
+	 * way IPMonitor's CLAT setup does it: the NAT64 prefix (SIOCSIFNAT64PREFIX; XNU's prefix_len is in bytes, 12
+	 * for /96), an IN6_IFF_CLAT46 address, IFEF_CLAT46 (SIOCCLAT46_START; it only sets the interface flag when
+	 * there is no autoconf prefix), the CLAT IPv4 address and an IPv4 default route through pdp_ip0.
+	 */
+	if (cp.have6 && pdp.addressed6 && !pdp.clat) {
+		struct if_nat64req {
+			char ifnat64_name[IFNAMSIZ];
+			struct {
+				struct in6_addr ipv6_prefix;
+				uint32_t prefix_len;
+			} ifnat64_prefixes[4];
+		} nr;
+		struct in6_aliasreq clat6;
+		struct in6_ifreq creq;
+		struct in_aliasreq clat4;
+		socket_t so6 = NULL;
+		errno_t ep = -1, ec = -1, ef = -1, e4 = -1, er = -1;
+
+		if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so6) == 0) {
+			bzero(&nr, sizeof(nr));
+			strlcpy(nr.ifnat64_name, "pdp_ip0", sizeof(nr.ifnat64_name));
+			nr.ifnat64_prefixes[0].ipv6_prefix.s6_addr[0] = 0x00;
+			nr.ifnat64_prefixes[0].ipv6_prefix.s6_addr[1] = 0x64;
+			nr.ifnat64_prefixes[0].ipv6_prefix.s6_addr[2] = 0xff;
+			nr.ifnat64_prefixes[0].ipv6_prefix.s6_addr[3] = 0x9b;
+			nr.ifnat64_prefixes[0].prefix_len = 12;         /* 96 bits (bytes, as ifnet_set_nat64prefix expects) */
+			ep = sock_ioctl(so6, SIOCSIFNAT64PREFIX, &nr);
+			if (ep == 0) {
+				/* the CLAT46 IPv6 address: the context's /64 prefix + ::192.0.0.2 */
+				bzero(&clat6, sizeof(clat6));
+				strlcpy(clat6.ifra_name, "pdp_ip0", sizeof(clat6.ifra_name));
+				clat6.ifra_addr.sin6_len = clat6.ifra_prefixmask.sin6_len = sizeof(struct sockaddr_in6);
+				clat6.ifra_addr.sin6_family = clat6.ifra_prefixmask.sin6_family = AF_INET6;
+				memcpy(&clat6.ifra_addr.sin6_addr, cp.ip6, 8);
+				clat6.ifra_addr.sin6_addr.s6_addr[12] = 0xc0;
+				clat6.ifra_addr.sin6_addr.s6_addr[15] = 0x02;
+				memset(&clat6.ifra_prefixmask.sin6_addr, 0xff, sizeof(struct in6_addr));
+				clat6.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
+				clat6.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
+				clat6.ifra_flags = IN6_IFF_CLAT46 | IN6_IFF_NODAD;
+				ec = sock_ioctl(so6, SIOCAIFADDR_IN6, &clat6);
+				if (ec == 0) {
+					bzero(&creq, sizeof(creq));
+					strlcpy(creq.ifr_name, "pdp_ip0", sizeof(creq.ifr_name));
+					ef = sock_ioctl(so6, SIOCCLAT46_START, &creq);
+				}
+			}
+			sock_close(so6);
+			so6 = NULL;
+		}
+		if (ep == 0 && ec == 0 && ef == 0) {
+			socket_t so4 = NULL;
+
+			if (sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so4) == 0) {
+				struct sockaddr_in *a = (struct sockaddr_in *)&clat4.ifra_addr;
+				struct sockaddr_in *d = (struct sockaddr_in *)&clat4.ifra_broadaddr;
+				struct sockaddr_in *m = (struct sockaddr_in *)&clat4.ifra_mask;
+				static const uint8_t clat4_addr[4] = { 192, 0, 0, 2 };
+
+				bzero(&clat4, sizeof(clat4));
+				strlcpy(clat4.ifra_name, "pdp_ip0", sizeof(clat4.ifra_name));
+				a->sin_len = d->sin_len = m->sin_len = sizeof(struct sockaddr_in);
+				a->sin_family = d->sin_family = m->sin_family = AF_INET;
+				memcpy(&a->sin_addr, clat4_addr, 4);
+				memcpy(&d->sin_addr, clat4_addr, 4);
+				m->sin_addr.s_addr = 0xffffffffu;
+				e4 = sock_ioctl(so4, SIOCAIFADDR, &clat4);
+				sock_close(so4);
+				so4 = NULL;
+			}
+		}
+		if (e4 == 0 && !pdp.routed) {
+			socket_t sor = NULL;
+
+			if (sock_socket(PF_ROUTE, SOCK_RAW, AF_INET, NULL, NULL, &sor) == 0) {
+				struct {
+					struct rt_msghdr h;
+					struct sockaddr_in dst;
+					struct sockaddr_dl gw;
+					struct sockaddr_in mask;
+				} msg;
+				struct iovec iov = { &msg, sizeof(msg) };
+				struct msghdr mh;
+				size_t sent = 0;
+
+				bzero(&msg, sizeof(msg));
+				msg.h.rtm_msglen = sizeof(msg);
+				msg.h.rtm_version = RTM_VERSION;
+				msg.h.rtm_type = RTM_ADD;
+				msg.h.rtm_flags = RTF_UP | RTF_STATIC;
+				msg.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+				msg.h.rtm_seq = 1;
+				msg.dst.sin_len = msg.mask.sin_len = sizeof(struct sockaddr_in);
+				msg.dst.sin_family = msg.mask.sin_family = AF_INET;
+				msg.gw.sdl_len = sizeof(msg.gw);
+				msg.gw.sdl_family = AF_LINK;
+				msg.gw.sdl_index = (u_short)ifnet_index(pdp.ifp);
+				msg.gw.sdl_type = IFT_CELLULAR;
+				bzero(&mh, sizeof(mh));
+				mh.msg_iov = &iov;
+				mh.msg_iovlen = 1;
+				er = sock_send(sor, &mh, 0, &sent);
+				if (er == 0) {
+					pdp.routed = true;
+				}
+				sock_close(sor);
+				sor = NULL;
+			}
+		}
+		if (ep == 0 && ec == 0 && ef == 0 && e4 == 0) {
+			pdp.clat = true;
+		}
+		cp_say("cp: pdp_ip0: CLAT46 for the IPv6-only context: NAT64 64:ff9b::/96 (%d), CLAT IPv6 in the context's /64 (%d), "
+		    "IFEF_CLAT46 (%d), CLAT IPv4 192.0.0.2/32 (%d), IPv4 default route %s (%d): %s\n", ep, ec, ef, e4,
+		    er == 0 ? "added" : er == EEXIST ? "already there" : "not added", er,
+		    pdp.clat ? "IPv4 over CLAT is on" : "IPv4 over CLAT is NOT on");
 	}
 #endif
 }
@@ -4069,12 +4195,12 @@ data_stage(void)
 				next_say = now + 10000;
 				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
 				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u); "
-				    "pktproc fore %u rear %u bad %u\n",
+				    "pktproc fore %u rear %u bad %u, clat %d\n",
 				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
 				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.ul[RING_DATA].wp), ipc_rd16(cp.ul[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
-				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad);
+				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad, pdp.clat ? 1 : 0);
 			}
 			return NULL;
 		}
