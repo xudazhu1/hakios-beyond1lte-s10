@@ -457,6 +457,7 @@ static struct {
 	uint8_t ims_refresh_cnt;
 	bool ims_registered;
 	bool ims_refresh_tried;
+	uint8_t ims_renew_round;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -4784,7 +4785,11 @@ ims_udp_xchg(const char *req, size_t rl, uint16_t sport, uint16_t dport, int *pe
 	local.sin6_family = AF_INET6;
 	local.sin6_port = htons(sport);
 	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
-	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
+	{
+		errno_t eb = sock_bind(so, (struct sockaddr *)(void *)&local);
+
+		say("cp: ims: udp bind port %u -> %d\n", (unsigned)sport, (int)eb);
+	}
 	bzero(&to6, sizeof(to6));
 	to6.sin6_len = sizeof(to6);
 	to6.sin6_family = AF_INET6;
@@ -5022,6 +5027,7 @@ ims_probe(void)
 				}
 				line[k] = 0;
 				say("cp: ims: AUTH REGISTER reply %.110s (%u bytes)\n", line, (uint32_t)rl);
+				ims_log_blob("auth rsp", rbuf, rl);
 				if (strncmp(line, "SIP/2.0 200", 11) == 0) {
 					uint32_t exp = ims_parse_expires(rbuf, rl);
 
@@ -5063,8 +5069,40 @@ ims_probe(void)
 			return;
 		}
 		{
+			char ha1[33], ha2[33], resp[33], a1[192], a2[192], hb[192], uri[96], sec_flush[360];
 			unsigned branch = (unsigned)(now ^ 0x7b1du);
+			unsigned round = ++cp.ims_renew_round;
+			uint32_t rspic = 10752u + 2u * round, rspis = 10753u + 2u * round;
+			uint16_t rsportc = (uint16_t)(5070u + 2u * round);
+			int n;
 
+			n = snprintf(sec_flush, sizeof(sec_flush),
+			    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
+			    "spi-c=%u;spi-s=%u;port-c=%u;port-s=5071, "
+			    "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;"
+			    "spi-c=%u;spi-s=%u;port-c=%u;port-s=5071\r\n",
+			    rspic, rspis, rsportc, rspic, rspis, rsportc);
+			if (n <= 0 || (size_t)n >= sizeof(sec_flush)) {
+				ims_auth_rx_close();
+				cp.ims_reg_ms = now;
+				return;
+			}
+			snprintf(uri, sizeof(uri), "sip:%s", dom);
+			n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
+			if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
+				ims_auth_rx_close();
+				cp.ims_reg_ms = now;
+				return;
+			}
+			memcpy(a1 + n, cp.ims_res, cp.ims_res_len);
+			md5_hex((const uint8_t *)a1, (uint32_t)((size_t)n + cp.ims_res_len), ha1);
+			bzero(a1, sizeof(a1));
+			n = snprintf(a2, sizeof(a2), "REGISTER:%s", uri);
+			md5_hex((const uint8_t *)a2, (uint32_t)n, ha2);
+			bzero(a2, sizeof(a2));
+			n = snprintf(hb, sizeof(hb), "%s:%s:%s", ha1, cp.ims_nonce, ha2);
+			md5_hex((const uint8_t *)hb, (uint32_t)n, resp);
+			bzero(hb, sizeof(hb));
 			cp.ims_cseq++;
 			rl = snprintf(req, sizeof(req),
 			    "REGISTER sip:%s SIP/2.0\r\n"
@@ -5075,6 +5113,8 @@ ims_probe(void)
 			    "Call-ID: hakios%08x@[%s]\r\n"
 			    "CSeq: %u REGISTER\r\n"
 			    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
+			    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
+			    "response=\"%s\", algorithm=%s\r\n"
 			    "Security-Verify: %s\r\n"
 			    "Require: sec-agree\r\n"
 			    "Proxy-Require: sec-agree\r\n"
@@ -5084,14 +5124,16 @@ ims_probe(void)
 			    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 			    "Content-Length: 0\r\n\r\n",
 			    dom, lip, branch, impu, cp.ims_reg_rnd ^ 0x3c3cu, impu, cp.ims_reg_rnd ^ 0x9e37u, lip,
-			    cp.ims_cseq, cp.imsi, lip,
-			    cp.ims_sec_server, sec_multi);
+			    cp.ims_cseq, cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
+			    cp.ims_sec_server, sec_flush);
 			if (rl <= 0 || (size_t)rl >= sizeof(req)) {
 				ims_auth_rx_close();
 				say("cp: ims: REFRESH REGISTER build failed (%d)\n", rl);
 				cp.ims_reg_ms = now;
 				return;
 			}
+			say("cp: ims: renew round %u sec-client spi-c %u spi-s %u port-c %u\n",
+			    round, rspic, rspis, (unsigned)rsportc);
 			ims_log_blob("refresh req", (const uint8_t *)req, (size_t)rl);
 			cp.ims_refresh_tried = true;
 			ec = ims_udp_xchg(req, (size_t)rl, 5070, cp.ims_srv_port_s, &es, &sent);
