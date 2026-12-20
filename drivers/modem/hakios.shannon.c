@@ -5055,10 +5055,9 @@ ims_probe(void)
 		return;
 	}
 	if (cp.ims_phase == 6) {
-		/* First refresh is accelerated to 15 s for this diagnostic capture; failed refreshes retry
-		 * every 20 s, successful ones use 80% of the granted expiry. */
-		uint64_t due = !cp.ims_refresh_tried ? 15000u :
-		    (cp.ims_refresh_cnt == 0 ? 20000u : (uint64_t)cp.ims_expires_s * 800u);
+		/* Diagnostic capture: keep refreshing every 15 s to validate several consecutive renewal
+		 * rounds (each round offers fresh client port/SPI values). Production uses 80% of expiry. */
+		uint64_t due = 15000u;
 
 		if (!cp.ims_registered || now - cp.ims_reg_ms < due) {
 			return;
