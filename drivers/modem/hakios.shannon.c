@@ -2637,10 +2637,11 @@ rfs_received(const uint8_t *m, uint32_t n)
  * 0xD0000000 + 0x100000 pktproc desc + 0x1000000 pktproc data = 0xD1100000); a slot's cell is
  * MIF_BUFF_DEFAULT_CELL_SIZE = 2048 + 512 = 2560 bytes, so 2048 slots fill the 5 MB exactly. The offset the CP
  * expects is relative to the IPC base: sl->shmem_size = 0x500000 (IPC) + 0x4900000 (CONFIG_CP_LINEAR_WA) +
- * 0x100000 (pktproc desc) + 0x1000000 (pktproc data) = 0x5E00000.
+ * 0x100000 (pktproc desc) + 0x1000000 (pktproc data) = 0x5F00000 (gl903 had 0x5E00000, one MB short: the CP saw
+ * offsets in the pktproc data region, not the ZMB region, and wrote no slot).
  */
 #define ZMB_PA                  0xD1100000ULL
-#define ZMB_OFFSET              0x05E00000u
+#define ZMB_OFFSET              0x05F00000u
 #define ZMB_BYTES               0x00500000u
 #define ZMB_CELL                2560u
 #else
@@ -3861,9 +3862,10 @@ data_stage(void)
 			} else if (now >= next_say) {
 				next_say = now + 10000;
 				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
-				    "zc slots %u/%u, zmb %d; ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u)\n",
+				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u)\n",
 				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
-				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
+				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.ul[RING_DATA].wp), ipc_rd16(cp.ul[RING_DATA].rp),
+				    ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
 				    cp.data_packets, cp.data_v6, cp.data_bad);
 			}
