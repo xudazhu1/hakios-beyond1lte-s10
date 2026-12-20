@@ -55,7 +55,6 @@
  * function and the two subscription answers are where a real subscription goes once the kernel has one.
  *
  *   telephonyd            serve (launchd: com.hakios.telephonyd.plist)
- *   kill -USR1 <pid>      say the counts: every request and method asked so far, how often, and by whom
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -63,15 +62,12 @@
 #include <errno.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
-#include <time.h>
 #include <unistd.h>
 
 /* ---- libxpc: the SDK carries no headers for it, the library is in libSystem (as in gnssd.m) ---------------- */
@@ -111,84 +107,13 @@ const char *_protocol_getMethodTypeEncoding(Protocol *, SEL, BOOL, BOOL);
 /* libproc's */
 int proc_name(int pid, void *buffer, uint32_t size);
 
-static void
-say(const char *fmt, ...)
-{
-	va_list ap;
-	time_t t = time(NULL);
-	char ts[16];
-
-	strftime(ts, sizeof(ts), "%H:%M:%S", localtime(&t));
-	fprintf(stderr, "telephonyd %s: ", ts);
-	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
-	va_end(ap);
-	fputc('\n', stderr);
-}
-
-static NSString *
-process_name(pid_t pid)
-{
-	char name[64] = "";
-
-	if (pid <= 0 || proc_name(pid, name, sizeof(name)) <= 0) {
-		return [NSString stringWithFormat:@"pid %d", pid];
-	}
-	return [NSString stringWithFormat:@"%s[%d]", name, pid];
-}
-
-/* ---- what is asked: counted, the first of each said, all of them said on SIGUSR1 ----------------------- */
-
-static NSMutableDictionary<NSString *, NSNumber *> *asked;            /* "service what" -> count */
-static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *askers;  /* "service what" -> process names */
-static NSMutableSet<NSString *> *settings_calls;                       /* gl891: first calls from Preferences/SpringBoard */
-static NSMutableSet<NSString *> *ctserver_settings;                    /* gl891: first ctserver requests from them */
-
-static void
-count(const char *service, NSString *what, pid_t pid)
-{
-	NSString *key = [NSString stringWithFormat:@"%s %@", service, what];
-	NSString *who = process_name(pid);
-	bool first;
-
-	@synchronized(asked) {
-		first = asked[key] == nil;
-		asked[key] = @(asked[key].unsignedLongValue + 1);
-		if (askers[key] == nil) {
-			askers[key] = [NSMutableSet set];
-		}
-		if (askers[key].count < 12) {
-			[askers[key] addObject:[who componentsSeparatedByString:@"["][0]];
-		}
-	}
-	if (first) {
-		say("%s: %s (first from %s)", service, what.UTF8String, who.UTF8String);
-	}
-}
-
-static void
-say_counts(void)
-{
-	@synchronized(asked) {
-		NSArray *keys = [asked keysSortedByValueUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-			return [b compare:a];
-		}];
-
-		say("%lu kinds of request so far:", (unsigned long)keys.count);
-		for (NSString *key in keys) {
-			say("  %6lu  %s  (%s)", asked[key].unsignedLongValue, key.UTF8String,
-			    [askers[key].allObjects componentsJoinedByString:@" "].UTF8String);
-		}
-	}
-}
-
 /* ---- the modem, as the kernel publishes it ---------------------------------------------------------------- */
 
 struct modem {
 	bool published;                 /* the kernel has kern.hakios.cellular_* at all */
 	int sim;                        /* gl889: kern.hakios.cellular_sim: a SIM is ready in the modem */
 	int up, registered, bars, dbm, radio;
-	char plmn[8];                   /* gl889: kern.hakios.cellular_plmn ("46011"), "" when not registered */
+	char plmn[8];                   /* gl889: kern.hakios.cellular_plmn (MCC+MNC digits), "" when not registered */
 	char operator_[48];             /* the serving network's name, "" when none */
 	bool data_active;               /* gl899: kern.hakios.cp.info data=1 (an Internet context is up) */
 };
@@ -290,7 +215,7 @@ reply_bool_or_int(xpc_object_t message, xpc_object_t reply, const char *key, boo
 }
 
 static void
-serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply, pid_t from)
+serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 {
 	xpc_object_t value;
 	size_t i;
@@ -298,19 +223,14 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply, pi
 	if (strcmp(request, "kPacketSetPropertyWithReply") == 0) {
 		for (i = 0; i < sizeof(data_enabled_keys) / sizeof(data_enabled_keys[0]); i++) {
 			const char *key = data_enabled_keys[i];
-			bool type_bool;
 
 			value = xpc_dictionary_get_value(message, key);
 			if (value == NULL) {
 				continue;
 			}
-			type_bool = xpc_get_type(value) == XPC_TYPE_BOOL;
-			cellular_data_enabled = type_bool ? xpc_dictionary_get_bool(message, key) :
+			cellular_data_enabled = xpc_get_type(value) == XPC_TYPE_BOOL ? xpc_dictionary_get_bool(message, key) :
 			    xpc_dictionary_get_int64(message, key) != 0;
 			xpc_dictionary_set_value(reply, key, value);
-			/* gl900 diagnostic: every switch write, its request type and the value stored */
-			say("telephonyd: cellular data %s <- pid %d %s (%s request)", cellular_data_enabled ? "on" : "off",
-			    (int)from, key, type_bool ? "bool" : "int");
 		}
 		return;
 	}
@@ -321,12 +241,7 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply, pi
 		const char *key = data_enabled_keys[i];
 
 		if (xpc_dictionary_get_value(message, key) != NULL) {
-			const char *type = xpc_get_type(xpc_dictionary_get_value(message, key)) == XPC_TYPE_BOOL ? "bool" : "int";
-
 			reply_bool_or_int(message, reply, key, cellular_data_enabled);
-			/* gl900 diagnostic: every switch read and what was answered */
-			say("telephonyd: cellular data get %s <- pid %d (%s request) -> %s", key, (int)from, type,
-			    cellular_data_enabled ? "on" : "off");
 		}
 	}
 	reply_bool_or_int(message, reply, "kCellularDataCapable", true);
@@ -353,46 +268,11 @@ listen_ctserver(dispatch_queue_t queue)
 				return;                 /* XPC_ERROR_CONNECTION_INVALID: the client (or its assertion) went away */
 			}
 			request = xpc_dictionary_get_string(message, "kRequest");
-			@autoreleasepool {
-				NSMutableArray *keys = [NSMutableArray array];
-
-				xpc_dictionary_apply(message, ^bool(const char *key, xpc_object_t value) {
-					(void)value;
-					if (strcmp(key, "kRequest") != 0) {
-						[keys addObject:@(key)];
-					}
-					return true;
-				});
-				[keys sortUsingSelector:@selector(compare:)];
-				count(service, [NSString stringWithFormat:@"%s%s%@", request ? request : "(no kRequest)",
-				                keys.count ? " " : "", [keys componentsJoinedByString:@","]],
-				      xpc_connection_get_pid(peer));
-				{
-					NSString *who = process_name(xpc_connection_get_pid(peer));
-					NSString *key = [NSString stringWithFormat:@"%@ %s", who, request ? request : ""];
-
-					if ([who hasPrefix:@"Preferences"] || [who hasPrefix:@"SpringBoard"] ||
-					    [who hasPrefix:@"MobilePhone"]) {
-						bool first = false;
-
-						@synchronized(ctserver_settings) {
-							first = ![ctserver_settings containsObject:key];
-							if (first) {
-								[ctserver_settings addObject:key];
-							}
-						}
-						if (first) {
-							say("telephonyd: ctserver %s <- %s keys %s", request ? request : "(none)",
-							    who.UTF8String, [keys componentsJoinedByString:@","].UTF8String);
-						}
-					}
-				}
-			}
 			reply = xpc_dictionary_create_reply(message);
 			if (reply == NULL) {
 				return;                 /* a message that wants no answer (kWhois, kRegisterNotification, ...) */
 			}
-			serve_ctserver(request ? request : "", message, reply, xpc_connection_get_pid(peer));
+			serve_ctserver(request ? request : "", message, reply);
 			xpc_connection_send_message(peer, reply);
 			xpc_release(reply);
 		});
@@ -501,8 +381,6 @@ learn_protocol(Protocol *protocol)
 				}
 			}
 			if (m->reply >= 0 && (extended == NULL || !parse_reply(m, extended))) {
-				say("%s: a reply this program cannot make (%s); it will not be answered", sel_getName(list[i].name),
-				    extended ? extended : list[i].types);
 				m->reply = -1;
 			}
 			methods[@(sel_getName(list[i].name))] = m;
@@ -527,7 +405,6 @@ object_answer(id object)
 static int dual_sim_not_supported;
 
 /* gl889: one subscription on this single-SIM device, for the private CoreTelephony classes (iOS 16.5) */
-#define CT_OPERATOR_CN "\xe4\xb8\xad\xe5\x9b\xbd\xe7\x94\xb5\xe4\xbf\xa1"
 #define CT_SUBSCRIPTION_UUID "00000000-0000-4000-8000-000000000001"
 
 static bool
@@ -587,7 +464,7 @@ operator_name(const struct modem *m)
 	if (m->operator_[0] != '\0') {
 		return [NSString stringWithUTF8String:m->operator_];
 	}
-	return [NSString stringWithUTF8String:CT_OPERATOR_CN];
+	return @"";
 }
 
 static void
@@ -596,8 +473,8 @@ operator_mcc_mnc(const struct modem *m, NSString **mcc, NSString **mnc)
 	const char *p = m->plmn;
 	size_t n = strlen(p);
 
-	*mcc = @"460";
-	*mnc = @"11";
+	*mcc = @"";
+	*mnc = @"";
 	if ((n == 5 || n == 6) && p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' &&
 	    p[2] >= '0' && p[2] <= '9' && p[3] >= '0' && p[3] <= '9' && p[4] >= '0' && p[4] <= '9') {
 		*mcc = [[NSString alloc] initWithBytes:p length:3 encoding:NSUTF8StringEncoding];
@@ -932,12 +809,6 @@ make_mobile_equipment_info_list(const struct modem *m)
 	return list;
 }
 
-static void
-debug_answer(NSString *name, id object)
-{
-	say("telephonyd: answer %s -> %s", name.UTF8String, object != nil ? [object description].UTF8String : "(nil)");
-}
-
 static long long
 first_integer_argument(NSInvocation *invocation)
 {
@@ -1048,14 +919,12 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id info = make_subscription_info(modem, uuid);
 
 		if (info != nil) {
-			debug_answer(name, info);
 			return object_answer(info);
 		}
 	} else if (reply_wants_class(method, "CTXPCContexts") || [name isEqualToString:@"getActiveContexts:"]) {
 		id contexts = make_contexts(modem, uuid);
 
 		if (contexts != nil) {
-			debug_answer(name, contexts);
 			return object_answer(contexts);
 		}
 	} else if (reply_wants_class(method, "CTServiceDescriptorContainer") ||
@@ -1063,7 +932,6 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id container = make_descriptor_container(domain);
 
 		if (container != nil) {
-			debug_answer(name, container);
 			return object_answer(container);
 		}
 	} else if (reply_wants_class(method, "CTXPCServiceSubscriptionContext") ||
@@ -1084,21 +952,18 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id list = make_mobile_equipment_info_list(modem);
 
 		if (list != nil) {
-			debug_answer(name, list);
 			return object_answer(list);
 		}
 	} else if (reply_wants_class(method, "CTMobileEquipmentInfo") || name_has(name, "getMobileEquipmentInfo")) {
 		id info = make_mobile_equipment_info(modem);
 
 		if (info != nil) {
-			debug_answer(name, info);
 			return object_answer(info);
 		}
 	} else if (reply_wants_class(method, "CTDataStatus") || [name isEqualToString:@"getDataStatus:completion:"]) {
 		id status = make_data_status(modem);
 
 		if (status != nil) {
-			debug_answer(name, status);
 			return object_answer(status);
 		}
 	} else if (reply_wants_class(method, "CTDataConnectionStatus") ||
@@ -1106,7 +971,6 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 		id status = make_data_connection_status(modem);
 
 		if (status != nil) {
-			debug_answer(name, status);
 			return object_answer(status);
 		}
 	} else if (reply_wants_class(method, "CTSignalStrengthInfo") || name_has(name, "getSignalStrengthInfo")) {
@@ -1213,10 +1077,6 @@ struct block_layout {
 	NSError *error = nil;
 	long arguments[MAX_REPLY_ARGS] = { 0 };
 	bool object_given = false, number_given = false;
-	pid_t peer_pid = NSXPCConnection.currentConnection.processIdentifier;
-	NSString *peer_name = process_name(peer_pid);
-
-	count("com.apple.commcenter.coretelephony.xpc", name, peer_pid);
 	if (m == nil || m->reply < 0) {
 		return;                         /* SIMUnlockProcedureDidComplete: told, not asked */
 	}
@@ -1227,36 +1087,6 @@ struct block_layout {
 	modem_read(&modem);
 	answer = answer_for(name, &modem, m, invocation);
 	answer_object = answer.object != NULL ? CFBridgingRelease(answer.object) : nil;
-	if (answer.failed && have_subscription(&modem)) {
-		static NSMutableSet<NSString *> *noted;
-		static dispatch_once_t once_noted;
-
-		dispatch_once(&once_noted, ^{ noted = [NSMutableSet set]; });
-		@synchronized(noted) {
-			if (![noted containsObject:name]) {
-				[noted addObject:name];
-				say("telephonyd: subscription query not answered yet: %s (reply types %s)", name.UTF8String, m->types);
-			}
-		}
-	}
-	if ([peer_name hasPrefix:@"Preferences"] || [peer_name hasPrefix:@"SpringBoard"] ||
-	    [peer_name hasPrefix:@"MobilePhone"]) {
-		NSString *key = [NSString stringWithFormat:@"%d %@", (int)peer_pid, name];
-		bool first = false;
-
-		@synchronized(settings_calls) {
-			first = ![settings_calls containsObject:key];
-			if (first) {
-				[settings_calls addObject:key];
-			}
-		}
-		if (first) {
-			say("telephonyd: call %s <- %s %s -> %s", name.UTF8String, peer_name.UTF8String,
-			    answer.failed ? "FAILED" : "ok",
-			    answer_object != nil ? [answer_object description].UTF8String :
-			    (answer.failed ? "(no object)" : [NSString stringWithFormat:@"number %ld", answer.number].UTF8String));
-		}
-	}
 	if (answer.failed) {
 		error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENODEV
 		                        userInfo:@{ NSLocalizedDescriptionKey: @"No cellular service on this device (telephonyd)" }];
@@ -1341,18 +1171,10 @@ main(void)
 {
 	@autoreleasepool {
 		static TelephonyService *service;
-		static dispatch_source_t usr1;
 		Protocol *protocol = objc_getProtocol("CTXPCServiceInterface");
-		struct modem modem;
 
-		setvbuf(stderr, NULL, _IOLBF, 0);
-		asked = [NSMutableDictionary dictionary];
-		askers = [NSMutableDictionary dictionary];
 		methods = [NSMutableDictionary dictionary];
-		settings_calls = [NSMutableSet set];
-		ctserver_settings = [NSMutableSet set];
 		if (protocol == NULL || objc_getClass("CTXPCServiceSubscriptionInfo") == Nil) {
-			say("CoreTelephony has no CTXPCServiceInterface: nothing to serve");
 			return 1;
 		}
 		learn_protocol(protocol);
@@ -1370,18 +1192,6 @@ main(void)
 		listen_ctserver(dispatch_queue_create("com.hakios.telephonyd.ctserver", DISPATCH_QUEUE_SERIAL));
 		listen_coretelephony(service);
 
-		signal(SIGUSR1, SIG_IGN);
-		usr1 = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_main_queue());
-		dispatch_source_set_event_handler(usr1, ^{ say_counts(); });
-		dispatch_resume(usr1);
-
-		modem_read(&modem);
-		say("serving com.apple.commcenter.xpc and com.apple.commcenter.coretelephony.xpc (%lu methods): %s; "
-		    "the kernel's modem: %s", (unsigned long)methods.count,
-		    have_subscription(&modem) ? "one subscription (slot 1)" : "no SIM",
-		    !modem.published ? "not published" :
-		    [NSString stringWithFormat:@"sim %d, up %d, registered %d, %d bars, plmn \"%s\", operator \"%s\"",
-		     modem.sim, modem.up, modem.registered, modem.bars, modem.plmn, modem.operator_].UTF8String);
 	}
 	dispatch_main();
 }
