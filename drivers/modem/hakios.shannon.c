@@ -455,6 +455,13 @@ static struct {
 	bool ims_registered;
 	uint8_t ims_renew_round;        /* fresh client port/SPI offered on each renewal REGISTER */
 	bool ims_queried;
+	/* SMS over IMS (temporary diagnostic: one test submit to 10000) */
+	uint8_t smsc[12], smsc_len, smsc_tries;
+	uint64_t smsc_ms;
+	bool smsc_asked;
+	char ims_service_route[384], ims_public_impu[160];
+	bool ims_sms_tried, ims_sms_ack;
+	uint64_t ims_sms_ms;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
 	uint8_t ip4[4], dns4[4], ping4[4];
 	bool have4, ping_given;
@@ -1825,6 +1832,38 @@ fmt_received(const uint8_t *m, uint32_t n)
 			print_text("calibration date", m + 7 + 65, 32);
 		}
 		cp.version_answered = true;
+	} else if (group == 0x04 && index == 0x0a && type == 2) {
+		/* GetSmsc reply: [len][TOA][BCD digits], len = bytes following the length byte. */
+		const uint8_t *p = m + 7;
+		uint32_t plen = n - 7;
+
+		say("cp: ims: smsc reply payload %u\n", plen);
+		if (plen >= 1 && p[0] <= 11 && plen >= 1u + p[0]) {
+			uint32_t sl = 1u + p[0];
+			bool ok = sl >= 2 && (p[1] & 0x80) != 0 && (p[1] & 0x70) != 0x50;
+
+			for (uint32_t k = 2; ok && k < sl; k++) {
+				uint8_t lo = p[k] & 15, hi = p[k] >> 4;
+
+				if (lo > 9 || (hi > 9 && !(k == sl - 1 && hi == 15))) {
+					ok = false;
+				}
+			}
+			if (ok) {
+				char hx[40];
+				size_t o = 0;
+
+				memcpy(cp.smsc, p, sl);
+				cp.smsc_len = (uint8_t)sl;
+				for (uint32_t k = 0; k < sl && o + 3 < sizeof(hx); k++) {
+					o += (size_t)snprintf(hx + o, sizeof(hx) - o, "%02x", cp.smsc[k]);
+				}
+				hx[o] = 0;
+				say("cp: ims: smsc saved len %u raw %s\n", cp.smsc_len, hx);
+			} else {
+				say("cp: ims: smsc reply invalid\n");
+			}
+		}
 	} else if (group == 0x05 && index == 0x09 && type == 2) {
 		/* SEC 5/9 IpcRxSecImsAuth: [0]=2, [1]=result; result 0 carries four length-prefixed
 		 * parts (RES 4..16, CK 16, IK 16, 8) and result 4/5 carries a 14-byte AUTS sync token.
@@ -3221,6 +3260,169 @@ ims_parse_expires(const uint8_t *b, size_t n)
 		return (v >= 60 && v <= 86400) ? v : 0;
 	}
 	return 0;
+}
+
+static void
+ims_log_blob(const char *tag, const uint8_t *b, size_t n)
+{
+	char chunk[221];
+	size_t off = 0;
+
+	while (off < n) {
+		size_t c = n - off, k;
+
+		if (c > 220) {
+			c = 220;
+		}
+		for (k = 0; k < c; k++) {
+			uint8_t ch = b[off + k];
+
+			if (ch == '\r' || ch == '\n' || ch == '\t') {
+				chunk[k] = ' ';
+			} else if (ch >= 0x20 && ch < 0x7f) {
+				chunk[k] = (char)ch;
+			} else {
+				chunk[k] = '.';
+			}
+		}
+		chunk[c] = 0;
+		say("cp: ims: %s [%u] %s\n", tag, (uint32_t)off, chunk);
+		off += c;
+	}
+}
+
+static bool
+ims_hdr_copy(const uint8_t *b, size_t n, const char *name, char *out, size_t cap)
+{
+	size_t nlen = strlen(name), pos = 0;
+
+	if (out == NULL || cap == 0) {
+		return false;
+	}
+	out[0] = 0;
+	while (pos < n) {
+		size_t end = pos;
+
+		while (end < n && b[end] != '\r' && b[end] != '\n') {
+			end++;
+		}
+		if (end > pos) {
+			size_t ll = end - pos;
+
+			if (ll > nlen && b[pos + nlen] == ':') {
+				bool match = true;
+
+				for (size_t k = 0; k < nlen; k++) {
+					uint8_t c = b[pos + k];
+
+					if (c >= 'A' && c <= 'Z') {
+						c = (uint8_t)(c - 'A' + 'a');
+					}
+					if (c != (uint8_t)name[k]) {
+						match = false;
+						break;
+					}
+				}
+				if (match) {
+					size_t v = pos + nlen + 1, c;
+
+					while (v < end && (b[v] == ' ' || b[v] == '\t')) {
+						v++;
+					}
+					c = end - v;
+					if (c >= cap) {
+						c = cap - 1;
+					}
+					memcpy(out, b + v, c);
+					out[c] = 0;
+					return true;
+				}
+			}
+		}
+		pos = end;
+		while (pos < n && (b[pos] == '\r' || b[pos] == '\n')) {
+			pos++;
+		}
+	}
+	return false;
+}
+
+static bool
+ims_first_uri(const char *v, char *out, size_t cap)
+{
+	const char *a = strchr(v, '<'), *b;
+	size_t c;
+
+	if (a == NULL) {
+		a = v;
+		b = strchr(a, ',');
+		c = b != NULL ? (size_t)(b - a) : strlen(a);
+	} else {
+		b = strchr(a + 1, '>');
+		if (b == NULL) {
+			return false;
+		}
+		a++;
+		c = (size_t)(b - a);
+	}
+	while (c > 0 && (*a == ' ' || *a == '\t')) {
+		a++;
+		c--;
+	}
+	while (c > 0 && (a[c - 1] == ' ' || a[c - 1] == '\t')) {
+		c--;
+	}
+	if (c == 0 || c >= cap) {
+		return false;
+	}
+	memcpy(out, a, c);
+	out[c] = 0;
+	return true;
+}
+
+static void
+ims_save_reg_hdrs(const uint8_t *b, size_t n)
+{
+	char v[384], uri[160];
+
+	if (ims_hdr_copy(b, n, "service-route", v, sizeof(v)) && v[0] != 0) {
+		strlcpy(cp.ims_service_route, v, sizeof(cp.ims_service_route));
+	}
+	if (ims_hdr_copy(b, n, "p-associated-uri", v, sizeof(v)) && v[0] != 0) {
+		if (ims_first_uri(v, uri, sizeof(uri))) {
+			strlcpy(cp.ims_public_impu, uri, sizeof(cp.ims_public_impu));
+		}
+	}
+	say("cp: ims: reg hdrs route %s public %s\n", cp.ims_service_route, cp.ims_public_impu);
+}
+
+static bool
+ims_smsc_uri(const uint8_t *p, size_t n, char *out, size_t cap)
+{
+	size_t k = 5;
+
+	if (p == NULL || out == NULL || n < 3 || n > 12 || p[0] != n - 1 || p[1] != 0x91 || cap < 5) {
+		return false;
+	}
+	memcpy(out, "tel:+", 5);
+	for (size_t i = 2; i < n; i++) {
+		for (unsigned half = 0; half < 2; half++) {
+			unsigned d = (p[i] >> (4 * half)) & 15;
+
+			if (d == 15 && i == n - 1 && half == 1) {
+				continue;
+			}
+			if (d > 9 || k + 1 >= cap || k >= 20) {
+				return false;
+			}
+			out[k++] = (char)('0' + d);
+		}
+	}
+	if (k == 5 || k >= cap) {
+		return false;
+	}
+	out[k] = 0;
+	return true;
 }
 
 static const char *
@@ -4654,6 +4856,72 @@ ims_udp_xchg(const char *req, size_t rl, uint16_t sport, uint16_t dport)
 	return ec;
 }
 
+static int
+ims_sms_send_test(const char *lip, uint64_t now)
+{
+	static const uint8_t tpdu[] = {
+		0x21, 0x00,                     /* SMS-SUBMIT (status report requested), TP-MR 0 */
+		0x05, 0x81, 0x01, 0x00, 0xf0,   /* TP-DA: 10000, national numbering */
+		0x00, 0x08,                     /* TP-PID 0, TP-DCS UCS-2 */
+		0x06,                           /* TP-UDL: 3 UCS-2 characters (6 bytes) */
+		0x67, 0xe5, 0x8b, 0xdd, 0x8d, 0x39 /* "查话费" */
+	};
+	static char msg[1200];
+	static uint8_t mbody[256];
+	char to[32];
+	unsigned rnd = (unsigned)(now ^ 0x6d73u);
+	size_t rn, ml, mlen;
+	int n;
+
+	if (cp.smsc_len == 0 || cp.ims_public_impu[0] == 0 || cp.ims_service_route[0] == 0) {
+		say("cp: ims: sms test prerequisites missing (smsc %u impu %u route %u)\n",
+		    cp.smsc_len, cp.ims_public_impu[0] != 0, cp.ims_service_route[0] != 0);
+		return -1;
+	}
+	if (!ims_smsc_uri(cp.smsc, cp.smsc_len, to, sizeof(to))) {
+		say("cp: ims: sms test smsc uri failed (len %u toa %02x)\n", cp.smsc_len,
+		    cp.smsc_len > 1 ? cp.smsc[1] : 0);
+		return -1;
+	}
+	mbody[0] = 0; mbody[1] = 0; mbody[2] = 0;   /* RP-DATA MS->N, MR 0, empty originator */
+	memcpy(mbody + 3, cp.smsc, cp.smsc_len);
+	mbody[3 + cp.smsc_len] = (uint8_t)sizeof(tpdu);
+	memcpy(mbody + 4 + cp.smsc_len, tpdu, sizeof(tpdu));
+	rn = (size_t)4 + cp.smsc_len + sizeof(tpdu);
+	if (ims_auth_rx_open() != 0) {
+		say("cp: ims: sms test rx socket failed\n");
+		return -1;
+	}
+	ml = (size_t)snprintf(msg, sizeof(msg),
+	    "MESSAGE %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=z9hG4bKhakios%08x\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=hakios%08x\r\n"
+	    "To: <%s>\r\n"
+	    "Call-ID: hakios-sms-%08x@[%s]\r\n"
+	    "CSeq: 1 MESSAGE\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "Content-Type: application/vnd.3gpp.sms\r\n"
+	    "Content-Length: %u\r\n\r\n",
+	    to, lip, rnd, cp.ims_public_impu, rnd ^ 0x3c3cu, to, rnd ^ 0x9e37u, lip,
+	    cp.ims_service_route, cp.ims_public_impu, (uint32_t)rn);
+	if (ml == 0 || ml + rn >= sizeof(msg)) {
+		ims_auth_rx_close();
+		say("cp: ims: sms test build failed\n");
+		return -1;
+	}
+	memcpy(msg + ml, mbody, rn);
+	mlen = ml + rn;
+	msg[mlen] = 0;
+	say("cp: ims: sms test send smsc_uri %s public %s route %s len %u\n",
+	    to, cp.ims_public_impu, cp.ims_service_route, (uint32_t)mlen);
+	ims_log_blob("sms req", (const uint8_t *)msg, mlen);
+	n = (int)ims_udp_xchg(msg, mlen, 5070, cp.ims_srv_port_s);
+	say("cp: ims: sms test udp xchg %d\n", n);
+	return n == 0 ? 0 : -1;
+}
+
 static void
 ims_probe(void)
 {
@@ -4704,7 +4972,7 @@ ims_probe(void)
 		    "To: <%s>\r\n"
 		    "Call-ID: hakios%08x@[%s]\r\n"
 		    "CSeq: 1 REGISTER\r\n"
-		    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
+		    "Contact: <sip:%s@[%s]:5062;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
 		    "%s"
 		    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
 		    "Require: sec-agree\r\n"
@@ -4797,7 +5065,7 @@ ims_probe(void)
 		    "To: <%s>\r\n"
 		    "Call-ID: hakios%08x@[%s]\r\n"
 		    "CSeq: %u REGISTER\r\n"
-		    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
+		    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
 		    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
 		    "response=\"%s\", algorithm=%s\r\n"
 		    "Security-Verify: %s\r\n"
@@ -4849,6 +5117,7 @@ ims_probe(void)
 				if (rl >= 11 && memcmp(rbuf, "SIP/2.0 200", 11) == 0) {
 					uint32_t exp = ims_parse_expires(rbuf, rl);
 
+					ims_save_reg_hdrs(rbuf, rl);
 					if (exp == 0) {
 						exp = 600;
 					}
@@ -4869,6 +5138,15 @@ ims_probe(void)
 		return;
 	}
 	if (cp.ims_phase == 6) {
+		if (cp.ims_registered && !cp.ims_sms_tried && cp.smsc_len != 0 &&
+		    cp.ims_public_impu[0] != 0 && cp.ims_service_route[0] != 0) {
+			cp.ims_sms_tried = true;
+			if (ims_sms_send_test(lip, now) == 0) {
+				cp.ims_phase = 8;
+				cp.ims_sms_ms = now;
+				return;
+			}
+		}
 		if (!cp.ims_registered || now < cp.ims_refresh_ms) {
 			return;
 		}
@@ -4920,7 +5198,7 @@ ims_probe(void)
 			    "To: <%s>\r\n"
 			    "Call-ID: hakios%08x@[%s]\r\n"
 			    "CSeq: %u REGISTER\r\n"
-			    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
+			    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
 			    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
 			    "response=\"%s\", algorithm=%s\r\n"
 			    "Security-Verify: %s\r\n"
@@ -4965,6 +5243,7 @@ ims_probe(void)
 				if (rl >= 11 && memcmp(rbuf7, "SIP/2.0 200", 11) == 0) {
 					uint32_t exp = ims_parse_expires(rbuf7, rl);
 
+					ims_save_reg_hdrs(rbuf7, rl);
 					if (exp == 0) {
 						exp = cp.ims_expires_s ? cp.ims_expires_s : 600;
 					}
@@ -4984,6 +5263,38 @@ ims_probe(void)
 			ims_auth_rx_close();
 			cp.ims_refresh_ms = now + 30000u;
 			cp.ims_phase = 6;
+		}
+		return;
+	}
+	if (cp.ims_phase == 8) {
+		if (ims_rx_so != NULL) {
+			struct msghdr mh;
+			struct iovec iov;
+			static uint8_t rbuf8[1600];
+			size_t rl = 0;
+			errno_t re;
+
+			bzero(&mh, sizeof(mh));
+			bzero(&iov, sizeof(iov));
+			iov.iov_base = rbuf8;
+			iov.iov_len = sizeof(rbuf8);
+			mh.msg_iov = &iov;
+			mh.msg_iovlen = 1;
+			re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
+			if (re == 0 && rl >= 12) {
+				char line[128];
+				size_t c = rl < 110 ? rl : 110, k;
+
+				for (k = 0; k < c && rbuf8[k] != '\r' && rbuf8[k] != '\n'; k++) {
+					line[k] = (rbuf8[k] >= 0x20 && rbuf8[k] < 0x7f) ? (char)rbuf8[k] : '.';
+				}
+				line[k] = 0;
+				say("cp: ims: sms rx %.90s (%u bytes)\n", line, (uint32_t)rl);
+				ims_log_blob("sms rsp", rbuf8, rl);
+				if (strncmp(line, "SIP/2.0 202", 11) == 0 || strncmp(line, "SIP/2.0 200", 11) == 0) {
+					cp.ims_sms_ack = true;
+				}
+			}
 		}
 		return;
 	}
@@ -5007,6 +5318,19 @@ ims_stage(void)
 	if (!cp.imsi_asked) {
 		cp.imsi_asked = true;
 		(void)fmt_send(0x0a, 0x02, 0x02, NULL, 0);
+	}
+	if (!cp.smsc_asked) {
+		cp.smsc_asked = true;
+		cp.smsc_ms = now;
+		cp.smsc_tries = 1;
+		say("cp: ims: sms ready + smsc query sent\n");
+		(void)fmt_send(0x04, 0x07, 0x03, NULL, 0);
+		(void)fmt_send(0x04, 0x0a, 0x02, NULL, 0);
+	} else if (cp.smsc_len == 0 && cp.smsc_tries < 5 && now - cp.smsc_ms > 3000) {
+		cp.smsc_tries++;
+		cp.smsc_ms = now;
+		say("cp: ims: smsc query retry %u\n", cp.smsc_tries);
+		(void)fmt_send(0x04, 0x0a, 0x02, NULL, 0);
 	}
 	if (cp.ims_step == 0) {
 		if (now - cp.data_ms < 5000) {
