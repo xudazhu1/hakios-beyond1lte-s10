@@ -452,6 +452,10 @@ static struct {
 	uint16_t ims_srv_port_c, ims_srv_port_s;
 	uint32_t ims_esp_seq;
 	bool ims_esp_rx;
+	uint32_t ims_cseq, ims_expires_s;   /* temporary IMS registration/refresh state */
+	uint64_t ims_reg_ms;
+	uint8_t ims_refresh_cnt;
+	bool ims_registered;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -3230,6 +3234,44 @@ ims_auth_rx_close(void)
 }
 
 /* Temporary IMS bring-up helpers: bounded header/base64 parsing for the 401 challenge nonce (RAND||AUTN). */
+static uint32_t
+ims_parse_expires(const uint8_t *b, size_t n)
+{
+	static const char key[] = "expires=";
+	size_t i;
+
+	for (i = 0; i + sizeof(key) - 1 <= n; i++) {
+		size_t k;
+		bool match = true;
+		uint32_t v = 0;
+
+		for (k = 0; k < sizeof(key) - 1; k++) {
+			uint8_t c = b[i + k];
+
+			if (c >= 'A' && c <= 'Z') {
+				c = (uint8_t)(c - 'A' + 'a');
+			}
+			if (c != (uint8_t)key[k]) {
+				match = false;
+				break;
+			}
+		}
+		if (!match) {
+			continue;
+		}
+		i += sizeof(key) - 1;
+		while (i < n && b[i] >= '0' && b[i] <= '9') {
+			v = v * 10 + (uint32_t)(b[i] - '0');
+			if (v > 1000000u) {
+				return 0;
+			}
+			i++;
+		}
+		return (v >= 60 && v <= 86400) ? v : 0;
+	}
+	return 0;
+}
+
 static const char *
 ims_find(const char *s, const char *needle)
 {
@@ -4751,7 +4793,7 @@ ims_probe(void)
 	int rl, ec, es;
 	size_t sent = 0;
 
-	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready || cp.ims_phase >= 5) {
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready) {
 		return;
 	}
 	memcpy(&a6, cp.ims_ip6, 16);
@@ -4862,6 +4904,7 @@ ims_probe(void)
 		unsigned branch = (unsigned)(now ^ 0x7b1du);
 		int n;
 
+		cp.ims_cseq = 2;
 		snprintf(uri, sizeof(uri), "sip:%s", dom);
 		n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
 		if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
@@ -4885,7 +4928,7 @@ ims_probe(void)
 		    "From: <%s>;tag=hakios%08x\r\n"
 		    "To: <%s>\r\n"
 		    "Call-ID: hakios%08x@[%s]\r\n"
-		    "CSeq: 2 REGISTER\r\n"
+		    "CSeq: %u REGISTER\r\n"
 		    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
 		    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
 		    "response=\"%s\", algorithm=%s\r\n"
@@ -4898,7 +4941,7 @@ ims_probe(void)
 		    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 		    "Content-Length: 0\r\n\r\n",
 		    dom, lip, branch, impu, cp.ims_reg_rnd ^ 0x3c3cu, impu, cp.ims_reg_rnd ^ 0x9e37u, lip,
-		    cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
+		    cp.ims_cseq, cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
 		    cp.ims_sec_server, sec_multi);
 		if (rl <= 0 || (size_t)rl >= sizeof(req)) {
 			cp.ims_phase = 5;
@@ -4949,18 +4992,153 @@ ims_probe(void)
 				}
 				line[k] = 0;
 				say("cp: ims: AUTH REGISTER reply %.110s (%u bytes)\n", line, (uint32_t)rl);
+				if (strncmp(line, "SIP/2.0 200", 11) == 0) {
+					uint32_t exp = ims_parse_expires(rbuf, rl);
+
+					if (exp == 0) {
+						exp = 600;
+					}
+					cp.ims_expires_s = exp;
+					cp.ims_reg_ms = now;
+					cp.ims_registered = true;
+					cp.ims_refresh_cnt = 0;
+					say("cp: ims: registered expiry %u s\n", exp);
+				}
 				cp.ims_esp_rx = true;
 			}
 		}
 		if (cp.ims_esp_rx || cp.ims_sip_logged != cp.ims_auth_logged) {
 			ims_auth_rx_close();
-			cp.ims_phase = 5;
+			cp.ims_phase = cp.ims_registered ? 6 : 5;
 			say("cp: ims: AUTH REGISTER got a reply\n");
 		} else if (now - cp.ims_phase_ms > 12000) {
 			ims_auth_rx_close();
 			cp.ims_phase = 5;
 			say("cp: ims: AUTH REGISTER no reply (IPsec)\n");
 		}
+		return;
+	}
+	if (cp.ims_phase == 6) {
+		/* First refresh is accelerated to 15 s for this diagnostic capture; later refreshes use 80% of expiry. */
+		uint64_t due = (cp.ims_refresh_cnt == 0) ? 15000u : (uint64_t)cp.ims_expires_s * 800u;
+
+		if (!cp.ims_registered || now - cp.ims_reg_ms < due) {
+			return;
+		}
+		if (ims_auth_rx_open() != 0) {
+			say("cp: ims: refresh rx socket failed\n");
+			cp.ims_reg_ms = now;
+			return;
+		}
+		{
+			char ha1[33], ha2[33], resp[33], a1[192], a2[192], hb[192], uri[96];
+			unsigned branch = (unsigned)(now ^ 0x7b1du);
+			int n;
+
+			snprintf(uri, sizeof(uri), "sip:%s", dom);
+			n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
+			if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
+				ims_auth_rx_close();
+				cp.ims_reg_ms = now;
+				return;
+			}
+			memcpy(a1 + n, cp.ims_res, cp.ims_res_len);
+			md5_hex((const uint8_t *)a1, (uint32_t)((size_t)n + cp.ims_res_len), ha1);
+			bzero(a1, sizeof(a1));
+			n = snprintf(a2, sizeof(a2), "REGISTER:%s", uri);
+			md5_hex((const uint8_t *)a2, (uint32_t)n, ha2);
+			bzero(a2, sizeof(a2));
+			n = snprintf(hb, sizeof(hb), "%s:%s:%s", ha1, cp.ims_nonce, ha2);
+			md5_hex((const uint8_t *)hb, (uint32_t)n, resp);
+			bzero(hb, sizeof(hb));
+			cp.ims_cseq++;
+			rl = snprintf(req, sizeof(req),
+			    "REGISTER sip:%s SIP/2.0\r\n"
+			    "Via: SIP/2.0/UDP [%s]:5071;branch=z9hG4bKhakios%08x\r\n"
+			    "Max-Forwards: 70\r\n"
+			    "From: <%s>;tag=hakios%08x\r\n"
+			    "To: <%s>\r\n"
+			    "Call-ID: hakios%08x@[%s]\r\n"
+			    "CSeq: %u REGISTER\r\n"
+			    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
+			    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
+			    "response=\"%s\", algorithm=%s\r\n"
+			    "Security-Verify: %s\r\n"
+			    "Require: sec-agree\r\n"
+			    "Proxy-Require: sec-agree\r\n"
+			    "%s"
+			    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
+			    "Supported: path, outbound, 100rel\r\n"
+			    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
+			    "Content-Length: 0\r\n\r\n",
+			    dom, lip, branch, impu, cp.ims_reg_rnd ^ 0x3c3cu, impu, cp.ims_reg_rnd ^ 0x9e37u, lip,
+			    cp.ims_cseq, cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
+			    cp.ims_sec_server, sec_multi);
+			if (rl <= 0 || (size_t)rl >= sizeof(req)) {
+				ims_auth_rx_close();
+				say("cp: ims: REFRESH REGISTER build failed (%d)\n", rl);
+				cp.ims_reg_ms = now;
+				return;
+			}
+			ec = ims_udp_xchg(req, (size_t)rl, 5070, cp.ims_srv_port_s, &es, &sent);
+			cp.ims_esp_rx = false;
+			cp.ims_phase = 7;
+			cp.ims_phase_ms = now;
+			say("cp: ims: probe REFRESH REGISTER connect (%d) send (%d, %u bytes) via IPsec 5070->%u\n",
+			    ec, es, (uint32_t)sent, cp.ims_srv_port_s);
+		}
+		return;
+	}
+	if (cp.ims_phase == 7) {
+		if (ims_rx_so != NULL) {
+			struct msghdr mh;
+			struct iovec iov;
+			static uint8_t rbuf7[1200];
+			size_t rl = 0;
+			errno_t re;
+
+			bzero(&mh, sizeof(mh));
+			bzero(&iov, sizeof(iov));
+			iov.iov_base = rbuf7;
+			iov.iov_len = sizeof(rbuf7);
+			mh.msg_iov = &iov;
+			mh.msg_iovlen = 1;
+			re = sock_receive(ims_rx_so, &mh, MSG_DONTWAIT, &rl);
+			if (re == 0 && rl >= 12) {
+				char line[128];
+				size_t c = rl < 110 ? rl : 110, k;
+
+				for (k = 0; k < c && rbuf7[k] != '\r' && rbuf7[k] != '\n'; k++) {
+					line[k] = (rbuf7[k] >= 0x20 && rbuf7[k] < 0x7f) ? (char)rbuf7[k] : '.';
+				}
+				line[k] = 0;
+				if (strncmp(line, "SIP/2.0 200", 11) == 0) {
+					uint32_t exp = ims_parse_expires(rbuf7, rl);
+
+					if (exp == 0) {
+						exp = cp.ims_expires_s ? cp.ims_expires_s : 600;
+					}
+					cp.ims_expires_s = exp;
+					cp.ims_reg_ms = now;
+					cp.ims_refresh_cnt++;
+					say("cp: ims: refresh reply %.90s -> registered expiry %u s\n", line, exp);
+				} else {
+					cp.ims_reg_ms = now;
+					say("cp: ims: refresh reply %.90s (retry later)\n", line);
+				}
+				cp.ims_esp_rx = true;
+			}
+		}
+		if (cp.ims_esp_rx) {
+			ims_auth_rx_close();
+			cp.ims_phase = 6;
+		} else if (now - cp.ims_phase_ms > 12000) {
+			ims_auth_rx_close();
+			cp.ims_reg_ms = now;
+			cp.ims_phase = 6;
+			say("cp: ims: refresh no reply (retry later)\n");
+		}
+		return;
 	}
 }
 #endif
