@@ -2828,6 +2828,17 @@ pdp_drain(void)
 			pdp.out_bytes += n;
 			cp.data_up++;
 			cp.data_up_bytes += n;
+			if (pdp.out <= 4) {
+				unsigned nh = version == 6 && n >= 40 ? b[6] : version == 4 && n >= 20 ? b[9] : 0;
+
+				if (nh == 58 && n >= 41) {
+					cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u\n", (uint32_t)pdp.out,
+					    (uint32_t)version, (uint32_t)n, (uint32_t)b[40]);
+				} else {
+					cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u\n", (uint32_t)pdp.out,
+					    (uint32_t)version, (uint32_t)n, nh);
+				}
+			}
 		}
 		bzero(b, n);
 	}
@@ -2957,7 +2968,11 @@ pdp_attach(void)
 		.name = "pdp_ip",
 		.unit = 0,
 		.family = IFNET_FAMILY_CELLULAR,
-		.type = IFT_CELLULAR,
+		/* Raw-IP point-to-point bearer: IFT_CELLULAR makes XNU's nd6_need_cache() return 1, so every unicast
+		 * IPv6 packet to the fe80::1 gateway is held for neighbor discovery (NS to a multicast address, no NA
+		 * from the CP): the packet never reaches pdp_output. IFT_OTHER skips the neighbor cache; the family
+		 * stays IFNET_FAMILY_CELLULAR for the IPv6 plumber. */
+		.type = IFT_OTHER,
 		.output = pdp_output,
 		.demux = pdp_demux,
 		.add_proto = pdp_add_proto,

@@ -93,6 +93,7 @@ typedef uint64_t user_addr_t;
 #define AF_LINK 18
 #endif
 #define IFT_CELLULAR 0xff
+#define IFT_OTHER 0x1
 #define IFNET_INIT_CURRENT_VERSION 2
 #define IFNET_INIT_LEGACY 1
 #define IFNET_INIT_NX_NOAUTO 2
