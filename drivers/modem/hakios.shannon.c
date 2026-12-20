@@ -2854,6 +2854,8 @@ static struct {
 	uint32_t clat_out, clat_in;     /* gl911: packets from/to the CLAT path (CLAT source to/from the NAT64 prefix) */
 	uint32_t nat64_out, nat64_in;   /* gl911: any IPv6 packet to/from the NAT64 prefix 64:ff9b::/96 */
 	uint32_t out4;                  /* gl912: IPv4 packets that reached the data ring untranslated (must stay 0) */
+	uint32_t dns_a, dns_aaaa, dns_https, dns_other;  /* gl913: DNS qtypes sent to the context's IPv6 DNS servers */
+	uint32_t clat_up_logged, clat_down_logged;       /* gl913: non-probe CLAT packets logged (48 each way at most) */
 } pdp;
 
 /* the well-known NAT64 prefix 64:ff9b::/96 (its first 12 bytes; the last 4 carry the IPv4 address) */
@@ -2943,6 +2945,28 @@ pdp_drain(void)
 					pdp.nat64_out++;
 					if (src_clat) {
 						pdp.clat_out++;
+#if CP_S5000AP
+						/* gl913: what the stack's IPv4 sockets send over CLAT (not the kernel's own probe) */
+						{
+							unsigned dst4 = (unsigned)b[36] << 24 | (unsigned)b[37] << 16 | (unsigned)b[38] << 8 | (unsigned)b[39];
+							bool probe = dst4 == 0xdf050505u && (nh == 17 || nh == 58);
+
+							if (!probe && pdp.clat_up_logged < 48) {
+								unsigned sport = 0, dport = 0, tflags = 0;
+
+								pdp.clat_up_logged++;
+								if ((nh == 6 || nh == 17) && n >= 48) {
+									sport = (unsigned)b[40] << 8 | b[41];
+									dport = (unsigned)b[42] << 8 | b[43];
+									if (nh == 6 && n >= 54) {
+										tflags = b[53];
+									}
+								}
+								cp_say("cp: pdp_ip0: CLAT up: next header %u, %u bytes, dst %u.%u.%u.%u, sport %u dport %u, "
+								    "tcp flags %#x\n", nh, (uint32_t)n, b[36], b[37], b[38], b[39], sport, dport, tflags);
+							}
+						}
+#endif
 					}
 					if (nat64_shown < 4) {
 						nat64_shown++;
@@ -2950,6 +2974,42 @@ pdp_drain(void)
 						    (uint32_t)n, nh, src_clat ? "clat" : src_ctx ? "ctx" : "other");
 					}
 				}
+#if CP_S5000AP
+				/* gl913: which DNS record types the stack asks the context's IPv6 DNS servers for (A? only AAAA?) */
+				if (dst_dns && nh == 17 && n >= 40 + 8 + 12 + 5) {
+					if (((unsigned)b[42] << 8 | b[43]) == 53) {
+						unsigned q = 40 + 8 + 12;
+						bool ok = true;
+
+						while (q < n) {
+							uint8_t lab = b[q];
+
+							if (lab == 0) {
+								q++;
+								break;
+							}
+							if ((lab & 0xc0) != 0 || q + 1u + lab > n) {
+								ok = false;
+								break;
+							}
+							q += 1u + lab;
+						}
+						if (ok && q + 2 <= n) {
+							unsigned qt = (unsigned)b[q] << 8 | b[q + 1];
+
+							if (qt == 1) {
+								pdp.dns_a++;
+							} else if (qt == 28) {
+								pdp.dns_aaaa++;
+							} else if (qt == 65) {
+								pdp.dns_https++;
+							} else {
+								pdp.dns_other++;
+							}
+						}
+					}
+				}
+#endif
 				if (nh != 0 && !dst_mcast && !dst_ll && shown < 4) {   /* first unicast packets; skip MLD/ND multicast */
 					shown++;
 					if (nh == 58 && n >= 41) {
@@ -2990,6 +3050,8 @@ pdp_clat_stats(void)
 	    (unsigned long long)ip6stat.ip6s_clat464_in_64transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_in_64proto_transfail_drop,
 	    (unsigned long long)ip6stat.ip6s_clat464_in_64frag_transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_in_invalpbuf_drop,
 	    (unsigned long long)ip6stat.ip6s_clat464_v6addr_conffail);
+	cp_say("cp: pdp_ip0: DNS queries to the context's servers: A %u, AAAA %u, HTTPS %u, other %u; CLAT non-probe packets "
+	    "logged up %u down %u\n", pdp.dns_a, pdp.dns_aaaa, pdp.dns_https, pdp.dns_other, pdp.clat_up_logged, pdp.clat_down_logged);
 }
 
 /*
@@ -3642,6 +3704,29 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 			if (dst_clat) {
 				pdp.clat_in++;
 			}
+#if CP_S5000AP
+			/* gl913: what CLAT brought back from the NAT64 gateway (not the kernel's own probe) */
+			if (src_nat64 && dst_clat) {
+				unsigned nh6 = p[6];
+				unsigned src4 = (unsigned)p[12] << 24 | (unsigned)p[13] << 16 | (unsigned)p[14] << 8 | (unsigned)p[15];
+				bool probe = src4 == 0xdf050505u && (nh6 == 17 || nh6 == 58);
+
+				if (!probe && pdp.clat_down_logged < 48) {
+					unsigned sport = 0, dport = 0, tflags = 0;
+
+					pdp.clat_down_logged++;
+					if ((nh6 == 6 || nh6 == 17) && n >= 48) {
+						sport = (unsigned)p[40] << 8 | p[41];
+						dport = (unsigned)p[42] << 8 | p[43];
+						if (nh6 == 6 && n >= 54) {
+							tflags = p[53];
+						}
+					}
+					cp_say("cp: pdp_ip0: CLAT down: next header %u, %u bytes, src %u.%u.%u.%u, sport %u dport %u, "
+					    "tcp flags %#x\n", nh6, n, p[12], p[13], p[14], p[15], sport, dport, tflags);
+				}
+			}
+#endif
 		}
 #if CP_S5000AP
 		if (pdp.ifp != NULL && cp.have6 && cp.data_step == 3) {
