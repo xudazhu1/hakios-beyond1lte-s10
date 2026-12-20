@@ -2849,7 +2849,13 @@ static struct {
 	uint64_t in, in_bytes, out, out_bytes, dropped_in, dropped_out;
 	bool addressed, addressed6, routed, capped, plumber;
 	bool clat;                      /* gl910: iOS CLAT46 is configured on pdp_ip0 for the IPv6-only context */
+	uint8_t clat6[16];              /* gl911: the CLAT IPv6 address put on pdp_ip0 (context /64 + ::192.0.0.2) */
+	uint32_t clat_out, clat_in;     /* gl911: packets from/to the CLAT path (CLAT source to/from the NAT64 prefix) */
+	uint32_t nat64_out, nat64_in;   /* gl911: any IPv6 packet to/from the NAT64 prefix 64:ff9b::/96 */
 } pdp;
+
+/* the well-known NAT64 prefix 64:ff9b::/96 (its first 12 bytes; the last 4 carry the IPv4 address) */
+static const uint8_t pdp_nat64_pfx[12] = { 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 /* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped (0: no limit; gl909 made
  * that the default: the old 2048 KB default cut the network off after the first ~20 s of use, gl908 log line 11913) */
@@ -2921,21 +2927,34 @@ pdp_drain(void)
 				unsigned nh = version == 6 && n >= 40 ? b[6] : version == 4 && n >= 20 ? b[9] : 0;
 				bool v6 = version == 6 && n >= 40;
 				bool src_ctx = v6 && memcmp(b + 8, cp.ip6, 16) == 0;
+				bool src_clat = v6 && pdp.clat && memcmp(b + 8, pdp.clat6, 16) == 0;
+				bool dst_nat64 = v6 && memcmp(b + 24, pdp_nat64_pfx, 12) == 0;
 				bool dst_mcast = v6 && b[24] == 0xff;
 				bool dst_ll = v6 && b[24] == 0xfe && (b[25] & 0xc0) == 0x80;
 				bool dst_dns = v6 && (memcmp(b + 24, cp.dns6[0], 16) == 0 || memcmp(b + 24, cp.dns6[1], 16) == 0);
-				static uint32_t shown;
+				static uint32_t shown, nat64_shown;
 
+				if (dst_nat64) {
+					pdp.nat64_out++;
+					if (src_clat) {
+						pdp.clat_out++;
+					}
+					if (nat64_shown < 4) {
+						nat64_shown++;
+						cp_say("cp: pdp_ip0: NAT64 uplink packet: IPv6, %u bytes, next header %u, src %s, dst 64:ff9b::/96\n",
+						    (uint32_t)n, nh, src_clat ? "clat" : src_ctx ? "ctx" : "other");
+					}
+				}
 				if (nh != 0 && !dst_mcast && !dst_ll && shown < 4) {   /* first unicast packets; skip MLD/ND multicast */
 					shown++;
 					if (nh == 58 && n >= 41) {
 						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u, src %s, dst %s\n",
 						    (uint32_t)pdp.out, (uint32_t)version, (uint32_t)n, (uint32_t)b[40],
-						    src_ctx ? "ctx" : "other", dst_dns ? "dns6" : "other");
+						    src_ctx ? "ctx" : src_clat ? "clat" : "other", dst_dns ? "dns6" : dst_nat64 ? "nat64" : "other");
 					} else {
 						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u, src %s, dst %s\n",
 						    (uint32_t)pdp.out, (uint32_t)version, (uint32_t)n, nh,
-						    src_ctx ? "ctx" : "other", dst_dns ? "dns6" : "other");
+						    src_ctx ? "ctx" : src_clat ? "clat" : "other", dst_dns ? "dns6" : dst_nat64 ? "nat64" : "other");
 					}
 				}
 			}
@@ -3270,6 +3289,7 @@ pdp_attach(void)
 				clat6.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
 				clat6.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
 				clat6.ifra_flags = IN6_IFF_CLAT46 | IN6_IFF_NODAD;
+				memcpy(pdp.clat6, &clat6.ifra_addr.sin6_addr, sizeof(pdp.clat6));
 				ec = sock_ioctl(so6, SIOCAIFADDR_IN6, &clat6);
 				if (ec == 0) {
 					bzero(&creq, sizeof(creq));
@@ -3383,6 +3403,11 @@ cp_addr_sysctl SYSCTL_HANDLER_ARGS
 	if (pdp.addressed && cp.have4 && cp.data_step == 3) {
 		snprintf(line, sizeof(line), "%u.%u.%u.%u %u.%u.%u.%u %u.%u.%u.%u", cp.ip4[0], cp.ip4[1], cp.ip4[2], cp.ip4[3],
 		    cp.dns4[0], cp.dns4[1], cp.dns4[2], cp.dns4[3], cp.dns4b[0], cp.dns4b[1], cp.dns4b[2], cp.dns4b[3]);
+	} else if (pdp.clat && cp.data_step == 3) {
+		/* gl911: the CP gave no IPv4 address, but CLAT46 put 192.0.0.2 on pdp_ip0: tell scion-celld (and configd/
+		 * IPMonitor) that the service has IPv4 too, so iOS treats IPv4 as usable and sends IPv4 sockets through
+		 * pdp_ip0 (no IPv4 DNS server exists: the context's DNS servers are the IPv6 ones in cp.addr6). */
+		strlcpy(line, "192.0.0.2", sizeof(line));
 	}
 	int e = SYSCTL_OUT(req, line, strlen(line) + 1);
 	bzero(line, sizeof(line));
@@ -3521,6 +3546,17 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 	}
 	if (version == 6 && n >= 40) {
 		cp.data_v6++;
+		{
+			bool src_nat64 = memcmp(p + 8, pdp_nat64_pfx, 12) == 0;
+			bool dst_clat = pdp.clat && memcmp(p + 24, pdp.clat6, 16) == 0;
+
+			if (src_nat64) {
+				pdp.nat64_in++;
+			}
+			if (dst_clat) {
+				pdp.clat_in++;
+			}
+		}
 #if CP_S5000AP
 		if (pdp.ifp != NULL && cp.have6 && cp.data_step == 3) {
 			pdp_input(p, n);
@@ -4195,12 +4231,13 @@ data_stage(void)
 				next_say = now + 10000;
 				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
 				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u); "
-				    "pktproc fore %u rear %u bad %u, clat %d\n",
+				    "pktproc fore %u rear %u bad %u, clat %d; clat out/in %u/%u nat64 out/in %u/%u\n",
 				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
 				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.ul[RING_DATA].wp), ipc_rd16(cp.ul[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
-				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad, pdp.clat ? 1 : 0);
+				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad, pdp.clat ? 1 : 0,
+				    pdp.clat_out, pdp.clat_in, pdp.nat64_out, pdp.nat64_in);
 			}
 			return NULL;
 		}
