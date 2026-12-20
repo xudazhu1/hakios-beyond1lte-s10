@@ -335,7 +335,9 @@
 #define CH_BOOT                 215
 #define CH_FMT                  235
 #define CH_RFS                  245
-#define DATA_CID                1               /* the one data context this driver ever defines */
+#define DATA_CID                1               /* the internet data context (cid 1) */
+#define IMS_CID                 2               /* the separate IMS APN context (cid 2) */
+#define IMS_APN                 "ims"
 
 /* the channels of this phone's device tree that get a ring, in its order (the ones for other regions left out) */
 static const struct ring_cfg {
@@ -423,6 +425,18 @@ static struct {
 	int data_result;                /* the general response's result word to the request waited for, -1 none yet */
 	uint8_t data_seq;               /* that request's sequence */
 	uint32_t data_notes, data_configs, data_packets, data_bytes;
+	/* IMS APN context (temporary bring-up diagnostics) */
+	uint32_t ims_step;             /* 0 idle, 1 set-profile sent, 2 define sent, 3 activate sent, 4 verify, 5 active, 6 failed */
+	int ims_result;                /* the general response result for the outstanding IMS command, -1 none yet */
+	uint8_t ims_seq;               /* that command's sequence */
+	uint64_t ims_ms;               /* when the current IMS step was sent or last checked */
+	bool ims_attached;             /* the CP reported CID 2 data call connected */
+	bool ims_have4, ims_have6;
+	uint8_t ims_ip4[4], ims_ip6[16];
+	uint8_t ims_pcscf4[3][4], ims_pcscf6[3][16];
+	uint8_t ims_pcscf4_count, ims_pcscf6_count;
+	bool ims_queried, ims_cs_seen, ims_pdp_seen;
+	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
 	uint8_t ip4[4], dns4[4], ping4[4];
 	bool have4, ping_given;
@@ -1799,9 +1813,28 @@ fmt_received(const uint8_t *m, uint32_t n)
 		if (m[7] == 0x0d && cp.data_step != 0 && cp.data_result < 0 && m[3] == cp.data_seq) {
 			cp.data_result = m[10] | m[11] << 8;
 		}
+#if CP_S5000AP
+		if (m[7] == 0x0d && cp.ims_step >= 1 && cp.ims_step <= 3 && cp.ims_result < 0 &&
+		    m[3] == cp.ims_seq) {
+			cp.ims_result = m[10] | m[11] << 8;
+		}
+#endif
 	} else if (group == 0x0d && index == 0x10 && n >= 7 + 2) {
 		/* the data call's status: context, state, then a cause: state words, no identity */
 		cp.data_notes++;
+#if CP_S5000AP
+		if (m[7] == IMS_CID) {
+			uint8_t st = m[8];
+			bool att = st == 1 || st == 10 || st == 11;
+
+			if (!cp.ims_cs_seen || cp.ims_cs_state != st) {
+				say("cp: ims: call status cid 2 state %u (%s)\n", st, att ? "active" : "not connected");
+				cp.ims_cs_seen = true;
+				cp.ims_cs_state = st;
+			}
+			cp.ims_attached = att;
+		}
+#endif
 	} else if (group == 0x0d && index == 0x09 && n >= 7 + 4) {
 		/* the context's address configuration (GPRS_IP_CONFIGURATION): its context, flags and addresses; the
 		 * addresses are not logged */
@@ -1815,8 +1848,9 @@ fmt_received(const uint8_t *m, uint32_t n)
 		uint32_t plen = n - 7;
 		uint8_t cid = p[0];
 		uint16_t flags = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
-		bool v4 = false, v6 = false;
+		bool v4 = false, v6 = false, has6 = false;
 		uint8_t ip4[4] = { 0 }, dns4a[4] = { 0 }, dns4b[4] = { 0 }, prefix4 = 32;
+		uint8_t ip6[16] = { 0 }, dns6a[16] = { 0 }, dns6b[16] = { 0 };
 		uint16_t mtu = 0;
 
 		cp.data_configs++;
@@ -1847,10 +1881,11 @@ fmt_received(const uint8_t *m, uint32_t n)
 			}
 		}
 		if ((flags & (1u << 6)) && plen >= 131) {
-			memcpy(cp.ip6, p + 35, 16);
-			memcpy(cp.dns6[0], p + 99, 16);
-			memcpy(cp.dns6[1], p + 115, 16);
-			v6 = cp.ip6[0] != 0 && cp.ip6[0] != 0xff;
+			memcpy(ip6, p + 35, 16);
+			memcpy(dns6a, p + 99, 16);
+			memcpy(dns6b, p + 115, 16);
+			has6 = true;
+			v6 = ip6[0] != 0 && ip6[0] != 0xff;
 		}
 		if ((flags & (1u << 13)) && plen >= 156) {
 			mtu = (uint16_t)(p[152] | ((uint16_t)p[153] << 8) | ((uint16_t)p[154] << 16) | ((uint16_t)p[155] << 24));
@@ -1860,6 +1895,11 @@ fmt_received(const uint8_t *m, uint32_t n)
 			cp.have6 = v6;
 			cp.prefix4 = prefix4;
 			cp.ip_mtu = mtu;
+			if (has6) {
+				memcpy(cp.ip6, ip6, 16);
+				memcpy(cp.dns6[0], dns6a, 16);
+				memcpy(cp.dns6[1], dns6b, 16);
+			}
 			if (v4) {
 				memcpy(cp.ip4, ip4, 4);
 				memcpy(cp.dns4, dns4a, 4);
@@ -1869,6 +1909,59 @@ fmt_received(const uint8_t *m, uint32_t n)
 				}
 			}
 			cp.gen++;
+		}
+		if (cid == IMS_CID && cp.ims_step != 0) {
+			char first4[32] = "", ims6[64] = "", pc6[64] = "";
+			uint8_t n4 = 0, n6 = 0;
+
+			for (unsigned i = 0; i < 3; i++) {
+				size_t o4 = 23u + 4u * i, o6 = 51u + 16u * i;
+
+				if (plen >= o4 + 4 && (p[o4] | p[o4 + 1] | p[o4 + 2] | p[o4 + 3]) != 0 && p[o4] < 224) {
+					memcpy(cp.ims_pcscf4[n4], p + o4, 4);
+					if (n4 == 0) {
+						snprintf(first4, sizeof(first4), "%u.%u.%u.%u", p[o4], p[o4 + 1], p[o4 + 2],
+						    p[o4 + 3]);
+					}
+					n4++;
+				}
+				if (plen >= o6 + 16 && p[o6] != 0 && p[o6] != 0xff) {
+					bool nz = false;
+
+					for (unsigned k = 0; k < 16; k++) {
+						if (p[o6 + k] != 0) {
+							nz = true;
+							break;
+						}
+					}
+					if (nz) {
+						memcpy(cp.ims_pcscf6[n6], p + o6, 16);
+						if (n6 == 0) {
+							struct in6_addr a6;
+
+							memcpy(&a6, p + o6, 16);
+							strlcpy(pc6, ip6_sprintf(&a6), sizeof(pc6));
+						}
+						n6++;
+					}
+				}
+			}
+			cp.ims_pcscf4_count = n4;
+			cp.ims_pcscf6_count = n6;
+			cp.ims_have4 = v4;
+			cp.ims_have6 = v6;
+			if (v4) {
+				memcpy(cp.ims_ip4, ip4, 4);
+			}
+			if (v6) {
+				struct in6_addr a6;
+
+				memcpy(cp.ims_ip6, ip6, 16);
+				memcpy(&a6, ip6, 16);
+				strlcpy(ims6, ip6_sprintf(&a6), sizeof(ims6));
+			}
+			say("cp: ims: ip config cid 2 flags %#x v4 %d v6 %d mtu %u ip6 %s pcscf4 %u [%s] pcscf6 %u [%s]\n",
+			    flags, v4, v6, mtu, ims6, n4, first4, n6, pc6);
 		}
 #else
 		cp.data_configs++;
@@ -1889,6 +1982,29 @@ fmt_received(const uint8_t *m, uint32_t n)
 			    cp.dns4[0] != 127 && cp.dns4[0] < 224;
 			if (!cp.ping_given) {
 				memcpy(cp.ping4, cp.dns4, 4);
+			}
+		}
+#endif
+	} else if (group == 0x0d && index == 0x04 && type == 2 && n >= 7 + 1) {
+#if CP_S5000AP
+		const uint8_t *p = m + 7;
+		uint32_t plen = n - 7;
+
+		if (plen >= 1 && plen == 1u + 2u * p[0]) {
+			for (uint32_t i = 0; i < p[0]; i++) {
+				if (p[1 + 2 * i] == IMS_CID) {
+					uint8_t st = p[2 + 2 * i];
+					bool att = st == 1 || st == 10 || st == 11;
+
+					if (!cp.ims_pdp_seen || cp.ims_pdp_state != st) {
+						say("cp: ims: pdp context cid 2 state %u (%s)\n", st,
+						    att ? "active" : "not connected");
+						cp.ims_pdp_seen = true;
+						cp.ims_pdp_state = st;
+					}
+					cp.ims_attached = att;
+					break;
+				}
 			}
 		}
 #endif
@@ -3710,6 +3826,116 @@ start(void)
 /* ---- stage 6: the data context ---- */
 
 
+#if CP_S5000AP
+/* Temporary bring-up probe: drive the isolated IMS APN context (cid 2) on the modem-managed IMS
+ * DataProfile (id 2, label "ims") after the internet context (cid 1) is up, and report what the CP answers.
+ * The sequence (SetDataProfile -> DefinePdpContext -> activate CID 2 with CHAP, profile IPv4v6, DEFINE
+ * lowered to IPv4, P-CSCF via PCO) mirrors Nuxel's live-verified S5000AP ims_pdn.c. */
+static void
+ims_stage(void)
+{
+	uint64_t now = now_ms();
+	uint8_t d[200];
+
+	if (cp.stage < 6 || !cp.normal_asked || cp.back_asked || cp.data_step != 3 || !cp.if_on) {
+		return;
+	}
+	if (cp.ims_step == 0) {
+		if (now - cp.data_ms < 5000) {
+			return;
+		}
+		bzero(d, sizeof(d));
+		d[0] = 2;                       /* IMS DataProfile id 2 */
+		memcpy(d + 1, "ims", 3);        /* 12-byte label, zero padded */
+		d[21] = 0x04;                   /* profile IPV4V6 (wire 0x04) */
+		memcpy(d + 22, IMS_APN, sizeof(IMS_APN) - 1);
+		d[187] = 0;                     /* auth NONE */
+		d[188] = 1;                     /* P-CSCF via PCO: 2=IP, 3=IPV6, 1=IPV4V6 */
+		d[189] = 0;                     /* enabled */
+		cp.ims_result = -1;
+		if (!fmt_send(0x0d, 0x1b, 0x03, d, 196)) {
+			cp.ims_step = 6;
+			return;
+		}
+		cp.ims_seq = cp.mseq;
+		cp.ims_ms = now;
+		cp.ims_step = 1;
+		say("cp: ims: SetDataProfile profile 2 apn ims sent\n");
+		return;
+	}
+	if (cp.ims_step >= 1 && cp.ims_step <= 3) {
+		uint32_t step;
+		uint16_t res;
+
+		if (cp.ims_result < 0) {
+			if (now - cp.ims_ms > 12000) {
+				say("cp: ims: step %u answer timeout\n", cp.ims_step);
+				cp.ims_step = 6;
+			}
+			return;
+		}
+		step = cp.ims_step;
+		res = (uint16_t)cp.ims_result;
+		say("cp: ims: step %u response result %#x\n", step, res);
+		if (res != 0x8000) {
+			cp.ims_step = 6;
+			return;
+		}
+		cp.ims_result = -1;
+		cp.ims_ms = now;
+		if (step == 1) {
+			bzero(d, sizeof(d));
+			d[0] = 1;
+			d[1] = 2;               /* IMS DataProfile/CID slot (Nuxel live-verified) */
+			d[2] = 0x05;            /* DEFINE lowered to IPv4; the profile carries IPV4V6 */
+			memcpy(d + 3, IMS_APN, sizeof(IMS_APN) - 1);
+			d[126] = 2;             /* P-CSCF via PCO: IP */
+			if (!fmt_send(0x0d, 0x01, 0x03, d, 127)) {
+				cp.ims_step = 6;
+				return;
+			}
+			cp.ims_seq = cp.mseq;
+			cp.ims_step = 2;
+			say("cp: ims: DefinePdpContext profile 2 apn ims sent\n");
+		} else if (step == 2) {
+			bzero(d, sizeof(d));
+			d[0] = 1;               /* PDP type FULL */
+			d[1] = IMS_CID;
+			d[2] = 0x10;            /* credentials supplied */
+			d[102] = 2;             /* CHAP, empty credentials */
+			if (!fmt_send(0x0d, 0x04, 0x03, d, 105)) {
+				cp.ims_step = 6;
+				return;
+			}
+			cp.ims_seq = cp.mseq;
+			cp.ims_step = 3;
+			say("cp: ims: activate cid 2 sent\n");
+		} else {
+			cp.ims_step = 4;
+			say("cp: ims: activation accepted, verifying cid 2 bearer\n");
+		}
+		return;
+	}
+	if (cp.ims_step == 4) {
+		if (!cp.ims_queried && now - cp.ims_ms > 4000) {
+			cp.ims_queried = true;
+			(void)fmt_send(0x0d, 0x04, 0x02, NULL, 0);
+			say("cp: ims: GetPdpContext query sent\n");
+		}
+		if (cp.ims_attached && (cp.ims_have4 || cp.ims_have6) &&
+		    (cp.ims_pcscf6_count != 0 || cp.ims_pcscf4_count != 0)) {
+			cp.ims_step = 5;
+			say("cp: ims: cid 2 bearer active (v4 %d v6 %d pcscf4 %u pcscf6 %u)\n", cp.ims_have4,
+			    cp.ims_have6, cp.ims_pcscf4_count, cp.ims_pcscf6_count);
+		} else if (now - cp.ims_ms > 30000) {
+			cp.ims_step = 6;
+			say("cp: ims: verify timeout (attached %d v4 %d v6 %d pcscf4 %u pcscf6 %u)\n", cp.ims_attached,
+			    cp.ims_have4, cp.ims_have6, cp.ims_pcscf4_count, cp.ims_pcscf6_count);
+		}
+	}
+}
+#endif
+
 /* one step of the data stage, called while the phone is registered: NULL while it goes on, else why it is over */
 static const char *
 data_stage(void)
@@ -4145,6 +4371,11 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 				until = now_ms() + 30000;       /* the stage's own clocks decide */
 			}
 		}
+#if CP_S5000AP
+		if (cp.data_step == 3 && cp.if_on && cp.normal_asked && !cp.back_asked) {
+			ims_stage();
+		}
+#endif
 		if (cp.back_asked && cp.phone_state == 1 && now_ms() - cp.back_ms > 1500) {
 			break;
 		}
