@@ -436,6 +436,7 @@ static struct {
 	uint8_t ims_pcscf4[3][4], ims_pcscf6[3][16];
 	uint8_t ims_pcscf4_count, ims_pcscf6_count;
 	uint16_t ims_mtu;
+	uint8_t ims_sip_logged;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -2921,6 +2922,59 @@ ims_input(const uint8_t *p, uint32_t n)
 	imsp.in_bytes += n;
 	if (imsp.in <= 4) {
 		say("cp: ims: downlink packet %u bytes, next header %u\n", n, n >= 40 ? p[6] : 0);
+	}
+	if (cp.ims_sip_logged < 4 && n >= 48 && p[6] == 17) {
+		const uint8_t *u = p + 40;
+		uint32_t ulen = (uint32_t)u[4] << 8 | u[5];
+
+		if (ulen >= 8 && 40u + ulen <= n) {
+			const uint8_t *pl = p + 48;
+			uint32_t plen = ulen - 8;
+
+			if (plen >= 12 && memcmp(pl, "SIP/2.0 ", 8) == 0) {
+				char first[80] = "", sec[180] = "";
+				size_t pos = 0;
+				bool www = false;
+
+				cp.ims_sip_logged++;
+				while (pos < plen) {
+					size_t end = pos;
+
+					while (end < plen && pl[end] != '\r' && pl[end] != '\n') {
+						end++;
+					}
+					if (end > pos) {
+						size_t ll = end - pos;
+
+						if (first[0] == 0) {
+							size_t c = ll < sizeof(first) - 1 ? ll : sizeof(first) - 1;
+
+							for (size_t k = 0; k < c; k++) {
+								uint8_t ch = pl[pos + k];
+								first[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+							}
+							first[c] = 0;
+						} else if (ll >= 15 && memcmp(pl + pos, "Security-Server", 15) == 0) {
+							size_t c = ll < sizeof(sec) - 1 ? ll : sizeof(sec) - 1;
+
+							for (size_t k = 0; k < c; k++) {
+								uint8_t ch = pl[pos + k];
+								sec[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+							}
+							sec[c] = 0;
+						} else if (ll >= 16 && memcmp(pl + pos, "WWW-Authenticate", 16) == 0) {
+							www = true;
+						}
+					}
+					pos = end;
+					while (pos < plen && (pl[pos] == '\r' || pl[pos] == '\n')) {
+						pos++;
+					}
+				}
+				say("cp: ims: sip rx %.72s [WWW-Authenticate %d, Security-Server %s] (%u bytes)\n",
+				    first, www, sec[0] ? sec : "none", plen);
+			}
+		}
 	}
 	ifnet_input(imsp.ifp, m, &st);
 }
