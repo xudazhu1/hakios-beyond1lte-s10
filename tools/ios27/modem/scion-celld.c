@@ -29,12 +29,15 @@
  */
 #include <arpa/inet.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +160,13 @@ is_addr6(const char *s)
 	       !IN6_IS_ADDR_LOOPBACK(&a) && !IN6_IS_ADDR_MULTICAST(&a) && !IN6_IS_ADDR_LINKLOCAL(&a);
 }
 
+/* A DNS server address: a routable IPv6 address, or the local proxy's ::1. */
+static bool
+is_dns6(const char *s)
+{
+	return is_addr6(s) || (s != NULL && strcmp(s, "::1") == 0);
+}
+
 static CFStringRef
 str(const char *s)
 {
@@ -186,6 +196,701 @@ add_dns(CFMutableArrayRef servers, const char *s, const char *seen[], unsigned *
 			CFArrayAppendValue(servers, t);
 			CFRelease(t);
 		}
+	}
+}
+
+/*
+ * gl918 diagnostic + local DNS64 proxy.
+ *
+ * Safari/WebKit does not use a CLAT46 address for names that only have A records; on 464XLAT networks the
+ * carrier's DNS64 server is what answers the AAAA query with a synthetic 64:ff9b::/96 address, which Safari
+ * then reaches natively over IPv6 through the network's NAT64. This carrier's DNS here answers ipv4only.arpa
+ * and www.ifeng.com AAAA with NODATA, so the daemon listens on [::1]:53, publishes ::1 as the service's DNS
+ * server while CLAT46 is active, forwards queries to the context's IPv6 DNS servers, and for an AAAA question
+ * with no AAAA answer asks the same server for A and returns the IPv4 addresses as AAAA under 64:ff9b::/96.
+ * (Temporary diagnostics: store/NWI dumps and the synthesis log line are removed once this is proven.)
+ */
+#define DNS64_MAXQ	1500
+#define DNS64_MAXR	2048
+
+struct dns64_question {
+	size_t qend;
+	uint16_t id, qtype, qclass;
+	bool has_opt;
+};
+
+static const unsigned char dns64_pfx[12] = { 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+static int dns64_fd = -1;
+static bool dns64_on;
+static char dns64_s1[64], dns64_s2[64];
+static pthread_mutex_t dns64_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned dns64_logged;
+
+static uint16_t
+d64_u16(const unsigned char *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t
+d64_u32(const unsigned char *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void
+d64_put16(unsigned char *p, uint16_t v)
+{
+	p[0] = (unsigned char)(v >> 8);
+	p[1] = (unsigned char)v;
+}
+
+static void
+d64_put32(unsigned char *p, uint32_t v)
+{
+	p[0] = (unsigned char)(v >> 24);
+	p[1] = (unsigned char)(v >> 16);
+	p[2] = (unsigned char)(v >> 8);
+	p[3] = (unsigned char)v;
+}
+
+/* Offset just past the (possibly compressed) name at off, or 0 when it is malformed. */
+static size_t
+d64_name_skip(const unsigned char *m, size_t len, size_t off)
+{
+	size_t p = off;
+
+	while (p < len) {
+		unsigned c = m[p];
+
+		if (c == 0) {
+			return p + 1;
+		}
+		if ((c & 0xc0) == 0xc0) {
+			if (p + 1 >= len) {
+				return 0;
+			}
+			if ((((size_t)(c & 0x3f) << 8) | m[p + 1]) >= len) {
+				return 0;
+			}
+			return p + 2;
+		}
+		if ((c & 0xc0) != 0 || p + 1 + c > len) {
+			return 0;
+		}
+		p += 1 + c;
+	}
+	return 0;
+}
+
+/* Append the name at off as uncompressed labels (following compression pointers) to o[*op...]. */
+static bool
+d64_name_write(const unsigned char *m, size_t len, size_t off, unsigned char *o, size_t cap, size_t *op)
+{
+	size_t pos = off;
+	int jumps = 0;
+
+	for (;;) {
+		unsigned c;
+
+		if (pos >= len) {
+			return false;
+		}
+		c = m[pos];
+		if (c == 0) {
+			if (*op >= cap) {
+				return false;
+			}
+			o[(*op)++] = 0;
+			return true;
+		}
+		if ((c & 0xc0) == 0xc0) {
+			size_t ptr;
+
+			if (pos + 1 >= len) {
+				return false;
+			}
+			ptr = ((size_t)(c & 0x3f) << 8) | m[pos + 1];
+			if (ptr >= len || ++jumps > 64) {
+				return false;
+			}
+			pos = ptr;
+			continue;
+		}
+		if ((c & 0xc0) != 0 || pos + 1 + c > len || *op + 1 + c > cap) {
+			return false;
+		}
+		o[*op] = (unsigned char)c;
+		(*op)++;
+		memcpy(o + *op, m + pos + 1, c);
+		*op += c;
+		pos += 1 + c;
+	}
+}
+
+static size_t
+d64_rr_skip(const unsigned char *m, size_t len, size_t off)
+{
+	size_t p = d64_name_skip(m, len, off);
+	size_t rd;
+
+	if (p == 0 || p + 10 > len) {
+		return 0;
+	}
+	rd = d64_u16(m + p + 8);
+	if (p + 10 + rd > len) {
+		return 0;
+	}
+	return p + 10 + rd;
+}
+
+static bool
+d64_parse_query(const unsigned char *q, size_t len, struct dns64_question *o)
+{
+	size_t p, an, ns, ar;
+	uint16_t qd;
+
+	if (len < 12 || (q[2] & 0x80) != 0) {
+		return false;
+	}
+	qd = d64_u16(q + 4);
+	if (qd != 1) {
+		return false;
+	}
+	p = d64_name_skip(q, len, 12);
+	if (p == 0 || p + 4 > len) {
+		return false;
+	}
+	o->id = d64_u16(q);
+	o->qtype = d64_u16(q + p);
+	o->qclass = d64_u16(q + p + 2);
+	o->qend = p + 4;
+	p = o->qend;
+	an = d64_u16(q + 6);
+	ns = d64_u16(q + 8);
+	ar = d64_u16(q + 10);
+	for (size_t i = 0; i < an + ns; i++) {
+		p = d64_rr_skip(q, len, p);
+		if (p == 0) {
+			return false;
+		}
+	}
+	o->has_opt = false;
+	for (size_t i = 0; i < ar; i++) {
+		size_t np = d64_name_skip(q, len, p);
+		uint16_t type, rd;
+
+		if (np == 0 || np + 10 > len) {
+			return false;
+		}
+		type = d64_u16(q + np);
+		rd = d64_u16(q + np + 8);
+		if (type == 41) {
+			o->has_opt = true;
+		}
+		if (np + 10 + rd > len) {
+			return false;
+		}
+		p = np + 10 + rd;
+	}
+	return true;
+}
+
+/* Does a response have an A/AAAA record of class IN in its answer section? */
+static bool
+d64_has_answer(const unsigned char *r, size_t len, uint16_t want, uint16_t cls)
+{
+	uint16_t qd, an;
+	size_t p = 12;
+
+	if (len < 12) {
+		return false;
+	}
+	qd = d64_u16(r + 4);
+	an = d64_u16(r + 6);
+	for (uint16_t i = 0; i < qd; i++) {
+		p = d64_name_skip(r, len, p);
+		if (p == 0 || p + 4 > len) {
+			return false;
+		}
+		p += 4;
+	}
+	for (uint16_t i = 0; i < an; i++) {
+		size_t np = d64_name_skip(r, len, p);
+		uint16_t type, c, rd;
+
+		if (np == 0 || np + 10 > len) {
+			return false;
+		}
+		type = d64_u16(r + np);
+		c = d64_u16(r + np + 2);
+		rd = d64_u16(r + np + 8);
+		if (np + 10 + rd > len) {
+			return false;
+		}
+		if (type == want && c == cls && ((want == 1 && rd == 4) || (want == 28 && rd == 16))) {
+			return true;
+		}
+		p = np + 10 + rd;
+	}
+	return false;
+}
+
+static int
+d64_try_server(const char *server, const unsigned char *q, size_t qlen, unsigned char *r, size_t rcap)
+{
+	struct sockaddr_in6 to;
+	unsigned int ifindex;
+	struct timeval tv;
+	int fd;
+	ssize_t n;
+
+	bzero(&to, sizeof(to));
+	to.sin6_len = sizeof(to);
+	to.sin6_family = AF_INET6;
+	to.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, server, &to.sin6_addr) != 1) {
+		return -1;
+	}
+	if ((fd = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+		return -1;
+	}
+	ifindex = if_nametoindex("pdp_ip0");
+	if (ifindex != 0) {
+		(void)setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifindex, sizeof(ifindex));
+	}
+	tv.tv_sec = 1;
+	tv.tv_usec = 200000;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (connect(fd, (struct sockaddr *)(void *)&to, sizeof(to)) != 0) {
+		close(fd);
+		return -1;
+	}
+	if (send(fd, q, qlen, 0) != (ssize_t)qlen) {
+		close(fd);
+		return -1;
+	}
+	n = recv(fd, r, rcap, 0);
+	close(fd);
+	if (n < 12 || (r[2] & 0x80) == 0) {
+		return -1;
+	}
+	if (q[0] != r[0] || q[1] != r[1]) {
+		return -1;
+	}
+	return (int)n;
+}
+
+static int
+d64_exchange(const unsigned char *q, size_t qlen, unsigned char *r, size_t rcap)
+{
+	char s1[64], s2[64];
+	bool on;
+	int n;
+
+	pthread_mutex_lock(&dns64_mu);
+	on = dns64_on;
+	strlcpy(s1, dns64_s1, sizeof(s1));
+	strlcpy(s2, dns64_s2, sizeof(s2));
+	pthread_mutex_unlock(&dns64_mu);
+	if (!on) {
+		return -1;
+	}
+	if (s1[0] != 0) {
+		n = d64_try_server(s1, q, qlen, r, rcap);
+		if (n > 0) {
+			return n;
+		}
+	}
+	if (s2[0] != 0 && strcmp(s2, s1) != 0) {
+		return d64_try_server(s2, q, qlen, r, rcap);
+	}
+	return -1;
+}
+
+static int
+d64_subquery(const unsigned char *q, const struct dns64_question *qi, uint16_t qtype, unsigned char *out, size_t cap)
+{
+	if (qi->qend < 16 || qi->qend > cap) {
+		return -1;
+	}
+	bzero(out, 12);
+	out[0] = q[0];
+	out[1] = q[1];
+	out[2] = 0x01;          /* RD */
+	d64_put16(out + 4, 1);
+	memcpy(out + 12, q + 12, qi->qend - 12);
+	d64_put16(out + qi->qend - 4, qtype);
+	d64_put16(out + qi->qend - 2, qi->qclass);
+	return (int)qi->qend;
+}
+
+static int
+d64_simple_reply(const unsigned char *q, const struct dns64_question *qi, unsigned char *r, size_t rcap, unsigned char rcode)
+{
+	size_t qlen;
+
+	if (qi->qend < 12 || qi->qend > rcap) {
+		return 0;
+	}
+	qlen = qi->qend - 12;
+	bzero(r, 12);
+	r[0] = q[0];
+	r[1] = q[1];
+	r[2] = (unsigned char)(0x80 | (q[2] & 0x01));
+	r[3] = (unsigned char)(0x80 | (rcode & 0x0f));
+	d64_put16(r + 4, 1);
+	memcpy(r + 12, q + 12, qlen);
+	return (int)(12 + qlen);
+}
+
+static int
+d64_servfail(const unsigned char *q, const struct dns64_question *qi, unsigned char *r, size_t rcap)
+{
+	return d64_simple_reply(q, qi, r, rcap, 2);
+}
+
+static int
+d64_synth(const unsigned char *q, const struct dns64_question *qi, const unsigned char *a, size_t alen,
+    unsigned char *r, size_t rcap)
+{
+	uint16_t an;
+	size_t p, o = 12;
+	unsigned made = 0, an_out = 0;
+	bool opt;
+
+	if (alen < 12 || d64_u16(a + 4) != 1 || qi->qclass != 1) {
+		return -1;
+	}
+	an = d64_u16(a + 6);
+	p = d64_name_skip(a, alen, 12);
+	if (p == 0 || p + 4 > alen) {
+		return -1;
+	}
+	p += 4;
+	if (!d64_name_write(q, qi->qend, 12, r, rcap, &o)) {
+		return -1;
+	}
+	if (o + 4 > rcap) {
+		return -1;
+	}
+	d64_put16(r + o, 28);
+	o += 2;
+	d64_put16(r + o, 1);
+	o += 2;
+	for (uint16_t i = 0; i < an; i++) {
+		size_t rs = p, np, rdata, rrend;
+		uint16_t type, cls, rdl;
+		uint32_t ttl;
+
+		if ((np = d64_name_skip(a, alen, p)) == 0 || np + 10 > alen) {
+			return -1;
+		}
+		type = d64_u16(a + np);
+		cls = d64_u16(a + np + 2);
+		ttl = d64_u32(a + np + 4);
+		rdl = d64_u16(a + np + 8);
+		rdata = np + 10;
+		rrend = rdata + rdl;
+		if (rrend > alen) {
+			return -1;
+		}
+		p = rrend;
+		if (cls != 1) {
+			continue;
+		}
+		if (type == 1 && rdl == 4) {
+			if (!d64_name_write(a, alen, rs, r, rcap, &o) || o + 10 + 16 > rcap) {
+				return -1;
+			}
+			d64_put16(r + o, 28);
+			d64_put16(r + o + 2, 1);
+			d64_put32(r + o + 4, ttl);
+			d64_put16(r + o + 8, 16);
+			o += 10;
+			memcpy(r + o, dns64_pfx, 12);
+			memcpy(r + o + 12, a + rdata, 4);
+			o += 16;
+			made++;
+			an_out++;
+		} else if ((type == 5 || type == 39) && rdl != 0) {
+			/* CNAME/DNAME: keep the name chain with its target decompressed. */
+			size_t before, lpos;
+
+			if (!d64_name_write(a, alen, rs, r, rcap, &o) || o + 10 > rcap) {
+				return -1;
+			}
+			d64_put16(r + o, type);
+			d64_put16(r + o + 2, 1);
+			d64_put32(r + o + 4, ttl);
+			lpos = o + 8;
+			o += 10;
+			before = o;
+			if (!d64_name_write(a, alen, rdata, r, rcap, &o)) {
+				return -1;
+			}
+			if (o - before > 0xffff) {
+				return -1;
+			}
+			d64_put16(r + lpos, (uint16_t)(o - before));
+			an_out++;
+		}
+	}
+	if (made == 0 || an_out > 0xffff) {
+		return -1;
+	}
+	opt = qi->has_opt && o + 11 <= rcap;
+	if (opt) {
+		r[o++] = 0;
+		d64_put16(r + o, 41);
+		o += 2;
+		d64_put16(r + o, 0x04d0);
+		o += 2;
+		d64_put32(r + o, 0);
+		o += 4;
+		d64_put16(r + o, 0);
+		o += 2;
+	}
+	r[0] = q[0];
+	r[1] = q[1];
+	r[2] = (unsigned char)(0x80 | (q[2] & 0x01));
+	r[3] = 0x80;            /* RA, rcode 0 */
+	d64_put16(r + 4, 1);
+	d64_put16(r + 6, (uint16_t)an_out);
+	d64_put16(r + 8, 0);
+	d64_put16(r + 10, opt ? 1 : 0);
+	return (int)o;
+}
+
+static void
+d64_qname_text(const unsigned char *m, size_t len, char *out, size_t cap)
+{
+	size_t p = 12, o = 0;
+	int labels = 0;
+
+	while (p < len && o + 1 < cap && labels < 8) {
+		unsigned c = m[p];
+
+		if (c == 0 || (c & 0xc0) != 0 || p + 1 + c > len) {
+			break;
+		}
+		if (o > 0 && o + 1 < cap) {
+			out[o++] = '.';
+		}
+		for (unsigned i = 0; i < c && o + 1 < cap; i++) {
+			unsigned char ch = m[p + 1 + i];
+
+			out[o++] = (ch >= 33 && ch < 127 && ch != '\\') ? (char)ch : '?';
+		}
+		p += 1 + c;
+		labels++;
+	}
+	out[o] = 0;
+}
+
+static int
+d64_handle(const unsigned char *q, size_t qlen, unsigned char *r, size_t rcap)
+{
+	struct dns64_question qi;
+	unsigned char sub[DNS64_MAXQ], a6[DNS64_MAXR], a[DNS64_MAXR];
+	int l6, n6 = -1, la, na, out;
+
+	if (!d64_parse_query(q, qlen, &qi)) {
+		return 0;
+	}
+	if (qi.qtype == 65 && qi.qclass == 1) {
+		/* An HTTPS RR's ipv4hint would only send Safari back to IPv4; NODATA makes it use AAAA/A. */
+		return d64_simple_reply(q, &qi, r, rcap, 0);
+	}
+	if (qi.qtype != 28 || qi.qclass != 1) {
+		int n = d64_exchange(q, qlen, r, rcap);
+
+		return n > 0 ? n : d64_servfail(q, &qi, r, rcap);
+	}
+	l6 = d64_subquery(q, &qi, 28, sub, sizeof(sub));
+	if (l6 > 0) {
+		n6 = d64_exchange(sub, (size_t)l6, a6, sizeof(a6));
+	}
+	if (n6 > 0 && ((a6[3] & 0x0f) != 0 || d64_has_answer(a6, (size_t)n6, 28, 1))) {
+		if (n6 <= (int)rcap) {
+			memcpy(r, a6, (size_t)n6);
+			return n6;
+		}
+	}
+	la = d64_subquery(q, &qi, 1, sub, sizeof(sub));
+	if (la > 0) {
+		na = d64_exchange(sub, (size_t)la, a, sizeof(a));
+		if (na > 0 && (a[3] & 0x0f) == 0 && d64_has_answer(a, (size_t)na, 1, 1)) {
+			out = d64_synth(q, &qi, a, (size_t)na, r, rcap);
+			if (out > 0) {
+				if (dns64_logged < 120) {
+					char name[80];
+
+					dns64_logged++;
+					d64_qname_text(q, qlen, name, sizeof(name));
+					say("dns64: %s: synthesized AAAA under 64:ff9b::/96", name);
+				}
+				return out;
+			}
+		}
+	}
+	if (n6 > 0 && n6 <= (int)rcap) {
+		memcpy(r, a6, (size_t)n6);
+		return n6;
+	}
+	return d64_servfail(q, &qi, r, rcap);
+}
+
+static void *
+dns64_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		unsigned char q[DNS64_MAXQ], r[DNS64_MAXR];
+		struct sockaddr_storage from;
+		socklen_t fl = sizeof(from);
+		ssize_t n;
+		int len;
+
+		n = recvfrom(dns64_fd, q, sizeof(q), 0, (struct sockaddr *)(void *)&from, &fl);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			usleep(10000);
+			continue;
+		}
+		if (n < 12) {
+			continue;
+		}
+		len = d64_handle(q, (size_t)n, r, sizeof(r));
+		if (len > 0) {
+			(void)sendto(dns64_fd, r, (size_t)len, 0, (struct sockaddr *)(void *)&from, fl);
+		}
+	}
+	return NULL;
+}
+
+static int
+dns64_start(void)
+{
+	struct sockaddr_in6 a;
+	pthread_t th;
+	int fd, e, one = 1;
+
+	if ((fd = socket(AF_INET6, SOCK_DGRAM, 0)) < 0) {
+		return -errno;
+	}
+	(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	bzero(&a, sizeof(a));
+	a.sin6_len = sizeof(a);
+	a.sin6_family = AF_INET6;
+	a.sin6_port = htons(53);
+	if (inet_pton(AF_INET6, "::1", &a.sin6_addr) != 1 ||
+	    bind(fd, (struct sockaddr *)(void *)&a, sizeof(a)) != 0) {
+		e = errno;
+		close(fd);
+		return -(e != 0 ? e : EINVAL);
+	}
+	dns64_fd = fd;
+	e = pthread_create(&th, NULL, dns64_thread, NULL);
+	if (e != 0) {
+		close(fd);
+		dns64_fd = -1;
+		return -e;
+	}
+	(void)pthread_detach(th);
+	return 0;
+}
+
+static bool
+dns64_bound(void)
+{
+	return dns64_fd >= 0;
+}
+
+static void
+dns64_configure(bool on, const char *s1, const char *s2)
+{
+	pthread_mutex_lock(&dns64_mu);
+	if (on) {
+		strlcpy(dns64_s1, s1 != NULL ? s1 : "", sizeof(dns64_s1));
+		strlcpy(dns64_s2, s2 != NULL ? s2 : "", sizeof(dns64_s2));
+	} else {
+		dns64_s1[0] = 0;
+		dns64_s2[0] = 0;
+	}
+	dns64_on = on && (dns64_s1[0] != 0 || dns64_s2[0] != 0);
+	pthread_mutex_unlock(&dns64_mu);
+}
+
+/* gl918 temporary: what IPMonitor put in NWI for pdp_ip0 (NWI_IFSTATE_FLAGS_HAS_CLAT46 is 0x40). */
+static void
+diag_nwi(void)
+{
+	void *(*copyfn)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "nwi_state_copy");
+	void (*relfn)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "nwi_state_release");
+	void *(*firstfn)(void *, int) = (void *(*)(void *, int))dlsym(RTLD_DEFAULT, "nwi_state_get_first_ifstate");
+	void *(*nextfn)(void *, int) = (void *(*)(void *, int))dlsym(RTLD_DEFAULT, "nwi_ifstate_get_next");
+	const char *(*namefn)(void *) = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "nwi_ifstate_get_ifname");
+	uint64_t (*flagfn)(void *) = (uint64_t (*)(void *))dlsym(RTLD_DEFAULT, "nwi_ifstate_get_flags");
+	bool has4 = false, has6 = false;
+	unsigned fl4 = 0, fl6 = 0;
+	void *st;
+
+	if (copyfn == NULL || firstfn == NULL || nextfn == NULL || namefn == NULL || flagfn == NULL) {
+		say("diag: nwi api unavailable");
+		return;
+	}
+	if ((st = copyfn()) == NULL) {
+		say("diag: nwi state none");
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		int af = i == 0 ? AF_INET : AF_INET6;
+
+		for (void *s = firstfn(st, af); s != NULL; s = nextfn(s, af)) {
+			const char *n = namefn(s);
+
+			if (n != NULL && strcmp(n, "pdp_ip0") == 0) {
+				uint64_t f = flagfn(s);
+
+				if (af == AF_INET) {
+					has4 = true;
+					fl4 = (unsigned)f;
+				} else {
+					has6 = true;
+					fl6 = (unsigned)f;
+				}
+			}
+		}
+	}
+	say("diag: nwi pdp_ip0 v4=%s flags=0x%x CLAT46=%d; v6=%s flags=0x%x",
+	    has4 ? "yes" : "no", fl4, (fl4 & 0x40) ? 1 : 0, has6 ? "yes" : "no", fl6);
+	if (relfn != NULL) {
+		relfn(st);
+	}
+}
+
+static void
+diag_store_v4(SCDynamicStoreRef store)
+{
+	CFStringRef k = key("IPv4");
+	CFPropertyListRef v = k != NULL ? SCDynamicStoreCopyValue(store, k) : NULL;
+	char buf[700] = "(none)";
+
+	if (v != NULL) {
+		CFStringRef d = CFCopyDescription(v);
+
+		if (d != NULL) {
+			CFStringGetCString(d, buf, sizeof(buf), kCFStringEncodingUTF8);
+			CFRelease(d);
+		}
+		CFRelease(v);
+	}
+	say("diag: store IPv4 = %s", buf);
+	if (k != NULL) {
+		CFRelease(k);
 	}
 }
 
@@ -265,10 +970,10 @@ publish(SCDynamicStoreRef store, const char *ip, const char *dns1, const char *d
 	if (is_addr(dns2)) {
 		add_dns(servers, dns2, seen, &nseen);
 	}
-	if (is_addr6(dns61)) {
+	if (is_dns6(dns61)) {
 		add_dns(servers, dns61, seen, &nseen);
 	}
-	if (is_addr6(dns62)) {
+	if (is_dns6(dns62)) {
 		add_dns(servers, dns62, seen, &nseen);
 	}
 	if (CFArrayGetCount(servers) != 0) {
@@ -565,10 +1270,11 @@ main(int argc, char **argv)
 {
 	SCDynamicStoreRef store;
 	char info[256], addr[96], addr6[160], last[320] = "";
-	bool up = false;
+	bool up = false, v4_dumped = false, nwi_dumped = false;
 	long gen = -1;
-	long long next_diag = 0, next_probe = 0;
+	long long next_diag = 0, next_probe = 0, data_up_at = 0;
 	char last_diag[240] = "";
+	int dns64_rc;
 
 	store = SCDynamicStoreCreate(NULL, CFSTR("scion-celld"), NULL, NULL);
 	if (argc > 1 && strcmp(argv[1], "-d") == 0) {
@@ -597,6 +1303,12 @@ main(int argc, char **argv)
 		return 1;
 	}
 	say("started: %s", info);
+	dns64_rc = dns64_start();
+	if (dns64_rc == 0) {
+		say("dns64: proxy listening on [::1]:53");
+	} else {
+		say("dns64: not started: %d", -dns64_rc);
+	}
 	withdraw(store);
 	for (;;) {
 		long state, data;
@@ -616,6 +1328,8 @@ main(int argc, char **argv)
 		read_line("kern.hakios.cp.addr6", addr6, sizeof(addr6));
 		if (data == 1 && (addr[0] != 0 || addr6[0] != 0)) {
 			char ip[32] = "", d1[32] = "", d2[32] = "", v6[64] = "", e1[64] = "", e2[64] = "", now[320];
+			const char *pd1, *pd2, *pe1, *pe2;
+			bool clat, via_proxy;
 
 			if (addr[0] != 0) {
 				sscanf(addr, "%31s %31s %31s", ip, d1, d2);
@@ -623,21 +1337,36 @@ main(int argc, char **argv)
 			if (addr6[0] != 0) {
 				sscanf(addr6, "%63s %63s %63s", v6, e1, e2);
 			}
+			clat = is_addr(ip) && strcmp(ip, "192.0.0.2") == 0;
+			via_proxy = clat && dns64_bound() && (is_addr6(e1) || is_addr6(e2));
+			dns64_configure(via_proxy, e1, e2);
+			pd1 = via_proxy ? "" : d1;
+			pd2 = via_proxy ? "" : d2;
+			pe1 = via_proxy ? "::1" : e1;
+			pe2 = via_proxy ? "" : e2;
 			snprintf(now, sizeof(now), "%s|%s", addr, addr6);
 			if (!up || strcmp(now, last) != 0) {
-				if (publish(store, ip, d1, d2, v6, e1, e2)) {
+				if (publish(store, ip, pd1, pd2, v6, pe1, pe2)) {
 					up = true;
 					strlcpy(last, now, sizeof(last));
 					say("pdp_ip0 published to configd as service " SERVICE_ID " (%s%s; DNS: %s%s%s)",
 					    is_addr(ip) ? (is_addr6(v6) ? "IPv4+IPv6" : "IPv4") : (is_addr6(v6) ? "IPv6" : ""),
-					    strcmp(ip, "192.0.0.2") == 0 ? " CLAT46" : "",
-					    is_addr(d1) || is_addr(d2) ? "4" : "", is_addr6(e1) || is_addr6(e2) ? "6" : "",
-					    is_addr(d1) || is_addr(d2) || is_addr6(e1) || is_addr6(e2) ? "" : "none");
+					    clat ? " CLAT46" : "",
+					    is_addr(pd1) || is_addr(pd2) ? "4" : "", is_dns6(pe1) || is_dns6(pe2) ? "6" : "",
+					    is_addr(pd1) || is_addr(pd2) || is_dns6(pe1) || is_dns6(pe2) ? "" : "none");
+					if (!v4_dumped) {
+						diag_store_v4(store);
+						v4_dumped = true;
+					}
 				}
 			}
 		} else if (up) {
 			withdraw(store);
+			dns64_configure(false, "", "");
 			up = false;
+			v4_dumped = false;
+			nwi_dumped = false;
+			data_up_at = 0;
 			last[0] = 0;
 			say("the data context is gone: service withdrawn (%s)", info);
 		}
@@ -646,6 +1375,7 @@ main(int argc, char **argv)
 
 			if (next_diag == 0) {
 				next_diag = now;
+				data_up_at = now;
 			}
 			if (now >= next_diag) {
 				bool g6p, g6ours, g4p, g4ours;
@@ -666,12 +1396,18 @@ main(int argc, char **argv)
 					diag_dns_probe(addr6);
 					next_probe = now + 30000;
 				}
+				if (!nwi_dumped && data_up_at != 0 && now - data_up_at >= 4000) {
+					diag_nwi();
+					nwi_dumped = true;
+				}
 				next_diag = now + 5000;
 			}
 		} else {
 			next_diag = 0;
 			next_probe = 0;
+			data_up_at = 0;
 			last_diag[0] = 0;
+			dns64_configure(false, "", "");
 		}
 		if (state >= 100) {
 			say("the modem's run is over (%s): exiting", info);
