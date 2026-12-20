@@ -3030,7 +3030,7 @@ ims_pfk_xchg(uint8_t *buf, size_t len)
 }
 
 static size_t
-ims_pfk_put_addr(uint8_t *buf, size_t off, uint16_t exttype, const uint8_t *addr, uint16_t port)
+ims_pfk_put_addr(uint8_t *buf, size_t off, uint16_t exttype, const uint8_t *addr, uint16_t port, uint8_t proto)
 {
 	struct ims_pfk_addr a;
 	struct sockaddr_in6 sa6;
@@ -3038,7 +3038,7 @@ ims_pfk_put_addr(uint8_t *buf, size_t off, uint16_t exttype, const uint8_t *addr
 	bzero(&a, sizeof(a));
 	a.len = 5;              /* 8-byte header + 28-byte sockaddr_in6 + 4 pad = 40 */
 	a.exttype = exttype;
-	a.proto = 0;
+	a.proto = proto;
 	a.prefixlen = 128;
 	memcpy(buf + off, &a, sizeof(a));
 	off += sizeof(a);
@@ -3091,8 +3091,8 @@ ims_pfk_sa_add(uint32_t spi, const uint8_t *src, uint16_t sport, const uint8_t *
 	sa2.reqid = 0;
 	memcpy(buf + off, &sa2, sizeof(sa2));
 	off += sizeof(sa2);
-	off = ims_pfk_put_addr(buf, off, 5, src, sport);
-	off = ims_pfk_put_addr(buf, off, 6, dst, dport);
+	off = ims_pfk_put_addr(buf, off, 5, src, sport, 0);
+	off = ims_pfk_put_addr(buf, off, 6, dst, dport, 0);
 	bzero(&ke, sizeof(ke));
 	ke.len = 1;             /* empty encrypt key extension, 8 bytes / 8 */
 	ke.exttype = 9;         /* SADB_EXT_KEY_ENCRYPT */
@@ -3155,8 +3155,8 @@ ims_pfk_spd_add(uint8_t dir, const uint8_t *src, uint16_t sport, const uint8_t *
 	r.reqid = 0;
 	memcpy(buf + off, &r, sizeof(r));
 	off += sizeof(r);
-	off = ims_pfk_put_addr(buf, off, 5, src, sport);
-	off = ims_pfk_put_addr(buf, off, 6, dst, dport);
+	off = ims_pfk_put_addr(buf, off, 5, src, sport, 255);  /* IPSEC_ULPROTO_ANY (XNU ipsec.h) */
+	off = ims_pfk_put_addr(buf, off, 6, dst, dport, 255);
 	if (off != 120) {
 		say("cp: ims: pfkey SPD length mismatch (%u)\n", (uint32_t)off);
 		return -1;
