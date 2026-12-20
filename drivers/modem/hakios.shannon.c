@@ -2901,10 +2901,11 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 }
 
 #if CP_S5000AP
-/* gl914: decode a DNS name at off in b (dots; compression pointers followed) and return the offset just past the name
- * where it appeared (next). Safe on any packet: refuses anything beyond n or more than 64 jumps and cap bytes of text. */
+/* gl914/915: decode a DNS name at off in b (dots; compression pointers followed relative to the DNS message at base)
+ * and return the offset just past the name where it appeared (next). Safe on any packet: refuses anything beyond n or
+ * more than 64 jumps and cap bytes of text. */
 static bool
-pdp_dns_name(const uint8_t *b, uint32_t n, uint32_t off, char *out, size_t cap, uint32_t *next)
+pdp_dns_name(const uint8_t *b, uint32_t n, uint32_t base, uint32_t off, char *out, size_t cap, uint32_t *next)
 {
 	uint32_t p = off, end = off;
 	bool jumped = false;
@@ -2936,7 +2937,7 @@ pdp_dns_name(const uint8_t *b, uint32_t n, uint32_t off, char *out, size_t cap, 
 				end = p + 2;
 				jumped = true;
 			}
-			p = ((uint32_t)(l & 0x3f) << 8) | b[p + 1];
+			p = base + (((uint32_t)(l & 0x3f) << 8) | b[p + 1]);
 			continue;
 		}
 		if ((l & 0xc0) != 0 || p + 1u + l > n) {
@@ -3046,7 +3047,7 @@ pdp_drain(void)
 						uint32_t q = 40 + 8 + 12, next = 0;
 						char qn[80];
 
-						if (pdp_dns_name(b, n, q, qn, sizeof(qn), &next) && next + 4 <= n) {
+						if (pdp_dns_name(b, n, 40 + 8, q, qn, sizeof(qn), &next) && next + 4 <= n) {
 							unsigned qt = (unsigned)b[next] << 8 | b[next + 1];
 
 							if (qt == 1) {
@@ -3058,7 +3059,7 @@ pdp_drain(void)
 							} else {
 								pdp.dns_other++;
 							}
-							if (pdp.dns_qshown < 64) {
+							if (pdp.dns_qshown < 512) {
 								pdp.dns_qshown++;
 								cp_say("cp: pdp_ip0: DNS query: %s type %u (%s)\n", qn, qt,
 								    qt == 1 ? "A" : qt == 28 ? "AAAA" : qt == 65 ? "HTTPS" : "other");
@@ -3165,6 +3166,41 @@ pdp_clat_probe(void)
 	sock_close(so);
 	cp_say("cp: pdp_ip0: CLAT IPv4 probe to 223.5.5.5:53: connect (%d), getsockname (%d), local 192.0.0.2 (%d), "
 	    "DNS A www.ifeng.com send (%d, %u bytes)\n", ec, eg, local_clat ? 1 : 0, es, (uint32_t)sent);
+	/*
+	 * gl915: the same question through the context's own IPv6 DNS server: the answer's A records appear in
+	 * data_received()'s DNS response log, so the system DNS's resolution of a pure-IPv4 name is checked directly.
+	 */
+	{
+		socket_t so6 = NULL;
+		struct sockaddr_in6 to6;
+		errno_t d6, s6 = -1;
+		size_t sent6 = 0;
+
+		d6 = sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so6);
+		if (d6 == 0) {
+			bzero(&to6, sizeof(to6));
+			to6.sin6_len = sizeof(to6);
+			to6.sin6_family = AF_INET6;
+			to6.sin6_port = htons(53);
+			memcpy(&to6.sin6_addr, cp.dns6[0], sizeof(to6.sin6_addr));
+			d6 = sock_connect(so6, (struct sockaddr *)&to6, 0);
+			if (d6 == 0) {
+				struct iovec iov6;
+				struct msghdr mh6;
+
+				bzero(&iov6, sizeof(iov6));
+				bzero(&mh6, sizeof(mh6));
+				iov6.iov_base = __DECONST(void *, q);
+				iov6.iov_len = sizeof(q);
+				mh6.msg_iov = &iov6;
+				mh6.msg_iovlen = 1;
+				s6 = sock_send(so6, &mh6, 0, &sent6);
+			}
+			sock_close(so6);
+		}
+		cp_say("cp: pdp_ip0: IPv6 DNS probe to the context's DNS server: connect (%d), DNS A www.ifeng.com send (%d, %u "
+		    "bytes)\n", d6, s6, (uint32_t)sent6);
+	}
 }
 #endif
 
@@ -3789,11 +3825,11 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 		/* gl914: DNS responses from the context's IPv6 DNS servers: first 64 with question, rcode and A/AAAA answers */
 		if (pdp.clat && p[6] == 17 && n >= 40 + 8 + 12 + 5 && ((unsigned)p[40] << 8 | p[41]) == 53 &&
 		    (memcmp(p + 8, cp.dns6[0], 16) == 0 || memcmp(p + 8, cp.dns6[1], 16) == 0) &&
-		    memcmp(p + 24, cp.ip6, 16) == 0 && pdp.dns_rshown < 64) {
+		    memcmp(p + 24, cp.ip6, 16) == 0 && pdp.dns_rshown < 512) {
 			uint32_t q = 40 + 8 + 12, next = 0;
 			char qn[80];
 
-			if (pdp_dns_name(p, n, q, qn, sizeof(qn), &next) && next + 4 <= n) {
+			if (pdp_dns_name(p, n, 40 + 8, q, qn, sizeof(qn), &next) && next + 4 <= n) {
 				unsigned rcode = p[40 + 8 + 3] & 0x0fu;
 				unsigned qd = (unsigned)p[40 + 8 + 4] << 8 | p[40 + 8 + 5];
 				unsigned an = (unsigned)p[40 + 8 + 6] << 8 | p[40 + 8 + 7];
@@ -3808,7 +3844,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 						uint32_t f = 0;
 						unsigned type, rdlen;
 
-						if (!pdp_dns_name(p, n, a, tmp, sizeof(tmp), &f) || f + 10 > n) {
+						if (!pdp_dns_name(p, n, 40 + 8, a, tmp, sizeof(tmp), &f) || f + 10 > n) {
 							break;
 						}
 						type = (unsigned)p[f] << 8 | p[f + 1];
