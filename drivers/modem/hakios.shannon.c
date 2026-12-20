@@ -352,7 +352,10 @@ static const struct ring_cfg {
 	 * the seven common ones, the S10's ipc_loopback0 (channel 244), then the two multipdp rings (their channel is
 	 * the QoS priority 10/11; dims from iodev 16/17). rmnet0..7 are packet-switched channels, umts_boot0 and
 	 * umts_ramdump0 are boot/dump, and smd4/umts_ciq0 are option-region channels ("kor_skt"/"usa_spr"), so the
-	 * total is ten (the buffers come to 4,300,800 bytes of the 5 MB IPC memory).
+	 * total is ten (the buffers end at 4,366,336 bytes of the 5 MB IPC memory). The data ring's downlink is 1024
+	 * slots of 8 bytes (DTS iodev 17 dl_num_buffers = <0x400>; Nuxel's live SBD log prints RB_DESC[9][DL]
+	 * rb_len:1024, buff_rgn size:8192): gl905 had 2048 here, so the CP's zero-copy downlink looked past the end
+	 * of its ring and it never wrote a slot.
 	 */
 	{ 35, 16, 2048, 16, 2048, "cass" },
 	{ CH_FMT, 16, 4096, 32, 4096, "ipc0" },
@@ -363,7 +366,7 @@ static const struct ring_cfg {
 	{ 28, 16, 2048, 128, 2048, "dm0" },
 	{ 244, 16, 2048, 32, 2048, "loopback0" },
 	{ 10, 256, 2048, 256, 2048, "data, high priority" },
-	{ 11, 512, 2048, 2048, 8, "data" },
+	{ 11, 512, 2048, 1024, 8, "data" },
 #else
 	{ 35, 16, 2048, 16, 2048, "cass" },
 	{ CH_FMT, 16, 4096, 32, 4096, "ipc0" },
@@ -2828,15 +2831,19 @@ pdp_drain(void)
 			pdp.out_bytes += n;
 			cp.data_up++;
 			cp.data_up_bytes += n;
-			if (pdp.out <= 4) {
+			{
 				unsigned nh = version == 6 && n >= 40 ? b[6] : version == 4 && n >= 20 ? b[9] : 0;
+				static uint32_t shown;
 
-				if (nh == 58 && n >= 41) {
-					cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u\n", (uint32_t)pdp.out,
-					    (uint32_t)version, (uint32_t)n, (uint32_t)b[40]);
-				} else {
-					cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u\n", (uint32_t)pdp.out,
-					    (uint32_t)version, (uint32_t)n, nh);
+				if (nh != 0 && shown < 4) {     /* skip the early Hop-by-Hop MLD reports */
+					shown++;
+					if (nh == 58 && n >= 41) {
+						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u\n", (uint32_t)pdp.out,
+						    (uint32_t)version, (uint32_t)n, (uint32_t)b[40]);
+					} else {
+						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u\n", (uint32_t)pdp.out,
+						    (uint32_t)version, (uint32_t)n, nh);
+					}
 				}
 			}
 		}
