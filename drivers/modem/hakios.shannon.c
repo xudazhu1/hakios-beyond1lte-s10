@@ -5063,26 +5063,8 @@ ims_probe(void)
 			return;
 		}
 		{
-			char ha1[33], ha2[33], resp[33], a1[192], a2[192], hb[192], uri[96];
 			unsigned branch = (unsigned)(now ^ 0x7b1du);
-			int n;
 
-			snprintf(uri, sizeof(uri), "sip:%s", dom);
-			n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
-			if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
-				ims_auth_rx_close();
-				cp.ims_reg_ms = now;
-				return;
-			}
-			memcpy(a1 + n, cp.ims_res, cp.ims_res_len);
-			md5_hex((const uint8_t *)a1, (uint32_t)((size_t)n + cp.ims_res_len), ha1);
-			bzero(a1, sizeof(a1));
-			n = snprintf(a2, sizeof(a2), "REGISTER:%s", uri);
-			md5_hex((const uint8_t *)a2, (uint32_t)n, ha2);
-			bzero(a2, sizeof(a2));
-			n = snprintf(hb, sizeof(hb), "%s:%s:%s", ha1, cp.ims_nonce, ha2);
-			md5_hex((const uint8_t *)hb, (uint32_t)n, resp);
-			bzero(hb, sizeof(hb));
 			cp.ims_cseq++;
 			rl = snprintf(req, sizeof(req),
 			    "REGISTER sip:%s SIP/2.0\r\n"
@@ -5093,8 +5075,6 @@ ims_probe(void)
 			    "Call-ID: hakios%08x@[%s]\r\n"
 			    "CSeq: %u REGISTER\r\n"
 			    "Contact: <sip:%s@[%s]:5071;transport=udp>;expires=600\r\n"
-			    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
-			    "response=\"%s\", algorithm=%s\r\n"
 			    "Security-Verify: %s\r\n"
 			    "Require: sec-agree\r\n"
 			    "Proxy-Require: sec-agree\r\n"
@@ -5104,7 +5084,7 @@ ims_probe(void)
 			    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 			    "Content-Length: 0\r\n\r\n",
 			    dom, lip, branch, impu, cp.ims_reg_rnd ^ 0x3c3cu, impu, cp.ims_reg_rnd ^ 0x9e37u, lip,
-			    cp.ims_cseq, cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
+			    cp.ims_cseq, cp.imsi, lip,
 			    cp.ims_sec_server, sec_multi);
 			if (rl <= 0 || (size_t)rl >= sizeof(req)) {
 				ims_auth_rx_close();
@@ -5156,6 +5136,7 @@ ims_probe(void)
 					cp.ims_reg_ms = now;
 					cp.ims_refresh_cnt++;
 					say("cp: ims: refresh reply %.90s -> registered expiry %u s\n", line, exp);
+					ims_log_blob("refresh rsp", rbuf7, rl);
 				} else {
 					cp.ims_reg_ms = now;
 					say("cp: ims: refresh reply %.90s (retry later)\n", line);
