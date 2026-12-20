@@ -164,7 +164,7 @@
  *   cp_apn=NAME  the access point name stage 6 asks the data context for (the operator's published default; none: no stage 6)
  *   cp_nv=1      the phone's own NV data, a file nv_data.bin the image's builder put beside the kernel, is given to the modem (none: zeros, and no stage 4)
  *   cp_if=1      with cp=6 or 7 and cp_apn: the active data context becomes a network interface, pdp_ip0 (IPv4, point to point, the CP's address for it), and stays up: no deactivation, no return to low power, no two-minute limit; the modem runs until kern.hakios.cp.go=2. Off: the stages end as before
- *   cp_if_kb=N   with cp_if=1: at most N KB through pdp_ip0 in a boot, both ways (2048 by default; the owner's mobile plan), then it drops
+ *   cp_if_kb=N   with cp_if=1: at most N KB through pdp_ip0 in a boot, both ways (0, the default: no limit), then it drops
  *   cp_route=1   with cp_if=1: an IPv4 default route through pdp_ip0 (only when there is none yet: Wi-Fi's wins)
  *   cp_nv=2      the phone's own NV data read at boot from the EFS partition (/nv_data.bin, read-only, never mounted, never written), kept in RAM only; the CP's file requests for it (RFS NV read/write) are answered from that copy and its writes kept there for the run, never written back
  *   cp_rfs=1     with cp_nv=2: the CP's file opens (RFS command 0x11, e.g. CP_OMC_AUDIO_SLSI.bin) answered "not there" (handle -1,
@@ -2850,11 +2850,12 @@ static struct {
 	bool addressed, addressed6, routed, capped, plumber;
 } pdp;
 
-/* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped */
+/* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped (0: no limit; gl909 made
+ * that the default: the old 2048 KB default cut the network off after the first ~20 s of use, gl908 log line 11913) */
 static bool
 pdp_over_budget(uint32_t n)
 {
-	if (pdp.in_bytes + pdp.out_bytes + n <= (uint64_t)cp.if_kb * 1024) {
+	if (cp.if_kb == 0 || pdp.in_bytes + pdp.out_bytes + n <= (uint64_t)cp.if_kb * 1024) {
 		return false;
 	}
 	if (!pdp.capped) {
@@ -4563,7 +4564,7 @@ hakios_shannon_init(void)
 	PE_parse_boot_argn("cp_nv", &cp.nv_file, sizeof(cp.nv_file));
 	PE_parse_boot_argn("cp_if", &cp.if_on, sizeof(cp.if_on));
 	PE_parse_boot_argn("cp_route", &cp.route_on, sizeof(cp.route_on));
-	cp.if_kb = 2048;
+	cp.if_kb = 0;                    /* no budget by default; cp_if_kb=N keeps an optional cap */
 	PE_parse_boot_argn("cp_if_kb", &cp.if_kb, sizeof(cp.if_kb));
 	PE_parse_boot_argn("cp_vss", &cp.vss_on, sizeof(cp.vss_on));
 	PE_parse_boot_argn("cp_rev", &cp.rev, sizeof(cp.rev));
