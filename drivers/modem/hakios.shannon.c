@@ -210,6 +210,7 @@
 #include <netinet/in.h>
 #include <netinet/in_var.h>
 #include <netinet6/in6_var.h>
+#include <netinet6/ip6_var.h>
 #include <netinet6/nd6.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/kpi_socket.h>
@@ -2852,6 +2853,7 @@ static struct {
 	uint8_t clat6[16];              /* gl911: the CLAT IPv6 address put on pdp_ip0 (context /64 + ::192.0.0.2) */
 	uint32_t clat_out, clat_in;     /* gl911: packets from/to the CLAT path (CLAT source to/from the NAT64 prefix) */
 	uint32_t nat64_out, nat64_in;   /* gl911: any IPv6 packet to/from the NAT64 prefix 64:ff9b::/96 */
+	uint32_t out4;                  /* gl912: IPv4 packets that reached the data ring untranslated (must stay 0) */
 } pdp;
 
 /* the well-known NAT64 prefix 64:ff9b::/96 (its first 12 bytes; the last 4 carry the IPv4 address) */
@@ -2915,6 +2917,9 @@ pdp_drain(void)
 		lck_mtx_unlock(&pdp_lock);
 		uint8_t version = b[0] >> 4;
 
+		if (version == 4) {
+			pdp.out4++;
+		}
 		if ((version != 4 && version != 6) || pdp_over_budget(n) ||
 		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + DATA_CID - 1u) << 16)) {
 			pdp.dropped_out++;
@@ -2962,6 +2967,87 @@ pdp_drain(void)
 		bzero(b, n);
 	}
 }
+
+#if CP_S5000AP
+/*
+ * gl912 diagnostic: where an IPv4 packet goes. XNU counts every CLAT46 translation attempt in ip6stat; these numbers
+ * (printed every 10 s next to pdp_ip0's counters) say whether an IPv4 packet reached dlil_clat46() at all, and if it
+ * was dropped there, in which step. clat out/in and nat64 out/in stay 0 while ip6stat's out counters grow if the
+ * stack rejected the packet before pdp_ip0's output.
+ */
+static void
+pdp_clat_stats(void)
+{
+	cp_say("cp: pdp_ip0: CLAT ip6stat: out ok %llu drop %llu (no6 %llu synth %llu t46 %llu proto %llu frag %llu buf %llu), "
+	    "in ok %llu drop %llu (short %llu v4 %llu no4 %llu synth %llu t64 %llu proto %llu frag %llu buf %llu), v6addr conffail %llu\n",
+	    (unsigned long long)ip6stat.ip6s_clat464_out_success, (unsigned long long)ip6stat.ip6s_clat464_out_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_out_nov6addr_drop, (unsigned long long)ip6stat.ip6s_clat464_out_v6synthfail_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_out_46transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_out_46proto_transfail_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_out_46frag_transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_out_invalpbuf_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_in_success, (unsigned long long)ip6stat.ip6s_clat464_in_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_in_tooshort_drop, (unsigned long long)ip6stat.ip6s_clat464_in_v4_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_in_nov4addr_drop, (unsigned long long)ip6stat.ip6s_clat464_in_v4synthfail_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_in_64transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_in_64proto_transfail_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_in_64frag_transfail_drop, (unsigned long long)ip6stat.ip6s_clat464_in_invalpbuf_drop,
+	    (unsigned long long)ip6stat.ip6s_clat464_v6addr_conffail);
+}
+
+/*
+ * gl912 diagnostic: an ordinary IPv4 UDP socket, not bound to any interface (the system's own route, as Safari uses
+ * it), connects to 223.5.5.5:53 and sends a DNS A query for www.ifeng.com (a pure-IPv4 name). The connect result and
+ * errno expose a missing IPv4 route or source address; the query then has to appear in pdp_drain() as a NAT64 uplink
+ * packet (nat64 out) and in ip6stat's out_success. If the network's NAT64 gateway answers, nat64 in / clat in grow.
+ * Nothing is sent when connect fails. Called every 30 s once CLAT46 is up (the socket is closed at once).
+ */
+static void
+pdp_clat_probe(void)
+{
+	static const uint8_t q[33] = {
+		0x6a, 0x89, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		3, 'w', 'w', 'w', 5, 'i', 'f', 'e', 'n', 'g', 3, 'c', 'o', 'm', 0,
+		0x00, 0x01, 0x00, 0x01
+	};
+	socket_t so = NULL;
+	struct sockaddr_in to, local;
+	errno_t es_sock, ec = -1, eg = -1, es = -1;
+	size_t sent = 0;
+	bool local_clat = false;
+
+	es_sock = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
+	if (es_sock != 0) {
+		cp_say("cp: pdp_ip0: CLAT IPv4 probe: socket failed (%d)\n", es_sock);
+		return;
+	}
+	bzero(&to, sizeof(to));
+	to.sin_len = sizeof(to);
+	to.sin_family = AF_INET;
+	to.sin_port = htons(53);
+	to.sin_addr.s_addr = htonl(0xdf050505u);        /* 223.5.5.5: AliDNS */
+	ec = sock_connect(so, (struct sockaddr *)&to, 0);
+	bzero(&local, sizeof(local));
+	if (ec == 0) {
+		eg = sock_getsockname(so, (struct sockaddr *)&local, (int)sizeof(local));
+		if (eg == 0 && local.sin_family == AF_INET && local.sin_addr.s_addr == htonl(0xc0000002u)) {
+			local_clat = true;
+		}
+		{
+			struct iovec iov;
+			struct msghdr mh;
+
+			bzero(&iov, sizeof(iov));
+			bzero(&mh, sizeof(mh));
+			iov.iov_base = __DECONST(void *, q);
+			iov.iov_len = sizeof(q);
+			mh.msg_iov = &iov;
+			mh.msg_iovlen = 1;
+			es = sock_send(so, &mh, 0, &sent);
+		}
+	}
+	sock_close(so);
+	cp_say("cp: pdp_ip0: CLAT IPv4 probe to 223.5.5.5:53: connect (%d), getsockname (%d), local 192.0.0.2 (%d), "
+	    "DNS A www.ifeng.com send (%d, %u bytes)\n", ec, eg, local_clat ? 1 : 0, es, (uint32_t)sent);
+}
+#endif
 
 /* down: an IPv4 packet of the context to the stack */
 static void
@@ -4231,13 +4317,24 @@ data_stage(void)
 				next_say = now + 10000;
 				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
 				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u); "
-				    "pktproc fore %u rear %u bad %u, clat %d; clat out/in %u/%u nat64 out/in %u/%u\n",
+				    "pktproc fore %u rear %u bad %u, clat %d, out4 %u; clat out/in %u/%u nat64 out/in %u/%u\n",
 				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
 				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.ul[RING_DATA].wp), ipc_rd16(cp.ul[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
 				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad, pdp.clat ? 1 : 0,
-				    pdp.clat_out, pdp.clat_in, pdp.nat64_out, pdp.nat64_in);
+				    pdp.out4, pdp.clat_out, pdp.clat_in, pdp.nat64_out, pdp.nat64_in);
+#if CP_S5000AP
+				if (pdp.clat && cp.data_step == 3) {
+					static uint32_t probe_tick;
+
+					pdp_clat_stats();
+					if (probe_tick % 3 == 0) {
+						pdp_clat_probe();
+					}
+					probe_tick++;
+				}
+#endif
 			}
 			return NULL;
 		}
