@@ -230,6 +230,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.locationd.dylib locationd
+/redwood/lib/libhakios.im.dylib imagent
 /redwood/lib/libhi.dylib installd
 /redwood/lib/libhc.dylib @app"}
 [ -n "$BT" ] && INJECT="$INJECT
@@ -356,7 +357,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		  echo "build.sh: no ldid or codesign: passcoded is unsigned, and with keystore_entcheck=2 it cannot change the passcode"; }
 		# the stand-in for CommCenter's client services, com.apple.commcenter.xpc and .coretelephony.xpc: "no SIM, no
 		# service" for CoreTelephony's clients (src/telephonyd.m, com.hakios.telephonyd.plist, docs/telephonyd.md)
-		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/telephonyd src/telephonyd.m src/sms_pdu.c
+		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/telephonyd src/telephonyd.m
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test src/sound_test.c
 		$DYN -framework CoreFoundation -lMobileGestalt -o obj/mg_test src/mg_test.c
 		$DYN -framework CoreFoundation -framework AVFoundation -lobjc -o obj/torch_test src/torch_test.c
@@ -525,6 +526,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# ... and inside locationd, so that its GNSS device is gpsd's, which gnssd serves (src/inject_locationd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.locationd.dylib \
 			-o obj/libhakios.locationd.dylib src/inject_locationd.c
+		# ... and inside imagent, the SMS over IMS bridge for Messages (src/inject_imagent.m, sms_pdu.c)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.im.dylib -fobjc-arc -framework Foundation \
+			-o obj/libhakios.im.dylib src/inject_imagent.m src/sms_pdu.c
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
 			-o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
@@ -845,6 +849,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ -f obj/libhakios.locationd.dylib ] && cp obj/libhakios.locationd.dylib root/lib/
+	[ -f obj/libhakios.im.dylib ] && cp obj/libhakios.im.dylib root/lib/
 	if [ -n "$BT" ]; then
 		[ -f obj/libhakios.bluetool.dylib ] && cp obj/libhakios.bluetool.dylib root/lib/
 		[ -f obj/libhakios.bluetoothd.dylib ] && cp obj/libhakios.bluetoothd.dylib root/lib/

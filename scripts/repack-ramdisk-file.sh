@@ -1,9 +1,16 @@
 #!/bin/bash
-# repack-ramdisk-file.sh <容器内路径，如 lib/libhakios.sb.dylib> <本地新文件> <新基底版本名> [原基底 tar]
+# repack-ramdisk-file.sh <容器内路径> <本地新文件> <新基底版本名> [原基底 tar] [<容器内路径> <本地新文件> ...]
 #
 # 从已验证可开机的基底 tar 的 XNUP ramdisk 无损提取全部文件/目录/软链，
-# 仅替换指定的单个文件，再按与原 ramdisk 相同的块数重封并逐条目 SHA-256 校验，
+# 替换（或新增：容器内不存在的路径以 0755、root:root 加入）给定的一个或多个文件，
+# 再按与原 ramdisk 相同的块数重封并逐条目 SHA-256 校验，
 # 最后调用 pack-replace-ramdisk.sh 生成新基底镜像并更新 dist/base-image.txt。
+#
+# 例（单文件，原用法不变）：
+#   repack-ramdisk-file.sh lib/libhakios.sb.dylib obj/libhakios.sb.dylib boot-beyond1lte-batt-c8-gpu-gl781-base
+# 例（多文件 + 新增文件；多文件时必须显式给出原基底 tar）：
+#   repack-ramdisk-file.sh /bin/telephonyd obj/telephonyd boot-...-gl944-base dist/boot-...-gl943.tar \
+#       /etc/inject.conf /tmp/inject.conf /lib/libhakios.im.dylib obj/libhakios.im.dylib
 set -euo pipefail
 
 REL=${1:?需要容器内相对路径，如 lib/libhakios.sb.dylib}
@@ -13,21 +20,48 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${ROOT:-/mnt/d/project/hakios}
 BUILD=${BUILD:-/root/hakios-build/scion-kernel}
 
-BASE=${4:-${BASE:-}}
+if [ $# -ge 4 ]; then
+	BASE=$4
+	shift 4
+else
+	BASE=
+	shift 3
+fi
+EXTRA=()
+if [ $# -gt 0 ]; then
+	[ $(( $# % 2 )) -eq 0 ] || { echo "额外的 <容器内路径> <本地文件> 必须成对出现" >&2; exit 1; }
+	EXTRA=("$@")
+fi
 if [ -z "$BASE" ] && [ -s "$ROOT/dist/base-image.txt" ]; then
 	BASE="$ROOT/dist/$(head -n 1 "$ROOT/dist/base-image.txt" | tr -d '\r\n')"
 fi
+[ -n "$BASE" ] || { echo "没有基底镜像：在 $ROOT/dist/base-image.txt 写入当前基底镜像文件名，或用第 4 个参数/BASE= 指定" >&2; exit 1; }
 [ -f "$BASE" ] || { echo "找不到基底镜像：$BASE" >&2; exit 1; }
 [ -f "$NEW_FILE" ] || { echo "找不到新文件：$NEW_FILE" >&2; exit 1; }
+for ((i = 1; i < ${#EXTRA[@]}; i += 2)); do
+	[ -f "${EXTRA[$i]}" ] || { echo "找不到新文件：${EXTRA[$i]}" >&2; exit 1; }
+done
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-python3 - "$BASE" "$TMP/orig_rd.bin" "$TMP/extracted" "$REL" "$NEW_FILE" "$TMP/new_rd.apfs" "$BUILD/tools/apfs" <<'PY'
+python3 - "$BASE" "$TMP/orig_rd.bin" "$TMP/extracted" "$TMP/new_rd.apfs" "$BUILD/tools/apfs" \
+	"$REL" "$NEW_FILE" "${EXTRA[@]}" <<'PY'
 import hashlib, os, shutil, struct, subprocess, sys, tarfile
 
-base_tar, orig_rd, out_dir, rel_path, new_file, new_rd, apfs_dir = sys.argv[1:8]
-rel_path = rel_path.lstrip('/')
+base_tar, orig_rd, out_dir, new_rd, apfs_dir = sys.argv[1:6]
+rest = sys.argv[6:]
+if len(rest) % 2 != 0:
+    sys.exit('内部错误：文件参数不成对')
+pairs = []
+for i in range(0, len(rest), 2):
+    rel = rest[i].lstrip('/')
+    if rel == '' or rel.startswith('/') or '..' in rel.split('/'):
+        sys.exit(f'非法容器内路径：{rest[i]}')
+    pairs.append((rel, rest[i + 1]))
+rels = [r for r, _ in pairs]
+if len(set(rels)) != len(rels):
+    sys.exit('同一个容器内路径给了多次')
 sys.path.insert(0, apfs_dir)
 import apfs
 
@@ -93,13 +127,26 @@ for dst, mode, uid, gid in reversed(dirs_meta):
     os.chown(dst, uid, gid)
 c.close()
 
-target_dst = os.path.join(out_dir, rel_path)
-if not os.path.exists(target_dst):
-    sys.exit(f'原 ramdisk 中不存在 /{rel_path}')
-st = os.stat(target_dst)
-shutil.copyfile(new_file, target_dst)
-os.chmod(target_dst, st.st_mode & 0o7777)
-os.chown(target_dst, st.st_uid, st.st_gid)
+replaced, added = {}, {}
+for rel_path, new_file in pairs:
+    target_dst = os.path.join(out_dir, rel_path)
+    new_h = hashlib.sha256(open(new_file, 'rb').read()).hexdigest()
+    if os.path.lexists(target_dst):
+        if os.path.islink(target_dst) or not os.path.isfile(target_dst):
+            sys.exit(f'/{rel_path} 不是普通文件，不能替换')
+        st = os.stat(target_dst)
+        shutil.copyfile(new_file, target_dst)
+        os.chmod(target_dst, st.st_mode & 0o7777)
+        os.chown(target_dst, st.st_uid, st.st_gid)
+        replaced[rel_path] = new_h
+    else:
+        parent = os.path.dirname(target_dst)
+        if not os.path.isdir(parent):
+            sys.exit(f'新增 /{rel_path} 的父目录不存在：{parent}')
+        shutil.copyfile(new_file, target_dst)
+        os.chmod(target_dst, 0o755)
+        os.chown(target_dst, 0, 0)
+        added[rel_path] = new_h
 
 # 尝试从 256 递减 slack，保证新 APFS <= 原 ramdisk 大小
 mkapfs = os.path.join(apfs_dir, 'mkapfs.py')
@@ -114,16 +161,31 @@ else:
 
 a = snap(orig_rd)
 b = snap(new_rd)
-if set(a.keys()) != set(b.keys()):
-    sys.exit(f'条目集合不一致：{set(a) ^ set(b)}')
+removed = set(a) - set(b)
+unexpected_new = set(b) - set(a) - {'/' + r for r in added}
+if removed or unexpected_new:
+    sys.exit(f'条目集合不一致：多出于新镜像 {sorted(unexpected_new)}，丢失 {sorted(removed)}')
 diffs = [k for k in a if a[k] != b[k]]
-want = '/' + rel_path
-if diffs not in ([want], []):
-    sys.exit(f'意外的差异条目：{diffs}')
-new_h = hashlib.sha256(open(new_file, 'rb').read()).hexdigest()
-if b[want][2] != new_h:
-    sys.exit('目标文件 SHA-256 校验失败')
-print(f'校验通过：{len(a)} 个条目中仅 {diffs} 更新，其余 {len(a)-len(diffs)} 个逐字节一致')
+allowed_diffs = {'/' + r for r in replaced}
+if set(diffs) - allowed_diffs:
+    sys.exit(f'意外的差异条目：{sorted(set(diffs) - allowed_diffs)}')
+for r, h in replaced.items():
+    k = '/' + r
+    if a[k][0] != 'F' or b.get(k, (None,))[0] != 'F':
+        sys.exit(f'替换条目类型不对：{k}')
+    if a[k][1] != b[k][1]:
+        sys.exit(f'替换改变了权限：{k}')
+    if b[k][2] != h:
+        sys.exit(f'目标文件 SHA-256 校验失败：{k}')
+for r, h in added.items():
+    k = '/' + r
+    if k in a:
+        sys.exit(f'新增条目其实已存在：{k}')
+    e = b.get(k)
+    if e is None or e[0] != 'F' or e[1] != 0o755 or e[2] != h:
+        sys.exit(f'新增文件校验失败：{k}')
+print(f'校验通过：原 {len(a)} 个条目，替换 {sorted(replaced)}，新增 {sorted(added)}，'
+      f'其余 {len(a) - len(diffs)} 个逐字节一致（新镜像共 {len(b)} 个条目）')
 PY
 
 bash "$ROOT/src/scion-kernel/scripts/pack-replace-ramdisk.sh" "$TMP/new_rd.apfs" "$IMAGE" "$BASE"

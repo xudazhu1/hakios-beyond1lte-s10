@@ -4860,6 +4860,7 @@ ims_sms_handle_sip_reply(int code)
 	if (code < 200) {
 		return;
 	}
+	say("[gl948-diag] cp: ims: MESSAGE final rsp %d active=%u\n", code, (unsigned)ims_tx_active);
 	lck_mtx_lock(&pdp_lock);
 	if (ims_tx_active) {
 		if (code >= 200 && code < 300) {
@@ -4872,12 +4873,105 @@ ims_sms_handle_sip_reply(int code)
 	lck_mtx_unlock(&pdp_lock);
 }
 
+/* Extract the request URI from a SIP From/To header value: "<sip:a@b>;tag=..." -> "sip:a@b". */
+static bool
+ims_sip_uri_extract(const char *hdr, char *out, size_t cap)
+{
+	const char *a = strchr(hdr, '<'), *b;
+
+	if (a != NULL) {
+		b = strchr(a + 1, '>');
+		if (b == NULL || b == a + 1) {
+			return false;
+		}
+		a++;
+	} else {
+		a = hdr;
+		while (*a == ' ' || *a == '\t') {
+			a++;
+		}
+		b = a;
+		while (*b != 0 && *b != ';' && *b != ',' && *b != ' ' && *b != '\t') {
+			b++;
+		}
+	}
+	if ((size_t)(b - a) == 0 || (size_t)(b - a) + 1 > cap) {
+		return false;
+	}
+	if (strncmp(a, "sip:", 4) != 0 && strncmp(a, "tel:", 4) != 0) {
+		return false;
+	}
+	memcpy(out, a, (size_t)(b - a));
+	out[b - a] = 0;
+	return true;
+}
+
+/*
+ * TS 24.011 / TS 24.341 5.3.2.4: confirm a network-to-MS RP-DATA (SIP MESSAGE) with an RP-ACK
+ * (type 2, MS -> network) sent as its own SIP MESSAGE. The Request-URI and To are the IP-SM-GW
+ * from the delivery's P-Asserted-Identity (From is the fallback) and In-Reply-To carries the
+ * delivery's Call-ID; China Telecom's IP-SM-GW rejects an un-correlated RP-ACK (400 Cannot find
+ * In-Reply-To). Correlation taken from github.com/Octo-o-o-o/bb10-volte (docs/SMS-ACK-NATIVE.md,
+ * driver/sms_ack.c) and github.com/MengMengCode/VoCat (sendDeliveryReport in sms_runtime.go).
+ * The ACK has its own Call-ID; Route stays the registered Service-Route.
+ */
+static void
+ims_sms_send_rp_ack(const char *pai_hdr, const char *from_hdr, const char *call_id, uint64_t now,
+    uint8_t ref)
+{
+	static char msg[1200];
+	char uri[160], lip[80];
+	struct in6_addr a6;
+	const char *lip_s;
+	unsigned rnd = (unsigned)(now ^ ((unsigned)ref << 13) ^ 0x616bu);
+	size_t ml;
+	int ec;
+	uint8_t body[2];
+
+	if (cp.ims_public_impu[0] == 0 || cp.ims_service_route[0] == 0 || call_id[0] == 0 ||
+	    !((pai_hdr != NULL && pai_hdr[0] != 0 && ims_sip_uri_extract(pai_hdr, uri, sizeof(uri))) ||
+	      ims_sip_uri_extract(from_hdr, uri, sizeof(uri)))) {
+		say("[gl948-diag] cp: ims: mt rp-ack ref=%u skipped\n", (unsigned)ref);
+		return;
+	}
+	memcpy(&a6, cp.ims_ip6, 16);
+	lip_s = ip6_sprintf(&a6);
+	strlcpy(lip, lip_s != NULL ? lip_s : "", sizeof(lip));
+	body[0] = 0x02;                 /* RP-ACK, MS -> network */
+	body[1] = ref;
+	ml = (size_t)snprintf(msg, sizeof(msg),
+	    "MESSAGE %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=z9hG4bKhakios%08x\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=hakios%08x\r\n"
+	    "To: <%s>\r\n"
+	    "Call-ID: hakios-smsa-%08x@[%s]\r\n"
+	    "CSeq: 1 MESSAGE\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "In-Reply-To: %s\r\n"
+	    "Content-Type: application/vnd.3gpp.sms\r\n"
+	    "Content-Length: 2\r\n\r\n",
+	    uri, lip, rnd, cp.ims_public_impu, rnd ^ 0x3c3cu, uri, rnd ^ 0x9e37u, lip,
+	    cp.ims_service_route, cp.ims_public_impu, call_id);
+	if (ml == 0 || ml + sizeof(body) >= sizeof(msg)) {
+		say("[gl948-diag] cp: ims: mt rp-ack ref=%u build failed\n", (unsigned)ref);
+		return;
+	}
+	memcpy(msg + ml, body, sizeof(body));
+	ec = (int)ims_udp_xchg(msg, ml + sizeof(body), 5070, cp.ims_srv_port_s);
+	say("[gl948-diag] cp: ims: mt rp-ack ref=%u sent=%d to %s in-reply-to %s (%zu bytes errno=%d)\n",
+	    (unsigned)ref, ec == 0 ? 1 : 0, uri, call_id, ml + sizeof(body), ec);
+}
+
 static void
 ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 {
-	char via[320], from[200], to[200], callid[200], cseq[80], tofull[240];
+	char via[320], from[200], to[200], callid[200], cseq[80], tofull[240], pani[240] = "";
 	const uint8_t *body = NULL;
 	size_t blen = 0;
+	bool rp_data_ack = false;
+	uint8_t rp_ref = 0;
 
 	for (size_t i = 0; i + 4 <= n; i++) {
 		if (b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n') {
@@ -4913,6 +5007,8 @@ ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 					ims_sms_enqueue_locked(1, 0, 0, body + i, tlen);
 					lck_mtx_unlock(&pdp_lock);
 				}
+				rp_data_ack = true;
+				rp_ref = body[1];
 			}
 		} else if (rp == 0x05) {        /* RP-ERROR, network to MS */
 			uint8_t cause = blen >= 4 ? (uint8_t)(body[3] & 0x7f) : 0;
@@ -4932,6 +5028,7 @@ ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 	    !ims_hdr_copy(b, n, "cseq", cseq, sizeof(cseq))) {
 		return;
 	}
+	(void)ims_hdr_copy(b, n, "p-asserted-identity", pani, sizeof(pani));
 	if (ims_find(to, ";tag=") == NULL) {
 		snprintf(tofull, sizeof(tofull), "%s;tag=hakios%08x", to, (unsigned)(now ^ 0x7a11u));
 	} else {
@@ -4952,6 +5049,9 @@ ims_sms_handle_request(const uint8_t *b, size_t n, uint64_t now)
 		if (rl > 0 && (size_t)rl < sizeof(resp)) {
 			(void)ims_udp_xchg(resp, (size_t)rl, 5070, cp.ims_srv_port_s);
 		}
+	}
+	if (rp_data_ack) {
+		ims_sms_send_rp_ack(pani, from, callid, now, rp_ref);
 	}
 }
 
@@ -5118,6 +5218,19 @@ ims_hexval(char c)
 	return -1;
 }
 
+/*
+ * imagent (which carries Messages' SMS) runs as mobile (uid 501); root and mobile may use these.
+ * Non-root sysctl writes also need CTLFLAG_ANYBODY on the sms_tx OID (kern_newsysctl.c checks it
+ * before the handler); the handler still enforces ims_sms_cred_ok().
+ */
+static bool
+ims_sms_cred_ok(void)
+{
+	kauth_cred_t cred = kauth_cred_get();
+
+	return kauth_cred_issuser(cred) || kauth_cred_getuid(cred) == 501;
+}
+
 static int
 ims_sms_status_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -5129,7 +5242,7 @@ ims_sms_status_sysctl SYSCTL_HANDLER_ARGS
 	if (req->newptr != USER_ADDR_NULL) {
 		return EPERM;
 	}
-	if (!kauth_cred_issuser(kauth_cred_get())) {
+	if (!ims_sms_cred_ok()) {
 		return EPERM;
 	}
 	if (cp.smsc_len != 0 && ims_smsc_uri(cp.smsc, cp.smsc_len, uri, sizeof(uri))) {
@@ -5160,7 +5273,7 @@ ims_sms_tx_sysctl SYSCTL_HANDLER_ARGS
 	if (req->newptr == USER_ADDR_NULL) {
 		return SYSCTL_OUT(req, "", 1);
 	}
-	if (!kauth_cred_issuser(kauth_cred_get())) {
+	if (!ims_sms_cred_ok()) {
 		return EPERM;
 	}
 	if (req->newlen == 0 || req->newlen >= sizeof(hex)) {
@@ -5216,7 +5329,7 @@ ims_sms_rx_sysctl SYSCTL_HANDLER_ARGS
 	if (req->newptr != USER_ADDR_NULL) {
 		return EPERM;
 	}
-	if (!kauth_cred_issuser(kauth_cred_get())) {
+	if (!ims_sms_cred_ok()) {
 		return EPERM;
 	}
 	line[0] = 0;
@@ -5251,11 +5364,11 @@ ims_sms_rx_sysctl SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    ims_sms_status_sysctl, "A", "IMS registration and SMS readiness (root only)");
-SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_tx, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    ims_sms_tx_sysctl, "A", "write a hex TP-DU to submit over IMS SMS (root only)");
+    ims_sms_status_sysctl, "A", "IMS registration and SMS readiness (root and mobile)");
+SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_tx, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    ims_sms_tx_sysctl, "A", "write a hex TP-DU to submit over IMS SMS (root and mobile)");
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    ims_sms_rx_sysctl, "A", "read one pending IMS SMS event: tpdu:<hex>, ack:<ref> or err:<code>:<ref> (root only)");
+    ims_sms_rx_sysctl, "A", "read one pending IMS SMS event: tpdu:<hex>, ack:<ref> or err:<code>:<ref> (root and mobile)");
 
 static void
 ims_probe(void)
