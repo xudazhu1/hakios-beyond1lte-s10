@@ -3371,11 +3371,14 @@ ims_drain(void)
 		if ((b[0] >> 4) != 6 ||
 		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + IMS_CID - 1u) << 16)) {
 			imsp.dropped_out++;
+			if (imsp.out + imsp.dropped_out <= 8) {
+				say("cp: ims: up packet %u bytes, next header %u, ring fail\n", n, n >= 48 ? b[6] : 0);
+			}
 		} else {
 			imsp.out++;
 			imsp.out_bytes += n;
-			if (imsp.out <= 4) {
-				say("cp: ims: uplink packet %u bytes, next header %u\n", n, n >= 40 ? b[6] : 0);
+			if (imsp.out + imsp.dropped_out <= 8) {
+				say("cp: ims: up packet %u bytes, next header %u, ring ok\n", n, n >= 48 ? b[6] : 0);
 			}
 		}
 		bzero(b, n);
@@ -3407,7 +3410,7 @@ ims_input(const uint8_t *p, uint32_t n)
 	st.bytes_in = n;
 	imsp.in++;
 	imsp.in_bytes += n;
-	if (imsp.in <= 4) {
+	if (imsp.in <= 8) {
 		say("cp: ims: downlink packet %u bytes, next header %u\n", n, n >= 40 ? p[6] : 0);
 	}
 	if (cp.ims_sip_logged < 8 && n >= 48 && p[6] == 17) {
@@ -4744,10 +4747,6 @@ ims_probe(void)
 	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
 	    "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;"
-	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
-	    "ipsec-3gpp;alg=hmac-md5-96;ealg=aes-cbc;prot=esp;mod=trans;"
-	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
-	    "ipsec-3gpp;alg=hmac-md5-96;ealg=null;prot=esp;mod=trans;"
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n";
 	int rl, ec, es;
 	size_t sent = 0;
