@@ -440,6 +440,14 @@ static struct {
 	char imsi[16];                  /* temporary IMS bring-up: the SIM's IMSI digits, never logged */
 	uint8_t imsi_len;
 	bool imsi_asked, imsi_ready;
+	/* temporary IMS bring-up: SIP 401 challenge, USIM AKA and the authenticated REGISTER */
+	char ims_realm[64], ims_nonce[128], ims_alg[24], ims_sec_server[320];
+	uint8_t ims_phase;              /* 0 idle, 1 initial REGISTER sent, 2 AKA sent, 3 AKA ok/send auth, 4 auth sent, 5 done */
+	bool ims_challenge, ims_aka_ok, ims_aka_fail;
+	uint8_t ims_res[16], ims_res_len, ims_ck[16], ims_ik[16];
+	uint32_t ims_reg_rnd;           /* Call-ID/From tag seed of the challenged initial REGISTER */
+	uint64_t ims_phase_ms;
+	uint32_t ims_auth_logged;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -1812,6 +1820,70 @@ fmt_received(const uint8_t *m, uint32_t n)
 			print_text("calibration date", m + 7 + 65, 32);
 		}
 		cp.version_answered = true;
+	} else if (group == 0x05 && index == 0x09 && type == 2) {
+		/* SEC 5/9 IpcRxSecImsAuth: [0]=2, [1]=result; result 0 carries four length-prefixed
+		 * parts (RES 4..16, CK 16, IK 16, 8) and result 4/5 carries a 14-byte AUTS sync token.
+		 * Secret material stays in kernel memory and is never logged. */
+		const uint8_t *p = m + 7;
+		uint32_t plen = n - 7;
+		uint8_t result = (plen >= 2 && p[0] == 2) ? p[1] : 0xff;
+
+		if (result == 0) {
+			const uint8_t *part[4] = { NULL, NULL, NULL, NULL };
+			uint32_t off = 2;
+			bool shape = plen >= 2 + 4;
+
+			for (unsigned i = 0; shape && i < 4; i++) {
+				uint32_t l;
+
+				if (off >= plen) {
+					shape = false;
+					break;
+				}
+				l = p[off++];
+				if (l > plen - off) {
+					shape = false;
+					break;
+				}
+				part[i] = p + off;
+				off += l;
+				if (i == 0) {
+					if (l < 4 || l > 16) {
+						shape = false;
+					} else {
+						cp.ims_res_len = (uint8_t)l;
+						memcpy(cp.ims_res, part[i], l);
+					}
+				} else if (i == 1) {
+					if (l != 16) {
+						shape = false;
+					} else {
+						memcpy(cp.ims_ck, part[i], 16);
+					}
+				} else if (i == 2) {
+					if (l != 16) {
+						shape = false;
+					} else {
+						memcpy(cp.ims_ik, part[i], 16);
+					}
+				} else if (l != 8) {
+					shape = false;
+				}
+			}
+			if (shape && off == plen) {
+				cp.ims_aka_ok = true;
+				say("cp: ims: usim aka ok (res %u bytes)\n", cp.ims_res_len);
+			} else {
+				cp.ims_aka_fail = true;
+				say("cp: ims: usim aka response malformed (payload %u)\n", plen);
+			}
+		} else if (result == 4 || result == 5) {
+			cp.ims_aka_fail = true;
+			say("cp: ims: usim aka sync failure (result %u)\n", result);
+		} else {
+			cp.ims_aka_fail = true;
+			say("cp: ims: usim aka failed (result %u, payload %u)\n", result, plen);
+		}
 	} else if (group == 0x0a && index == 0x02 && type == 2) {
 		/* the answer to GetImsi: a length byte then the IMSI's ASCII digits; kept for the IMS bring-up, never logged */
 		const uint8_t *p = m + 7;
@@ -2887,6 +2959,109 @@ pdp_input(const uint8_t *p, uint32_t n)
 }
 
 #if CP_S5000AP
+/* Temporary IMS bring-up helpers: bounded header/base64 parsing for the 401 challenge nonce (RAND||AUTN). */
+static const char *
+ims_find(const char *s, const char *needle)
+{
+	size_t n = strlen(needle);
+
+	if (n == 0) {
+		return s;
+	}
+	for (; *s != 0; s++) {
+		if (memcmp(s, needle, n) == 0) {
+			return s;
+		}
+	}
+	return NULL;
+}
+
+static bool
+ims_wa_param(const char *wa, const char *key, char *out, size_t cap)
+{
+	const char *p = ims_find(wa, key);
+	size_t o = 0;
+	bool q;
+
+	if (p == NULL || cap == 0) {
+		return false;
+	}
+	p += strlen(key);
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	q = (*p == '"');
+	if (q) {
+		p++;
+	}
+	while (*p != 0 && o + 1 < cap) {
+		if (q) {
+			if (*p == '"') {
+				break;
+			}
+		} else if (*p == ',' || *p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			break;
+		}
+		out[o++] = *p++;
+	}
+	out[o] = 0;
+	if (q && *p != '"') {
+		return false;
+	}
+	return o != 0;
+}
+
+static int
+ims_b64_val(uint8_t c)
+{
+	if (c >= 'A' && c <= 'Z') {
+		return c - 'A';
+	}
+	if (c >= 'a' && c <= 'z') {
+		return c - 'a' + 26;
+	}
+	if (c >= '0' && c <= '9') {
+		return c - '0' + 52;
+	}
+	if (c == '+') {
+		return 62;
+	}
+	if (c == '/') {
+		return 63;
+	}
+	return -1;
+}
+
+static size_t
+ims_b64_decode(const char *in, uint8_t *out, size_t cap)
+{
+	size_t o = 0;
+	uint32_t acc = 0;
+	int bits = 0;
+
+	for (; *in != 0; in++) {
+		int v;
+
+		if (*in == '=') {
+			break;
+		}
+		v = ims_b64_val((uint8_t)*in);
+		if (v < 0) {
+			return 0;
+		}
+		acc = (acc << 6) | (uint32_t)v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			if (o >= cap) {
+				return 0;
+			}
+			out[o++] = (uint8_t)((acc >> bits) & 0xff);
+		}
+	}
+	return o;
+}
+
 /* the modem's thread: the IMS interface's packets into the data ring tagged with the CID-2 channel */
 static void
 ims_drain(void)
@@ -3027,6 +3202,26 @@ ims_input(const uint8_t *p, uint32_t n)
 				}
 				if (wa[0] == 0 && sec[0] == 0 && hdrs[0] != 0) {
 					say("cp: ims: sip hdrs %s\n", hdrs);
+				}
+				if (!cp.ims_challenge && wa[0] != 0 && sec[0] != 0) {
+					bool rok = ims_wa_param(wa, "realm=", cp.ims_realm, sizeof(cp.ims_realm));
+					bool nok = ims_wa_param(wa, "nonce=", cp.ims_nonce, sizeof(cp.ims_nonce));
+					bool aok = ims_wa_param(wa, "algorithm=", cp.ims_alg, sizeof(cp.ims_alg));
+					const char *sv = sec;
+
+					if (memcmp(sv, "Security-Server: ", 17) == 0) {
+						sv += 17;
+					}
+					strlcpy(cp.ims_sec_server, sv, sizeof(cp.ims_sec_server));
+					if (rok && nok && aok && cp.ims_sec_server[0] != 0) {
+						cp.ims_challenge = true;
+						say("cp: ims: 401 challenge saved (realm %.63s alg %.23s nonce %u sec %u)\n",
+						    cp.ims_realm, cp.ims_alg, (uint32_t)strlen(cp.ims_nonce),
+						    (uint32_t)strlen(cp.ims_sec_server));
+					} else {
+						say("cp: ims: 401 challenge parse failed (realm %d nonce %d alg %d sec %u)\n",
+						    rok, nok, aok, (uint32_t)strlen(cp.ims_sec_server));
+					}
 				}
 			}
 		}
@@ -4193,25 +4388,57 @@ ims_if_attach(void)
 	}
 }
 
-static void
-ims_probe(void)
+/* Send one UDP datagram to P-CSCF:5060 class socket from the IMS IPv6 address (source port 5062). */
+static errno_t
+ims_udp_xchg(const char *req, size_t rl, uint16_t dport, int *pes, size_t *psent)
 {
 	socket_t so = NULL;
 	struct sockaddr_in6 to6, local;
 	struct iovec iov;
 	struct msghdr mh;
+	errno_t ec, es;
+
+	*psent = 0;
+	*pes = -1;
+	if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
+		return ENOMEM;
+	}
+	bzero(&local, sizeof(local));
+	local.sin6_len = sizeof(local);
+	local.sin6_family = AF_INET6;
+	local.sin6_port = htons(5062);
+	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
+	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
+	bzero(&to6, sizeof(to6));
+	to6.sin6_len = sizeof(to6);
+	to6.sin6_family = AF_INET6;
+	to6.sin6_port = htons(dport);
+	memcpy(&to6.sin6_addr, cp.ims_pcscf6[0], 16);
+	ec = sock_connect(so, (struct sockaddr *)(void *)&to6, 0);
+	es = ec;
+	if (ec == 0) {
+		bzero(&iov, sizeof(iov));
+		bzero(&mh, sizeof(mh));
+		iov.iov_base = __DECONST(void *, req);
+		iov.iov_len = rl;
+		mh.msg_iov = &iov;
+		mh.msg_iovlen = 1;
+		es = sock_send(so, &mh, 0, psent);
+	}
+	sock_close(so);
+	*pes = (int)es;
+	return ec;
+}
+
+static void
+ims_probe(void)
+{
+	uint64_t now = now_ms();
 	struct in6_addr a6;
 	const char *lip_s;
 	char lip[48];
-	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104], authhdr[256];
-	char req[1600];
-	unsigned variant, rnd;
-	int rl;
-	size_t sent = 0;
-	errno_t ec, es;
-	static const char sec_single[] =
-	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
-	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n";
+	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104];
+	static char req[2304];
 	static const char sec_multi[] =
 	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
@@ -4221,15 +4448,12 @@ ims_probe(void)
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071, "
 	    "ipsec-3gpp;alg=hmac-md5-96;ealg=null;prot=esp;mod=trans;"
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n";
+	int rl, ec, es;
+	size_t sent = 0;
 
-	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready) {
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready || cp.ims_phase >= 5) {
 		return;
 	}
-	if (imsp.probes >= 2 || (imsp.next_probe_ms != 0 && now_ms() < imsp.next_probe_ms)) {
-		return;
-	}
-	variant = imsp.probes++;
-	imsp.next_probe_ms = now_ms() + 6000;
 	memcpy(&a6, cp.ims_ip6, 16);
 	lip_s = ip6_sprintf(&a6);
 	strlcpy(lip, lip_s != NULL ? lip_s : "", sizeof(lip));
@@ -4242,66 +4466,163 @@ ims_probe(void)
 	snprintf(dom, sizeof(dom), "ims.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc);
 	snprintf(impi, sizeof(impi), "%s@%s", (const char *)cp.imsi, dom);
 	snprintf(impu, sizeof(impu), "sip:%s", impi);
-	/* TS 24.229 5.1.1.2.2(a) / Nuxel send_register_mode(auth=false): the first REGISTER
-	 * carries empty AKA credentials naming the IMPI; the I-CSCF uses the Authorization
-	 * username to locate the subscriber's S-CSCF/HSS. */
-	snprintf(authhdr, sizeof(authhdr),
-	    "Authorization: Digest username=\"%s\", realm=\"%s\", uri=\"sip:%s\", nonce=\"\", response=\"\"\r\n",
-	    impi, dom, dom);
-	rnd = (unsigned)(now_ms() ^ (0x5a17u + variant * 0x101u));
-	rl = snprintf(req, sizeof(req),
-	    "REGISTER sip:%s SIP/2.0\r\n"
-	    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
-	    "Max-Forwards: 70\r\n"
-	    "From: <%s>;tag=hakios%08x\r\n"
-	    "To: <%s>\r\n"
-	    "Call-ID: hakios%08x@[%s]\r\n"
-	    "CSeq: 1 REGISTER\r\n"
-	    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
-	    "%s"
-	    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
-	    "%s"
-	    "%s"
-	    "Supported: path, outbound, 100rel\r\n"
-	    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
-	    "Content-Length: 0\r\n\r\n",
-	    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip,
-	    authhdr,
-	    variant == 1 ? "Require: sec-agree\r\nProxy-Require: sec-agree\r\n" : "",
-	    variant == 1 ? sec_multi : sec_single);
-	if (rl <= 0 || (size_t)rl >= sizeof(req)) {
-		say("cp: ims: probe REGISTER v%u build failed (%d)\n", variant + 1, rl);
+
+	if (cp.ims_phase == 0) {
+		/* Initial REGISTER in the security-first form that provoked a 401 + Security-Server:
+		 * Require/Proxy-Require: sec-agree, the four-mechanism Security-Client offer, and the
+		 * TS 24.229 5.1.1.2.2(a) empty AKA Authorization naming the IMPI. */
+		unsigned rnd = (unsigned)(now ^ 0x5b18u);
+		char authhdr[320];
+
+		cp.ims_reg_rnd = (uint32_t)rnd;
+		snprintf(authhdr, sizeof(authhdr),
+		    "Authorization: Digest username=\"%s\", realm=\"%s\", uri=\"sip:%s\", nonce=\"\", response=\"\"\r\n",
+		    impi, dom, dom);
+		rl = snprintf(req, sizeof(req),
+		    "REGISTER sip:%s SIP/2.0\r\n"
+		    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
+		    "Max-Forwards: 70\r\n"
+		    "From: <%s>;tag=hakios%08x\r\n"
+		    "To: <%s>\r\n"
+		    "Call-ID: hakios%08x@[%s]\r\n"
+		    "CSeq: 1 REGISTER\r\n"
+		    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
+		    "%s"
+		    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
+		    "Require: sec-agree\r\n"
+		    "Proxy-Require: sec-agree\r\n"
+		    "%s"
+		    "Supported: path, outbound, 100rel\r\n"
+		    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
+		    "Content-Length: 0\r\n\r\n",
+		    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip,
+		    authhdr, sec_multi);
+		if (rl <= 0 || (size_t)rl >= sizeof(req)) {
+			cp.ims_phase = 5;
+			say("cp: ims: initial REGISTER build failed (%d)\n", rl);
+			return;
+		}
+		ec = ims_udp_xchg(req, (size_t)rl, 5060, &es, &sent);
+		cp.ims_phase = 1;
+		cp.ims_phase_ms = now;
+		say("cp: ims: probe REGISTER initial connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
 		return;
 	}
-	if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
-		say("cp: ims: probe socket failed\n");
+	if (cp.ims_phase == 1) {
+		if (cp.ims_challenge) {
+			/* Try the challenge as a 401 instead (no security offer) when no Security-Server came. */
+			uint8_t raw[96], d[35];
+			size_t rn = ims_b64_decode(cp.ims_nonce, raw, sizeof(raw));
+			bool ok = false;
+
+			if (rn >= 32) {
+				bzero(d, sizeof(d));
+				d[0] = 2;
+				d[1] = 16;
+				memcpy(d + 2, raw, 16);
+				d[18] = 16;
+				memcpy(d + 19, raw + 16, 16);
+				ok = fmt_send(0x05, 0x09, 0x02, d, sizeof(d));
+			}
+			bzero(raw, sizeof(raw));
+			bzero(d, sizeof(d));
+			if (ok) {
+				cp.ims_phase = 2;
+				cp.ims_phase_ms = now;
+				say("cp: ims: usim aka request sent\n");
+			} else {
+				cp.ims_phase = 5;
+				say("cp: ims: usim aka request failed (nonce %u bytes)\n", (uint32_t)rn);
+			}
+		} else if (now - cp.ims_phase_ms > 15000) {
+			cp.ims_phase = 5;
+			say("cp: ims: initial REGISTER no challenge (timeout)\n");
+		}
 		return;
 	}
-	bzero(&local, sizeof(local));
-	local.sin6_len = sizeof(local);
-	local.sin6_family = AF_INET6;
-	local.sin6_port = htons(5062);
-	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
-	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
-	bzero(&to6, sizeof(to6));
-	to6.sin6_len = sizeof(to6);
-	to6.sin6_family = AF_INET6;
-	to6.sin6_port = htons(5060);
-	memcpy(&to6.sin6_addr, cp.ims_pcscf6[0], 16);
-	ec = sock_connect(so, (struct sockaddr *)(void *)&to6, 0);
-	es = ec;
-	if (ec == 0) {
-		bzero(&iov, sizeof(iov));
-		bzero(&mh, sizeof(mh));
-		iov.iov_base = req;
-		iov.iov_len = (size_t)rl;
-		mh.msg_iov = &iov;
-		mh.msg_iovlen = 1;
-		es = sock_send(so, &mh, 0, &sent);
+	if (cp.ims_phase == 2) {
+		if (cp.ims_aka_ok) {
+			cp.ims_phase = 3;
+			cp.ims_phase_ms = now;
+		} else if (cp.ims_aka_fail || now - cp.ims_phase_ms > 12000) {
+			cp.ims_phase = 5;
+			if (!cp.ims_aka_fail) {
+				say("cp: ims: usim aka timeout\n");
+			}
+			return;
+		} else {
+			return;
+		}
 	}
-	sock_close(so);
-	say("cp: ims: probe P-CSCF:5060 REGISTER v%u connect (%d) send (%d, %u bytes)\n", variant + 1, ec, es,
-	    (uint32_t)sent);
+	if (cp.ims_phase == 3) {
+		/* Authenticated REGISTER (AKAv1-MD5 per RFC 3310 / Nuxel ims_sip_authorization_build):
+		 * A1 = IMPI:realm:raw RES, A2 = REGISTER:uri, response = MD5(HA1:nonce:HA2) with no qop
+		 * (the observed 401 does not offer qop). Same Call-ID/From tag as the challenged request,
+		 * CSeq 2, fresh branch, byte-identical Security-Client, Security-Verify echoing the
+		 * P-CSCF's Security-Server offer. */
+		char ha1[33], ha2[33], resp[33], a1[192], a2[192], hb[192], uri[96];
+		unsigned branch = (unsigned)(now ^ 0x7b1du);
+		int n;
+
+		snprintf(uri, sizeof(uri), "sip:%s", dom);
+		n = snprintf(a1, sizeof(a1), "%s:%s:", impi, cp.ims_realm);
+		if (n <= 0 || (size_t)n + cp.ims_res_len >= sizeof(a1)) {
+			cp.ims_phase = 5;
+			say("cp: ims: auth A1 overflow\n");
+			return;
+		}
+		memcpy(a1 + n, cp.ims_res, cp.ims_res_len);
+		md5_hex((const uint8_t *)a1, (uint32_t)((size_t)n + cp.ims_res_len), ha1);
+		bzero(a1, sizeof(a1));
+		n = snprintf(a2, sizeof(a2), "REGISTER:%s", uri);
+		md5_hex((const uint8_t *)a2, (uint32_t)n, ha2);
+		bzero(a2, sizeof(a2));
+		n = snprintf(hb, sizeof(hb), "%s:%s:%s", ha1, cp.ims_nonce, ha2);
+		md5_hex((const uint8_t *)hb, (uint32_t)n, resp);
+		bzero(hb, sizeof(hb));
+		rl = snprintf(req, sizeof(req),
+		    "REGISTER sip:%s SIP/2.0\r\n"
+		    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
+		    "Max-Forwards: 70\r\n"
+		    "From: <%s>;tag=hakios%08x\r\n"
+		    "To: <%s>\r\n"
+		    "Call-ID: hakios%08x@[%s]\r\n"
+		    "CSeq: 2 REGISTER\r\n"
+		    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
+		    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
+		    "response=\"%s\", algorithm=%s\r\n"
+		    "Security-Verify: %s\r\n"
+		    "Require: sec-agree\r\n"
+		    "Proxy-Require: sec-agree\r\n"
+		    "%s"
+		    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
+		    "Supported: path, outbound, 100rel\r\n"
+		    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
+		    "Content-Length: 0\r\n\r\n",
+		    dom, lip, branch, impu, cp.ims_reg_rnd ^ 0x3c3cu, impu, cp.ims_reg_rnd ^ 0x9e37u, lip,
+		    cp.imsi, lip, impi, cp.ims_realm, cp.ims_nonce, uri, resp, cp.ims_alg,
+		    cp.ims_sec_server, sec_multi);
+		if (rl <= 0 || (size_t)rl >= sizeof(req)) {
+			cp.ims_phase = 5;
+			say("cp: ims: AUTH REGISTER build failed (%d)\n", rl);
+			return;
+		}
+		cp.ims_auth_logged = cp.ims_sip_logged;
+		ec = ims_udp_xchg(req, (size_t)rl, 5060, &es, &sent);
+		cp.ims_phase = 4;
+		cp.ims_phase_ms = now;
+		say("cp: ims: probe AUTH REGISTER connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
+		return;
+	}
+	if (cp.ims_phase == 4) {
+		if (cp.ims_sip_logged != cp.ims_auth_logged) {
+			cp.ims_phase = 5;
+			say("cp: ims: AUTH REGISTER got a reply\n");
+		} else if (now - cp.ims_phase_ms > 10000) {
+			cp.ims_phase = 5;
+			say("cp: ims: AUTH REGISTER no reply (plaintext, no IPsec)\n");
+		}
+	}
 }
 #endif
 
