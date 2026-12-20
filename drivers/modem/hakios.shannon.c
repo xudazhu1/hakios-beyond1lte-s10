@@ -456,6 +456,7 @@ static struct {
 	uint64_t ims_reg_ms;
 	uint8_t ims_refresh_cnt;
 	bool ims_registered;
+	bool ims_refresh_tried;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -3234,6 +3235,35 @@ ims_auth_rx_close(void)
 }
 
 /* Temporary IMS bring-up helpers: bounded header/base64 parsing for the 401 challenge nonce (RAND||AUTN). */
+static void
+ims_log_blob(const char *tag, const uint8_t *b, size_t n)
+{
+	char chunk[221];
+	size_t off = 0;
+
+	while (off < n) {
+		size_t c = n - off, k;
+
+		if (c > 220) {
+			c = 220;
+		}
+		for (k = 0; k < c; k++) {
+			uint8_t ch = b[off + k];
+
+			if (ch == '\r' || ch == '\n' || ch == '\t') {
+				chunk[k] = ' ';
+			} else if (ch >= 0x20 && ch < 0x7f) {
+				chunk[k] = (char)ch;
+			} else {
+				chunk[k] = '.';
+			}
+		}
+		chunk[c] = 0;
+		say("cp: ims: %s [%u] %s\n", tag, (uint32_t)off, chunk);
+		off += c;
+	}
+}
+
 static uint32_t
 ims_parse_expires(const uint8_t *b, size_t n)
 {
@@ -5019,8 +5049,10 @@ ims_probe(void)
 		return;
 	}
 	if (cp.ims_phase == 6) {
-		/* First refresh is accelerated to 15 s for this diagnostic capture; later refreshes use 80% of expiry. */
-		uint64_t due = (cp.ims_refresh_cnt == 0) ? 15000u : (uint64_t)cp.ims_expires_s * 800u;
+		/* First refresh is accelerated to 15 s for this diagnostic capture; failed refreshes retry
+		 * every 20 s, successful ones use 80% of the granted expiry. */
+		uint64_t due = !cp.ims_refresh_tried ? 15000u :
+		    (cp.ims_refresh_cnt == 0 ? 20000u : (uint64_t)cp.ims_expires_s * 800u);
 
 		if (!cp.ims_registered || now - cp.ims_reg_ms < due) {
 			return;
@@ -5080,6 +5112,8 @@ ims_probe(void)
 				cp.ims_reg_ms = now;
 				return;
 			}
+			ims_log_blob("refresh req", (const uint8_t *)req, (size_t)rl);
+			cp.ims_refresh_tried = true;
 			ec = ims_udp_xchg(req, (size_t)rl, 5070, cp.ims_srv_port_s, &es, &sent);
 			cp.ims_esp_rx = false;
 			cp.ims_phase = 7;
@@ -5125,6 +5159,7 @@ ims_probe(void)
 				} else {
 					cp.ims_reg_ms = now;
 					say("cp: ims: refresh reply %.90s (retry later)\n", line);
+					ims_log_blob("refresh rsp", rbuf7, rl);
 				}
 				cp.ims_esp_rx = true;
 			}
