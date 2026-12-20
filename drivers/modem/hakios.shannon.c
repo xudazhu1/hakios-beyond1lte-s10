@@ -435,6 +435,7 @@ static struct {
 	uint8_t ims_ip4[4], ims_ip6[16];
 	uint8_t ims_pcscf4[3][4], ims_pcscf6[3][16];
 	uint8_t ims_pcscf4_count, ims_pcscf6_count;
+	uint16_t ims_mtu;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -1950,6 +1951,7 @@ fmt_received(const uint8_t *m, uint32_t n)
 			cp.ims_pcscf6_count = n6;
 			cp.ims_have4 = v4;
 			cp.ims_have6 = v6;
+			cp.ims_mtu = mtu;
 			if (v4) {
 				memcpy(cp.ims_ip4, ip4, 4);
 			}
@@ -2734,6 +2736,21 @@ static struct {
 	bool clat;                      /* iOS CLAT46 is configured on pdp_ip0 for the IPv6-only context */
 } pdp;
 
+#if CP_S5000AP
+/* Temporary bring-up: the isolated IMS APN context (cid 2) as its own interface pdp_ip1, using the
+ * CP's data channel CH_PDP0 + IMS_CID - 1 (0x0b, matching Nuxel's rmnet1). */
+static struct {
+	ifnet_t ifp;
+	uint16_t head, tail;
+	uint16_t len[PDP_QUEUE];
+	uint8_t pkt[PDP_QUEUE][DATA_MAX];
+	uint64_t in, in_bytes, out, out_bytes, dropped_in, dropped_out;
+	bool addressed, routes_tried;
+	uint8_t routes_added, probes;
+	uint64_t next_probe_ms;
+} imsp;
+#endif
+
 /* cp_if_kb: the boot's budget through pdp_ip0, both ways; past it everything is dropped (0: no limit) */
 static bool
 pdp_over_budget(uint32_t n)
@@ -2747,6 +2764,25 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 	size_t n = mbuf_pkthdr_len(m);
 	uint16_t next;
 
+#if CP_S5000AP
+	if (ifp == imsp.ifp) {
+		lck_mtx_lock(&pdp_lock);
+		next = (uint16_t)((imsp.tail + 1) % PDP_QUEUE);
+		if (n < 20 || n > DATA_MAX || next == imsp.head || mbuf_copydata(m, 0, n, imsp.pkt[imsp.tail]) != 0) {
+			imsp.dropped_out++;
+			lck_mtx_unlock(&pdp_lock);
+			ifnet_stat_increment_out(ifp, 0, 0, 1);
+			mbuf_freem(m);
+			return 0;
+		}
+		imsp.len[imsp.tail] = (uint16_t)n;
+		imsp.tail = next;
+		lck_mtx_unlock(&pdp_lock);
+		ifnet_stat_increment_out(ifp, 1, (u_int32_t)n, 0);
+		mbuf_freem(m);
+		return 0;
+	}
+#endif
 	lck_mtx_lock(&pdp_lock);
 	next = (uint16_t)((pdp.tail + 1) % PDP_QUEUE);
 	if (n < 20 || n > DATA_MAX || next == pdp.head || mbuf_copydata(m, 0, n, pdp.pkt[pdp.tail]) != 0) {
@@ -2824,6 +2860,71 @@ pdp_input(const uint8_t *p, uint32_t n)
 	pdp.in_bytes += n;
 	ifnet_input(pdp.ifp, m, &st);
 }
+
+#if CP_S5000AP
+/* the modem's thread: the IMS interface's packets into the data ring tagged with the CID-2 channel */
+static void
+ims_drain(void)
+{
+	static uint8_t b[DATA_MAX];
+
+	for (;;) {
+		uint16_t n;
+
+		lck_mtx_lock(&pdp_lock);
+		if (imsp.head == imsp.tail) {
+			lck_mtx_unlock(&pdp_lock);
+			return;
+		}
+		n = imsp.len[imsp.head];
+		memcpy(b, imsp.pkt[imsp.head], n);
+		imsp.head = (uint16_t)((imsp.head + 1) % PDP_QUEUE);
+		lck_mtx_unlock(&pdp_lock);
+		if ((b[0] >> 4) != 6 ||
+		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + IMS_CID - 1u) << 16)) {
+			imsp.dropped_out++;
+		} else {
+			imsp.out++;
+			imsp.out_bytes += n;
+			if (imsp.out <= 4) {
+				say("cp: ims: uplink packet %u bytes, next header %u\n", n, n >= 40 ? b[6] : 0);
+			}
+		}
+		bzero(b, n);
+	}
+}
+
+/* down: a CID-2 packet to the IMS interface */
+static void
+ims_input(const uint8_t *p, uint32_t n)
+{
+	struct ifnet_stat_increment_param st;
+	unsigned int chunks = 1;
+	mbuf_t m = NULL;
+
+	if (imsp.ifp == NULL || n == 0 || n > DATA_MAX ||
+	    mbuf_allocpacket(MBUF_DONTWAIT, n, &chunks, &m) != 0) {
+		imsp.dropped_in++;
+		return;
+	}
+	if (mbuf_copyback(m, 0, n, p, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(m);
+		imsp.dropped_in++;
+		return;
+	}
+	mbuf_pkthdr_setrcvif(m, imsp.ifp);
+	mbuf_pkthdr_setheader(m, mbuf_data(m));
+	bzero(&st, sizeof(st));
+	st.packets_in = 1;
+	st.bytes_in = n;
+	imsp.in++;
+	imsp.in_bytes += n;
+	if (imsp.in <= 4) {
+		say("cp: ims: downlink packet %u bytes, next header %u\n", n, n >= 40 ? p[6] : 0);
+	}
+	ifnet_input(imsp.ifp, m, &st);
+}
+#endif
 
 static errno_t
 pdp_demux(__unused ifnet_t ifp, __unused mbuf_t m, __unused char *frame_header, protocol_family_t *protocol)
@@ -3324,6 +3425,16 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 
 	(void)ch;
 
+#if CP_S5000AP
+	if (ch == (uint8_t)(CH_PDP0 + IMS_CID - 1u) && imsp.ifp != NULL) {
+		if (version == 6 && n >= 40) {
+			ims_input(p, n);
+		} else {
+			imsp.dropped_in++;
+		}
+		return;
+	}
+#endif
 	cp.data_packets++;
 	cp.data_bytes += n;
 	if (version == 6 && n >= 40) {
@@ -3827,6 +3938,201 @@ start(void)
 
 
 #if CP_S5000AP
+/* Temporary bring-up: create pdp_ip1 for the IMS bearer, assign the CP's IMS IPv6 address with a /64
+ * prefix, add host routes to the discovered P-CSCF(s) via pdp_ip1, and send a SIP OPTIONS probe to the
+ * first P-CSCF on port 5060 so the uplink/downlink packet counters prove the CID-2 data path. */
+static void
+ims_if_attach(void)
+{
+	struct ifnet_init_eparams init = {
+		.ver = IFNET_INIT_CURRENT_VERSION,
+		.len = sizeof(init),
+		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
+		.uniqueid = "hakios-pdp1",
+		.uniqueid_len = 11,
+		.name = "pdp_ip",
+		.unit = 1,
+		.family = IFNET_FAMILY_CELLULAR,
+		.type = IFT_OTHER,
+		.output = pdp_output,
+		.demux = pdp_demux,
+		.add_proto = pdp_add_proto,
+		.del_proto = pdp_del_proto,
+		.ioctl = pdp_ioctl,
+	};
+	struct in6_aliasreq proto6, ifra6;
+	struct in6_ndireq nd;
+	struct sockaddr_in6 *a6 = &ifra6.ifra_addr;
+	struct sockaddr_in6 *m6 = &ifra6.ifra_prefixmask;
+	ifnet_t ifp = NULL;
+	socket_t so = NULL;
+	errno_t e, plumb;
+
+	if (imsp.ifp == NULL) {
+		if (ifnet_allocate_extended(&init, &ifp) != 0) {
+			say("cp: ims: pdp_ip1 ifnet_allocate failed\n");
+			return;
+		}
+		ifnet_set_mtu(ifp, cp.ims_mtu != 0 ? cp.ims_mtu : 1500);
+		ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_NOARP, 0xffff);
+		ifnet_set_hdrlen(ifp, 0);
+		ifnet_set_addrlen(ifp, 0);
+		ifnet_set_baudrate(ifp, 50 * 1000 * 1000);
+		if (ifnet_attach(ifp, NULL) != 0) {
+			ifnet_release(ifp);
+			say("cp: ims: pdp_ip1 ifnet_attach failed\n");
+			return;
+		}
+		imsp.ifp = ifp;
+		ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+		say("cp: ims: pdp_ip1 attached (MTU %u)\n", cp.ims_mtu != 0 ? cp.ims_mtu : 1500);
+	}
+	if (imsp.addressed && imsp.routes_tried) {
+		return;
+	}
+	if (!imsp.addressed && sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
+		bzero(&proto6, sizeof(proto6));
+		strlcpy(proto6.ifra_name, "pdp_ip1", sizeof(proto6.ifra_name));
+		plumb = sock_ioctl(so, SIOCPROTOATTACH_IN6, &proto6);
+		if (plumb == EEXIST) {
+			plumb = 0;
+		}
+		if (plumb == 0) {
+			bzero(&nd, sizeof(nd));
+			strlcpy(nd.ifname, "pdp_ip1", sizeof(nd.ifname));
+			if (sock_ioctl(so, SIOCGIFINFO_IN6, &nd) == 0) {
+				nd.ndi.flags &= ~(uint32_t)ND6_IFF_DAD;
+				(void)sock_ioctl(so, SIOCSIFINFO_FLAGS, &nd);
+			}
+			(void)sock_ioctl(so, SIOCLL_START, &proto6);
+			bzero(&ifra6, sizeof(ifra6));
+			strlcpy(ifra6.ifra_name, "pdp_ip1", sizeof(ifra6.ifra_name));
+			a6->sin6_len = m6->sin6_len = sizeof(struct sockaddr_in6);
+			a6->sin6_family = m6->sin6_family = AF_INET6;
+			memcpy(&a6->sin6_addr, cp.ims_ip6, 16);
+			memset(&m6->sin6_addr, 0xff, 8);
+			ifra6.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
+			ifra6.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
+			e = sock_ioctl(so, SIOCAIFADDR_IN6, &ifra6);
+			if (e == 0) {
+				struct in6_addr a6addr;
+
+				imsp.addressed = true;
+				memcpy(&a6addr, cp.ims_ip6, 16);
+				say("cp: ims: pdp_ip1 address assigned (%s/64)\n", ip6_sprintf(&a6addr));
+			} else {
+				say("cp: ims: pdp_ip1 address assignment failed (%d)\n", e);
+			}
+		} else {
+			say("cp: ims: pdp_ip1 PF_INET6 plumb failed (%d)\n", plumb);
+		}
+		sock_close(so);
+		so = NULL;
+	}
+	if (imsp.addressed && !imsp.routes_tried && cp.ims_pcscf6_count != 0) {
+		socket_t sor = NULL;
+		uint8_t added = 0;
+
+		imsp.routes_tried = true;
+		if (sock_socket(PF_ROUTE, SOCK_RAW, AF_INET6, NULL, NULL, &sor) == 0) {
+			for (unsigned i = 0; i < cp.ims_pcscf6_count && i < 3; i++) {
+				struct {
+					struct rt_msghdr h;
+					struct sockaddr_in6 dst;
+					struct sockaddr_dl gw;
+					struct sockaddr_in6 mask;
+				} msg;
+				struct iovec iov = { &msg, sizeof(msg) };
+				struct msghdr mh;
+				size_t sent = 0;
+				errno_t er;
+
+				bzero(&msg, sizeof(msg));
+				msg.h.rtm_msglen = sizeof(msg);
+				msg.h.rtm_version = RTM_VERSION;
+				msg.h.rtm_type = RTM_ADD;
+				msg.h.rtm_flags = RTF_UP | RTF_STATIC | RTF_HOST;
+				msg.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+				msg.h.rtm_seq = 1;
+				msg.dst.sin6_len = msg.mask.sin6_len = sizeof(struct sockaddr_in6);
+				msg.dst.sin6_family = msg.mask.sin6_family = AF_INET6;
+				memcpy(&msg.dst.sin6_addr, cp.ims_pcscf6[i], 16);
+				memset(&msg.mask.sin6_addr, 0xff, 16);
+				msg.gw.sdl_len = sizeof(msg.gw);
+				msg.gw.sdl_family = AF_LINK;
+				msg.gw.sdl_index = (u_short)ifnet_index(imsp.ifp);
+				msg.gw.sdl_type = IFT_CELLULAR;
+				bzero(&mh, sizeof(mh));
+				mh.msg_iov = &iov;
+				mh.msg_iovlen = 1;
+				er = sock_send(sor, &mh, 0, &sent);
+				if (er == 0) {
+					struct in6_addr pa;
+
+					added++;
+					memcpy(&pa, cp.ims_pcscf6[i], 16);
+					say("cp: ims: pdp_ip1 host route to P-CSCF %s added\n", ip6_sprintf(&pa));
+				} else if (er != EEXIST) {
+					say("cp: ims: pdp_ip1 host route to P-CSCF failed (%d)\n", er);
+				}
+			}
+			sock_close(sor);
+		} else {
+			say("cp: ims: pdp_ip1 route socket failed\n");
+		}
+		imsp.routes_added = added;
+	}
+}
+
+static void
+ims_probe(void)
+{
+	uint64_t now = now_ms();
+	socket_t so = NULL;
+	struct sockaddr_in6 to6, local;
+	struct iovec iov;
+	struct msghdr mh;
+	static const char sip[] = "OPTIONS sip:ims SIP/2.0\r\nVia: SIP/2.0/UDP [::1];branch=z9hG4bK1\r\n"
+	    "Max-Forwards: 0\r\nContent-Length: 0\r\n\r\n";
+	size_t sent = 0;
+	errno_t ec, es;
+
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || imsp.probes >= 3 || now < imsp.next_probe_ms) {
+		return;
+	}
+	imsp.probes++;
+	imsp.next_probe_ms = now + 5000;
+	if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
+		say("cp: ims: probe socket failed\n");
+		return;
+	}
+	bzero(&local, sizeof(local));
+	local.sin6_len = sizeof(local);
+	local.sin6_family = AF_INET6;
+	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
+	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
+	bzero(&to6, sizeof(to6));
+	to6.sin6_len = sizeof(to6);
+	to6.sin6_family = AF_INET6;
+	to6.sin6_port = htons(5060);
+	memcpy(&to6.sin6_addr, cp.ims_pcscf6[0], 16);
+	ec = sock_connect(so, (struct sockaddr *)(void *)&to6, 0);
+	es = ec;
+	if (ec == 0) {
+		bzero(&iov, sizeof(iov));
+		bzero(&mh, sizeof(mh));
+		iov.iov_base = __DECONST(void *, sip);
+		iov.iov_len = sizeof(sip) - 1;
+		mh.msg_iov = &iov;
+		mh.msg_iovlen = 1;
+		es = sock_send(so, &mh, 0, &sent);
+	}
+	sock_close(so);
+	say("cp: ims: probe P-CSCF:5060 connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
+}
+#endif
+
+#if CP_S5000AP
 /* Temporary bring-up probe: drive the isolated IMS APN context (cid 2) on the modem-managed IMS
  * DataProfile (id 2, label "ims") after the internet context (cid 1) is up, and report what the CP answers.
  * The sequence (SetDataProfile -> DefinePdpContext -> activate CID 2 with CHAP, profile IPv4v6, DEFINE
@@ -3932,6 +4238,10 @@ ims_stage(void)
 			say("cp: ims: verify timeout (attached %d v4 %d v6 %d pcscf4 %u pcscf6 %u)\n", cp.ims_attached,
 			    cp.ims_have4, cp.ims_have6, cp.ims_pcscf4_count, cp.ims_pcscf6_count);
 		}
+	}
+	if (cp.ims_step == 5) {
+		ims_if_attach();
+		ims_probe();
 	}
 }
 #endif
@@ -4374,6 +4684,7 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 #if CP_S5000AP
 		if (cp.data_step == 3 && cp.if_on && cp.normal_asked && !cp.back_asked) {
 			ims_stage();
+			ims_drain();
 		}
 #endif
 		if (cp.back_asked && cp.phone_state == 1 && now_ms() - cp.back_ms > 1500) {
