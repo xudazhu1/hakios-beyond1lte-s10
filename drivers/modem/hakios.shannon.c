@@ -2856,6 +2856,7 @@ static struct {
 	uint32_t out4;                  /* gl912: IPv4 packets that reached the data ring untranslated (must stay 0) */
 	uint32_t dns_a, dns_aaaa, dns_https, dns_other;  /* gl913: DNS qtypes sent to the context's IPv6 DNS servers */
 	uint32_t clat_up_logged, clat_down_logged;       /* gl913: non-probe CLAT packets logged (48 each way at most) */
+	uint32_t dns_qshown, dns_rshown;                  /* gl914: DNS queries/responses logged with their names (64 each) */
 } pdp;
 
 /* the well-known NAT64 prefix 64:ff9b::/96 (its first 12 bytes; the last 4 carry the IPv4 address) */
@@ -2898,6 +2899,70 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 	mbuf_freem(m);
 	return 0;
 }
+
+#if CP_S5000AP
+/* gl914: decode a DNS name at off in b (dots; compression pointers followed) and return the offset just past the name
+ * where it appeared (next). Safe on any packet: refuses anything beyond n or more than 64 jumps and cap bytes of text. */
+static bool
+pdp_dns_name(const uint8_t *b, uint32_t n, uint32_t off, char *out, size_t cap, uint32_t *next)
+{
+	uint32_t p = off, end = off;
+	bool jumped = false;
+	size_t o = 0;
+	unsigned steps = 0;
+
+	if (off >= n || cap == 0) {
+		return false;
+	}
+	for (;;) {
+		uint8_t l;
+
+		if (p >= n || ++steps > 64) {
+			return false;
+		}
+		l = b[p];
+		if (l == 0) {
+			p++;
+			if (!jumped) {
+				end = p;
+			}
+			break;
+		}
+		if ((l & 0xc0) == 0xc0) {
+			if (p + 1 >= n) {
+				return false;
+			}
+			if (!jumped) {
+				end = p + 2;
+				jumped = true;
+			}
+			p = ((uint32_t)(l & 0x3f) << 8) | b[p + 1];
+			continue;
+		}
+		if ((l & 0xc0) != 0 || p + 1u + l > n) {
+			return false;
+		}
+		if (o != 0) {
+			if (o + 1 >= cap) {
+				return false;
+			}
+			out[o++] = '.';
+		}
+		for (uint32_t k = 1; k <= l; k++) {
+			uint8_t c = b[p + k];
+
+			if (o + 1 >= cap) {
+				return false;
+			}
+			out[o++] = (c >= 0x21 && c < 0x7f) ? (char)c : '?';
+		}
+		p += 1u + l;
+	}
+	out[o] = 0;
+	*next = end;
+	return true;
+}
+#endif
 
 /* the modem's thread: the waiting packets into the data ring of context DATA_CID */
 static void
@@ -2975,27 +3040,14 @@ pdp_drain(void)
 					}
 				}
 #if CP_S5000AP
-				/* gl913: which DNS record types the stack asks the context's IPv6 DNS servers for (A? only AAAA?) */
+				/* gl913/914: DNS queries to the context's IPv6 DNS servers: qtype counters and (first 64) name and type */
 				if (dst_dns && nh == 17 && n >= 40 + 8 + 12 + 5) {
 					if (((unsigned)b[42] << 8 | b[43]) == 53) {
-						unsigned q = 40 + 8 + 12;
-						bool ok = true;
+						uint32_t q = 40 + 8 + 12, next = 0;
+						char qn[80];
 
-						while (q < n) {
-							uint8_t lab = b[q];
-
-							if (lab == 0) {
-								q++;
-								break;
-							}
-							if ((lab & 0xc0) != 0 || q + 1u + lab > n) {
-								ok = false;
-								break;
-							}
-							q += 1u + lab;
-						}
-						if (ok && q + 2 <= n) {
-							unsigned qt = (unsigned)b[q] << 8 | b[q + 1];
+						if (pdp_dns_name(b, n, q, qn, sizeof(qn), &next) && next + 4 <= n) {
+							unsigned qt = (unsigned)b[next] << 8 | b[next + 1];
 
 							if (qt == 1) {
 								pdp.dns_a++;
@@ -3005,6 +3057,11 @@ pdp_drain(void)
 								pdp.dns_https++;
 							} else {
 								pdp.dns_other++;
+							}
+							if (pdp.dns_qshown < 64) {
+								pdp.dns_qshown++;
+								cp_say("cp: pdp_ip0: DNS query: %s type %u (%s)\n", qn, qt,
+								    qt == 1 ? "A" : qt == 28 ? "AAAA" : qt == 65 ? "HTTPS" : "other");
 							}
 						}
 					}
@@ -3708,7 +3765,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 			/* gl913: what CLAT brought back from the NAT64 gateway (not the kernel's own probe) */
 			if (src_nat64 && dst_clat) {
 				unsigned nh6 = p[6];
-				unsigned src4 = (unsigned)p[12] << 24 | (unsigned)p[13] << 16 | (unsigned)p[14] << 8 | (unsigned)p[15];
+				unsigned src4 = (unsigned)p[20] << 24 | (unsigned)p[21] << 16 | (unsigned)p[22] << 8 | (unsigned)p[23];
 				bool probe = src4 == 0xdf050505u && (nh6 == 17 || nh6 == 58);
 
 				if (!probe && pdp.clat_down_logged < 48) {
@@ -3723,12 +3780,66 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 						}
 					}
 					cp_say("cp: pdp_ip0: CLAT down: next header %u, %u bytes, src %u.%u.%u.%u, sport %u dport %u, "
-					    "tcp flags %#x\n", nh6, n, p[12], p[13], p[14], p[15], sport, dport, tflags);
+					    "tcp flags %#x\n", nh6, n, p[20], p[21], p[22], p[23], sport, dport, tflags);
 				}
 			}
 #endif
 		}
 #if CP_S5000AP
+		/* gl914: DNS responses from the context's IPv6 DNS servers: first 64 with question, rcode and A/AAAA answers */
+		if (pdp.clat && p[6] == 17 && n >= 40 + 8 + 12 + 5 && ((unsigned)p[40] << 8 | p[41]) == 53 &&
+		    (memcmp(p + 8, cp.dns6[0], 16) == 0 || memcmp(p + 8, cp.dns6[1], 16) == 0) &&
+		    memcmp(p + 24, cp.ip6, 16) == 0 && pdp.dns_rshown < 64) {
+			uint32_t q = 40 + 8 + 12, next = 0;
+			char qn[80];
+
+			if (pdp_dns_name(p, n, q, qn, sizeof(qn), &next) && next + 4 <= n) {
+				unsigned rcode = p[40 + 8 + 3] & 0x0fu;
+				unsigned qd = (unsigned)p[40 + 8 + 4] << 8 | p[40 + 8 + 5];
+				unsigned an = (unsigned)p[40 + 8 + 6] << 8 | p[40 + 8 + 7];
+
+				if (qd == 1) {
+					uint32_t a = next + 4;
+					unsigned acnt = 0, aaaacnt = 0, hcnt = 0, other = 0, i;
+					uint8_t a1[4] = { 0, 0, 0, 0 }, a2[4] = { 0, 0, 0, 0 };
+
+					for (i = 0; i < an; i++) {
+						char tmp[80];
+						uint32_t f = 0;
+						unsigned type, rdlen;
+
+						if (!pdp_dns_name(p, n, a, tmp, sizeof(tmp), &f) || f + 10 > n) {
+							break;
+						}
+						type = (unsigned)p[f] << 8 | p[f + 1];
+						rdlen = (unsigned)p[f + 8] << 8 | p[f + 9];
+						a = f + 10;
+						if (a + rdlen > n) {
+							break;
+						}
+						if (type == 1 && rdlen == 4) {
+							if (acnt == 0) {
+								memcpy(a1, p + a, 4);
+							} else if (acnt == 1) {
+								memcpy(a2, p + a, 4);
+							}
+							acnt++;
+						} else if (type == 28 && rdlen == 16) {
+							aaaacnt++;
+						} else if (type == 65) {
+							hcnt++;
+						} else {
+							other++;
+						}
+						a += rdlen;
+					}
+					pdp.dns_rshown++;
+					cp_say("cp: pdp_ip0: DNS response: %s rcode %u an %u: A %u [%u.%u.%u.%u %u.%u.%u.%u], AAAA %u, "
+					    "HTTPS %u, other %u\n", qn, rcode, an, acnt, a1[0], a1[1], a1[2], a1[3], a2[0], a2[1],
+					    a2[2], a2[3], aaaacnt, hcnt, other);
+				}
+			}
+		}
 		if (pdp.ifp != NULL && cp.have6 && cp.data_step == 3) {
 			pdp_input(p, n);
 		}
