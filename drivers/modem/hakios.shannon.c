@@ -399,6 +399,7 @@ static struct {
 	vm_offset_t pmu, mbox, cfg, gicd, mem;
 	uint8_t *ipc;
 	uint8_t *zmb;                   /* S5000AP: the ZMB region behind the IPC map (modem_spare's last 5 MB), mapped once */
+	uint8_t *pktproc;               /* S5000AP: modem_spare's packet-processor ring (descriptors + data), mapped once */
 	struct toc_entry toc[16];
 	uint32_t ntoc;
 	const struct toc_entry *boot, *main, *vss, *nv;
@@ -436,6 +437,7 @@ static struct {
 	uint16_t dns_port, dns_id;
 	uint64_t ping_sent_ms, ping_ms, dns_sent_ms, dns_ms;
 	uint32_t data_up, data_up_bytes, data_bad, data_v6, data_other, dns_rcode, dns_answers;
+	uint32_t pkt_fore, pkt_rear, pkt_bad;   /* S5000AP packet processor: last pointers seen, bad descriptors */
 	uint64_t init_end_ms, phone_start_ms;
 	uint64_t lpm_sent_ms;           /* when "low power mode" was asked */
 	int phone_state;                /* the CP's last "phone state" notification: 1 low power, 2 normal; -1 none yet */
@@ -1664,6 +1666,9 @@ boot_ask(uint32_t question, uint32_t expected)
 
 /* the table of rings the running CP reads when it is told PIF_INIT_DONE */
 static void zc_offer(void);
+#if CP_S5000AP
+static void pktproc_init(void);
+#endif
 
 static void
 write_rings(void)
@@ -1672,6 +1677,9 @@ write_rings(void)
 	uint32_t buffers = SBD_BUFFERS;
 	uint32_t counters;
 
+#if CP_S5000AP
+	pktproc_init();                 /* (Samsung's setup_pktproc order: before the ring table and PIF_INIT_DONE) */
+#endif
 	bzero(cp.ipc + SBD_DESC, SBD_BUFFERS - SBD_DESC);
 	counters = desc;
 	desc += 2 * 2 * 2 * NRINGS;                      /* u16 ul_rp[], ul_wp[], dl_rp[], dl_wp[] */
@@ -2652,6 +2660,82 @@ rfs_received(const uint8_t *m, uint32_t n)
 #define ZMB_BYTES               0x00b00000u
 #define ZMB_CELL                4096u
 #endif
+#if CP_S5000AP
+/*
+ * gl908: the S5000AP's PS downlink goes through the CP's packet processor, not the SBD's zero-copy slots
+ * (Samsung modem_v1 link_rx_pktproc.c; the stock beyond1lte defconfig has CONFIG_CP_PKTPROC=y). The stock kernel
+ * wrote the packet processor's global descriptor when the CP said INIT_START and polled its ring for every
+ * downlink packet; ring 9's 1024 x 8-byte slots are the legacy path (gl903..gl907: ring9 dl 0/1023, no CP packet).
+ * modem_spare layout (shm_ipc.c; AP 0xD0000000.., CP 0x50000000..):
+ *   0xD0000000   1 MB  descriptors: global 5 x u32 at +0, the array at +0x100 of 8192 x 24 bytes
+ *   0xD0100000  16 MB  packet data, the descriptors' data_addr = 0x50000000 | (0x100000 + offset)
+ *   0xD1100000   5 MB  ZMB (the zero-copy ring's cells)
+ * The global descriptor is desc_base_addr, num_of_desc, data_base_addr, fore_ptr, rear_ptr. A descriptor
+ * (packed, 24 bytes) is data_addr, information, reserve1, reserve2, filter_result, length (u16 at 16),
+ * channel_id (u8 at 18), reserve3, reserve4. The CP fills from fore_ptr; the AP reads from rear_ptr and writes
+ * rear_ptr back (Samsung pktproc_pio_rx).
+ */
+#define PKTPROC_PA             0xD0000000ULL
+#define PKTPROC_BYTES          0x01100000u     /* 1 MB descriptors + 16 MB data */
+#define PKTPROC_DESC_OFF       0x00000100u     /* PKTPROC_DESC_BASE_OFFSET */
+#define PKTPROC_DESC_NUM       8192u           /* MAX_PKTPROC_DESC_NUM */
+#define PKTPROC_DESC_SIZE      24u
+#define PKTPROC_DATA_OFF       0x00100000u
+#define PKTPROC_DATA_BYTES     0x01000000u
+#define PKTPROC_MAX_LEN        2048u           /* MAX_PKTPROC_SKB_SIZE */
+#define PKTPROC_CP_BASE_MASK   0x50000000u     /* PKTPROC_CP_BASE_ADDR_MASK */
+#define PKTPROC_DATA_CP_OFF    0x00100000u     /* PKTPROC_DATA_BASE_OFFSET in the CP's 0x50000000 window */
+#define PKTPROC_GDESC_FORE     12u
+#define PKTPROC_GDESC_REAR     16u
+
+static inline uint32_t
+pkt_rd32(uint32_t off)
+{
+	return *(volatile uint32_t *)(void *)(cp.pktproc + off);
+}
+
+static inline uint16_t
+pkt_rd16(uint32_t off)
+{
+	return *(volatile uint16_t *)(void *)(cp.pktproc + off);
+}
+
+static inline uint8_t
+pkt_rd8(uint32_t off)
+{
+	return *(volatile uint8_t *)(void *)(cp.pktproc + off);
+}
+
+static inline void
+pkt_wr32(uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(void *)(cp.pktproc + off) = v;
+}
+
+/* called when the CP says INIT_START, before the SBD ring table and PIF_INIT_DONE (Samsung's setup_pktproc order) */
+static void
+pktproc_init(void)
+{
+	if (cp.pktproc == NULL) {
+		cp.pktproc = (uint8_t *)hakios_physmap_wc(PKTPROC_PA, PKTPROC_BYTES);
+	}
+	cp.pkt_fore = cp.pkt_rear = cp.pkt_bad = 0;
+	if (cp.pktproc == NULL) {
+		cp_say("cp: pktproc: the S5000AP packet processor's memory (17 MB at 0xD0000000) cannot be mapped: the CP has no "
+		    "downlink ring\n");
+		return;
+	}
+	pkt_wr32(0, PKTPROC_CP_BASE_MASK | PKTPROC_DESC_OFF);      /* desc_base_addr: 0x50000100 */
+	pkt_wr32(4, PKTPROC_DESC_NUM);                             /* num_of_desc: 8192 */
+	pkt_wr32(8, PKTPROC_CP_BASE_MASK | PKTPROC_DATA_CP_OFF);   /* data_base_addr: 0x50100000 */
+	pkt_wr32(PKTPROC_GDESC_FORE, 0);
+	pkt_wr32(PKTPROC_GDESC_REAR, 0);
+	__builtin_arm_dsb(0xf);
+	cp_say("cp: pktproc: global descriptor written (desc 0x%x, %u slots of %u bytes, data 0x%x): the CP's downlink ring "
+	    "is at 0xD0000100, its data at 0xD0100000\n", PKTPROC_CP_BASE_MASK | PKTPROC_DESC_OFF, PKTPROC_DESC_NUM,
+	    PKTPROC_DESC_SIZE, PKTPROC_CP_BASE_MASK | PKTPROC_DATA_CP_OFF);
+}
+#endif
 #define ZMB_HEADROOM            64u
 #define DATA_MAX                2048u
 #define PING_ID                 0x5339u
@@ -3411,6 +3495,57 @@ zc_receive(void)
 	zc_offer();
 }
 
+#if CP_S5000AP
+/* what the CP put into its packet-processor ring (Samsung modem_v1 pktproc_pio_rx, link_rx_pktproc.c) */
+static void
+pktproc_receive(void)
+{
+	uint32_t fore, rear, budget = 64;
+
+	if (cp.pktproc == NULL) {
+		return;
+	}
+	fore = pkt_rd32(PKTPROC_GDESC_FORE);
+	rear = pkt_rd32(PKTPROC_GDESC_REAR);
+	cp.pkt_fore = fore;
+	cp.pkt_rear = rear;
+	if (fore >= PKTPROC_DESC_NUM || rear >= PKTPROC_DESC_NUM) {
+		if (cp.pkt_bad++ == 0) {
+			cp_say("cp: pktproc: the CP's pointer is outside the ring (fore %u, rear %u of %u): not read\n", fore, rear,
+			    PKTPROC_DESC_NUM);
+		}
+		return;
+	}
+	__builtin_arm_dsb(0xf);
+	while (rear != fore && budget-- != 0) {
+		static uint8_t packet[PKTPROC_MAX_LEN];
+		uint32_t d = PKTPROC_DESC_OFF + rear * PKTPROC_DESC_SIZE;
+		uint32_t data_addr = pkt_rd32(d + 0);
+		uint32_t len = pkt_rd16(d + 16);
+		uint32_t ch = pkt_rd8(d + 18);
+		uint32_t off = (data_addr & ~PKTPROC_CP_BASE_MASK) - PKTPROC_DATA_CP_OFF;
+
+		if (len == 0 || len > PKTPROC_MAX_LEN || ch == 0xff || off > PKTPROC_DATA_BYTES ||
+		    len > PKTPROC_DATA_BYTES - off) {
+			if (cp.pkt_bad < 4) {
+				cp_say("cp: pktproc: descriptor %u is bad (data %#x -> offset %#x, length %u, channel %#x): skipped\n",
+				    rear, data_addr, off, len, ch);
+			}
+			cp.pkt_bad++;
+			cp.data_bad++;
+		} else {
+			memcpy(packet, cp.pktproc + PKTPROC_DATA_OFF + off, len);
+			data_received((uint8_t)ch, packet, len);
+			bzero(packet, len);
+		}
+		rear = (rear + 1u) % PKTPROC_DESC_NUM;
+		cp.pkt_rear = rear;
+		pkt_wr32(PKTPROC_GDESC_REAR, rear);
+		__builtin_arm_dsb(0xf);
+	}
+}
+#endif
+
 /* one IPv4 packet of ours up through the data ring: the header made here, from the context's address */
 static bool
 data_send(uint8_t protocol, const uint8_t *to, const uint8_t *payload, uint32_t n)
@@ -3502,6 +3637,9 @@ send_dns(void)
 static void
 rings_receive(void)
 {
+#if CP_S5000AP
+	pktproc_receive();              /* the PS downlink: the CP's packet-processor ring in modem_spare */
+#endif
 	for (uint32_t i = 0; i < NRINGS; i++) {
 		struct ring *r = &cp.dl[i];
 		uint16_t wp, rp;
@@ -3929,12 +4067,13 @@ data_stage(void)
 			} else if (now >= next_say) {
 				next_say = now + 10000;
 				cp_say("cp: pdp_ip0: up %llu packets (%llu bytes), down %llu (%llu bytes), dropped %llu/%llu; "
-				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u)\n",
+				    "zc slots %u/%u, zmb %d; ring9 ul %u/%u, ring9 dl %u/%u, ring8 dl %u/%u; CP packets %u (v6 %u, bad %u); "
+				    "pktproc fore %u rear %u bad %u\n",
 				    pdp.out, pdp.out_bytes, pdp.in, pdp.in_bytes, pdp.dropped_out, pdp.dropped_in,
 				    cp.zc_alloc, cp.zc_pre, cp.zmb != NULL, ipc_rd16(cp.ul[RING_DATA].wp), ipc_rd16(cp.ul[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_DATA].wp), ipc_rd16(cp.dl[RING_DATA].rp),
 				    ipc_rd16(cp.dl[RING_HIPRIO].wp), ipc_rd16(cp.dl[RING_HIPRIO].rp),
-				    cp.data_packets, cp.data_v6, cp.data_bad);
+				    cp.data_packets, cp.data_v6, cp.data_bad, cp.pkt_fore, cp.pkt_rear, cp.pkt_bad);
 			}
 			return NULL;
 		}
