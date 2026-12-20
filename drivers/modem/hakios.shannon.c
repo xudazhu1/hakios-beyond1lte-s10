@@ -3146,82 +3146,110 @@ ims_udp6_csum(const uint8_t *src, const uint8_t *dst, const uint8_t *udp, uint32
 static void
 ims_esp_send(const char *sip, size_t siplen, uint16_t sport, uint16_t dport, uint32_t spi)
 {
-	static uint8_t buf[2048];
+	static uint8_t esp[2048];
+	static uint8_t frag[1500];
 	uint32_t seq = ++cp.ims_esp_seq;
-	uint32_t ulen = (uint32_t)siplen + 8, total, body, padlen;
+	uint32_t ulen = (uint32_t)siplen + 8, total, body, padlen, elen;
+	uint32_t frag_id, off = 0;
+	unsigned nfrag = 0;
 	uint16_t usum;
-	socket_t so = NULL;
-	struct sockaddr_in6 local, to6;
-	struct iovec iov;
-	struct msghdr mh;
-	errno_t ec, es;
-	size_t sent = 0;
+	bool ok = true;
 
 	total = 8 + ulen + 2;
 	padlen = (4 - (total % 4)) % 4;
 	total += padlen;
-	if (total + 12 > sizeof(buf)) {
+	if (total + 12 > sizeof(esp)) {
 		say("cp: ims: ESP build overflow (%u)\n", total);
 		return;
 	}
-	bzero(buf, total + 12);
-	buf[0] = (uint8_t)(spi >> 24);
-	buf[1] = (uint8_t)(spi >> 16);
-	buf[2] = (uint8_t)(spi >> 8);
-	buf[3] = (uint8_t)spi;
-	buf[4] = (uint8_t)(seq >> 24);
-	buf[5] = (uint8_t)(seq >> 16);
-	buf[6] = (uint8_t)(seq >> 8);
-	buf[7] = (uint8_t)seq;
-	buf[8] = (uint8_t)(sport >> 8);
-	buf[9] = (uint8_t)sport;
-	buf[10] = (uint8_t)(dport >> 8);
-	buf[11] = (uint8_t)dport;
-	buf[12] = (uint8_t)(ulen >> 8);
-	buf[13] = (uint8_t)ulen;
-	buf[14] = 0;
-	buf[15] = 0;
-	memcpy(buf + 16, sip, siplen);
-	usum = ims_udp6_csum(cp.ims_ip6, cp.ims_pcscf6[0], buf + 8, ulen);
-	buf[14] = (uint8_t)(usum >> 8);
-	buf[15] = (uint8_t)usum;
+	bzero(esp, total + 12);
+	esp[0] = (uint8_t)(spi >> 24);
+	esp[1] = (uint8_t)(spi >> 16);
+	esp[2] = (uint8_t)(spi >> 8);
+	esp[3] = (uint8_t)spi;
+	esp[4] = (uint8_t)(seq >> 24);
+	esp[5] = (uint8_t)(seq >> 16);
+	esp[6] = (uint8_t)(seq >> 8);
+	esp[7] = (uint8_t)seq;
+	esp[8] = (uint8_t)(sport >> 8);
+	esp[9] = (uint8_t)sport;
+	esp[10] = (uint8_t)(dport >> 8);
+	esp[11] = (uint8_t)dport;
+	esp[12] = (uint8_t)(ulen >> 8);
+	esp[13] = (uint8_t)ulen;
+	esp[14] = 0;
+	esp[15] = 0;
+	memcpy(esp + 16, sip, siplen);
+	usum = ims_udp6_csum(cp.ims_ip6, cp.ims_pcscf6[0], esp + 8, ulen);
+	esp[14] = (uint8_t)(usum >> 8);
+	esp[15] = (uint8_t)usum;
 	for (uint32_t i = 0; i < padlen; i++) {
-		buf[8 + ulen + i] = (uint8_t)(i + 1);
+		esp[8 + ulen + i] = (uint8_t)(i + 1);
 	}
-	buf[8 + ulen + padlen] = (uint8_t)padlen;
-	buf[8 + ulen + padlen + 1] = 17;
+	esp[8 + ulen + padlen] = (uint8_t)padlen;
+	esp[8 + ulen + padlen + 1] = 17;
 	body = 8 + ulen + padlen + 2;
-	ims_hmac_sha1_96(cp.ims_ik, 16, buf, body, buf + body);
-	total = body + 12;
-	if (sock_socket(PF_INET6, SOCK_RAW, IPPROTO_ESP, NULL, NULL, &so) != 0) {
-		say("cp: ims: ESP socket failed\n");
-		bzero(buf, sizeof(buf));
-		return;
+	ims_hmac_sha1_96(cp.ims_ik, 16, esp, body, esp + body);
+	elen = body + 12;
+	/* The kernel raw IPPROTO_ESP socket is owned by XNU's IPsec stack (sock_socket fails), so the
+	 * outer IPv6 header is built here and the transport-mode ESP packet is handed straight to the
+	 * CID-2 data ring: one IPv6 packet when it fits the 1500-byte bearer MTU, otherwise IPv6 source
+	 * fragments on 8-byte boundaries with a Fragment header (Next Header 50 = ESP). */
+	frag_id = (uint32_t)now_ms() ^ (spi << 8) ^ seq;
+	if (40 + elen <= 1500) {
+		bzero(frag, 40);
+		frag[0] = 0x60;
+		frag[4] = (uint8_t)(elen >> 8);
+		frag[5] = (uint8_t)elen;
+		frag[6] = 50;
+		frag[7] = 64;
+		memcpy(frag + 8, cp.ims_ip6, 16);
+		memcpy(frag + 24, cp.ims_pcscf6[0], 16);
+		memcpy(frag + 40, esp, elen);
+		ok = ring_send(RING_DATA, frag, 40 + elen, true, (CH_PDP0 + IMS_CID - 1u) << 16);
+		nfrag = 1;
+	} else {
+		const uint32_t chunk = 1448; /* 40 IPv6 + 8 Fragment + 1448 = 1496 <= 1500, 8-byte aligned */
+
+		while (off < elen) {
+			uint32_t take = elen - off;
+			bool more;
+			uint32_t plen;
+			uint16_t fo;
+
+			if (take > chunk) {
+				take = chunk;
+			}
+			more = (off + take) < elen;
+			plen = 8 + take;
+			bzero(frag, 48);
+			frag[0] = 0x60;
+			frag[4] = (uint8_t)(plen >> 8);
+			frag[5] = (uint8_t)plen;
+			frag[6] = 44;
+			frag[7] = 64;
+			memcpy(frag + 8, cp.ims_ip6, 16);
+			memcpy(frag + 24, cp.ims_pcscf6[0], 16);
+			frag[40] = 50;
+			frag[41] = 0;
+			fo = (uint16_t)((((off >> 3) & 0x1fffu) << 3) | (more ? 1u : 0u));
+			frag[42] = (uint8_t)(fo >> 8);
+			frag[43] = (uint8_t)fo;
+			frag[44] = (uint8_t)(frag_id >> 24);
+			frag[45] = (uint8_t)(frag_id >> 16);
+			frag[46] = (uint8_t)(frag_id >> 8);
+			frag[47] = (uint8_t)frag_id;
+			memcpy(frag + 48, esp + off, take);
+			if (!ring_send(RING_DATA, frag, 48 + take, true, (CH_PDP0 + IMS_CID - 1u) << 16)) {
+				ok = false;
+			}
+			off += take;
+			nfrag++;
+		}
 	}
-	bzero(&local, sizeof(local));
-	local.sin6_len = sizeof(local);
-	local.sin6_family = AF_INET6;
-	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
-	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
-	bzero(&to6, sizeof(to6));
-	to6.sin6_len = sizeof(to6);
-	to6.sin6_family = AF_INET6;
-	memcpy(&to6.sin6_addr, cp.ims_pcscf6[0], 16);
-	ec = sock_connect(so, (struct sockaddr *)(void *)&to6, 0);
-	es = ec;
-	if (ec == 0) {
-		bzero(&iov, sizeof(iov));
-		bzero(&mh, sizeof(mh));
-		iov.iov_base = buf;
-		iov.iov_len = total;
-		mh.msg_iov = &iov;
-		mh.msg_iovlen = 1;
-		es = sock_send(so, &mh, 0, &sent);
-	}
-	sock_close(so);
-	say("cp: ims: ESP send spi %08x seq %u (%u->%u) connect (%d) send (%d, %u bytes)\n", spi, seq, sport,
-	    dport, (int)ec, (int)es, (uint32_t)sent);
-	bzero(buf, total);
+	say("cp: ims: ESP send spi %08x seq %u (%u->%u) %u bytes in %u frag(s) ring %s\n", spi, seq, sport, dport,
+	    elen, nfrag, ok ? "ok" : "fail");
+	bzero(esp, sizeof(esp));
 }
 
 static void
