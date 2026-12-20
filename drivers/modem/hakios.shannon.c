@@ -2932,9 +2932,8 @@ ims_input(const uint8_t *p, uint32_t n)
 			uint32_t plen = ulen - 8;
 
 			if (plen >= 12 && memcmp(pl, "SIP/2.0 ", 8) == 0) {
-				char first[80] = "", sec[180] = "";
+				char first[80] = "", wa[240] = "", sec[320] = "";
 				size_t pos = 0;
-				bool www = false;
 
 				cp.ims_sip_logged++;
 				while (pos < plen) {
@@ -2963,7 +2962,13 @@ ims_input(const uint8_t *p, uint32_t n)
 							}
 							sec[c] = 0;
 						} else if (ll >= 16 && memcmp(pl + pos, "WWW-Authenticate", 16) == 0) {
-							www = true;
+							size_t c = ll < sizeof(wa) - 1 ? ll : sizeof(wa) - 1;
+
+							for (size_t k = 0; k < c; k++) {
+								uint8_t ch = pl[pos + k];
+								wa[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+							}
+							wa[c] = 0;
 						}
 					}
 					pos = end;
@@ -2971,8 +2976,8 @@ ims_input(const uint8_t *p, uint32_t n)
 						pos++;
 					}
 				}
-				say("cp: ims: sip rx %.72s [WWW-Authenticate %d, Security-Server %s] (%u bytes)\n",
-				    first, www, sec[0] ? sec : "none", plen);
+				say("cp: ims: sip rx %.72s [WWW-Authenticate %s, Security-Server %s] (%u bytes)\n",
+				    first, wa[0] ? wa : "none", sec[0] ? sec : "none", plen);
 			}
 		}
 	}
@@ -4141,21 +4146,46 @@ ims_if_attach(void)
 static void
 ims_probe(void)
 {
-	uint64_t now = now_ms();
 	socket_t so = NULL;
 	struct sockaddr_in6 to6, local;
 	struct iovec iov;
 	struct msghdr mh;
-	static const char sip[] = "OPTIONS sip:ims SIP/2.0\r\nVia: SIP/2.0/UDP [::1];branch=z9hG4bK1\r\n"
-	    "Max-Forwards: 0\r\nContent-Length: 0\r\n\r\n";
+	struct in6_addr a6;
+	const char *lip_s;
+	char lip[48];
+	char req[1280];
+	unsigned rnd = (unsigned)(now_ms() ^ 0x5a17u);
+	int rl;
 	size_t sent = 0;
 	errno_t ec, es;
 
-	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || imsp.probes >= 3 || now < imsp.next_probe_ms) {
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || imsp.probes != 0) {
 		return;
 	}
 	imsp.probes++;
-	imsp.next_probe_ms = now + 5000;
+	memcpy(&a6, cp.ims_ip6, 16);
+	lip_s = ip6_sprintf(&a6);
+	strlcpy(lip, lip_s != NULL ? lip_s : "", sizeof(lip));
+	rl = snprintf(req, sizeof(req),
+	    "REGISTER sip:ims.mnc011.mcc460.3gppnetwork.org SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <sip:460110000000000@ims.mnc011.mcc460.3gppnetwork.org>;tag=hakios%08x\r\n"
+	    "To: <sip:460110000000000@ims.mnc011.mcc460.3gppnetwork.org>\r\n"
+	    "Call-ID: hakios%08x@[%s]\r\n"
+	    "CSeq: 1 REGISTER\r\n"
+	    "Contact: <sip:460110000000000@[%s]:5062;transport=udp>;expires=600\r\n"
+	    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
+	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
+	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n"
+	    "Supported: path, outbound, 100rel\r\n"
+	    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
+	    "Content-Length: 0\r\n\r\n",
+	    lip, rnd, rnd ^ 0x3c3cu, rnd ^ 0x9e37u, lip, lip);
+	if (rl <= 0 || (size_t)rl >= sizeof(req)) {
+		say("cp: ims: probe REGISTER build failed (%d)\n", rl);
+		return;
+	}
 	if (sock_socket(PF_INET6, SOCK_DGRAM, 0, NULL, NULL, &so) != 0) {
 		say("cp: ims: probe socket failed\n");
 		return;
@@ -4163,6 +4193,7 @@ ims_probe(void)
 	bzero(&local, sizeof(local));
 	local.sin6_len = sizeof(local);
 	local.sin6_family = AF_INET6;
+	local.sin6_port = htons(5062);
 	memcpy(&local.sin6_addr, cp.ims_ip6, 16);
 	(void)sock_bind(so, (struct sockaddr *)(void *)&local);
 	bzero(&to6, sizeof(to6));
@@ -4175,14 +4206,14 @@ ims_probe(void)
 	if (ec == 0) {
 		bzero(&iov, sizeof(iov));
 		bzero(&mh, sizeof(mh));
-		iov.iov_base = __DECONST(void *, sip);
-		iov.iov_len = sizeof(sip) - 1;
+		iov.iov_base = req;
+		iov.iov_len = (size_t)rl;
 		mh.msg_iov = &iov;
 		mh.msg_iovlen = 1;
 		es = sock_send(so, &mh, 0, &sent);
 	}
 	sock_close(so);
-	say("cp: ims: probe P-CSCF:5060 connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
+	say("cp: ims: probe P-CSCF:5060 REGISTER connect (%d) send (%d, %u bytes)\n", ec, es, (uint32_t)sent);
 }
 #endif
 
