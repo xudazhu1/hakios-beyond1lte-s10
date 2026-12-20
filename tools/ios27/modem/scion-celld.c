@@ -223,6 +223,16 @@ publish(SCDynamicStoreRef store, const char *ip, const char *dns1, const char *d
 		CFDictionarySetValue(v4, CFSTR("DestAddresses"), addrs);
 		CFDictionarySetValue(v4, CFSTR("InterfaceName"), ifname);
 		CFDictionarySetValue(v4, CFSTR("Router"), a);
+		if (strcmp(ip, "192.0.0.2") == 0) {
+			/*
+			 * The S5000AP's context is IPv6-only: 192.0.0.2 is the IPv4 address CLAT46 synthesizes.
+			 * configd's IPMonitor reads kSCPropNetIPv4CLAT46 ("CLAT46", SCSchemaDefinitionsPrivate.h)
+			 * in service_has_clat46_address() and sets NWI_IFSTATE_FLAGS_HAS_CLAT46 on pdp_ip0's IPv4
+			 * ifstate; Network.framework consults that before it will send IPv4 (Safari/WebKit).
+			 * A real IPv4 address (the S9) is published without the flag.
+			 */
+			CFDictionarySetValue(v4, CFSTR("CLAT46"), kCFBooleanTrue);
+		}
 		CFDictionarySetValue(all, k2, v4);
 		CFRelease(addrs);
 		CFRelease(v4);
@@ -618,8 +628,9 @@ main(int argc, char **argv)
 				if (publish(store, ip, d1, d2, v6, e1, e2)) {
 					up = true;
 					strlcpy(last, now, sizeof(last));
-					say("pdp_ip0 published to configd as service " SERVICE_ID " (%s; DNS: %s%s%s)",
+					say("pdp_ip0 published to configd as service " SERVICE_ID " (%s%s; DNS: %s%s%s)",
 					    is_addr(ip) ? (is_addr6(v6) ? "IPv4+IPv6" : "IPv4") : (is_addr6(v6) ? "IPv6" : ""),
+					    strcmp(ip, "192.0.0.2") == 0 ? " CLAT46" : "",
 					    is_addr(d1) || is_addr(d2) ? "4" : "", is_addr6(e1) || is_addr6(e2) ? "6" : "",
 					    is_addr(d1) || is_addr(d2) || is_addr6(e1) || is_addr6(e2) ? "" : "none");
 				}
