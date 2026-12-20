@@ -437,6 +437,9 @@ static struct {
 	uint8_t ims_pcscf4_count, ims_pcscf6_count;
 	uint16_t ims_mtu;
 	uint8_t ims_sip_logged;
+	char imsi[16];                  /* temporary IMS bring-up: the SIM's IMSI digits, never logged */
+	uint8_t imsi_len;
+	bool imsi_asked, imsi_ready;
 	bool ims_queried, ims_cs_seen, ims_pdp_seen;
 	uint8_t ims_cs_state, ims_pdp_state;
 	/* stage 7: the context's addresses are here for the run only and are never logged */
@@ -1809,6 +1812,27 @@ fmt_received(const uint8_t *m, uint32_t n)
 			print_text("calibration date", m + 7 + 65, 32);
 		}
 		cp.version_answered = true;
+	} else if (group == 0x0a && index == 0x02 && type == 2) {
+		/* the answer to GetImsi: a length byte then the IMSI's ASCII digits; kept for the IMS bring-up, never logged */
+		const uint8_t *p = m + 7;
+		uint32_t plen = n - 7;
+		bool ok = plen >= 1 && p[0] >= 6 && p[0] <= 15 && plen == (uint32_t)p[0] + 1;
+		uint8_t il = ok ? p[0] : 0;
+
+		for (uint32_t k = 0; ok && k < il; k++) {
+			if (p[1 + k] < '0' || p[1 + k] > '9') {
+				ok = false;
+			}
+		}
+		if (ok) {
+			memcpy(cp.imsi, p + 1, il);
+			cp.imsi[il] = 0;
+			cp.imsi_len = il;
+			cp.imsi_ready = true;
+			say("cp: ims: imsi read ok (%u digits)\n", il);
+		} else {
+			say("cp: ims: imsi read failed (payload %u)\n", plen);
+		}
 	} else if (group == 0x08 && index == 0x07 && type == 2) {
 	} else if (group == 0x80 && n >= 7 + 5) {
 		/* the general response: which request it answers and a 16-bit result */
@@ -2932,8 +2956,8 @@ ims_input(const uint8_t *p, uint32_t n)
 			uint32_t plen = ulen - 8;
 
 			if (plen >= 12 && memcmp(pl, "SIP/2.0 ", 8) == 0) {
-				char first[80] = "", wa[240] = "", sec[320] = "";
-				size_t pos = 0;
+				char first[80] = "", wa[240] = "", sec[320] = "", hdrs[480] = "";
+				size_t pos = 0, hlen = 0;
 
 				cp.ims_sip_logged++;
 				while (pos < plen) {
@@ -2969,6 +2993,18 @@ ims_input(const uint8_t *p, uint32_t n)
 								wa[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
 							}
 							wa[c] = 0;
+						} else if (ll > 0) {
+							size_t c = ll < 96 ? ll : 96;
+
+							if (hlen + 4 + c < sizeof(hdrs)) {
+								hdrs[hlen++] = '|';
+								hdrs[hlen++] = ' ';
+								for (size_t k = 0; k < c; k++) {
+									uint8_t ch = pl[pos + k];
+									hdrs[hlen++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+								}
+								hdrs[hlen] = 0;
+							}
 						}
 					}
 					pos = end;
@@ -2978,6 +3014,9 @@ ims_input(const uint8_t *p, uint32_t n)
 				}
 				say("cp: ims: sip rx %.72s [WWW-Authenticate %s, Security-Server %s] (%u bytes)\n",
 				    first, wa[0] ? wa : "none", sec[0] ? sec : "none", plen);
+				if (wa[0] == 0 && sec[0] == 0 && hdrs[0] != 0) {
+					say("cp: ims: sip hdrs %s\n", hdrs);
+				}
 			}
 		}
 	}
@@ -4153,35 +4192,45 @@ ims_probe(void)
 	struct in6_addr a6;
 	const char *lip_s;
 	char lip[48];
+	char mcc[4] = "", mnc[4] = "0", dom[80], impi[96], impu[104];
 	char req[1280];
 	unsigned rnd = (unsigned)(now_ms() ^ 0x5a17u);
 	int rl;
 	size_t sent = 0;
 	errno_t ec, es;
 
-	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || imsp.probes != 0) {
+	if (!imsp.addressed || cp.ims_pcscf6_count == 0 || !cp.imsi_ready || imsp.probes != 0) {
 		return;
 	}
 	imsp.probes++;
 	memcpy(&a6, cp.ims_ip6, 16);
 	lip_s = ip6_sprintf(&a6);
 	strlcpy(lip, lip_s != NULL ? lip_s : "", sizeof(lip));
+	/* IMSI-derived temporary private/public identity (TS 23.003 / TS 24.229 5.1.1.2.1):
+	 * MCC is digits 1..3, MNC is digits 4..5 zero-padded to three digits for this 2-digit MNC network. */
+	memcpy(mcc, cp.imsi, 3);
+	mcc[3] = 0;
+	memcpy(mnc + 1, cp.imsi + 3, 2);
+	mnc[3] = 0;
+	snprintf(dom, sizeof(dom), "ims.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc);
+	snprintf(impi, sizeof(impi), "%s@%s", (const char *)cp.imsi, dom);
+	snprintf(impu, sizeof(impu), "sip:%s", impi);
 	rl = snprintf(req, sizeof(req),
-	    "REGISTER sip:ims.mnc011.mcc460.3gppnetwork.org SIP/2.0\r\n"
+	    "REGISTER sip:%s SIP/2.0\r\n"
 	    "Via: SIP/2.0/UDP [%s]:5062;branch=z9hG4bKhakios%08x\r\n"
 	    "Max-Forwards: 70\r\n"
-	    "From: <sip:460110000000000@ims.mnc011.mcc460.3gppnetwork.org>;tag=hakios%08x\r\n"
-	    "To: <sip:460110000000000@ims.mnc011.mcc460.3gppnetwork.org>\r\n"
+	    "From: <%s>;tag=hakios%08x\r\n"
+	    "To: <%s>\r\n"
 	    "Call-ID: hakios%08x@[%s]\r\n"
 	    "CSeq: 1 REGISTER\r\n"
-	    "Contact: <sip:460110000000000@[%s]:5062;transport=udp>;expires=600\r\n"
+	    "Contact: <sip:%s@[%s]:5062;transport=udp>;expires=600\r\n"
 	    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
 	    "Security-Client: ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;prot=esp;mod=trans;"
 	    "spi-c=10752;spi-s=10753;port-c=5070;port-s=5071\r\n"
 	    "Supported: path, outbound, 100rel\r\n"
 	    "Allow: REGISTER, MESSAGE, OPTIONS\r\n"
 	    "Content-Length: 0\r\n\r\n",
-	    lip, rnd, rnd ^ 0x3c3cu, rnd ^ 0x9e37u, lip, lip);
+	    dom, lip, rnd, impu, rnd ^ 0x3c3cu, impu, rnd ^ 0x9e37u, lip, cp.imsi, lip);
 	if (rl <= 0 || (size_t)rl >= sizeof(req)) {
 		say("cp: ims: probe REGISTER build failed (%d)\n", rl);
 		return;
@@ -4230,6 +4279,11 @@ ims_stage(void)
 
 	if (cp.stage < 6 || !cp.normal_asked || cp.back_asked || cp.data_step != 3 || !cp.if_on) {
 		return;
+	}
+	if (!cp.imsi_asked) {
+		cp.imsi_asked = true;
+		say("cp: ims: imsi query sent\n");
+		(void)fmt_send(0x0a, 0x02, 0x02, NULL, 0);
 	}
 	if (cp.ims_step == 0) {
 		if (now - cp.data_ms < 5000) {
