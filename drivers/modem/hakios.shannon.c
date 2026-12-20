@@ -2833,16 +2833,23 @@ pdp_drain(void)
 			cp.data_up_bytes += n;
 			{
 				unsigned nh = version == 6 && n >= 40 ? b[6] : version == 4 && n >= 20 ? b[9] : 0;
+				bool v6 = version == 6 && n >= 40;
+				bool src_ctx = v6 && memcmp(b + 8, cp.ip6, 16) == 0;
+				bool dst_mcast = v6 && b[24] == 0xff;
+				bool dst_ll = v6 && b[24] == 0xfe && (b[25] & 0xc0) == 0x80;
+				bool dst_dns = v6 && (memcmp(b + 24, cp.dns6[0], 16) == 0 || memcmp(b + 24, cp.dns6[1], 16) == 0);
 				static uint32_t shown;
 
-				if (nh != 0 && shown < 4) {     /* skip the early Hop-by-Hop MLD reports */
+				if (nh != 0 && !dst_mcast && !dst_ll && shown < 4) {   /* first unicast packets; skip MLD/ND multicast */
 					shown++;
 					if (nh == 58 && n >= 41) {
-						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u\n", (uint32_t)pdp.out,
-						    (uint32_t)version, (uint32_t)n, (uint32_t)b[40]);
+						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, ICMPv6 type %u, src %s, dst %s\n",
+						    (uint32_t)pdp.out, (uint32_t)version, (uint32_t)n, (uint32_t)b[40],
+						    src_ctx ? "ctx" : "other", dst_dns ? "dns6" : "other");
 					} else {
-						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u\n", (uint32_t)pdp.out,
-						    (uint32_t)version, (uint32_t)n, nh);
+						cp_say("cp: pdp_ip0: sent packet %u: IPv%u, %u bytes, next header %u, src %s, dst %s\n",
+						    (uint32_t)pdp.out, (uint32_t)version, (uint32_t)n, nh,
+						    src_ctx ? "ctx" : "other", dst_dns ? "dns6" : "other");
 					}
 				}
 			}
@@ -3803,7 +3810,7 @@ static const char *
 data_stage(void)
 {
 	uint64_t now = now_ms();
-	uint8_t d[127];
+	uint8_t d[200];
 
 	bzero(d, sizeof(d));
 	switch (cp.data_step) {
@@ -3811,6 +3818,37 @@ data_stage(void)
 		if (now - cp.registered_ms < 5000) {
 			return NULL;
 		}
+#if CP_S5000AP
+		/*
+		 * gl907: the post-registration data session sequence of Nuxel's live S5000AP flow (radiod.c
+		 * data_session_emit / data_session.c; baseline journal data_session_ack SET_DATA_PROFILE, SET_LTE_ATTACH,
+		 * DEFINE_PDP, ALWAYS_ON_PDN, DATA_CALL): mobile data 13/29 {1,1} (optional, CP answers 0x8003), then
+		 * SetDataProfile 13/27 (profile 1 "lte_internet", IPV4V6 wire 0x04, as on the official phone's CTNET),
+		 * SetLteAttachProfile 13/20 (flag 1, CID 1, IPv4 wire 0x05; CP refuses IPV4V6 here, gl901 result 0x4),
+		 * then DefinePdpContext 13/1 below, then AlwaysOnPdn 13/34 and activation 13/4 in case 1. Before gl907
+		 * only 13/1 and 13/4 were sent after registration and the profile commands were only sent in Stage 5
+		 * before it, which is not the order that works on the reference.
+		 */
+		bzero(d, sizeof(d));
+		d[0] = 1;
+		d[1] = 1;
+		(void)fmt_send(0x0d, 0x1d, 0x03, d, 2);         /* SetMobileDataSetting 13/29: enable, extra */
+		bzero(d, sizeof(d));
+		d[0] = 1;
+		memcpy(d + 1, "lte_internet", 12);
+		d[21] = 0x04;                                   /* IPV4V6 */
+		memcpy(d + 22, cp.apn, strlen(cp.apn));
+		(void)fmt_send(0x0d, 0x1b, 0x03, d, 196);       /* SetDataProfile 13/27 */
+		bzero(d, sizeof(d));
+		d[0] = 1;
+		d[1] = 1;
+		d[2] = 0x05;                                    /* attach profile IPv4 */
+		memcpy(d + 3, cp.apn, strlen(cp.apn));
+		d[191] = 0;
+		d[192] = 0x05;
+		(void)fmt_send(0x0d, 0x14, 0x03, d, 194);       /* SetLteAttachProfile 13/20 */
+		bzero(d, sizeof(d));
+#endif
 		/* the context defined: enable, the context's number, protocol (S5000AP IPv4 wire byte 0x05; the S9's
 		 * older type 2), the access point's name in 124 bytes */
 		d[0] = 1;
@@ -3840,6 +3878,13 @@ data_stage(void)
 			return "the CP refused the data context's definition";
 		}
 		/* accepted: the context activated: enable, the context's number, no user name, no password */
+#if CP_S5000AP
+		bzero(d, sizeof(d));
+		d[0] = 1;
+		d[1] = 1;
+		(void)fmt_send(0x0d, 0x22, 0x03, d, 2);         /* SetAlwaysOnPdn 13/34: enable, profile 1 (Nuxel order) */
+		bzero(d, sizeof(d));
+#endif
 		d[0] = 1;
 		d[1] = DATA_CID;
 		cp_say("cp: STAGE 6: the definition is accepted; asking for the context's activation\n");
