@@ -765,26 +765,28 @@ static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered, sb_appli
 static char sb_applied_operator[48];
 
 /*
- * UIStatusBarData's dataNetworkType (from UIStatusBarDataNetworkType / SBStatusBarDataNetworkDebugName):
- * 0 No Service, 1 GPRS, 2 Edge, 3 UMTS, 4 4G, 5 LTE, 12 5G, ...  The kernel's radio is the QMI number.
+ * UIStatusBarData's dataNetworkType (the 15-entry SBStatusBarDataNetworkDebugName table, 20F66):
+ * 0 GPRS, 1 Edge, 2 UMTS, 3 4G, 4 LTE, 5 WiFi, 6 Hotspot, 7 1x, 8 5GE, 9 LTEA, 10 LTE+,
+ * 11 5G, 12 5G+, 13 5G UWB, 14 5G UC.  -1 means no cellular network type.  The kernel's radio is
+ * the QMI number (4 GSM, 5 UMTS, 8 LTE, 12 NR).
  */
 static int
 status_data_network_type(int registered, int radio)
 {
 	if (registered <= 0) {
-		return 0;
+		return -1;
 	}
 	switch (radio) {
 	case 8:
-		return 5;       /* LTE */
+		return 4;       /* LTE */
 	case 5:
-		return 3;       /* UMTS / 3G */
+		return 2;       /* UMTS / 3G */
 	case 4:
-		return 1;       /* GSM / GPRS */
+		return 1;       /* GSM / Edge */
 	case 12:
-		return 12;      /* 5G */
+		return 11;      /* 5G */
 	default:
-		return 0;
+		return -1;
 	}
 }
 
@@ -821,12 +823,12 @@ update_data_network_item(id self, SEL sel, long item, void *data, BOOL primary, 
 			csay("hakios: cellular: data network item %ld: primary %d, data %p, getter %p, setter %p; kernel registered %d radio %d type %d, current %d\n",
 			    item, primary, data, getter, setter, registered, radio, type, current);
 		}
-		/* 6 = WiFi, 7 = Hotspot: let those own the network-type field while they are active */
-		if (current == 6 || current == 7) {
+		/* 5 = WiFi, 6 = Hotspot: let those own the network-type field while they are active */
+		if (current == 5 || current == 6) {
 			return;
 		}
 	}
-	if (registered > 0 && type > 0 && setter != NULL && data != NULL) {
+	if (registered > 0 && type >= 0 && setter != NULL && data != NULL) {
 		BLOCK_CALL(setter, void (*)(void *, int), type);
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 	} else {
@@ -861,7 +863,8 @@ status_bar_fill(uint8_t *data)
 		uint32_t current = 0;
 
 		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
-		if (current != 6 && current != 7) {
+		/* 5 = WiFi, 6 = Hotspot: leave the Wi-Fi icon alone */
+		if (current != 5 && current != 6) {
 			data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
 			memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
 		}
@@ -886,17 +889,20 @@ status_bar_fill(uint8_t *data)
 		strlcpy((char *)data + SB_DATA_SERVICE_CROSSFADE, operator, SB_DATA_SERVICE_LENGTH);
 	}
 	{
-		uint32_t current = 0, type = (uint32_t)status_data_network_type(registered, radio);
+		uint32_t current = 0;
+		int t = status_data_network_type(registered, radio);
 
 		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
-		/* 6 = WiFi, 7 = Hotspot: keep those while they are the active data network */
-		if (current != 6 && current != 7) {
-			if (type != 0) {
+		/* 5 = WiFi, 6 = Hotspot: keep those while they are the active data network */
+		if (current != 5 && current != 6) {
+			if (t >= 0) {
+				uint32_t type = (uint32_t)t;
+
 				data[SB_DATA_DATA_NETWORK_ENABLED] = 1;
 				memcpy(data + SB_DATA_DATA_NETWORK_TYPE, &type, sizeof(type));
 			} else {
 				data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
-				memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(type));
+				memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
 			}
 		}
 	}
