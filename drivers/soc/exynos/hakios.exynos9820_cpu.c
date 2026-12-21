@@ -1,6 +1,6 @@
 #define HAKIOS_SOC_FIXED
 /*
- * The Exynos 9820's CPU power-up, the part PSCI CPU_ON expects to be done first.
+ * The Exynos 9820's CPU power-up, the part PSCI CPU_ON expects to be done first, and the chip's power off / restart.
  *
  * Samsung's kernel writes these before every CPU_ON (pmucal_lpm_init's core entries in
  * flexpmu_cal_cpu_exynos9820.h): the core's INT_EN bit in the PMU, and its bit in the
@@ -14,15 +14,23 @@
  *   CLUSTERn_CPUm_INT_EN      0x15860000 + the core's offset, [3] -> 0
  *
  * The offsets are the vendor header's: cores 0-3 at 0x1044/0x10c4/0x1144/0x11c4,
- * 4-5 at 0x1344/0x13c4, 6-7 at 0x1544/0x15c4.  Nothing else of the PMU is touched.
+ * 4-5 at 0x1344/0x13c4, 6-7 at 0x1544/0x15c4.
  *
- * Boot-arg cpu9820_prep=0 turns it off (the first run without it hung with cpus=4);
- * cpu9820_prep=1 (the default) writes the three fields and logs the readback.
+ * halt_all_cpus() calls hakios_exynos_halt_off() on the way to a halt or a restart. Samsung's exynos-reboot.c for
+ * the 9820 (the #else of CONFIG_SOC_EXYNOS9810) restarts with the PMU's SWRESET +0x3A00, bit 1 written, after
+ * RST_STAT +0x0404 = 0, and powers off by stopping the APM and clearing bit 8 of PS_HOLD_CONTROL +0x030C. The
+ * phone's device tree (exynos9820.dts, exynos,reboot) gives that PMU as pmu_base = 0x15860000 = EXYNOS_PMU_PA.
+ * INFORM2/3 (+0x808/+0x80C) are set to Samsung's "normal restart" words before SWRESET: S-Boot keeps them across
+ * a software reset and reads INFORM3 0x12345670 as a normal boot (xnuloader/sboot/hw.h, sec_reboot.c).
+ *
+ * Boot-arg cpu9820_prep=0 turns the CPU_ON preparation off; cpu9820_lpm=0 skips the CPUCL/short-stop/Q-channel
+ * writes and cpu9820_lpm_{mux,stop,drcg,qch}=0 skip their groups.
  */
 #include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -30,7 +38,7 @@
 #include <vm/vm_kern.h>
 
 #define PMU_PA                  EXYNOS_PMU_PA
-#define PMU_SIZE                0x3000
+#define PMU_SIZE                0x4000          /* through SWRESET +0x3A00 */
 #define GRP2_PA                 0x15870000UL
 #define GRP2_SIZE               0x1000
 
@@ -38,6 +46,16 @@
 #define GRP2_BID_CLEAR          0x020Cu
 #define GRP2_BID_CLEAR_PEND     0x0208u
 #define CORE_INT_EN_BIT         (1u << 3)
+
+#define PMU_RST_STAT            0x0404u
+#define PMU_INFORM2             0x0808u
+#define PMU_INFORM3             0x080Cu
+#define PMU_PS_HOLD_CONTROL     0x030Cu
+#define PMU_PS_HOLD_EN          (1u << 8)
+#define PMU_SWRESET             0x3A00u
+#define PMU_SWRESET_TRIGGER     (1u << 1)
+#define PMU_INFORM2_NORMAL      0x12345678u
+#define PMU_INFORM3_NORMAL      0x12345670u
 
 static const uint32_t core_int_en[8] = {
 	0x1044, 0x10C4, 0x1144, 0x11C4,         /* A55 0-3 */
@@ -98,8 +116,6 @@ cpu9820_lpm_init(void)
 		(void)PE_parse_boot_argn("cpu9820_lpm_stop", &stop, sizeof(stop));
 		(void)PE_parse_boot_argn("cpu9820_lpm_drcg", &drcg, sizeof(drcg));
 		(void)PE_parse_boot_argn("cpu9820_lpm_qch", &qch, sizeof(qch));
-		say("cpu9820: the CPUCL0/1/2 fields of Samsung's pmucal_lpm_init (mux %u stop %u drcg %u qch %u)\n",
-		    mux, stop, drcg, qch);
 		for (unsigned i = 0; i < sizeof(lpm) / sizeof(lpm[0]); i++) {
 			int on;
 
@@ -113,14 +129,12 @@ cpu9820_lpm_init(void)
 				on = mux != 0;
 			}
 			if (!on) {
-				say("cpu9820: %s skipped (a cpu9820_lpm_* is 0)\n", lpm[i].name);
 				continue;
 			}
 			{
 				vm_offset_t at = ml_io_map(lpm[i].pa & ~0xfffULL, 0x1000);
 
 				if (at == 0) {
-					say("cpu9820: %s at 0x%llx cannot be mapped\n", lpm[i].name, lpm[i].pa);
 					continue;
 				}
 				at += lpm[i].pa & 0xfff;
@@ -132,29 +146,9 @@ cpu9820_lpm_init(void)
 						*(volatile uint32_t *)at = want;
 						__builtin_arm_dsb(0xF);
 					}
-					say("cpu9820: %s 0x%08x -> 0x%08x%s\n", lpm[i].name, old, *(volatile uint32_t *)at,
-					    old == want ? " (already)" : "");
 				}
 			}
 		}
-	}
-	if (0) for (unsigned i = 0; i < sizeof(lpm) / sizeof(lpm[0]); i++) {
-		vm_offset_t at = ml_io_map(lpm[i].pa & ~0xfffULL, 0x1000);
-
-		if (at == 0) {
-			say("cpu9820: %s at 0x%llx cannot be mapped\n", lpm[i].name, lpm[i].pa);
-			continue;
-		}
-		at += lpm[i].pa & 0xfff;
-		uint32_t old = *(volatile uint32_t *)at;
-		uint32_t want = (old & ~lpm[i].mask) | (lpm[i].value & lpm[i].mask);
-
-		if (old != want) {
-			*(volatile uint32_t *)at = want;
-			__builtin_arm_dsb(0xF);
-		}
-		say("cpu9820: %s 0x%08x -> 0x%08x%s\n", lpm[i].name, old, *(volatile uint32_t *)at,
-		    old == want ? " (already)" : "");
 	}
 }
 
@@ -191,10 +185,10 @@ core_index(uint32_t mpidr)
  * leaves that handshake waiting, and the PMU ends the AP instead).
  */
 void
-hakios_psci_cpu_on_done(int cpu, uint32_t mpidr)
+hakios_psci_cpu_on_done(__unused int cpu, uint32_t mpidr)
 {
 	int core = core_index(mpidr);
-	uint32_t before, after;
+	uint32_t before;
 
 	if (steps == 0 || core < 0 || pmu == 0) {
 		return;
@@ -202,67 +196,6 @@ hakios_psci_cpu_on_done(int cpu, uint32_t mpidr)
 	before = rd(pmu, core_int_en[core]);
 	wr(pmu, core_int_en[core], before | CORE_INT_EN_BIT);
 	__builtin_arm_dsb(0xF);
-	after = rd(pmu, core_int_en[core]);
-	say("cpu9820: cpu %d (MPIDR 0x%x): INT_EN %08x -> %08x (after CPU_ON)\n", cpu, mpidr, before, after);
-}
-
-/*
- * S-Boot's own log: the debug_snapshot/log_pstore region (0xEB308000, 32 KiB). The loader zeroes only its
- * first four bytes at start, so the text S-Boot wrote during the boot before this one -- why it reset the AP
- * among it -- is still there. Print the printable runs, and the first 64 bytes in hex, once.
- */
-static void
-dump_sboot_log(void)
-{
-	const uint64_t base = 0xEB308000ULL, bytes = 0x8000;
-	vm_offset_t va = ml_io_map(base, bytes);
-	char line[160];
-	unsigned n = 0, printed = 0;
-
-	if (va == 0) {
-		say("sboot: cannot map %#llx\n", base);
-		return;
-	}
-	say("sboot: %#llx, %u bytes, first 64: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-	    base, (unsigned)bytes,
-	    *(volatile unsigned char *)(va + 0), *(volatile unsigned char *)(va + 1),
-	    *(volatile unsigned char *)(va + 2), *(volatile unsigned char *)(va + 3),
-	    *(volatile unsigned char *)(va + 4), *(volatile unsigned char *)(va + 5),
-	    *(volatile unsigned char *)(va + 6), *(volatile unsigned char *)(va + 7),
-	    *(volatile unsigned char *)(va + 8), *(volatile unsigned char *)(va + 9),
-	    *(volatile unsigned char *)(va + 10), *(volatile unsigned char *)(va + 11),
-	    *(volatile unsigned char *)(va + 12), *(volatile unsigned char *)(va + 13),
-	    *(volatile unsigned char *)(va + 14), *(volatile unsigned char *)(va + 15));
-	for (uint64_t i = 0; i < bytes && printed < 1500; i++) {
-		unsigned char c = *(volatile unsigned char *)(va + i);
-
-		if (c == '\n' || c == '\r' || (c >= 0x20 && c < 0x7f)) {
-			if (n < sizeof(line) - 1) {
-				line[n++] = (char)(c == '\n' || c == '\r' ? ' ' : c);
-			}
-		} else {
-			if (n >= 8) {
-				line[n] = 0;
-				say("sboot: %s\n", line);
-				printed++;
-			}
-			n = 0;
-		}
-		if (c == '\n' || c == '\r') {
-			if (n >= 8) {
-				line[n] = 0;
-				say("sboot: %s\n", line);
-				printed++;
-			}
-			n = 0;
-		}
-	}
-	if (n >= 8 && printed < 1500) {
-		line[n] = 0;
-		say("sboot: %s\n", line);
-		printed++;
-	}
-	say("sboot: done, %u lines\n", printed);
 }
 
 /* the PMU registers through the driver's mapping, for the console: offsets below PMU_SIZE only */
@@ -276,7 +209,7 @@ hakios_pmu_read(uint32_t off)
 }
 
 int
-hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr)
+hakios_psci_cpu_on_prepare(__unused int cpu, uint32_t mpidr)
 {
 	uint32_t bit, en, clear, pend, inten;
 
@@ -287,36 +220,7 @@ hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr)
 		pmu = ml_io_map(PMU_PA, PMU_SIZE);
 		grp2 = ml_io_map(GRP2_PA, GRP2_SIZE);
 		if (pmu == 0 || grp2 == 0) {
-			say("cpu9820: cannot map the PMU (%#lx/%#lx); CPU_ON is left as it was\n", PMU_PA, GRP2_PA);
 			steps = 0;
-		} else {
-			say("cpu9820: PMU at %#lx, GRP2 at %#lx, steps %u\n", pmu, grp2, steps);
-			/*
-			 * The PMU keeps why it reset: RST_STAT +0x404 (bit 29 a software reset, a bit per watchdog),
-			 * INFORM2/3 +0x808/+0x80C (Samsung's own restart marker: a watchdog reset clears them) and
-			 * WDT_DISABLE +0x408.
-			 */
-			say("cpu9820: the last reset: RST_STAT %08x INFORM2 %08x INFORM3 %08x WDT_DISABLE %08x\n",
-			    rd(pmu, 0x404), rd(pmu, 0x808), rd(pmu, 0x80C), rd(pmu, 0x408));
-			dump_sboot_log();
-			/*
-			 * Reset-marker test: the control word for this session. The loader writes 44414f4c ("LOAD") right
-			 * before it resets the phone; if this 544f4f42 ("BOOT") is what the next boot reads, no loader/write
-			 * from this image made the reset, which came from the firmware (EL3/ACPM/PMIC).
-			 */
-			wr(pmu, 0x80C, 0x544f4f42u);
-			say("cpu9820: reset marker: INFORM3 now %08x ('BOOT' 544f4f42, 'LOAD' 44414f4c from the loader)\n",
-			    rd(pmu, 0x80C));
-			{
-				vm_offset_t w0 = ml_io_map(0x10050000, 0x1000), w1 = ml_io_map(0x10060000, 0x1000);
-
-				if (w0 != 0 && w1 != 0) {
-					say("cpu9820: watchdog: wdt0 WTCON %08x WTDAT %08x WTCNT %08x; wdt1 WTCON %08x WTDAT %08x WTCNT %08x\n",
-					    rd(w0, 0), rd(w0, 4), rd(w0, 8), rd(w1, 0), rd(w1, 4), rd(w1, 8));
-				} else {
-					say("cpu9820: watchdog: the blocks cannot be mapped\n");
-				}
-			}
 		}
 	}
 	if (steps == 0) {
@@ -325,21 +229,12 @@ hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr)
 	{
 		uint32_t lpm = 1;
 
-		if (PE_parse_boot_argn("cpu9820_lpm", &lpm, sizeof(lpm)) && lpm == 0) {
-			static bool said;
-
-			if (!said) {
-				said = true;
-				say("cpu9820: cpu9820_lpm=0: the CPUCL/short-stop/Q-channel writes are skipped\n");
-			}
-		} else {
+		if (!(PE_parse_boot_argn("cpu9820_lpm", &lpm, sizeof(lpm)) && lpm == 0)) {
 			cpu9820_lpm_init();
 		}
 	}
 	int core = core_index(mpidr);
 
-	say("cpu9820: cpu %d (MPIDR 0x%x): prepare\n", cpu, mpidr);
-	delay_for_interval(1000, NSEC_PER_MSEC);       /* let the USB console drain this line */
 	if (core < 0) {
 		return 0;               /* not one of the 9820's eight: leave it to the firmware */
 	}
@@ -355,15 +250,47 @@ hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr)
 	wr(pmu, core_int_en[core], inten & ~CORE_INT_EN_BIT);
 	__builtin_arm_dsb(0xF);
 
-	uint32_t en2 = rd(grp2, GRP2_BID_ENABLE);
-	uint32_t inten2 = rd(pmu, core_int_en[core]);
-
-	say("cpu9820: cpu %d (MPIDR 0x%x): GRP2 %08x/%08x/%08x -> %08x/%08x/%08x; INT_EN %08x -> %08x\n",
-	    cpu, mpidr, en, clear, pend, en2, rd(grp2, GRP2_BID_CLEAR), rd(grp2, GRP2_BID_CLEAR_PEND),
-	    inten, inten2);
-	if ((en2 & bit) != 0 || (inten2 & CORE_INT_EN_BIT) != 0) {
-		say("cpu9820: cpu %d: the PMU did not take the three writes; not starting it\n", cpu);
+	if ((rd(grp2, GRP2_BID_ENABLE) & bit) != 0 || (rd(pmu, core_int_en[core]) & CORE_INT_EN_BIT) != 0) {
 		return -1;
 	}
 	return 0;
+}
+
+static void
+pmu_swreset(void)
+{
+	wr(pmu, PMU_RST_STAT, 0);
+	wr(pmu, PMU_INFORM2, PMU_INFORM2_NORMAL);
+	wr(pmu, PMU_INFORM3, PMU_INFORM3_NORMAL);
+	__builtin_arm_dsb(0xF);
+	wr(pmu, PMU_SWRESET, PMU_SWRESET_TRIGGER);
+	__builtin_arm_dsb(0xF);
+}
+
+/*
+ * halt_all_cpus() on the Galaxy S10: a halt releases PS_HOLD (the PMIC drops PWRHOLD), a restart writes SWRESET.
+ * Both ask the APM to stop first, as Samsung's exynos_acpm_reboot() does. Should the phone still be running a
+ * second after PS_HOLD went low (a charger feeds the system, or it did not take), it is restarted instead, which
+ * is what Samsung's sec_power_off() does with a cable attached: S-Boot shows its charging screen. That also keeps
+ * a failed halt from leaving the last frame on the panel. Never returns: the reset takes effect, or the CPU waits.
+ */
+void
+hakios_exynos_halt_off(boolean_t reboot)
+{
+	if (pmu == 0) {
+		pmu = ml_io_map(PMU_PA, PMU_SIZE);
+		if (pmu == 0) {
+			return;
+		}
+	}
+	(void)hakios_acpm_stop();
+	if (!reboot) {
+		wr(pmu, PMU_PS_HOLD_CONTROL, rd(pmu, PMU_PS_HOLD_CONTROL) & ~PMU_PS_HOLD_EN);
+		__builtin_arm_dsb(0xF);
+		delay(1000 * 1000);
+	}
+	pmu_swreset();
+	for (;;) {
+		__asm__ volatile ("wfi");
+	}
 }

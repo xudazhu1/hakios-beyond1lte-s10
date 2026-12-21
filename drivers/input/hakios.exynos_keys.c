@@ -32,13 +32,9 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos_soc.h>
-#include <sys/hakios.exynos_acpm.h>
-#include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 
-/* (every line to the loader's log as well, as the other drivers do: see hakios.buttons.c) */
-
-#define ALIVE_PA        EXYNOS_GPIO_ALIVE_PA    /* pinctrl@14050000: the ALIVE GPIO block */
+#define ALIVE_PA        EXYNOS_GPIO_ALIVE_PA    /* pinctrl@15850000: the ALIVE GPIO block */
 #define ALIVE_SIZE      0x1000
 #define BANK_GPA0       EXYNOS_KEYS_BANK_GPA0
 #define BANK_GPA2       EXYNOS_KEYS_BANK_GPA2
@@ -47,17 +43,14 @@
 #define BANK_PUD        0x08
 
 #define POLL_MS         10
-#define MINUTE_TICKS    (60 * 1000 / POLL_MS)
 
 static struct key {
-	const char *name;
 	uint32_t bank, pin;
 	uint32_t button;                /* HAKIOS_BUTTON_* */
 	bool usable;                    /* the pin is an input or its interrupt */
 	bool live;                      /* seen released: what it says is believed */
 	bool held;                      /* as last reported */
 	bool last;                      /* the previous look */
-	uint32_t presses;
 } keys[] = {
 	/* (hakios, metal 380) THE PINS AS THE PHONE ANSWERS. beyond1lte_eur_open_20.dts puts volume
 	 * down on gpa0-3, up on gpa0-6 and Bixby on gpa0-4; pressed on the phone, 379 reported exactly
@@ -65,10 +58,10 @@ static struct key {
 	 * that answered "up" was Bixby's. So this board is gpa0-3 volume up, gpa0-4 volume down,
 	 * gpa0-6 Bixby. (gl970) Power is gpa2-4, KEY_POWER GPIO_ACTIVE_LOW in Samsung's beyond1lte dts.
 	 */
-	{ "volume-up", BANK_GPA0, 3, HAKIOS_BUTTON_VOLUME_UP },
-	{ "volume-down", BANK_GPA0, 4, HAKIOS_BUTTON_VOLUME_DOWN },
-	{ "bixby", BANK_GPA0, 6, HAKIOS_BUTTON_HOME },
-	{ "power", BANK_GPA2, 4, HAKIOS_BUTTON_LOCK },
+	{ BANK_GPA0, 3, HAKIOS_BUTTON_VOLUME_UP },
+	{ BANK_GPA0, 4, HAKIOS_BUTTON_VOLUME_DOWN },
+	{ BANK_GPA0, 6, HAKIOS_BUTTON_HOME },
+	{ BANK_GPA2, 4, HAKIOS_BUTTON_LOCK },
 };
 #define NKEYS (sizeof(keys) / sizeof(keys[0]))
 
@@ -107,17 +100,12 @@ keys_poll(void)
 		if (!k->live) {
 			if (!now) {
 				k->live = true;
-				say("exynos_keys: %s seen released: watching it\n", k->name);
 			}
 			continue;
 		}
 		if (now != k->held) {
 			k->held = now;
-			if (now) {
-				k->presses++;
-			}
 			hakios_touch_post(now ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, k->button, 0, 0);
-			say("exynos_keys: %s %s\n", k->name, now ? "down" : "up");
 		}
 	}
 }
@@ -129,14 +117,12 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 
 	alive = ml_io_map(ALIVE_PA, ALIVE_SIZE);
 	if (alive == 0) {
-		say("exynos_keys: cannot map the ALIVE GPIO block at 0x%lx\n", ALIVE_PA);
 		thread_terminate(current_thread());
 		return;
 	}
 	/* (hakios, metal 375) THE KEY PINS' PULL-UP. Samsung's pinctrl sets pud=1 on the key pins; S10's
 	 * firmware left gpa0-3 without it, so it read as held from the first look and no release was ever
-	 * believed. gpa2-4 (the power key) is pulled up too. Written once here, and the "reads as held"
-	 * line below says whether it took.
+	 * believed. gpa2-4 (the power key) is pulled up too.
 	 */
 	{
 		uint32_t *pud0 = (uint32_t *) (alive + BANK_GPA0 + BANK_PUD);
@@ -164,17 +150,9 @@ keys_thread(__unused void *arg, __unused wait_result_t wr)
 		k->usable = con == 0x0 || con == 0xf;
 		k->last = key_held(k, gpa0, gpa2);
 		k->live = k->usable && !k->last;
-		say("exynos_keys: %s: bank 0x%x pin %u, CON %x (%s), %s\n", k->name, k->bank, k->pin, con,
-		    con == 0 ? "input" : con == 0xf ? "interrupt" : "SOMETHING ELSE: not a key here, left alone",
-		    k->last ? "reads as held: believed once it has been seen released" : "released");
 	}
-	say("exynos_keys: watching every %u ms: power is the side button, Bixby the home button\n", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	for (;;) {
 		keys_poll();
-		if (tick % MINUTE_TICKS == 0) {
-			say("exynos_keys: a minute: presses volume-up %u, volume-down %u, bixby %u, power %u\n",
-			    keys[0].presses, keys[1].presses, keys[2].presses, keys[3].presses);
-		}
 		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 	}
 }

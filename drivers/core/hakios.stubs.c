@@ -266,7 +266,7 @@ void hakios_s6e3ha9_als_update(uint32_t lux);
 void hakios_s6e3ha9_als_update(__unused uint32_t lux) {}
 #endif
 
-#ifndef HAKIOS_EXYNOS_POWEROFF
+#if !defined(HAKIOS_EXYNOS_POWEROFF) && !defined(HAKIOS_EXYNOS_9820_CPU)
 void hakios_exynos_halt_off(__unused boolean_t reboot) {}  /* a halt hands the phone to the loader, as it always did */
 #endif
 #ifndef HAKIOS_EXYNOS_DPU
