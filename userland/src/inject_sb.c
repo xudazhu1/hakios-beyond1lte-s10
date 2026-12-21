@@ -4550,6 +4550,7 @@ status_bar_provider(void)
 #define BAR_TIME_IN             7.0
 #define BAR_BATTERY_IN          5.0
 #define BAR_DOWN                4.0
+#define S10_BAR_SHIFT           40.0    /* S10's camera hole: the right-hand group clears it to the left */
 #define KEYPAD_UP               41.0
 #define KEYPAD_OFFSET_X         293.667         /* the table's answer for the X's height class */
 
@@ -4626,6 +4627,24 @@ bar_trailing(id self, SEL selector)
 	insets.bottom -= BAR_DOWN;
 	insets.trailing += BAR_BATTERY_IN;
 	insets.leading -= BAR_BATTERY_IN;
+	return insets;
+}
+
+/*
+ * Galaxy S10 (beyond1lte): 1125 x 2376 at 3x, six points taller than the S9's 1125 x 2313.
+ * Its Infinity-O camera hole is in the top-right corner, under the battery and Wi-Fi icons
+ * of Split1125's trailing group.  The same edge_insets move as the S9's battery fix (in by
+ * the shift, the opposite end out by the same, so the region keeps its width): the whole
+ * right-hand group (signal, data/Wi-Fi, battery) moves 40 points left, the battery's right
+ * end going from about 10 to about 50 points from the right edge.
+ */
+static edge_insets
+bar_trailing_s10(id self, SEL selector)
+{
+	edge_insets insets = original_bar_trailing(self, selector);
+
+	insets.trailing += S10_BAR_SHIFT;
+	insets.leading -= S10_BAR_SHIFT;
 	return insets;
 }
 
@@ -4742,6 +4761,14 @@ home_screen_layout(void)
 	void *lookup, *root, *root_widgets;
 	long *once = (long *)(SCREEN_TYPE_ONCE + slide), *value = (long *)(SCREEN_TYPE_VALUE + slide);
 
+	/* Galaxy S10 (beyond1lte): 1125 x 2376 at 3x; only the status bar's right group needs moving */
+	if (screen_width == 1125 && screen_height == 2376 && screen_scale == 3) {
+		original_bar_trailing = (edge_insets (*)(id, SEL))replace_method("_UIStatusBarVisualProvider_FixedSplit",
+		    "trailingEdgeInsets", 0x189ab10c4UL, (IMP)bar_trailing_s10);
+		say("hakios: SpringBoard: status bar: S10 camera hole, right icons %s (%.0f points left)\n",
+		    original_bar_trailing != NULL ? "moved left" : "NOT moved", S10_BAR_SHIFT);
+		return;
+	}
 	if (screen_width != 1125 || screen_height != 2313 || screen_scale != 3) {
 		return;
 	}
