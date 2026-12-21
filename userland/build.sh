@@ -225,9 +225,7 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
-/redwood/lib/libhakios.sb.dylib SpringBoard InCallService
-/redwood/lib/libhakios.phone.dylib MobilePhone InCallService
-/redwood/lib/libhakios.call.dylib callservicesd
+/redwood/lib/libhakios.sb.dylib SpringBoard MobilePhone InCallService
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
@@ -359,7 +357,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		  echo "build.sh: no ldid or codesign: passcoded is unsigned, and with keystore_entcheck=2 it cannot change the passcode"; }
 		# the stand-in for CommCenter's client services, com.apple.commcenter.xpc and .coretelephony.xpc: "no SIM, no
 		# service" for CoreTelephony's clients (src/telephonyd.m, com.hakios.telephonyd.plist, docs/telephonyd.md)
-		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/telephonyd src/telephonyd.m
+		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -framework CallKit \
+			-Wl,-sectcreate,__TEXT,__info_plist,src/telephonyd.info.plist -o obj/telephonyd src/telephonyd.m
+		{ "${THEOS:-$HOME/theos}/toolchain/linux/iphone/bin/ldid" -Ssrc/telephonyd.entitlements obj/telephonyd 2>/dev/null ||
+		  python3 ../tools/machosign.py obj/telephonyd src/telephonyd.entitlements com.apple.coretelephony ||
+		  echo "build.sh: no ldid: telephonyd is unsigned, and callservicesd will not take it as the telephony provider"; }
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test src/sound_test.c
 		$DYN -framework CoreFoundation -lMobileGestalt -o obj/mg_test src/mg_test.c
 		$DYN -framework CoreFoundation -framework AVFoundation -lobjc -o obj/torch_test src/torch_test.c

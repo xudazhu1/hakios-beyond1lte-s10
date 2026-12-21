@@ -60,7 +60,7 @@ diag(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
-	n = snprintf(line, sizeof(line), "[gl959-diag] voice: %s\n", msg);
+	n = snprintf(line, sizeof(line), "[gl960-diag] voice: %s\n", msg);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {

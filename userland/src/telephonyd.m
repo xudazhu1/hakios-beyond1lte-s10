@@ -57,6 +57,7 @@
  *   telephonyd            serve (launchd: com.hakios.telephonyd.plist)
  */
 #import <Foundation/Foundation.h>
+#import <CallKit/CallKit.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -1166,6 +1167,318 @@ listen_coretelephony(TelephonyService *service)
 	[listener resume];
 }
 
+/* ---- gl960: CallKit telephony provider (the route of hackios-op8pro / instantnoodle-xnu) -------------------
+ *
+ * callservicesd does not ask CoreTelephony about calls: it takes the CallKit provider whose bundle identifier is
+ * com.apple.coretelephony as the system telephony provider.  The provider program carries that identifier in its
+ * embedded __info_plist and the CallKit provider entitlements (src/telephonyd.info.plist,
+ * src/telephonyd.entitlements).  The stock Phone application's dial pad then drives the normal CallKit start/end/
+ * mute/DTMF actions, and the stock InCallService shows the system call screen, without changing MobilePhone.app.
+ * The call itself is the kernel's IMS call (kern.hakios.cp.ims.call).
+ */
+
+@interface HKCallUpdateCapabilities : CXCallUpdate
+@end
+@interface CXCallUpdate (HKCallCapabilities)
+- (void)setSupportsAddCall:(BOOL)supported;
+@end
+@interface HKTelephonyCallDelegate : NSObject <CXProviderDelegate>
+@end
+
+static CXProvider *telephony_call_provider;
+static NSUUID *telephony_call_uuid;
+static BOOL telephony_call_submitted, telephony_call_connected, telephony_call_live;
+static NSString *telephony_call_last_state;
+static dispatch_source_t telephony_call_timer;
+
+static void
+telephony_call_diag(NSString *message)
+{
+	char line[900];
+	int n, fd;
+
+	n = snprintf(line, sizeof(line), "[gl960-diag] telephonyd: %s\n", message.UTF8String);
+	fd = open("/dev/console", O_WRONLY);
+	if (fd >= 0) {
+		if (n > 0) {
+			(void)write(fd, line, (size_t)n);
+		}
+		close(fd);
+	}
+}
+
+static int
+telephony_call_command(NSString *command)
+{
+	if (sysctlbyname("kern.hakios.cp.ims.call", NULL, NULL, (void *)command.UTF8String, command.length) != 0) {
+		return errno;
+	}
+	return 0;
+}
+
+static NSString *
+telephony_call_status(void)
+{
+	char buf[1024];
+	size_t len = sizeof(buf);
+
+	if (sysctlbyname("kern.hakios.cp.ims.call", buf, &len, NULL, 0) != 0 || len == 0) {
+		return nil;
+	}
+	buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = 0;
+	return [NSString stringWithUTF8String:buf];
+}
+
+static NSString *
+telephony_call_field(NSString *line, NSString *key)
+{
+	NSString *prefix = [key stringByAppendingString:@"="];
+
+	for (NSString *part in [line componentsSeparatedByString:@" "]) {
+		if ([part hasPrefix:prefix]) {
+			return [part substringFromIndex:prefix.length];
+		}
+	}
+	return @"";
+}
+
+static void
+telephony_call_poll(void)
+{
+	if (!telephony_call_submitted || telephony_call_uuid == nil) {
+		return;
+	}
+	NSString *line = telephony_call_status();
+	if (line == nil) {
+		return;
+	}
+	NSString *state = telephony_call_field(line, @"state");
+	NSString *last = telephony_call_field(line, @"last");
+	NSString *muted = telephony_call_field(line, @"muted");
+
+	if (![state isEqualToString:telephony_call_last_state ?: @""]) {
+		char message[160];
+		snprintf(message, sizeof(message), "call state %s -> %s last=%s muted=%s",
+		    telephony_call_last_state != nil ? telephony_call_last_state.UTF8String : "-",
+		    state.UTF8String, last.UTF8String, muted.UTF8String);
+		telephony_call_diag([NSString stringWithUTF8String:message]);
+		telephony_call_last_state = [state copy];
+	}
+	BOOL active = [state isEqualToString:@"active"];
+	BOOL live = active || [state isEqualToString:@"dialing"] || [state isEqualToString:@"early"] ||
+	    [state isEqualToString:@"ending"];
+	if (live) {
+		telephony_call_live = YES;
+	}
+	if (active && !telephony_call_connected) {
+		telephony_call_connected = YES;
+		[telephony_call_provider reportOutgoingCallWithUUID:telephony_call_uuid connectedAtDate:NSDate.date];
+		telephony_call_diag(@"call connected");
+	}
+	BOOL finished = [state isEqualToString:@"ended"] || [state isEqualToString:@"failed"] ||
+	    ([state isEqualToString:@"idle"] && telephony_call_live);
+	if (!finished) {
+		return;
+	}
+	BOOL ended = ![state isEqualToString:@"failed"];
+	[telephony_call_provider reportCallWithUUID:telephony_call_uuid endedAtDate:NSDate.date
+	    reason:ended ? CXCallEndedReasonRemoteEnded : CXCallEndedReasonFailed];
+	telephony_call_diag(ended ? @"call finished: ended" : @"call finished: failed");
+	telephony_call_uuid = nil;
+	telephony_call_submitted = NO;
+	telephony_call_connected = NO;
+	telephony_call_live = NO;
+	telephony_call_last_state = nil;
+}
+
+@implementation HKTelephonyCallDelegate
+
+- (void)providerDidBegin:(CXProvider *)provider
+{
+	telephony_call_diag(@"provider ready");
+}
+
+- (void)providerDidReset:(CXProvider *)provider
+{
+	telephony_call_diag(@"provider reset");
+	if (telephony_call_submitted && telephony_call_uuid != nil) {
+		(void)telephony_call_command(@"hangup");
+	}
+	telephony_call_uuid = nil;
+	telephony_call_submitted = NO;
+	telephony_call_connected = NO;
+	telephony_call_live = NO;
+	telephony_call_last_state = nil;
+}
+
+- (void)provider:(CXProvider *)provider performStartCallAction:(CXStartCallAction *)action
+{
+	NSMutableString *digits = [NSMutableString string];
+	NSString *value = action.handle.value ?: @"";
+
+	for (NSUInteger i = 0; i < value.length; i++) {
+		unichar c = [value characterAtIndex:i];
+		if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#') {
+			[digits appendFormat:@"%C", c];
+		}
+	}
+	if (digits.length == 0 || telephony_call_uuid != nil) {
+		telephony_call_diag(@"start action rejected");
+		[action fail];
+		return;
+	}
+	int error = telephony_call_command([@"dial " stringByAppendingString:digits]);
+	char message[160];
+	snprintf(message, sizeof(message), "start action digits=%lu dial errno=%d",
+	    (unsigned long)digits.length, error);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[action fail];
+		return;
+	}
+	telephony_call_uuid = [action.callUUID copy];
+	telephony_call_submitted = YES;
+	telephony_call_connected = NO;
+	telephony_call_live = NO;
+	telephony_call_last_state = nil;
+	[action fulfill];
+	[provider reportOutgoingCallWithUUID:telephony_call_uuid startedConnectingAtDate:NSDate.date];
+	CXCallUpdate *update = [[CXCallUpdate alloc] init];
+	update.remoteHandle = action.handle;
+	update.supportsHolding = NO;
+	update.supportsGrouping = NO;
+	update.supportsUngrouping = NO;
+	update.supportsDTMF = YES;
+	if ([update respondsToSelector:@selector(setSupportsAddCall:)]) {
+		[update setSupportsAddCall:NO];
+	}
+	[provider reportCallWithUUID:telephony_call_uuid updated:update];
+	telephony_call_diag(@"start action fulfilled");
+}
+
+- (void)provider:(CXProvider *)provider performEndCallAction:(CXEndCallAction *)action
+{
+	if (telephony_call_uuid == nil || ![action.callUUID isEqual:telephony_call_uuid]) {
+		telephony_call_diag(@"end action rejected");
+		[action fail];
+		return;
+	}
+	int error = telephony_call_command(@"hangup");
+	char message[128];
+	snprintf(message, sizeof(message), "end action hangup errno=%d", error);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[action fail];
+		return;
+	}
+	[action fulfill];
+	telephony_call_uuid = nil;
+	telephony_call_submitted = NO;
+	telephony_call_connected = NO;
+	telephony_call_live = NO;
+	telephony_call_last_state = nil;
+}
+
+- (void)provider:(CXProvider *)provider performSetMutedCallAction:(CXSetMutedCallAction *)action
+{
+	if (telephony_call_uuid == nil || ![action.callUUID isEqual:telephony_call_uuid]) {
+		telephony_call_diag(@"mute action rejected");
+		[action fail];
+		return;
+	}
+	int error = telephony_call_command(action.isMuted ? @"mute 1" : @"mute 0");
+	char message[128];
+	snprintf(message, sizeof(message), "mute action %d errno=%d", action.isMuted ? 1 : 0, error);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[action fail];
+	} else {
+		[action fulfill];
+	}
+}
+
+- (void)provider:(CXProvider *)provider performPlayDTMFCallAction:(CXPlayDTMFCallAction *)action
+{
+	if (telephony_call_uuid == nil || ![action.callUUID isEqual:telephony_call_uuid]) {
+		telephony_call_diag(@"dtmf action rejected");
+		[action fail];
+		return;
+	}
+	BOOL ok = YES;
+	int error = 0;
+	NSUInteger forwarded = 0;
+
+	for (NSUInteger i = 0; i < action.digits.length; i++) {
+		unichar c = [action.digits characterAtIndex:i];
+		if (!((c >= '0' && c <= '9') || c == '*' || c == '#')) {
+			continue;
+		}
+		char cmd[16];
+		snprintf(cmd, sizeof(cmd), "dtmf %c", (char)c);
+		error = telephony_call_command([NSString stringWithUTF8String:cmd]);
+		if (error != 0) {
+			ok = NO;
+			break;
+		}
+		forwarded++;
+	}
+	char message[128];
+	snprintf(message, sizeof(message), "dtmf action forwarded=%lu errno=%d",
+	    (unsigned long)forwarded, error);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+	if (ok) {
+		[action fulfill];
+	} else {
+		[action fail];
+	}
+}
+
+- (void)provider:(CXProvider *)provider performAnswerCallAction:(CXAnswerCallAction *)action
+{
+	telephony_call_diag(@"answer action unsupported");
+	[action fail];
+}
+
+- (void)provider:(CXProvider *)provider performSetHeldCallAction:(CXSetHeldCallAction *)action
+{
+	telephony_call_diag(@"hold action unsupported");
+	[action fail];
+}
+
+- (void)provider:(CXProvider *)provider timedOutPerformingAction:(CXAction *)action
+{
+	char message[160];
+	snprintf(message, sizeof(message), "action timed out class=%s", NSStringFromClass([action class]).UTF8String);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+}
+
+@end
+
+static void
+telephony_call_start(void)
+{
+	static HKTelephonyCallDelegate *delegate;
+	CXProviderConfiguration *configuration = [[CXProviderConfiguration alloc] init];
+
+	configuration.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
+	configuration.maximumCallGroups = 1;
+	configuration.maximumCallsPerCallGroup = 1;
+	configuration.includesCallsInRecents = YES;
+	configuration.supportsVideo = NO;
+	delegate = [[HKTelephonyCallDelegate alloc] init];
+	telephony_call_provider = [[CXProvider alloc] initWithConfiguration:configuration];
+	[telephony_call_provider setDelegate:delegate queue:dispatch_get_main_queue()];
+	NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
+	telephony_call_diag([NSString stringWithFormat:@"CallKit provider made id=%@", identifier ?: @"none"]);
+	telephony_call_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(telephony_call_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+	    (uint64_t)250 * NSEC_PER_MSEC, (uint64_t)30 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(telephony_call_timer, ^{
+		telephony_call_poll();
+	});
+	dispatch_resume(telephony_call_timer);
+}
+
 int
 main(void)
 {
@@ -1191,6 +1504,7 @@ main(void)
 		service = [TelephonyService new];
 		listen_ctserver(dispatch_queue_create("com.hakios.telephonyd.ctserver", DISPATCH_QUEUE_SERIAL));
 		listen_coretelephony(service);
+		telephony_call_start();
 	}
 	dispatch_main();
 }
