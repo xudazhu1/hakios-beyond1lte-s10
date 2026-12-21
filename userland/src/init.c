@@ -1985,6 +1985,31 @@ metal_bundle(void)
 	}
 }
 
+/*
+ * The Phone app's CallKit transactions need its bundle to declare the VoIP background mode. The
+ * system image on the phone has only "audio" in MobilePhone.app/Info.plist; this image carries the
+ * same plist with "voip" added in /empty, union-mounted over the app directory before launchd
+ * starts. Only the system image boot path (base=/redwood) needs it; a root_apfs= flash boot skips it.
+ */
+static void
+mobilephone_voip_mode(void)
+{
+	static const char app[] = "/Applications/MobilePhone.app";
+	struct stat st;
+
+	if (flash_root_mode) {
+		return;
+	}
+	if (stat(in_image("/empty/Info.plist"), &st) != 0) {
+		return;
+	}
+	if (mount("bindfs", app, MNT_RDONLY | MNT_UNION, (void *)in_image("/empty")) == 0) {
+		printf("init: MobilePhone VoIP background mode from %s, over the app (union)\n", in_image("/empty"));
+	} else {
+		printf("init: bindfs the MobilePhone VoIP background mode on %s: %s\n", app, strerror(errno));
+	}
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2044,6 +2069,7 @@ main(int argc, char **argv, char **envp)
 	audio_plugins();
 	metal_bundle();
 	quartzcore_metallib();
+	mobilephone_voip_mode();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

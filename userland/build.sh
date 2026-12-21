@@ -512,9 +512,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.dylib src/inject.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
 			-o obj/libhakios.sb.dylib src/inject_sb.c
-		# ... and inside MobilePhone, the VoLTE keypad call path and in-call page (src/inject_phone.m, gl950)
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CoreGraphics -fobjc-arc -lobjc \
-			-o obj/libhakios.phone.dylib src/inject_phone.m
+		# ... and inside MobilePhone and InCallService, the VoLTE keypad CallKit path and native call page hooks (src/inject_phone.m, gl956)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
+			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
+			-fobjc-arc -lobjc -o obj/libhakios.phone.dylib src/inject_phone.m
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -fobjc-arc -c src/cellular_settings.m -o obj/cellular_settings.o

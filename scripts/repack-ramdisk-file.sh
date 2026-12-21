@@ -84,6 +84,11 @@ if rd_data is None:
     sys.exit('基底镜像中没有 ramdisk 条目')
 open(orig_rd, 'wb').write(rd_data)
 max_bytes = len(rd_data)
+# ALLOW_RAMDISK_GROW=1: 允许新 root.apfs 超过基底 ramdisk 条目大小（最多多 16 MiB）；
+# pack-replace-ramdisk.sh 会重排 XNUP payload 并更新 boot shim image_size（gl956 callservicesd）。
+allow_grow = os.environ.get('ALLOW_RAMDISK_GROW') == '1'
+if allow_grow:
+    max_bytes = len(rd_data) + 16 * 1024 * 1024
 
 def snap(path):
     c = apfs.Container(path)
@@ -154,10 +159,11 @@ for slack in (256, 255, 254, 250, 240, 200, 128, 64):
     subprocess.run(['python3', mkapfs, '-z', '--plain', 'fw', '--slack', str(slack),
                     '-o', new_rd, f'redwood={out_dir}'], check=True)
     if os.path.getsize(new_rd) <= max_bytes:
-        print(f'repack-ramdisk-file: slack={slack}, new={os.path.getsize(new_rd)} <= orig={max_bytes}')
+        print(f'repack-ramdisk-file: slack={slack}, new={os.path.getsize(new_rd)} <= limit={max_bytes}'
+              f'{"" if not allow_grow else " (grow allowed)"}')
         break
 else:
-    sys.exit(f'重封后仍超过原 ramdisk 大小 {max_bytes}')
+    sys.exit(f'重封后仍超过 ramdisk 大小上限 {max_bytes}')
 
 a = snap(orig_rd)
 b = snap(new_rd)

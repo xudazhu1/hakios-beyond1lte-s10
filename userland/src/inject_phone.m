@@ -1,13 +1,18 @@
 /*
- * libhakios.phone.dylib: inside MobilePhone, route the keypad's call button to the kernel's
- * VoLTE call (kern.hakios.cp.ims.call) and present the in-call page (gl955: custom drawn
- * function bar and summoned DTMF keypad; mute and DTMF reach voicd through sysctl).
+ * libhakios.phone.dylib (gl956): route the stock Phone keypad's call button through Apple's
+ * CallKit / callservicesd so InCallService shows the native iOS call UI.  The provider inside
+ * MobilePhone translates CallKit transactions to the kernel VoLTE call sysctl
+ * (kern.hakios.cp.ims.call): start -> dial, end -> hangup, mute -> mute <0|1>, DTMF -> dtmf <c>.
+ * The same dylib is also injected into InCallService, where it keeps the native full-screen call
+ * page presented and acknowledges it (the hooks are from the working UMI 20F66 port).
  */
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <CallKit/CallKit.h>
 #import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,15 +26,65 @@
 - (NSString *)text;
 @end
 
-static const char key_digits[] = "123456789*0#";
+@interface NSObject (HKCallProvider)
+- (NSString *)bundleIdentifier;
+@end
+
+@interface CXCallUpdate (HKCapabilities)
+- (void)setSupportsAddCall:(BOOL)supported;
+@end
+
+@interface FBSOpenApplicationOptions : NSObject
++ (instancetype)optionsWithDictionary:(NSDictionary *)options;
+@end
+
+@interface FBSOpenApplicationService : NSObject
++ (instancetype)serviceWithDefaultShellEndpoint;
+- (void)openApplication:(NSString *)bundleIdentifier withOptions:(FBSOpenApplicationOptions *)options
+    completion:(void (^)(id process, NSError *error))completion;
+@end
+
+extern NSString * const FBSOpenApplicationOptionKeyPayloadURL;
+
+@interface TUProxyCall : NSObject
+- (NSString *)callUUID;
+- (id)provider;
+- (BOOL)isOutgoing;
+@end
+
+@interface TUCallCenter : NSObject
++ (TUCallCenter *)sharedInstance;
+- (TUProxyCall *)frontmostAudioOrVideoCall;
+@end
+
+@class SBSUIInCallWindowScene;
+@interface ICSApplicationDelegate : UIResponder
+- (id)configurationForCall:(TUProxyCall *)call;
+- (void)performPresentationWithConfiguration:(id)configuration forSceneType:(NSInteger)type;
+- (SBSUIInCallWindowScene *)currentInCallScene;
+@end
+
+@interface SBSUIInCallWindowScene : UIWindowScene
+- (NSInteger)presentationMode;
+- (void)requestTransitionToPresentationMode:(NSInteger)mode isUserInitiated:(BOOL)userInitiated;
+@end
+
+@interface SBSInCallPresentationConfiguration : NSObject
+- (void)setPreferredPresentationMode:(NSInteger)mode;
+- (void)setUserInitiated:(BOOL)userInitiated;
+@end
+
+static NSString * const incall_ack_prefix = @"com.hakios.phone.incall.";
+static const NSInteger fullscreen_call_mode = 2;
 
 static void
 phone_diag(NSString *message)
 {
-	char line[600];
+	const char *proc = getprogname();
+	char line[1024];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl955-diag] phone: %s\n", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl956-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -94,7 +149,7 @@ dialable_number(NSString *text)
 		return nil;
 	}
 	NSCharacterSet *formatting = [NSCharacterSet characterSetWithCharactersInString:
-	    @" ()\u00a0\u2007\u202f\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"];
+	    @" ()-\u00a0\u2007\u202f\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"];
 	NSString *number = [[text componentsSeparatedByCharactersInSet:formatting] componentsJoinedByString:@""];
 
 	if (number.length == 0 || number.length > 32) {
@@ -110,423 +165,645 @@ dialable_number(NSString *text)
 	return number;
 }
 
-/* One view draws the whole 3x4 DTMF keypad and picks the key from the touch point. */
-@interface HKKeypadView : UIView
-@property(nonatomic, copy) void (^onDigit)(NSInteger index);
-@property(nonatomic, getter=isEnabled) BOOL enabled;
+/* ---- CallKit provider in MobilePhone: native UI, kernel VoLTE underneath ---- */
+
+@interface HKSystemCall : NSObject <CXProviderDelegate>
+- (void)startNumber:(NSString *)number;
 @end
 
-@implementation HKKeypadView
+@implementation HKSystemCall {
+	CXProvider *_provider;
+	CXCallController *_controller;
+	NSUUID *_callID;
+	NSString *_number;
+	dispatch_source_t _timer;
+	CXEndCallAction *_endAction;
+	BOOL _submitted, _connected, _ready, _transactionRequested, _waitingReady, _everLive;
+	NSUInteger _startRetries, _presentAttempts;
+	UIBackgroundTaskIdentifier _backgroundTask;
+	int _presentationToken;
+	NSString *_lastState;
+}
 
 - (instancetype)init
 {
 	self = [super init];
-	if (self != nil) {
-		self.backgroundColor = [UIColor clearColor];
-		self.opaque = NO;
-		self.contentMode = UIViewContentModeRedraw;
-		_enabled = NO;
-		self.userInteractionEnabled = NO;
+	if (!self) {
+		return nil;
 	}
+	CXProviderConfiguration *config = [[CXProviderConfiguration alloc] init];
+	config.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
+	config.maximumCallGroups = 1;
+	config.maximumCallsPerCallGroup = 1;
+	_provider = [[CXProvider alloc] initWithConfiguration:config];
+	_controller = [[CXCallController alloc] init];
+	_backgroundTask = UIBackgroundTaskInvalid;
+	_presentationToken = -1;
+	[_provider setDelegate:self queue:dispatch_get_main_queue()];
 	return self;
 }
 
-- (void)setEnabled:(BOOL)enabled
+- (void)clearCall
 {
-	_enabled = enabled;
-	self.userInteractionEnabled = enabled;
-	self.alpha = enabled ? 1.0 : 0.4;
-	[self setNeedsDisplay];
-}
-
-- (CGRect)rectForIndex:(NSInteger)idx
-{
-	const CGFloat gap = 12.0, rowGap = 10.0;
-	CGFloat w = (self.bounds.size.width - 2 * gap) / 3.0;
-	CGFloat h = (self.bounds.size.height - 3 * rowGap) / 4.0;
-	NSInteger row = idx / 3, col = idx % 3;
-
-	return CGRectMake(col * (w + gap), row * (h + rowGap), w, h);
-}
-
-- (void)drawRect:(CGRect)rect
-{
-	NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-	NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-
-	para.alignment = NSTextAlignmentCenter;
-	[attrs setObject:[UIFont systemFontOfSize:28 weight:UIFontWeightRegular] forKey:NSFontAttributeName];
-	[attrs setObject:UIColor.systemBlueColor forKey:NSForegroundColorAttributeName];
-	[attrs setObject:para forKey:NSParagraphStyleAttributeName];
-	for (NSInteger idx = 0; idx < 12; idx++) {
-		CGRect r = [self rectForIndex:idx];
-		UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:r.size.height / 2.0];
-		NSString *digit = [NSString stringWithFormat:@"%c", key_digits[idx]];
-		CGSize size = [digit sizeWithAttributes:attrs];
-
-		[UIColor.secondarySystemBackgroundColor setFill];
-		[path fill];
-		[digit drawInRect:CGRectMake(CGRectGetMidX(r) - size.width / 2.0, CGRectGetMidY(r) - size.height / 2.0,
-		    size.width, size.height) withAttributes:attrs];
+	if (_presentationToken != -1) {
+		notify_cancel(_presentationToken);
+		_presentationToken = -1;
 	}
+	if (_timer) {
+		dispatch_source_cancel(_timer);
+		_timer = nil;
+	}
+	if (_backgroundTask != UIBackgroundTaskInvalid) {
+		[UIApplication.sharedApplication endBackgroundTask:_backgroundTask];
+		_backgroundTask = UIBackgroundTaskInvalid;
+	}
+	_callID = nil;
+	_number = nil;
+	_endAction = nil;
+	_submitted = _connected = _transactionRequested = _waitingReady = _everLive = NO;
+	_startRetries = 0;
+	_presentAttempts = 0;
+	_lastState = nil;
 }
 
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+- (void)startNumber:(NSString *)number
 {
-	UITouch *touch = [touches anyObject];
-
-	if (!self.enabled || touch == nil) {
-		[super touchesEnded:touches withEvent:event];
+	if (_callID != nil) {
+		phone_diag(@"start ignored: a system call already exists");
 		return;
 	}
-	CGPoint p = [touch locationInView:self];
-	for (NSInteger idx = 0; idx < 12; idx++) {
-		if (CGRectContainsPoint([self rectForIndex:idx], p)) {
-			if (self.onDigit != nil) {
-				self.onDigit(idx);
+	_callID = NSUUID.UUID;
+	_number = [number copy];
+	[self observePresentationForCall:_callID];
+	phone_diag([NSString stringWithFormat:@"start requested providerReady=%d", _ready]);
+	if (_ready) {
+		[self requestStart];
+	}
+}
+
+- (void)requestStart
+{
+	if (!_ready || !_callID || _transactionRequested) {
+		return;
+	}
+	NSUUID *callID = _callID;
+	if (!ims_ready()) {
+		if (!_waitingReady) {
+			_waitingReady = YES;
+			phone_diag(@"waiting for IMS ready before start transaction");
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if ([self->_callID isEqual:callID] && !self->_submitted) {
+				[self requestStart];
 			}
-			return;
-		}
-	}
-}
-
-@end
-
-/* One view draws the three circular function keys (mute, keypad, speaker). */
-@interface HKFunctionBar : UIView
-@property(nonatomic, copy) void (^onTap)(NSInteger index);
-@property(nonatomic) BOOL muted;
-@property(nonatomic) BOOL keypadShown;
-@property(nonatomic) BOOL speakerOn;
-@end
-
-@implementation HKFunctionBar
-
-- (instancetype)init
-{
-	self = [super init];
-	if (self != nil) {
-		self.backgroundColor = [UIColor clearColor];
-		self.opaque = NO;
-		self.contentMode = UIViewContentModeRedraw;
-	}
-	return self;
-}
-
-- (void)setMuted:(BOOL)muted
-{
-	_muted = muted;
-	[self setNeedsDisplay];
-}
-
-- (void)setKeypadShown:(BOOL)keypadShown
-{
-	_keypadShown = keypadShown;
-	[self setNeedsDisplay];
-}
-
-- (void)setSpeakerOn:(BOOL)speakerOn
-{
-	_speakerOn = speakerOn;
-	[self setNeedsDisplay];
-}
-
-- (CGRect)rectForIndex:(NSInteger)idx
-{
-	CGFloat diameter = MIN(66.0, self.bounds.size.height - 8.0);
-	CGFloat cell = self.bounds.size.width / 3.0;
-	CGFloat cx = cell * (idx + 0.5);
-
-	return CGRectMake(cx - diameter / 2.0, (self.bounds.size.height - diameter) / 2.0, diameter, diameter);
-}
-
-- (void)drawRect:(CGRect)rect
-{
-	for (NSInteger idx = 0; idx < 3; idx++) {
-		CGRect r = [self rectForIndex:idx];
-		BOOL selected = idx == 0 ? self.muted : idx == 1 ? self.keypadShown : self.speakerOn;
-		NSString *title = idx == 0 ? @"静音" : idx == 1 ? @"键盘" : @"免提";
-		NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-		NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-		UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:r];
-		CGSize size;
-
-		para.alignment = NSTextAlignmentCenter;
-		[attrs setObject:[UIFont systemFontOfSize:17 weight:UIFontWeightMedium] forKey:NSFontAttributeName];
-		[attrs setObject:(selected ? UIColor.whiteColor : UIColor.systemBlueColor) forKey:NSForegroundColorAttributeName];
-		[attrs setObject:para forKey:NSParagraphStyleAttributeName];
-		[(selected ? UIColor.systemBlueColor : UIColor.secondarySystemBackgroundColor) setFill];
-		[path fill];
-		size = [title sizeWithAttributes:attrs];
-		[title drawInRect:CGRectMake(CGRectGetMidX(r) - size.width / 2.0, CGRectGetMidY(r) - size.height / 2.0,
-		    size.width, size.height) withAttributes:attrs];
-	}
-}
-
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
-{
-	UITouch *touch = [touches anyObject];
-	CGPoint p;
-	NSInteger idx;
-
-	if (touch == nil) {
-		[super touchesEnded:touches withEvent:event];
+		});
 		return;
 	}
-	p = [touch locationInView:self];
-	idx = (NSInteger)(p.x / (self.bounds.size.width / 3.0));
-	if (idx < 0 || idx > 2) {
-		[super touchesEnded:touches withEvent:event];
-		return;
-	}
-	if (self.onTap != nil) {
-		self.onTap(idx);
-	}
-}
-
-@end
-
-@interface HKCallViewController : UIViewController
-@property(nonatomic, copy) NSString *number;
-@end
-
-@implementation HKCallViewController {
-	UILabel *_numberLabel, *_stateLabel;
-	HKKeypadView *_keypad;
-	HKFunctionBar *_functionBar;
-	UIButton *_actionButton;
-	NSTimer *_timer;
-	NSString *_state;
-	BOOL _submitted;
-	BOOL _ended;
-	BOOL _muted;
-	BOOL _keypadShown;
-	BOOL _speakerOn;
-}
-
-- (void)viewDidLoad
-{
-	[super viewDidLoad];
-	self.view.backgroundColor = UIColor.systemBackgroundColor;
-
-	_numberLabel = [[UILabel alloc] init];
-	_numberLabel.text = self.number;
-	_numberLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleLargeTitle];
-	_numberLabel.textAlignment = NSTextAlignmentCenter;
-
-	_stateLabel = [[UILabel alloc] init];
-	_stateLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
-	_stateLabel.textColor = UIColor.secondaryLabelColor;
-	_stateLabel.textAlignment = NSTextAlignmentCenter;
-	_stateLabel.numberOfLines = 2;
-	_stateLabel.text = @"正在等待网络就绪…";
-
-	__weak HKCallViewController *weakSelf = self;
-
-	_keypad = [[HKKeypadView alloc] init];
-	_keypad.translatesAutoresizingMaskIntoConstraints = NO;
-	_keypad.hidden = YES;
-	_keypad.onDigit = ^(NSInteger index) {
-		[weakSelf digitSelected:index];
-	};
-	[[_keypad.heightAnchor constraintEqualToConstant:254] setActive:YES];
-
-	_functionBar = [[HKFunctionBar alloc] init];
-	_functionBar.translatesAutoresizingMaskIntoConstraints = NO;
-	_functionBar.hidden = YES;
-	_functionBar.onTap = ^(NSInteger index) {
-		[weakSelf functionTapped:index];
-	};
-	[[_functionBar.heightAnchor constraintEqualToConstant:82] setActive:YES];
-
-	_actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
-	_actionButton.backgroundColor = UIColor.systemRedColor;
-	_actionButton.layer.cornerRadius = 12;
-	[_actionButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-	[_actionButton setTitle:@"挂断" forState:UIControlStateNormal];
-	[_actionButton addTarget:self action:@selector(actionTapped) forControlEvents:UIControlEventTouchUpInside];
-
-	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_numberLabel, _stateLabel, _keypad, _functionBar, _actionButton]];
-	stack.axis = UILayoutConstraintAxisVertical;
-	stack.spacing = 16;
-	stack.alignment = UIStackViewAlignmentFill;
-	stack.translatesAutoresizingMaskIntoConstraints = NO;
-	[self.view addSubview:stack];
-	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-	[NSLayoutConstraint activateConstraints:@[
-		[stack.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
-		[stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:28],
-		[stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-28],
-		[_actionButton.heightAnchor constraintEqualToConstant:54],
-	]];
-}
-
-- (void)viewDidAppear:(BOOL)animated
-{
-	[super viewDidAppear:animated];
-	phone_diag(@"call page appeared");
-	[self refreshCall];
-	_timer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *t) {
-		[self refreshCall];
+	_waitingReady = NO;
+	_transactionRequested = YES;
+	CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:_number];
+	CXStartCallAction *action = [[CXStartCallAction alloc] initWithCallUUID:callID handle:handle];
+	CXTransaction *transaction = [[CXTransaction alloc] initWithAction:action];
+	[_controller requestTransaction:transaction completion:^(NSError *error) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (![self->_callID isEqual:callID] || self->_submitted) {
+				return;
+			}
+			if (error == nil) {
+				phone_diag(@"start transaction accepted");
+				return;
+			}
+			char message[192];
+			snprintf(message, sizeof(message), "start transaction rejected domain=%s code=%ld",
+			    error.domain.UTF8String ?: "-", (long)error.code);
+			phone_diag([NSString stringWithUTF8String:message]);
+			if ([error.domain isEqualToString:CXErrorDomainRequestTransaction] &&
+			    error.code == CXErrorCodeRequestTransactionErrorMaximumCallGroupsReached &&
+			    self->_startRetries < 3) {
+				self->_startRetries++;
+				self->_transactionRequested = NO;
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+					if ([self->_callID isEqual:callID] && !self->_submitted) {
+						[self requestStart];
+					}
+				});
+				return;
+			}
+			[self clearCall];
+		});
 	}];
-}
-
-- (void)viewWillDisappear:(BOOL)animated
-{
-	[super viewWillDisappear:animated];
-	[_timer invalidate];
-	_timer = nil;
-}
-
-- (void)markEndedWithText:(NSString *)text
-{
-	_stateLabel.text = text;
-	_ended = YES;
-	_keypad.hidden = YES;
-	_functionBar.hidden = YES;
-	_actionButton.backgroundColor = UIColor.systemGrayColor;
-	[_actionButton setTitle:@"完成" forState:UIControlStateNormal];
-}
-
-- (void)refreshCall
-{
-	if (_ended) {
-		return;
-	}
-	if (!_submitted) {
-		if (!ims_ready()) {
-			_stateLabel.text = @"正在等待网络就绪…";
-			return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if ([self->_callID isEqual:callID] && !self->_submitted) {
+			phone_diag(@"system call transaction timed out");
+			[self clearCall];
 		}
-		int error = call_command([@"dial " stringByAppendingString:self.number]);
-		char msg[64];
-
-		snprintf(msg, sizeof(msg), "dial errno=%d", error);
-		phone_diag([NSString stringWithUTF8String:msg]);
-		if (error == 0) {
-			_submitted = YES;
-			_stateLabel.text = @"正在拨号…";
-			return;
-		}
-		if (error == ENETDOWN || error == EAGAIN) {
-			_stateLabel.text = @"正在等待网络就绪…";
-			return;
-		}
-		[self markEndedWithText:[NSString stringWithFormat:@"拨号请求失败（%d）", error]];
-		return;
-	}
-
-	NSString *line = call_status_line();
-	NSString *state = line != nil ? field_of(line, @"state") : @"";
-	NSString *last = line != nil ? field_of(line, @"last") : @"";
-	BOOL active = [state isEqualToString:@"active"];
-
-	_functionBar.hidden = !active;
-	_keypad.hidden = !(active && _keypadShown);
-	_keypad.enabled = active && _keypadShown;
-	_functionBar.muted = _muted;
-	_functionBar.keypadShown = _keypadShown;
-	_functionBar.speakerOn = _speakerOn;
-	if (![state isEqualToString:_state]) {
-		phone_diag([NSString stringWithFormat:@"call state %@ -> %@ last=%@", _state ?: @"", state, last]);
-		_state = [state copy];
-	}
-	if ([state isEqualToString:@"dialing"]) {
-		_stateLabel.text = @"正在拨号…";
-	} else if ([state isEqualToString:@"early"]) {
-		_stateLabel.text = [last isEqualToString:@"180"] ? @"对方振铃中…" : @"正在接通…";
-	} else if (active) {
-		_stateLabel.text = @"已接通";
-	} else if ([state isEqualToString:@"ending"]) {
-		_stateLabel.text = @"正在挂断…";
-	} else if ([state isEqualToString:@"ended"] || [state isEqualToString:@"idle"]) {
-		[self markEndedWithText:@"通话结束"];
-	} else if ([state isEqualToString:@"failed"]) {
-		[self markEndedWithText:[NSString stringWithFormat:@"呼叫失败（%@）", last]];
-	}
-}
-
-- (void)functionTapped:(NSInteger)index
-{
-	if (_ended || !_submitted) {
-		return;
-	}
-	if (index == 0) {
-		_muted = !_muted;
-		(void)call_command(_muted ? @"mute 1" : @"mute 0");
-		_functionBar.muted = _muted;
-		phone_diag(_muted ? @"mute on" : @"mute off");
-	} else if (index == 1) {
-		_keypadShown = !_keypadShown;
-		_functionBar.keypadShown = _keypadShown;
-		[UIView animateWithDuration:0.2 animations:^{
-			self->_keypad.hidden = !(self->_keypadShown && !self->_ended);
-		}];
-		_keypad.enabled = _keypadShown;
-		phone_diag(_keypadShown ? @"keypad shown" : @"keypad hidden");
-	} else if (index == 2) {
-		_speakerOn = !_speakerOn;
-		_functionBar.speakerOn = _speakerOn;
-		phone_diag(_speakerOn ? @"speaker on" : @"speaker off");
-	}
-}
-
-- (void)digitSelected:(NSInteger)index
-{
-	char cmd[16];
-
-	if (_ended || !_submitted || index < 0 || index >= 12) {
-		return;
-	}
-	snprintf(cmd, sizeof(cmd), "dtmf %c", key_digits[index]);
-	int error = call_command([NSString stringWithUTF8String:cmd]);
-
-	if (error == 0) {
-		phone_diag(@"dtmf queued");
-	} else {
-		char msg[64];
-
-		snprintf(msg, sizeof(msg), "dtmf errno=%d", error);
-		phone_diag([NSString stringWithUTF8String:msg]);
-	}
-}
-
-- (void)actionTapped
-{
-	if (_ended) {
-		[self dismissViewControllerAnimated:YES completion:nil];
-		return;
-	}
-	if (!_submitted) {
-		[self dismissViewControllerAnimated:YES completion:nil];
-		return;
-	}
-	(void)call_command(@"hangup");
-	_actionButton.enabled = NO;
-	[_actionButton setTitle:@"正在挂断…" forState:UIControlStateNormal];
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		_actionButton.enabled = YES;
 	});
 }
 
+- (void)observePresentationForCall:(NSUUID *)callID
+{
+	NSString *acknowledgement = [incall_ack_prefix stringByAppendingString:callID.UUIDString];
+	__weak HKSystemCall *weakSelf = self;
+	if (notify_register_dispatch(acknowledgement.UTF8String, &_presentationToken, dispatch_get_main_queue(),
+	    ^(int token) {
+		HKSystemCall *strongSelf = weakSelf;
+		if (strongSelf == nil || strongSelf->_presentationToken != token ||
+		    ![strongSelf->_callID isEqual:callID]) {
+			return;
+		}
+		phone_diag(@"native call view appeared");
+	}) != NOTIFY_STATUS_OK) {
+		_presentationToken = -1;
+	}
+}
+
+- (void)presentCall:(NSUUID *)callID
+{
+	if (![_callID isEqual:callID] || _endAction != nil || _presentAttempts >= 5) {
+		return;
+	}
+	if (access("/redwood/bin/callservicesd", X_OK) != 0) {
+		return;
+	}
+	_presentAttempts++;
+	FBSOpenApplicationService *service = [FBSOpenApplicationService serviceWithDefaultShellEndpoint];
+	NSURL *url = [NSURL URLWithString:@"facetime://?showInCallUI=1"];
+	FBSOpenApplicationOptions *options = [FBSOpenApplicationOptions optionsWithDictionary:@{
+		FBSOpenApplicationOptionKeyPayloadURL: url,
+	}];
+	if (service == nil) {
+		phone_diag(@"InCallService launch unavailable: no FBSOpenApplicationService");
+		return;
+	}
+	[service openApplication:@"com.apple.InCallService" withOptions:options completion:^(__unused id process, NSError *error) {
+		char message[192];
+		snprintf(message, sizeof(message), "InCallService launch error=%s code=%ld",
+		    error != nil ? (error.domain.UTF8String ?: "-") : "none", (long)(error != nil ? error.code : 0));
+		phone_diag([NSString stringWithUTF8String:message]);
+	}];
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if ([self->_callID isEqual:callID] && self->_endAction == nil) {
+			[self presentCall:callID];
+		}
+	});
+}
+
+- (void)providerDidBegin:(__unused CXProvider *)provider
+{
+	_ready = YES;
+	phone_diag(@"system call provider ready");
+	if (_callID != nil) {
+		[self requestStart];
+	}
+}
+
+- (void)providerDidReset:(__unused CXProvider *)provider
+{
+	_ready = NO;
+	if (_submitted) {
+		(void)call_command(@"hangup");
+	}
+	phone_diag(@"system call provider reset");
+	[self clearCall];
+}
+
+- (void)provider:(CXProvider *)provider performStartCallAction:(CXStartCallAction *)action
+{
+	if (![_callID isEqual:action.callUUID] || _submitted || ![_number isEqualToString:action.handle.value]) {
+		phone_diag(@"start action rejected: state mismatch");
+		[action fail];
+		return;
+	}
+	int error = call_command([@"dial " stringByAppendingString:_number]);
+	char message[128];
+	snprintf(message, sizeof(message), "dial errno=%d", error);
+	phone_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[action fail];
+		[self clearCall];
+		return;
+	}
+	_submitted = YES;
+	__weak HKSystemCall *weakSelf = self;
+	_backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Cellular call" expirationHandler:^{
+		HKSystemCall *strongSelf = weakSelf;
+		if (strongSelf == nil) {
+			return;
+		}
+		if (strongSelf->_submitted) {
+			(void)call_command(@"hangup");
+		}
+		if (strongSelf->_backgroundTask != UIBackgroundTaskInvalid) {
+			[UIApplication.sharedApplication endBackgroundTask:strongSelf->_backgroundTask];
+			strongSelf->_backgroundTask = UIBackgroundTaskInvalid;
+		}
+	}];
+	[action fulfill];
+	[provider reportOutgoingCallWithUUID:_callID startedConnectingAtDate:NSDate.date];
+	CXCallUpdate *update = [[CXCallUpdate alloc] init];
+	update.remoteHandle = action.handle;
+	update.supportsHolding = NO;
+	update.supportsGrouping = NO;
+	update.supportsUngrouping = NO;
+	update.supportsDTMF = YES;
+	if ([update respondsToSelector:@selector(setSupportsAddCall:)]) {
+		[update setSupportsAddCall:NO];
+	}
+	[provider reportCallWithUUID:_callID updated:update];
+	phone_diag(@"system call started connecting dtmf=1");
+	_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 4, NSEC_PER_MSEC * 30);
+	dispatch_source_set_event_handler(_timer, ^{
+		[weakSelf poll];
+	});
+	dispatch_resume(_timer);
+	NSUUID *callID = _callID;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if ([self->_callID isEqual:callID] && self->_endAction == nil) {
+			[self presentCall:callID];
+		}
+	});
+	[self poll];
+}
+
+- (void)poll
+{
+	if (!_submitted || _callID == nil) {
+		return;
+	}
+	NSString *line = call_status_line();
+	if (line == nil) {
+		return;
+	}
+	NSString *state = field_of(line, @"state");
+	NSString *last = field_of(line, @"last");
+	NSString *muted = field_of(line, @"muted");
+
+	if (![state isEqualToString:_lastState]) {
+		char message[160];
+		snprintf(message, sizeof(message), "call state %s -> %s last=%s muted=%s",
+		    _lastState != nil ? _lastState.UTF8String : "-", state.UTF8String, last.UTF8String, muted.UTF8String);
+		phone_diag([NSString stringWithUTF8String:message]);
+		_lastState = [state copy];
+	}
+	BOOL active = [state isEqualToString:@"active"];
+	BOOL live = active || [state isEqualToString:@"dialing"] || [state isEqualToString:@"early"] ||
+	    [state isEqualToString:@"ending"];
+	if (live) {
+		_everLive = YES;
+	}
+	if (active && !_connected) {
+		_connected = YES;
+		[_provider reportOutgoingCallWithUUID:_callID connectedAtDate:NSDate.date];
+		phone_diag(@"system call connected");
+		NSUUID *callID = _callID;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if ([self->_callID isEqual:callID] && self->_endAction == nil) {
+				[self presentCall:callID];
+			}
+		});
+	}
+	BOOL finished = [state isEqualToString:@"ended"] || [state isEqualToString:@"failed"] ||
+	    ([state isEqualToString:@"idle"] && _everLive);
+	if (!finished) {
+		return;
+	}
+	BOOL ended = ![state isEqualToString:@"failed"];
+	if (_endAction != nil) {
+		if (ended) {
+			[_endAction fulfill];
+		} else {
+			[_endAction fail];
+		}
+	}
+	if (_endAction == nil || !ended) {
+		[_provider reportCallWithUUID:_callID endedAtDate:NSDate.date
+		    reason:ended ? CXCallEndedReasonRemoteEnded : CXCallEndedReasonFailed];
+	}
+	phone_diag(ended ? @"system call finished: ended" : @"system call finished: failed");
+	[self clearCall];
+}
+
+- (void)provider:(__unused CXProvider *)provider performEndCallAction:(CXEndCallAction *)action
+{
+	if (![_callID isEqual:action.callUUID] || !_submitted || _endAction != nil) {
+		phone_diag(@"end action rejected: state mismatch");
+		[action fail];
+		return;
+	}
+	_endAction = action;
+	int error = call_command(@"hangup");
+	char message[96];
+	snprintf(message, sizeof(message), "end action hangup errno=%d", error);
+	phone_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[_endAction fail];
+		_endAction = nil;
+		return;
+	}
+	[self poll];
+}
+
+- (void)provider:(__unused CXProvider *)provider performSetMutedCallAction:(CXSetMutedCallAction *)action
+{
+	if (!_submitted || ![_callID isEqual:action.callUUID] || _endAction != nil) {
+		phone_diag(@"mute action rejected: state mismatch");
+		[action fail];
+		return;
+	}
+	int error = call_command(action.isMuted ? @"mute 1" : @"mute 0");
+	char message[96];
+	snprintf(message, sizeof(message), "mute action %d errno=%d", action.isMuted ? 1 : 0, error);
+	phone_diag([NSString stringWithUTF8String:message]);
+	if (error != 0) {
+		[action fail];
+	} else {
+		[action fulfill];
+	}
+}
+
+- (void)provider:(__unused CXProvider *)provider performPlayDTMFCallAction:(CXPlayDTMFCallAction *)action
+{
+	if (!_submitted || ![_callID isEqual:action.callUUID] || _endAction != nil) {
+		phone_diag(@"dtmf action rejected: state mismatch");
+		[action fail];
+		return;
+	}
+	BOOL ok = YES;
+	int error = 0;
+	NSUInteger forwarded = 0;
+
+	for (NSUInteger i = 0; i < action.digits.length; i++) {
+		unichar c = [action.digits characterAtIndex:i];
+
+		if (!((c >= '0' && c <= '9') || c == '*' || c == '#')) {
+			continue;
+		}
+		char cmd[16];
+		snprintf(cmd, sizeof(cmd), "dtmf %c", (char)c);
+		error = call_command([NSString stringWithUTF8String:cmd]);
+		if (error != 0) {
+			ok = NO;
+			break;
+		}
+		forwarded++;
+	}
+	char message[128];
+	snprintf(message, sizeof(message), "dtmf action forwarded=%lu errno=%d",
+	    (unsigned long)forwarded, error);
+	phone_diag([NSString stringWithUTF8String:message]);
+	if (ok) {
+		[action fulfill];
+	} else {
+		[action fail];
+	}
+}
+
+- (void)provider:(__unused CXProvider *)provider timedOutPerformingAction:(CXAction *)action
+{
+	char message[160];
+	snprintf(message, sizeof(message), "action timed out class=%s", NSStringFromClass([action class]).UTF8String);
+	phone_diag([NSString stringWithUTF8String:message]);
+	if (action == _endAction) {
+		_endAction = nil;
+	}
+}
 @end
+
+static HKSystemCall *system_call(void)
+{
+	if (access("/redwood/bin/callservicesd", X_OK) != 0) {
+		return nil;
+	}
+	static HKSystemCall *bridge;
+	if (bridge == nil) {
+		bridge = [[HKSystemCall alloc] init];
+	}
+	return bridge;
+}
+
+/* ---- InCallService hooks: keep the native full-screen call page for this provider ---- */
+
+static void (*original_audio_call_view_appeared)(id, SEL, BOOL);
+static void (*original_request_call_presentation)(ICSApplicationDelegate *, SEL, TUProxyCall *, id, BOOL);
+static BOOL (*original_present_dismissed)(ICSApplicationDelegate *, SEL, TUProxyCall *);
+static BOOL (*original_auto_punch_out)(TUCallCenter *, SEL);
+static BOOL (*original_activate_provider)(TUCallCenter *, SEL, TUProxyCall *);
+
+static BOOL
+owns_phone_call(TUProxyCall *call)
+{
+	id provider = [call provider];
+	return [call isOutgoing] && [[provider bundleIdentifier] isEqualToString:@"com.apple.mobilephone"];
+}
+
+static BOOL
+auto_punch_out(TUCallCenter *center, SEL command)
+{
+	BOOL open = original_auto_punch_out(center, command);
+	if (open && owns_phone_call([center frontmostAudioOrVideoCall])) {
+		phone_diag(@"retained the system call page instead of opening Phone");
+		return NO;
+	}
+	return open;
+}
+
+static BOOL
+activate_provider(TUCallCenter *center, SEL command, TUProxyCall *call)
+{
+	BOOL open = original_activate_provider(center, command, call);
+	if (open && owns_phone_call(call)) {
+		phone_diag(@"Phone provider is already active");
+		return NO;
+	}
+	return open;
+}
+
+static BOOL
+present_dismissed(ICSApplicationDelegate *delegate, SEL command, TUProxyCall *call)
+{
+	if (owns_phone_call(call)) {
+		return NO;
+	}
+	return original_present_dismissed(delegate, command, call);
+}
+
+static BOOL
+present_full_screen_call(ICSApplicationDelegate *delegate, TUProxyCall *call)
+{
+	SBSInCallPresentationConfiguration *configuration = [delegate configurationForCall:call];
+	if (![configuration respondsToSelector:@selector(setUserInitiated:)]) {
+		return NO;
+	}
+	[configuration setPreferredPresentationMode:fullscreen_call_mode];
+	[configuration setUserInitiated:YES];
+	[delegate performPresentationWithConfiguration:configuration forSceneType:0];
+	phone_diag(@"requested a full-screen call scene");
+	return YES;
+}
+
+static void
+request_call_presentation(ICSApplicationDelegate *delegate, SEL command, TUProxyCall *call,
+    id dialRequest, BOOL tappedPill)
+{
+	if (tappedPill && owns_phone_call(call)) {
+		SBSUIInCallWindowScene *scene = [delegate currentInCallScene];
+		if ([scene respondsToSelector:@selector(requestTransitionToPresentationMode:isUserInitiated:)]) {
+			if ([scene presentationMode] != fullscreen_call_mode ||
+			    scene.activationState != UISceneActivationStateForegroundActive) {
+				[scene requestTransitionToPresentationMode:fullscreen_call_mode isUserInitiated:YES];
+				phone_diag(@"requested transition to the full-screen call page");
+				NSString *callUUID = [call callUUID];
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+					TUCallCenter *center = [NSClassFromString(@"TUCallCenter") sharedInstance];
+					TUProxyCall *current = [center frontmostAudioOrVideoCall];
+					SBSUIInCallWindowScene *currentScene = [delegate currentInCallScene];
+					if ([[current callUUID] isEqualToString:callUUID] &&
+					    ([currentScene presentationMode] != fullscreen_call_mode ||
+					     currentScene.activationState != UISceneActivationStateForegroundActive)) {
+						present_full_screen_call(delegate, current);
+					}
+				});
+			}
+			return;
+		}
+		if (present_full_screen_call(delegate, call)) {
+			return;
+		}
+	}
+	original_request_call_presentation(delegate, command, call, dialRequest, tappedPill);
+}
+
+static BOOL
+acknowledge_full_screen_call(UIViewController *controller, NSUUID *uuid)
+{
+	Class inCallScene = NSClassFromString(@"SBSUIInCallWindowScene");
+	UIWindow *window = controller.viewIfLoaded.window;
+	SBSUIInCallWindowScene *scene = (id)window.windowScene;
+
+	if (window != nil && !window.hidden && [scene isKindOfClass:inCallScene] &&
+	    [scene presentationMode] == fullscreen_call_mode &&
+	    scene.activationState == UISceneActivationStateForegroundActive) {
+		static NSString *acknowledged;
+		if (acknowledged == nil || ![acknowledged isEqualToString:uuid.UUIDString]) {
+			acknowledged = [uuid.UUIDString copy];
+			NSString *name = [incall_ack_prefix stringByAppendingString:uuid.UUIDString];
+			notify_post(name.UTF8String);
+			phone_diag(@"full-screen audio call is active");
+		}
+		return YES;
+	}
+	return NO;
+}
+
+static void
+verify_audio_call_view(UIViewController *controller)
+{
+	TUCallCenter *center = [NSClassFromString(@"TUCallCenter") sharedInstance];
+	TUProxyCall *call = [center frontmostAudioOrVideoCall];
+	if (!owns_phone_call(call)) {
+		return;
+	}
+	id identifier = [call callUUID];
+	NSUUID *uuid = [identifier isKindOfClass:NSString.class] ? [[NSUUID alloc] initWithUUIDString:identifier] : nil;
+	if (!uuid || acknowledge_full_screen_call(controller, uuid)) {
+		return;
+	}
+	__block BOOL shown = NO;
+	for (int step = 1; step <= 4; step++) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, step * NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+			TUProxyCall *foreground = [center frontmostAudioOrVideoCall];
+			if (!shown && [[foreground callUUID] isEqual:identifier]) {
+				shown = acknowledge_full_screen_call(controller, uuid);
+			}
+		});
+	}
+}
+
+static __weak UIViewController *audio_call_view;
+
+static void
+audio_call_view_appeared(UIViewController *controller, SEL command, BOOL animated)
+{
+	original_audio_call_view_appeared(controller, command, animated);
+	audio_call_view = controller;
+	verify_audio_call_view(controller);
+}
+
+__attribute__((constructor)) static void
+install_incall_hooks(void)
+{
+	const char *name = getprogname();
+
+	if (name == NULL || strcmp(name, "InCallService") != 0) {
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (access("/redwood/bin/callservicesd", X_OK) != 0) {
+			phone_diag(@"callservicesd missing: native call UI hooks skipped");
+			return;
+		}
+		Class cls;
+		SEL selector;
+		Method method;
+		BOOL punch = NO, activate = NO, dismiss = NO, present = NO, view = NO;
+
+		cls = NSClassFromString(@"TUCallCenter");
+		selector = sel_registerName("autoPunchOutBehaviorRequiredForCurrentCalls");
+		method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+		if (method && method_getNumberOfArguments(method) == 2) {
+			original_auto_punch_out = (void *)method_getImplementation(method);
+			class_replaceMethod(cls, selector, (IMP)auto_punch_out, method_getTypeEncoding(method));
+			punch = YES;
+		}
+		selector = sel_registerName("shouldActivateProviderInBackgroundForCall:");
+		method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+		if (method && method_getNumberOfArguments(method) == 3) {
+			original_activate_provider = (void *)method_getImplementation(method);
+			class_replaceMethod(cls, selector, (IMP)activate_provider, method_getTypeEncoding(method));
+			activate = YES;
+		}
+
+		cls = NSClassFromString(@"PHAudioCallViewController");
+		selector = @selector(viewDidAppear:);
+		method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+		if (method && method_getNumberOfArguments(method) == 3) {
+			original_audio_call_view_appeared = (void *)method_getImplementation(method);
+			class_replaceMethod(cls, selector, (IMP)audio_call_view_appeared, method_getTypeEncoding(method));
+			[NSNotificationCenter.defaultCenter addObserverForName:UISceneDidActivateNotification
+			    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *notification) {
+				UIViewController *controller = audio_call_view;
+				if (controller && controller.viewIfLoaded.window.windowScene == notification.object) {
+					verify_audio_call_view(controller);
+				}
+			}];
+			view = YES;
+		}
+
+		cls = NSClassFromString(@"ICSApplicationDelegate");
+		selector = sel_registerName("shouldPresentDismissedForCall:");
+		method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+		if (method && method_getNumberOfArguments(method) == 3) {
+			original_present_dismissed = (void *)method_getImplementation(method);
+			class_replaceMethod(cls, selector, (IMP)present_dismissed, method_getTypeEncoding(method));
+			dismiss = YES;
+		}
+		selector = sel_registerName("requestSpringBoardPresentationForCall:dialRequest:tappedPill:");
+		method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+		if (method && method_getNumberOfArguments(method) == 5) {
+			original_request_call_presentation = (void *)method_getImplementation(method);
+			class_replaceMethod(cls, selector, (IMP)request_call_presentation, method_getTypeEncoding(method));
+			present = YES;
+		}
+		phone_diag([NSString stringWithFormat:@"native call UI hooks installed punch=%d activate=%d dismiss=%d present=%d view=%d",
+		    punch, activate, dismiss, present, view]);
+	});
+}
+
+/* ---- MobilePhone: keypad call button to CallKit ---- */
 
 static void (*original_dial)(UIViewController *, SEL, UIControl *);
 static void (*original_update)(UIViewController *, SEL, id);
-
-static void
-start_phone_call(UIViewController *controller, NSString *number)
-{
-	if (controller.presentedViewController) {
-		phone_diag(@"present skipped: already presenting");
-		return;
-	}
-	HKCallViewController *page = [[HKCallViewController alloc] init];
-
-	page.number = number;
-	page.modalPresentationStyle = UIModalPresentationFullScreen;
-	[controller presentViewController:page animated:YES completion:nil];
-}
 
 static void
 keypad_dial(UIViewController *controller, SEL cmd, UIControl *sender)
@@ -552,8 +829,14 @@ keypad_dial(UIViewController *controller, SEL cmd, UIControl *sender)
 		original_dial(controller, cmd, sender);
 		return;
 	}
+	HKSystemCall *bridge = system_call();
+	if (bridge == nil) {
+		phone_diag(@"dial bypass: callservicesd unavailable");
+		original_dial(controller, cmd, sender);
+		return;
+	}
 	phone_diag(@"native call button tapped");
-	start_phone_call(controller, number);
+	[bridge startNumber:number];
 }
 
 static void
@@ -570,13 +853,34 @@ keypad_update(UIViewController *controller, SEL cmd, id event)
 	}
 }
 
+static BOOL
+phone_has_visual_voicemail(__unused id phone, __unused SEL command)
+{
+	return NO;
+}
+
 __attribute__((constructor)) static void
 install_phone_keypad(void)
 {
 	if (strcmp(getprogname(), "MobilePhone") != 0) {
 		return;
 	}
+	if (access("/redwood/bin/callservicesd", X_OK) == 0) {
+		/* Install before UIApplicationMain builds the tab bar, as UMI does. */
+		Class phone = objc_lookUpClass("MobilePhoneApplication");
+		SEL showsVoicemail = sel_registerName("showsPhoneVoicemail");
+		Method method = phone ? class_getInstanceMethod(phone, showsVoicemail) : NULL;
+		if (method && method_getNumberOfArguments(method) == 2) {
+			class_replaceMethod(phone, showsVoicemail, (IMP)phone_has_visual_voicemail,
+			    method_getTypeEncoding(method));
+			phone_diag(@"visual voicemail unavailable");
+		}
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
+		NSArray *modes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIBackgroundModes"];
+		BOOL voip = [modes isKindOfClass:NSArray.class] && [modes containsObject:@"voip"];
+		phone_diag([NSString stringWithFormat:@"callservicesd=%d voip_mode=%d",
+		    access("/redwood/bin/callservicesd", X_OK) == 0, voip]);
 		Class dialer = NSClassFromString(@"DialerController");
 		SEL call = sel_registerName("_callButtonPressed:");
 		SEL update = sel_registerName("_updateCallButtonEnabledState:");
@@ -592,6 +896,14 @@ install_phone_keypad(void)
 		original_update = (void *)method_getImplementation(updateMethod);
 		class_replaceMethod(dialer, call, (IMP)keypad_dial, method_getTypeEncoding(callMethod));
 		class_replaceMethod(dialer, update, (IMP)keypad_update, method_getTypeEncoding(updateMethod));
-		phone_diag(@"native call button installed");
+		phone_diag(@"native call button installed (CallKit)");
+		if (access("/redwood/bin/callservicesd", X_OK) == 0) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				HKSystemCall *bridge = system_call();
+				if (bridge != nil) {
+					phone_diag(@"CallKit provider prewarmed");
+				}
+			});
+		}
 	});
 }

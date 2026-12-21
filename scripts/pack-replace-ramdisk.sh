@@ -56,13 +56,46 @@ if found is None:
     sys.exit('基底 payload 里没有 ramdisk 条目')
 off, size = found
 new = open(rd, 'rb').read()
-if len(new) > size:
-    sys.exit('新 root.apfs %d 字节，比基底 ramdisk 条目（%d 字节）大，偏移会移动，拒绝打包' % (len(new), size))
-blob[off:off + len(new)] = new
-blob[off + len(new):off + size] = b'\0' * (size - len(new))
-
-open(out, 'wb').write(blob)
-print('基底 ramdisk 条目：%d 字节；新 root.apfs：%d 字节，补零 %d 字节' % (size, len(new), size - len(new)))
+if len(new) <= size:
+    blob[off:off + len(new)] = new
+    blob[off + len(new):off + size] = b'\0' * (size - len(new))
+    open(out, 'wb').write(blob)
+    print('基底 ramdisk 条目：%d 字节；新 root.apfs：%d 字节，补零 %d 字节' % (size, len(new), size - len(new)))
+else:
+    # 新 root.apfs 比基底条目大（gl956 装入 callservicesd）：按 XNUP 条目表重排 payload，
+    # 与 pack-replace-kernel.sh 内核变大时相同，并更新 boot shim/arm64 头的 image_size。
+    MAGIC = 0x50554E58
+    p = SHIM + FD
+    magic, psize = struct.unpack('<II', blob[p:p + 8])
+    if magic != MAGIC:
+        sys.exit('基底 payload 不是 XNUP（magic %08x）' % magic)
+    entries = []
+    p += 8
+    while True:
+        name = bytes(blob[p:p + 16]).split(b'\0')[0]
+        if not name:
+            break
+        esize = struct.unpack('<I', blob[p + 16:p + 20])[0]
+        entries.append((name, bytes(blob[p + 24:p + 24 + esize])))
+        p += 24 + ((esize + 15) & ~15)
+    rebuilt = []
+    replaced = False
+    for name, data in entries:
+        if name == b'ramdisk':
+            data = new
+            replaced = True
+        rebuilt.append((name, data))
+    if not replaced:
+        sys.exit('基底 payload 里没有 ramdisk 条目')
+    body = b''.join(struct.pack('<16sII', name, len(data), 0) + data + b'\0' * (-len(data) % 16)
+                    for name, data in rebuilt) + b'\0' * 24
+    payload = struct.pack('<II', MAGIC, len(body)) + body
+    grown = bytearray(bytes(blob[:SHIM + FD]) + payload)
+    grown += b'\0' * (-len(grown) % 16)
+    struct.pack_into('<Q', grown, 16, (len(grown) + 0xFFFF) & ~0xFFFF)
+    open(out, 'wb').write(grown)
+    print('基底 ramdisk 条目：%d 字节；新 root.apfs：%d 字节，重排 payload %d 条，blob %d 字节'
+          % (size, len(new), len(rebuilt), len(grown)))
 PY
 
 cd "$BUILD"
