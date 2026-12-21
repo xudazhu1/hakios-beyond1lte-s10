@@ -766,6 +766,7 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define HID_USAGE_TOUCH_SCREEN          0x04
 #define HID_PAGE_CONSUMER               0x0c
 #define HID_USAGE_CONSUMER_CONTROL      0x01
+#define HID_USAGE_POWER                 0x30    /* the side button: Consumer Power */
 #define HID_USAGE_MENU                  0x40    /* the home button */
 #define HID_USAGE_VOLUME_UP             0xe9
 #define HID_USAGE_VOLUME_DOWN           0xea
@@ -1131,7 +1132,7 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
 	uint32_t usage = t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
 	    t->finger == HAKIOS_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == HAKIOS_BUTTON_VOLUME_DOWN ?
-	    HID_USAGE_VOLUME_DOWN : 0;
+	    HID_USAGE_VOLUME_DOWN : t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : 0;
 	IOHIDEventRef event;
 
 	if (t->finger == HAKIOS_BUTTON_WAKE) {
@@ -1139,15 +1140,15 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 		return;
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
-		/* (hakios, metal 385) NOT as a consumer Power key. Consumer 0x30 does reach iOS as the side
-		 * button -- a press of it brought up Siri's set-up sheet, which is what a LONG press of the
-		 * side button does -- but under this renderer the press and the release are seen so far
-		 * apart that every press counted as a long one, and no press ever locked the screen. The
-		 * notification is handed to SpringBoard instead, which calls the lock screen manager
-		 * directly (inject_sb.c): no HID event, no long-press clock, no Siri.
+		/* gl967: the side button goes through the system's own path again. Consumer Power (0x30) reaches iOS
+		 * as the side button, so SpringBoard's SBLockHardwareButton locks and wakes, with its own lock-screen
+		 * animation, backlight fade and long-press timer. (metal 385 sent 0x30 too and saw Siri's sheet for
+		 * every press: the software renderer then took longer between a press and its release than a long
+		 * press lasts; with the GPU renderer and the lock_long_press hook in inject_sb.c, which drops a long
+		 * press whose button was let go long ago, a short press stays a short press.) The Darwin notification
+		 * still carries the button's held/released state for that hook; it no longer drives the lock itself.
 		 */
 		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
-		return;
 	}
 	if (usage == 0) {
 		return;

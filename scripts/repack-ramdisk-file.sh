@@ -6,6 +6,8 @@
 # 再按与原 ramdisk 相同的块数重封并逐条目 SHA-256 校验，
 # 最后调用 pack-replace-ramdisk.sh 生成新基底镜像并更新 dist/base-image.txt。
 #
+# DELETE_PATHS="/fw/network ..." 环境变量：额外删除这些容器内普通文件（校验只少了它们）。
+#
 # 例（单文件，原用法不变）：
 #   repack-ramdisk-file.sh lib/libhakios.sb.dylib obj/libhakios.sb.dylib boot-beyond1lte-batt-c8-gpu-gl781-base
 # 例（多文件 + 新增文件；多文件时必须显式给出原基底 tar）：
@@ -153,6 +155,21 @@ for rel_path, new_file in pairs:
         os.chown(target_dst, 0, 0)
         added[rel_path] = new_h
 
+deleted = []
+for raw in os.environ.get('DELETE_PATHS', '').split():
+    rel_path = raw.lstrip('/')
+    if rel_path == '' or rel_path.startswith('/') or '..' in rel_path.split('/'):
+        sys.exit(f'非法删除路径：{raw}')
+    if rel_path in rels:
+        sys.exit(f'/{rel_path} 同时给了替换和删除')
+    if rel_path in deleted:
+        sys.exit(f'/{rel_path} 给了两次删除')
+    target_dst = os.path.join(out_dir, rel_path)
+    if not os.path.isfile(target_dst) or os.path.islink(target_dst):
+        sys.exit(f'要删除的 /{rel_path} 不是普通文件或不存在')
+    os.remove(target_dst)
+    deleted.append(rel_path)
+
 # 尝试从 256 递减 slack，保证新 APFS <= 原 ramdisk 大小
 mkapfs = os.path.join(apfs_dir, 'mkapfs.py')
 for slack in (256, 255, 254, 250, 240, 200, 128, 64):
@@ -169,12 +186,17 @@ a = snap(orig_rd)
 b = snap(new_rd)
 removed = set(a) - set(b)
 unexpected_new = set(b) - set(a) - {'/' + r for r in added}
-if removed or unexpected_new:
-    sys.exit(f'条目集合不一致：多出于新镜像 {sorted(unexpected_new)}，丢失 {sorted(removed)}')
-diffs = [k for k in a if a[k] != b[k]]
-allowed_diffs = {'/' + r for r in replaced}
+unexpected_removed = removed - {'/' + r for r in deleted}
+if unexpected_new or unexpected_removed:
+    sys.exit(f'条目集合不一致：多出于新镜像 {sorted(unexpected_new)}，意外丢失 {sorted(unexpected_removed)}')
+diffs = [k for k in a if b.get(k) != a[k]]
+allowed_diffs = {'/' + r for r in replaced} | {'/' + r for r in deleted}
 if set(diffs) - allowed_diffs:
     sys.exit(f'意外的差异条目：{sorted(set(diffs) - allowed_diffs)}')
+for r in deleted:
+    k = '/' + r
+    if a[k][0] != 'F' or k in b:
+        sys.exit(f'删除条目不对：{k}')
 for r, h in replaced.items():
     k = '/' + r
     if a[k][0] != 'F' or b.get(k, (None,))[0] != 'F':
@@ -190,7 +212,7 @@ for r, h in added.items():
     e = b.get(k)
     if e is None or e[0] != 'F' or e[1] != 0o755 or e[2] != h:
         sys.exit(f'新增文件校验失败：{k}')
-print(f'校验通过：原 {len(a)} 个条目，替换 {sorted(replaced)}，新增 {sorted(added)}，'
+print(f'校验通过：原 {len(a)} 个条目，替换 {sorted(replaced)}，新增 {sorted(added)}，删除 {sorted(deleted)}，'
       f'其余 {len(a) - len(diffs)} 个逐字节一致（新镜像共 {len(b)} 个条目）')
 PY
 

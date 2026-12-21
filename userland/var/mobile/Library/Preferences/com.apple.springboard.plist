@@ -17,9 +17,5 @@
 	     Percentage, which an iPhone X has off at first) -->
 	<key>SBShowBatteryPercentage</key>
 	<true/>
-	<!-- Auto-Lock: never (Settings > Display & Brightness would write this key, and /private/var
-	     is a fresh memory filesystem every boot, so it is seeded here instead) -->
-	<key>SBAutoLockTime</key>
-	<integer>-1</integer>
 </dict>
 </plist>
