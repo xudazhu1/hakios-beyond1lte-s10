@@ -25,8 +25,6 @@
 #include <string.h>
 #include <sys/errno.h>
 
-extern "C" int hakios_say(const char *format, ...);
-
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
 int hakios_panel_brightness(int level);
@@ -41,7 +39,6 @@ static const char * gPanelName;
 static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
-static unsigned gDiagSets;                      /* temporary gl979 diagnostics */
 
 /* a 0-65536 brightness fraction to the panel driver's 0-255 level: 0 stays dark, else floor + square curve */
 static int
@@ -166,10 +163,6 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 		return;
 	}
 	error = hakios_panel_brightness(level);
-	if (gDiagSets < 120) {
-		gDiagSets++;
-		hakios_say("als diag: backlight take %s raw=%llu level=%d err=%d\n", key, (unsigned long long) raw, level, error);
-	}
 	if (error == 0) {
 		publishParameters((uint32_t) raw);
 	}
@@ -195,13 +188,6 @@ AppleARMBacklight::setProperties(OSObject * properties)
 
 		if (key == NULL) {
 			continue;
-		}
-		if (gDiagSets < 120) {
-			OSObject * value = dict->getObject(key);
-			OSNumber * n = value ? OSDynamicCast(OSNumber, value) : NULL;
-			gDiagSets++;
-			hakios_say("als diag: backlight prop %s num=%llu\n", key->getCStringNoCopy(),
-			    n ? n->unsigned64BitValue() : 0);
 		}
 		take(key->getCStringNoCopy(), dict->getObject(key));
 		/* (IODisplayParameters set whole: its brightness taken as well) */
