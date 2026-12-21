@@ -89,23 +89,36 @@ for name, data in entries:
             data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
             print('cmdline: + shub=%s' % shub)
         if b'backlight=' not in data:
-            # iOS 原生 CoreBrightness 背光（AppleARMBacklight）与原生自动亮度
-            s = ' '.join(data.rstrip(b'\0').decode('ascii').split()) + ' backlight=2'
-            if len(s) >= 608:
-                sys.exit('cmdline exceeds BOOT_LINE_LENGTH(608): %d' % (len(s) + 1))
+            # iOS 原生 CoreBrightness 背光（AppleARMBacklight）与原生自动亮度。
+            # 注意：loader 会在 payload cmdline 前加 ~80 字符（debug/rd/hakios_kver），
+            # boot_args.CommandLine 共 608 字节，payload cmdline 必须 <= 527 字符，否则尾部会被截掉。
+            # 用 backlight=2 替换原来的 brightness_bridge=1（SpringBoard 桥接已由原生背光取代）。
+            toks = data.rstrip(b'\0').decode('ascii').split()
+            had_torch = any(t.startswith('torch=') for t in toks)
+            kept = []
+            replaced = False
+            for t in toks:
+                if t.startswith('brightness_bridge='):
+                    if not replaced:
+                        kept.append('backlight=2')
+                        replaced = True
+                    continue
+                kept.append(t)
+            if not replaced:
+                kept.append('backlight=2')
+            if not had_torch:
+                kept.append('torch=3')
+            s = ' '.join(kept)
+            if len(s) > 527:
+                sys.exit('cmdline exceeds 527 characters (607 boot line less the loader prefix): %d' % len(s))
             data = s.encode('ascii') + b'\0'
-            print('cmdline: + backlight=2 (%d bytes)' % len(data))
-        torch_slot = b'brightness_bridge=1        '
-        torch_fill = b'brightness_bridge=1 torch=3'
-        if torch_slot in data and b'torch=' not in data:
-            data = data.replace(torch_slot, torch_fill, 1)
-            print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 torch=3')
+            print('cmdline: brightness_bridge=1 -> backlight=2 (%d chars)' % len(s))
         if extra_cmd:
             s = ' '.join(data.rstrip(b'\0').decode('ascii').split()) + ' ' + extra_cmd
-            if len(s) >= 608:
-                sys.exit('cmdline exceeds BOOT_LINE_LENGTH(608): %d' % (len(s) + 1))
+            if len(s) > 527:
+                sys.exit('cmdline exceeds 527 characters (607 boot line less the loader prefix): %d' % len(s))
             data = s.encode('ascii') + b'\0'
-            print('cmdline: + %s (%d bytes)' % (extra_cmd, len(data)))
+            print('cmdline: + %s (%d chars)' % (extra_cmd, len(s)))
     rebuilt.append((name, data))
 if not found:
     sys.exit('基底 payload 里没有 kernel 条目')
@@ -117,28 +130,6 @@ blob = bytearray(bytes(blob[:SHIM + FD]) + payload)
 blob += b'\0' * (-len(blob) % 16)
 # the shim's arm64 header, image_size: the whole, rounded to 64 KiB (mkxnuimg.py writes it the same way)
 struct.pack_into('<Q', blob, 16, (len(blob) + 0xFFFF) & ~0xFFFF)
-
-# 去掉手动限频，让 governor 自动决定（cpufreq_gov=1 保留：它就是自动调频），
-# 并利用腾出的等长空格位原位写入 brightness_bridge=1 torch=3（供 SpringBoard 与 loader 注入 /product/camera flash）
-limit = b'cpufreq_gov=1 cpufreq_gov_big_max=2400000 cpufreq_gov_big_unlock=1'
-keep = b'cpufreq_gov=1 brightness_bridge=1 torch=3'
-torch_slot = b'brightness_bridge=1        '
-torch_fill = b'brightness_bridge=1 torch=3'
-blank_slot = b'cpufreq_gov=1' + b' ' * (len(limit) - len(b'cpufreq_gov=1'))
-if limit in blob:
-    i = blob.index(limit)
-    blob[i:i + len(limit)] = keep + b' ' * (len(limit) - len(keep))
-    print('cmdline: 去掉手动限频，原位加入 brightness_bridge=1 torch=3')
-elif torch_slot in blob and b'torch=' not in blob:
-    i = blob.index(torch_slot)
-    blob[i:i + len(torch_slot)] = torch_fill
-    print('cmdline: 在 brightness_bridge=1 后的空格槽位原位加入 torch=3')
-elif blank_slot in blob and b'brightness_bridge=' not in blob:
-    i = blob.index(blank_slot)
-    blob[i:i + len(blank_slot)] = keep + b' ' * (len(blank_slot) - len(keep))
-    print('cmdline: 在 cpufreq_gov=1 后的空格槽位原位加入 brightness_bridge=1 torch=3')
-else:
-    print('cmdline: 未修改 cpufreq_gov/brightness_bridge/torch（基底可能已包含或格式不同）')
 
 open(out, 'wb').write(blob)
 print('基底 kernel 条目：%d 字节；新内核：%d 字节；payload 条目重排后 kernel 段：%d 字节' %
