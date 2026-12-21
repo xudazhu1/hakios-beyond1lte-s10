@@ -1109,9 +1109,38 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/*
+ * gl969: how long a side-button press is held before its release.
+ * gl968 sent Consumer Power (0x30) down and up at the same instant and the screen only reacted when the
+ * button was pressed for longer.  Apple's own HID button timing in kelvindaniyar/iphone-link
+ * (rust-v4/crates/iphone-link-apple/src/hid.rs) calibrates the SpringBoard power lock at 500 ms
+ * press-and-hold (LOCK_HOLD_DURATION_MS = 500), below the ~1000 ms Siri long press.  Every press is
+ * therefore held 520 ms here (down, 520 ms, up) on a serial queue, so the input thread is not blocked
+ * and the real release (which may be lost on the S10's PMIC INT1) does not matter.
+ */
+#define LOCK_HOLD_US    520000ull
 #define LOCK_BOUNCE_US  250000ull
 static bool lock_have_release, lock_have_press;
 static uint64_t lock_last_release_us, lock_last_press_us;
+static dispatch_queue_t lock_button_queue;
+static IOHIDServiceClientRef lock_button_buttons;
+
+static void
+lock_button_send(bool down)
+{
+	IOHIDEventRef event;
+
+	if (lock_button_buttons == NULL) {
+		return;
+	}
+	event = IOHIDEventCreateKeyboardEvent(NULL, mach_absolute_time(), HID_PAGE_CONSUMER, HID_USAGE_POWER, down, 0);
+	if (event == NULL) {
+		return;
+	}
+	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	IOHIDVirtualServiceClientDispatchEvent(lock_button_buttons, event);
+	CFRelease(event);
+}
 
 static void
 publish_lock_button(bool down)
@@ -1159,15 +1188,13 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
 		/*
-		 * gl968: the side button as a short native press. The S10's PMIC INT1 (hakios.exynos_keys.c) reports
-		 * 0x01 (press) and 0x02 (release) on the switch's edges; gl967's log showed "power up (INT1 02)" at
-		 * 23:03:49.546 and a "power down (INT1 01)" 89 ms later with no release after it, so backboardd kept
-		 * the button down (last "[Button] Lock page:0xC usage:0x30 ... down" at 23:03:49.747) and SpringBoard's
-		 * long-press path asked for Siri (com.apple.assistant.analytics, com.apple.siri.client_lite at
-		 * 23:04:05.959/23:04:05.985). So a press gives SpringBoard one Consumer Power (0x30) key down and at
-		 * once its up -- the native short press that locks or wakes with SpringBoard's own transitions -- and
-		 * never a held key; the real release only settles the notification state, and a press within 250 ms
-		 * of a release or of the previous press (switch bounce) is dropped. Long-press Siri is not wanted.
+		 * gl969: the side button is a Consumer Power (0x30) press held for LOCK_HOLD_US (520 ms) and
+		 * released, on its own serial queue (kelvindaniyar/iphone-link's calibrated 500 ms SpringBoard
+		 * hold, under the ~1000 ms Siri long press). The S10's PMIC INT1 also bounces: gl967's log had
+		 * "power up (INT1 02)" at 23:03:49.546 followed 89 ms later by "power down (INT1 01)" with no
+		 * release after it, which left SpringBoard holding the button into Siri. So a real release only
+		 * updates the notification and the bounce time, and a press within 250 ms of a release (or during
+		 * the synthetic hold) is dropped.
 		 */
 		uint64_t at_us;
 
@@ -1179,20 +1206,23 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 		}
 		at_us = micros(t->time);
 		if ((lock_have_release && at_us - lock_last_release_us < LOCK_BOUNCE_US) ||
-		    (lock_have_press && at_us - lock_last_press_us < LOCK_BOUNCE_US)) {
+		    (lock_have_press && at_us - lock_last_press_us < LOCK_HOLD_US + LOCK_BOUNCE_US)) {
 			return;
 		}
 		lock_have_press = true;
 		lock_last_press_us = at_us;
-		publish_lock_button(false);
-		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, HID_USAGE_POWER, true, 0);
-		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-		IOHIDVirtualServiceClientDispatchEvent(buttons, event);
-		CFRelease(event);
-		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, HID_USAGE_POWER, false, 0);
-		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
-		IOHIDVirtualServiceClientDispatchEvent(buttons, event);
-		CFRelease(event);
+		if (lock_button_queue == NULL) {
+			return;
+		}
+		dispatch_async(lock_button_queue, ^{
+			lock_button_send(true);
+			publish_lock_button(true);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(LOCK_HOLD_US * NSEC_PER_USEC)),
+			    lock_button_queue, ^{
+				lock_button_send(false);
+				publish_lock_button(false);
+			});
+		});
 		return;
 	}
 	if (usage == 0) {
@@ -1803,6 +1833,8 @@ input_thread(__unused void *arg)
 	if (screen != NULL) {
 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false, NULL);
 	}
+	lock_button_buttons = buttons;
+	lock_button_queue = dispatch_queue_create("hakios.button", DISPATCH_QUEUE_SERIAL);
 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
 	hid_client = client;            /* the sensors' services are made on it too (sensors_thread()) */
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
