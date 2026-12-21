@@ -86,7 +86,7 @@ phone_diag(NSString *message)
 	char line[1024];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl957-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl958-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -165,6 +165,70 @@ dialable_number(NSString *text)
 		}
 	}
 	return number;
+}
+
+/*
+ * gl958: the system image's MobilePhone.app/Info.plist has only "audio" in UIBackgroundModes,
+ * and overlaying a modified Info.plist with bindfs over the app bundle made lsd/installd fail to
+ * register MobilePhone when the LaunchServices database was rebuilt (the Phone app disappeared
+ * from the home screen).  Leave the bundle on disk pristine and add "voip" in-process instead:
+ * CallKit checks the app's own NSBundle before a public CXCallController transaction.
+ */
+static NSBundle *phone_main_bundle;
+static id (*original_object_for_info_key)(id, SEL, NSString *);
+static NSDictionary *(*original_info_dictionary)(id, SEL);
+
+static NSArray *
+modes_with_voip(id modes)
+{
+	if (![modes isKindOfClass:NSArray.class]) {
+		return @[ @"voip" ];
+	}
+	if ([modes containsObject:@"voip"]) {
+		return modes;
+	}
+	NSMutableArray *copy = [modes mutableCopy];
+	[copy addObject:@"voip"];
+	return copy;
+}
+
+static id
+phone_object_for_info_key(NSBundle *self, SEL command, NSString *key)
+{
+	id value = original_object_for_info_key(self, command, key);
+	if (self == phone_main_bundle && [key isEqualToString:@"UIBackgroundModes"]) {
+		return modes_with_voip(value);
+	}
+	return value;
+}
+
+static NSDictionary *
+phone_info_dictionary(NSBundle *self, SEL command)
+{
+	NSDictionary *dictionary = original_info_dictionary(self, command);
+	if (self == phone_main_bundle && dictionary != nil) {
+		id modes = dictionary[@"UIBackgroundModes"];
+		NSMutableDictionary *copy = [dictionary mutableCopy];
+		copy[@"UIBackgroundModes"] = modes_with_voip(modes);
+		return copy;
+	}
+	return dictionary;
+}
+
+static void
+install_phone_info_plist_voip(void)
+{
+	phone_main_bundle = [NSBundle mainBundle];
+	Method method = class_getInstanceMethod(NSBundle.class, @selector(objectForInfoDictionaryKey:));
+	Method dictionary = class_getInstanceMethod(NSBundle.class, @selector(infoDictionary));
+	if (method == NULL || dictionary == NULL) {
+		phone_diag(@"NSBundle info plist selectors unavailable");
+		return;
+	}
+	original_object_for_info_key = (void *)method_getImplementation(method);
+	original_info_dictionary = (void *)method_getImplementation(dictionary);
+	method_setImplementation(method, (IMP)phone_object_for_info_key);
+	method_setImplementation(dictionary, (IMP)phone_info_dictionary);
 }
 
 /* ---- CallKit provider in MobilePhone: native UI, kernel VoLTE underneath ---- */
@@ -933,6 +997,7 @@ install_phone_keypad(void)
 	if (strcmp(getprogname(), "MobilePhone") != 0) {
 		return;
 	}
+	install_phone_info_plist_voip();
 	if (access("/redwood/bin/callservicesd", X_OK) == 0) {
 		/* Install before UIApplicationMain builds the tab bar, as UMI does. */
 		Class phone = objc_lookUpClass("MobilePhoneApplication");
