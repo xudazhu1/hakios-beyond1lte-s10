@@ -835,6 +835,9 @@ struct service {
 	uint64_t sent_us;               /* a sensor's: when its last event went out */
 };
 
+/* temporary gl978 diagnostics: the ambient light service and what reaches it */
+static struct service * als_service;
+
 static void sensor_rates_changed(void);
 
 /* touch_fault=1: the touch screen first made answers no "PrimaryUsagePage" (tests the remake) */
@@ -847,6 +850,18 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 	static CFMutableSetRef asked;
 	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
 
+	if ((struct service *)refcon == als_service) {
+		static CFMutableSetRef als_asked;
+		if (als_asked == NULL) {
+			als_asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+		}
+		if (!CFSetContainsValue(als_asked, key)) {
+			char kname[96] = "?";
+			CFSetAddValue(als_asked, key);
+			CFStringGetCString(key, kname, sizeof(kname), kCFStringEncodingUTF8);
+			say("hakios: als diag: query %s -> %s\n", kname, value ? "value" : "NULL");
+		}
+	}
 	if (touch_fault && ((struct service *)refcon)->judged == false && CFEqual(key, CFSTR("PrimaryUsagePage")) &&
 	    CFDictionaryContainsKey(((struct service *)refcon)->properties, CFSTR("DisplayIntegrated"))) {
 		return NULL;
@@ -884,6 +899,17 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	char name[96] = "?", text[160] = "?";
 	CFStringRef description;
 
+	if ((struct service *)refcon == als_service && key != NULL) {
+		CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+		description = value ? CFCopyDescription(value) : NULL;
+		if (description != NULL) {
+			CFStringGetCString(description, text, sizeof(text), kCFStringEncodingUTF8);
+			CFRelease(description);
+		}
+		if (!CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) || text[0] != '?') {
+			say("hakios: als diag: set %s = %s\n", name, text);
+		}
+	}
 	/* the last thing the event server does when it opens a service; see make_service() */
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
@@ -1248,6 +1274,13 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 		event = (IOHIDEventRef)CFRetain(made->last);
 	}
 	pthread_mutex_unlock(&orientation_lock);
+	if (made != NULL && made == als_service) {
+		static unsigned n;
+		if (n++ < 40 || n % 100 == 0) {
+			say("hakios: als diag: copyEvent type=%u -> %s (last_type=%u)\n", type, event ? "event" : "none",
+			    made->last_type);
+		}
+	}
 	return event;
 }
 
@@ -1556,6 +1589,9 @@ make_light_service(IOHIDEventSystemClientRef client)
 	CFDictionarySetValue(light, CFSTR("ColorSupport"), kCFBooleanFalse);
 	sensor.light = make_service_with(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
 	    HID_USAGE_AMBIENT_LIGHT, false, light, &sensor.light_made);
+	if (sensor.light_made != NULL) {
+		als_service = sensor.light_made;
+	}
 	CFRelease(one);
 	CFRelease(light);
 	return sensor.light != NULL;
@@ -1614,6 +1650,7 @@ sensors_thread(void *arg)
 			client = NULL;
 		}
 	}
+	say("hakios: als diag: early light service %p (client %p)\n", (void *)sensor.light, (void *)client);
 	while (hid_client == NULL) {
 		usleep(100000);
 	}
@@ -1655,13 +1692,28 @@ sensors_thread(void *arg)
 		case HAKIOS_SENSOR_LIGHT: {
 			uint32_t lux = (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]);
 			uint32_t diff = lux > lux_sent ? lux - lux_sent : lux_sent - lux;
+			static uint32_t diag_lux = UINT32_MAX;
+			static uint64_t diag_at;
+			static unsigned diag_n;
+			uint32_t diag_diff = diag_lux == UINT32_MAX ? 0 : (lux > diag_lux ? lux - diag_lux : diag_lux - lux);
 
+			if (diag_n < 50 && (diag_lux == UINT32_MAX || diag_diff >= 2 || now_us - diag_at >= 2000000)) {
+				say("hakios: als diag: sample lux=%u cct=%d interval=%lld light=%p\n", lux, s.v[1],
+				    (long long)(sensor.light_made ? sensor.light_made->interval_us : -2), (void *)sensor.light);
+				diag_lux = lux;
+				diag_at = now_us;
+				diag_n++;
+			}
 			/* on a change of more than 5 % (or 2 lux), and once a second anyway */
 			if (sensor.light != NULL && (lux_sent == UINT32_MAX || diff * 20 > lux_sent || diff > 2 ||
 			    now_us - lux_at > 1000000)) {
+				static unsigned sends;
 				event = IOHIDEventCreateAmbientLightSensorEvent(NULL, s.time, lux, 0);
 				IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, (double)lux);
 				sensor_send(sensor.light, sensor.light_made, event, HID_EVENT_ALS);
+				if (sends++ < 60 || sends % 100 == 0) {
+					say("hakios: als diag: send lux=%u (n=%u)\n", lux, sends);
+				}
 				lux_sent = lux;
 				lux_at = now_us;
 			}
