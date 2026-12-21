@@ -20,8 +20,6 @@
  *     snapshot_output_format().
  *   - Where CoreAnimation draws with its software renderer (QEMU; the phone without gpu=1) the
  *     "vibrant" views draw their content as it is: see plain_vibrancy().
- *   - A press of the side button that is long over is not taken for a long press (Siri) because
- *     SpringBoard was busy waking the display: see lock_long_press().
  *   - A long press on the lock screen's wallpaper does not open the poster switcher, which the
  *     window server here shows as a black screen: see poster_switcher_allowed().
  *   - With brightness_bridge=1 the brightness the user sets reaches the panel, which CoreBrightness
@@ -1588,63 +1586,6 @@ ui_lite(void)
 	say("hakios: SpringBoard: ui_lite=%c: Reduce Transparency and Reduce Motion %s\n", argument[0], on == kCFBooleanTrue ? "on" : "off");
 }
 
-/* ---- the side button's long press ---------------------------------------------------------------- */
-
-/*
- * -[SBLockHardwareButton longPress:] is what the side button's long press recognizer calls: Siri
- * (here, its "turn on Siri" sheet, nobody having turned it on). The recognizer is a timer of
- * SpringBoard's own: started when the main thread sees the press, stopped when it sees the release
- * -- and a release it has not got round to is no release. A press of the side button with the
- * display off wakes the display from inside the handling of that very press, which on an iPhone
- * takes no time. Here it takes as long as the software renderer needs for the first picture of the
- * lock screen: a tenth of a second on the phone, a second under QEMU. That is longer than a long
- * press, so there every wake by the button (and by a tap, which is a press of that button made in
- * inject.c) ended with Siri's sheet over the lock screen, however short the press had been.
- * Where the button's events come from -- inject.c, in backboardd -- it is known whether the button
- * is still held; a long press of a button that is not is dropped here.
- */
-#define GESTURE_BEGAN                   1       /* UIGestureRecognizerState */
-#define GESTURE_ENDED                   3       /* and cancelled, failed after it */
-
-static void (*original_lock_long_press)(id self, SEL selector, id recognizer);
-
-static bool
-lock_button_held(void)
-{
-	static int token = NOTIFY_TOKEN_INVALID;
-	uint64_t state = 0;
-
-	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.button.lock", &token) != NOTIFY_STATUS_OK) {
-		token = NOTIFY_TOKEN_INVALID;
-		return true;
-	}
-	/* 1 = released; held, or not known: as SpringBoard has it */
-	return notify_get_state(token, &state) != NOTIFY_STATUS_OK || state != 1;
-}
-
-static void
-lock_long_press(id self, SEL selector, id recognizer)
-{
-	static bool dropping;
-	SEL state_selector = sel_registerName("state");
-	long state = recognizer != NULL && class_getInstanceMethod(object_getClass(recognizer), state_selector) != NULL ?
-	    ((long (*)(id, SEL))objc_msgSend)(recognizer, state_selector) : 0;
-
-	if (state == GESTURE_BEGAN) {
-		dropping = !lock_button_held();
-		if (dropping) {
-			say("hakios: SpringBoard: a long press of the side button, which was released long ago: dropped\n");
-		}
-	}
-	if (dropping) {
-		if (state >= GESTURE_ENDED) {
-			dropping = false;
-		}
-		return;
-	}
-	original_lock_long_press(self, selector, recognizer);
-}
-
 /*
  * (hakios, metal 399) The frame rate on the panel follows the display. The kernel draws it straight into
  * the buffer the display controller scans, so it outlives the lock screen and stays readable on a
@@ -1711,18 +1652,10 @@ fps_overlay_follow(unsigned tries)
 /* ---- the side button: lock and wake ------------------------------------------------------------- */
 
 /*
- * (gl967) The side button is the PMIC's PWRON -- S2MPS19's INT1, bit 0 pressed and bit 1 released (the kernel's
- * drivers/input/hakios.exynos_keys.c). inject.c, in backboardd, gives it to iOS as a Consumer Power (0x30)
- * HID key, the way it gives the volume keys their own usages, so SpringBoard's native SBLockHardwareButton
- * path locks and wakes the screen (with its own lock-screen and backlight transitions). It still publishes
- * the held/released state as the Darwin notification com.hakios.button.lock for lock_long_press above,
- * which drops a long press whose button was let go long ago; SpringBoard no longer calls the lock screen
- * manager itself for this button.
- *
- * What this iOS has, found by asking the classes at start-up and then by trying
- * (docs/KEYS-2026-12-10.zh.md): lockUIFromSource:withOptions:completion: to lock,
- * setBacklightState:source: with Off = 3, screenIsOn to tell lit from dark. The three names the older
- * iOSes used (lockScreenWithAnimation:, lockScreenAndShowHUDForDuration:, lockScreen) are not there.
+ * (gl970) The side button (gpa2-4 on the S10) is read as a real key level by hakios.exynos_keys.c and
+ * inject.c gives every down and up to iOS as a Consumer Power (0x30) HID key, unmodified: SpringBoard's
+ * native SBLockHardwareButton path handles short press (lock/wake), long press (Siri) and repeated presses.
+ * SpringBoard no longer hooks longPress:. The tap on a dark screen keeps its own wake() below.
  */
 
 static void
@@ -4761,8 +4694,6 @@ hakios_springboard_init(void)
 	wallpaper_cache();
 	status_bar_fallback_is_split();
 	wallpaper_freeze();
-	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
-	    (IMP)lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
 	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
@@ -4788,10 +4719,10 @@ hakios_springboard_init(void)
 	    0x1c48c2cf4UL, (IMP)ring_charging_level);
 	battery_lvl = (IMP)original_battery_level;
 	battery_st  = (IMP)original_battery_state;
-	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
+	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, "
 	    "battery level %s, battery state %s, poster switcher %s\n",
 	    activation ? "answered here" : "NOT replaced", original_set_setup_required_reason ? "refused" : "NOT replaced",
-	    snapshot_format ? "as JPEG" : "NOT changed", original_lock_long_press ? "checked" : "NOT checked",
+	    snapshot_format ? "as JPEG" : "NOT changed",
 	    battery_lvl ? "from QG" : "NOT replaced", battery_st ? "from QG" : "NOT replaced",
 	    poster_switcher ? "not offered" : "NOT withheld");
 	/*
