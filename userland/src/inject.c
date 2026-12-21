@@ -764,47 +764,167 @@ harmony_fixes(void)
 	}
 }
 
-/* temporary gl979 diagnostics: where CoreBrightness' ALS handling stops */
-static IMP orig_ab_addhid, orig_ab_handleals, orig_dc_addhid, orig_alsevent_init;
+/* temporary gl980 diagnostics: what CoreBrightness makes of the ALS service, and where its events go */
+struct __IOHIDEvent;
+struct __IOHIDEventSystemClient;
+struct __IOHIDServiceClient;
+extern Boolean IOHIDServiceClientConformsTo(struct __IOHIDServiceClient *service, uint64_t usagePage, uint64_t usage);
+extern CFTypeRef IOHIDServiceClientGetRegistryID(struct __IOHIDServiceClient *service);
 
-static id
+static IMP orig_ab_addhid, orig_ab_handle, orig_dc_addhid, orig_dc_handle;
+static IMP orig_alsevent_init, orig_als_service_init, orig_als_service_set_event, orig_als_service_update;
+
+static void *
+diag_ivar(id self, const char *name)
+{
+	Class cls = self != nil ? object_getClass(self) : nil;
+	Ivar ivar = cls != NULL ? class_getInstanceVariable(cls, name) : NULL;
+
+	return ivar != NULL ? *(void **) ((char *) self + ivar_getOffset(ivar)) : NULL;
+}
+
+static BOOL
 diag_ab_addhid(id self, SEL selector, id argument)
 {
 	static unsigned calls;
-	if (calls++ < 8) {
-		say("hakios: als diag: CBABModuleiOS addHIDServiceClient self=%p service=%p\n", self, argument);
+	unsigned n = calls++;
+	BOOL result;
+
+	if (n < 10) {
+		struct __IOHIDServiceClient *service = (struct __IOHIDServiceClient *) argument;
+		Boolean conforms = IOHIDServiceClientConformsTo(service, 0xff00, 4);
+		CFTypeRef rid = IOHIDServiceClientGetRegistryID(service);
+		int64_t value = 0;
+		char desc[96] = "?";
+		CFMutableDictionaryRef matching = NULL;
+		io_service_t ios = 0;
+		id arr;
+		unsigned long arr_count = 0;
+
+		if (rid != NULL) {
+			CFStringRef d = CFCopyDescription(rid);
+
+			if (d != NULL) {
+				CFStringGetCString(d, desc, sizeof(desc), kCFStringEncodingUTF8);
+				CFRelease(d);
+			}
+			if (CFGetTypeID(rid) == CFNumberGetTypeID()) {
+				CFNumberGetValue((CFNumberRef) rid, kCFNumberSInt64Type, &value);
+			}
+		}
+		if (value != 0) {
+			matching = IORegistryEntryIDMatching((uint64_t) value);
+			if (matching != NULL) {
+				ios = IOServiceGetMatchingService(0, matching);
+			}
+		}
+		arr = (id) diag_ivar(self, "_alsServiceClients");
+		if (arr != nil) {
+			arr_count = ((unsigned long (*)(id, SEL)) objc_msgSend)(arr, sel_registerName("count"));
+		}
+		say("hakios: als diag: AB addHID n=%u self=%p svc=%p conforms=%d rid=%p[%s] type=%lu val=%lld ios=%u arr=%lu aabc=%p\n",
+		    n, self, argument, (int) conforms, rid, desc, rid ? (unsigned long) CFGetTypeID(rid) : 0UL,
+		    (long long) value, (unsigned) ios, arr_count, diag_ivar(self, "_AABC"));
+		if (ios != MACH_PORT_NULL) {
+			IOObjectRelease(ios);
+		}
+		if (matching != NULL) {
+			CFRelease(matching);
+		}
 	}
-	return orig_ab_addhid ? ((id (*)(id, SEL, id)) orig_ab_addhid)(self, selector, argument) : nil;
+	result = orig_ab_addhid ? ((BOOL (*)(id, SEL, id)) orig_ab_addhid)(self, selector, argument) : NO;
+	if (n < 10) {
+		say("hakios: als diag: AB addHID n=%u -> %d aabc_after=%p\n", n, (int) result, diag_ivar(self, "_AABC"));
+	}
+	return result;
 }
 
-static id
-diag_ab_handleals(id self, SEL selector, id argument)
+static BOOL
+diag_ab_handle(id self, SEL selector, struct __IOHIDEvent *event, struct __IOHIDServiceClient *service)
 {
 	static unsigned calls;
-	if (calls++ < 20) {
-		say("hakios: als diag: CBABModuleiOS handleALSEvent self=%p event=%p\n", self, argument);
+
+	if (calls++ < 12) {
+		say("hakios: als diag: AB handleHIDEvent self=%p event=%p svc=%p\n", self, event, service);
 	}
-	return orig_ab_handleals ? ((id (*)(id, SEL, id)) orig_ab_handleals)(self, selector, argument) : nil;
+	return orig_ab_handle ?
+	    ((BOOL (*)(id, SEL, struct __IOHIDEvent *, struct __IOHIDServiceClient *)) orig_ab_handle)(self, selector, event,
+		service) : NO;
 }
 
-static id
+static BOOL
 diag_dc_addhid(id self, SEL selector, id argument)
 {
 	static unsigned calls;
 	if (calls++ < 8) {
-		say("hakios: als diag: CBDisplayContaineriOS addHIDServiceClient self=%p service=%p\n", self, argument);
+		say("hakios: als diag: DC addHIDServiceClient self=%p service=%p\n", self, argument);
 	}
-	return orig_dc_addhid ? ((id (*)(id, SEL, id)) orig_dc_addhid)(self, selector, argument) : nil;
+	return orig_dc_addhid ? ((BOOL (*)(id, SEL, id)) orig_dc_addhid)(self, selector, argument) : NO;
+}
+
+static BOOL
+diag_dc_handle(id self, SEL selector, struct __IOHIDEvent *event, struct __IOHIDServiceClient *service)
+{
+	static unsigned calls;
+
+	if (calls++ < 12) {
+		say("hakios: als diag: DC handleHIDEvent self=%p event=%p svc=%p\n", self, event, service);
+	}
+	return orig_dc_handle ?
+	    ((BOOL (*)(id, SEL, struct __IOHIDEvent *, struct __IOHIDServiceClient *)) orig_dc_handle)(self, selector, event,
+		service) : NO;
 }
 
 static id
-diag_alsevent_init(id self, SEL selector, id event)
+diag_alsevent_init(id self, SEL selector, struct __IOHIDEvent *event, struct __IOHIDServiceClient *service)
 {
 	static unsigned calls;
-	if (calls++ < 20) {
-		say("hakios: als diag: CBALSEvent initWithHIDEvent self=%p event=%p\n", self, event);
+	id result = orig_alsevent_init ?
+	    ((id (*)(id, SEL, struct __IOHIDEvent *, struct __IOHIDServiceClient *)) orig_alsevent_init)(self, selector, event,
+		service) : nil;
+
+	if (calls++ < 12) {
+		say("hakios: als diag: CBALSEvent init self=%p event=%p svc=%p -> %p\n", self, event, service, result);
 	}
-	return orig_alsevent_init ? ((id (*)(id, SEL, id)) orig_alsevent_init)(self, selector, event) : nil;
+	return result;
+}
+
+static id
+diag_als_service_init(id self, SEL selector, struct __IOHIDServiceClient *service)
+{
+	static unsigned calls;
+	id result = orig_als_service_init ?
+	    ((id (*)(id, SEL, struct __IOHIDServiceClient *)) orig_als_service_init)(self, selector, service) : nil;
+
+	if (calls++ < 12) {
+		say("hakios: als diag: CBALSService init self=%p svc=%p -> %p\n", self, service, result);
+	}
+	return result;
+}
+
+static void
+diag_als_service_set_event(id self, SEL selector, struct __IOHIDEvent *event)
+{
+	static unsigned calls;
+
+	if (calls++ < 12) {
+		say("hakios: als diag: CBALSService setEvent self=%p event=%p\n", self, event);
+	}
+	if (orig_als_service_set_event != NULL) {
+		((void (*)(id, SEL, struct __IOHIDEvent *)) orig_als_service_set_event)(self, selector, event);
+	}
+}
+
+static BOOL
+diag_als_service_update(id self, SEL selector)
+{
+	static unsigned calls;
+	BOOL result = orig_als_service_update ? ((BOOL (*)(id, SEL)) orig_als_service_update)(self, selector) : NO;
+
+	if (calls++ < 12) {
+		say("hakios: als diag: CBALSService updateEventData self=%p -> %d\n", self, (int) result);
+	}
+	return result;
 }
 
 static void
@@ -823,36 +943,6 @@ diag_hook(const char *clsname, const char *selname, IMP replacement, IMP *origin
 }
 
 static void
-diag_dump_class(const char *name)
-{
-	Class cls = objc_getClass(name);
-	Method *methods;
-	Ivar *ivars;
-	unsigned count, i;
-
-	if (cls == NULL) {
-		say("hakios: als diag: class %s missing\n", name);
-		return;
-	}
-	methods = class_copyMethodList(cls, &count);
-	say("hakios: als diag: class %s methods=%u\n", name, count);
-	for (i = 0; methods != NULL && i < count && i < 80; i++) {
-		say("hakios: als diag: method %s %s enc=%s\n", name, sel_getName(method_getName(methods[i])),
-		    method_getTypeEncoding(methods[i]) ? method_getTypeEncoding(methods[i]) : "?");
-	}
-	free(methods);
-	ivars = class_copyIvarList(cls, &count);
-	if (ivars != NULL) {
-		say("hakios: als diag: class %s ivars=%u\n", name, count);
-		for (i = 0; i < count && i < 40; i++) {
-			say("hakios: als diag: ivar %s %s off=%td type=%s\n", name, ivar_getName(ivars[i]) ? ivar_getName(ivars[i]) : "?",
-			    ivar_getOffset(ivars[i]), ivar_getTypeEncoding(ivars[i]) ? ivar_getTypeEncoding(ivars[i]) : "?");
-		}
-		free(ivars);
-	}
-}
-
-static void
 als_debug_hooks(void)
 {
 	static bool installed;
@@ -865,14 +955,14 @@ als_debug_hooks(void)
 		usleep(100000);
 	}
 	installed = true;
-	diag_dump_class("CBABModuleiOS");
-	diag_dump_class("CBALSEvent");
-	diag_dump_class("CBALSService");
-	diag_dump_class("CBDisplayContaineriOS");
 	diag_hook("CBABModuleiOS", "addHIDServiceClient:", (IMP)diag_ab_addhid, &orig_ab_addhid);
-	diag_hook("CBABModuleiOS", "handleALSEvent:", (IMP)diag_ab_handleals, &orig_ab_handleals);
+	diag_hook("CBABModuleiOS", "handleHIDEvent:from:", (IMP)diag_ab_handle, &orig_ab_handle);
 	diag_hook("CBDisplayContaineriOS", "addHIDServiceClient:", (IMP)diag_dc_addhid, &orig_dc_addhid);
-	diag_hook("CBALSEvent", "initWithHIDEvent:", (IMP)diag_alsevent_init, &orig_alsevent_init);
+	diag_hook("CBDisplayContaineriOS", "handleHIDEvent:from:", (IMP)diag_dc_handle, &orig_dc_handle);
+	diag_hook("CBALSEvent", "initWithHIDEvent:andService:", (IMP)diag_alsevent_init, &orig_alsevent_init);
+	diag_hook("CBALSService", "initWithHIDALSServiceClient:", (IMP)diag_als_service_init, &orig_als_service_init);
+	diag_hook("CBALSService", "setEvent:", (IMP)diag_als_service_set_event, &orig_als_service_set_event);
+	diag_hook("CBALSService", "updateEventData", (IMP)diag_als_service_update, &orig_als_service_update);
 }
 
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
