@@ -16,12 +16,12 @@
  * The offsets are the vendor header's: cores 0-3 at 0x1044/0x10c4/0x1144/0x11c4,
  * 4-5 at 0x1344/0x13c4, 6-7 at 0x1544/0x15c4.
  *
- * halt_all_cpus() calls hakios_exynos_halt_off() on the way to a halt or a restart. Samsung's exynos-reboot.c for
- * the 9820 (the #else of CONFIG_SOC_EXYNOS9810) restarts with the PMU's SWRESET +0x3A00, bit 1 written, after
- * RST_STAT +0x0404 = 0, and powers off by stopping the APM and clearing bit 8 of PS_HOLD_CONTROL +0x030C. The
- * phone's device tree (exynos9820.dts, exynos,reboot) gives that PMU as pmu_base = 0x15860000 = EXYNOS_PMU_PA.
- * INFORM2/3 (+0x808/+0x80C) are set to Samsung's "normal restart" words before SWRESET: S-Boot keeps them across
- * a software reset and reads INFORM3 0x12345670 as a normal boot (xnuloader/sboot/hw.h, sec_reboot.c).
+ * reboot_kernel()'s S10 end (and halt_all_cpus()) calls hakios_exynos_halt_off(). Samsung's exynos-reboot.c for
+ * the 9820 (the #else of CONFIG_SOC_EXYNOS9810) restarts with the PMU's SWRESET +0x3A00 and powers off by stopping
+ * the APM and clearing bit 8 of PS_HOLD_CONTROL +0x030C. The phone's device tree (exynos9820.dts, exynos,reboot)
+ * gives that PMU as pmu_base = 0x15860000 = EXYNOS_PMU_PA. This board resets through SWRESET +0x3A00 = 3, the
+ * word the S10's uH writes (docs/BUG-EL2-EARLYMEM-SRESET.md); that document also records that touching PMU
+ * 0x400-0x43F (RST_STAT) at run time hangs, so those registers and INFORM2/3 are left alone.
  *
  * Boot-arg cpu9820_prep=0 turns the CPU_ON preparation off; cpu9820_lpm=0 skips the CPUCL/short-stop/Q-channel
  * writes and cpu9820_lpm_{mux,stop,drcg,qch}=0 skip their groups.
@@ -47,15 +47,10 @@
 #define GRP2_BID_CLEAR_PEND     0x0208u
 #define CORE_INT_EN_BIT         (1u << 3)
 
-#define PMU_RST_STAT            0x0404u
-#define PMU_INFORM2             0x0808u
-#define PMU_INFORM3             0x080Cu
 #define PMU_PS_HOLD_CONTROL     0x030Cu
 #define PMU_PS_HOLD_EN          (1u << 8)
 #define PMU_SWRESET             0x3A00u
-#define PMU_SWRESET_TRIGGER     (1u << 1)
-#define PMU_INFORM2_NORMAL      0x12345678u
-#define PMU_INFORM3_NORMAL      0x12345670u
+#define PMU_SWRESET_VALUE       3u      /* SWRESET bit 0 | bit 1: what the S10's uH writes */
 
 static const uint32_t core_int_en[8] = {
 	0x1044, 0x10C4, 0x1144, 0x11C4,         /* A55 0-3 */
@@ -259,51 +254,38 @@ hakios_psci_cpu_on_prepare(__unused int cpu, uint32_t mpidr)
 static void
 pmu_swreset(void)
 {
-	say("gl972: pmu_swreset: write SWRESET 0x%x = 3\n", PMU_SWRESET);
-	delay(50000);
-	wr(pmu, PMU_SWRESET, 3u);       /* bit 0 | bit 1: the word the S10's uH writes to reset the SoC */
+	wr(pmu, PMU_SWRESET, PMU_SWRESET_VALUE);
 	__builtin_arm_dsb(0xF);
-	say("gl972: pmu_swreset: SWRESET written\n");
 }
 
 /*
- * halt_all_cpus() / reboot_kernel() on the Galaxy S10: a halt releases PS_HOLD (the PMIC drops PWRHOLD), a restart
- * writes SWRESET. Both ask the APM to stop first, as Samsung's exynos_acpm_reboot() does. Should the phone still be
- * running a second after PS_HOLD went low (a charger feeds the system, or it did not take), it is restarted instead,
- * which is what Samsung's sec_power_off() does with a cable attached: S-Boot shows its charging screen. That also
- * keeps a failed halt from leaving the last frame on the panel. Never returns: the reset takes effect, or the CPU waits.
+ * reboot_kernel()'s S10 end (and halt_all_cpus()): a halt releases PS_HOLD (the PMIC drops PWRHOLD), a
+ * restart writes SWRESET. Both ask the APM to stop first, as Samsung's exynos_acpm_reboot() does. Should the
+ * phone still be running a second after PS_HOLD went low (a charger feeds the system, or it did not take),
+ * it is restarted instead, which is what Samsung's sec_power_off() does with a cable attached: S-Boot shows
+ * its charging screen. That also keeps a failed halt from leaving the last frame on the panel. Never
+ * returns: the reset takes effect, or the CPU waits.
  *
- * RST_STAT (+0x404) is NOT touched: on this board reading PMU 0x400-0x43F at run time hangs (docs/BUG-EL2-EARLYMEM-SRESET.md).
+ * RST_STAT (+0x404) is NOT touched: on this board reading PMU 0x400-0x43F at run time hangs
+ * (docs/BUG-EL2-EARLYMEM-SRESET.md). SWRESET +0x3A00 gets 3, the word the S10's uH writes to reset the SoC
+ * (same document); exynos-reboot.c's 1<<1 alone was not tried on this board.
  */
 void
 hakios_exynos_halt_off(boolean_t reboot)
 {
-	say("gl972: halt_off enter reboot=%d\n", reboot);
 	if (pmu == 0) {
 		pmu = ml_io_map(PMU_PA, PMU_SIZE);
 		if (pmu == 0) {
-			say("gl972: halt_off: PMU map failed\n");
 			return;
 		}
-		say("gl972: halt_off: PMU mapped %#lx\n", (unsigned long)pmu);
 	}
-	{
-		int error = hakios_acpm_stop();
-
-		say("gl972: halt_off: acpm_stop -> %d\n", error);
-	}
+	(void)hakios_acpm_stop();
 	if (!reboot) {
-		uint32_t v = rd(pmu, PMU_PS_HOLD_CONTROL);
-
-		say("gl972: halt_off: PS_HOLD_CONTROL %08x -> clear bit 8\n", v);
-		wr(pmu, PMU_PS_HOLD_CONTROL, v & ~PMU_PS_HOLD_EN);
+		wr(pmu, PMU_PS_HOLD_CONTROL, rd(pmu, PMU_PS_HOLD_CONTROL) & ~PMU_PS_HOLD_EN);
 		__builtin_arm_dsb(0xF);
-		say("gl972: halt_off: PS_HOLD low, wait 1 s\n");
 		delay(1000 * 1000);
-		say("gl972: halt_off: still running after 1 s, PS_HOLD %08x\n", rd(pmu, PMU_PS_HOLD_CONTROL));
 	}
 	pmu_swreset();
-	say("gl972: halt_off: after SWRESET, wfi forever\n");
 	for (;;) {
 		__asm__ volatile ("wfi");
 	}

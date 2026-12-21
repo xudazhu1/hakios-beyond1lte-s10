@@ -1,58 +1,45 @@
-# Galaxy S10 (beyond1lte) 真关机 / 真重启（gl971）
+# Galaxy S10 (beyond1lte) 真关机 / 真重启（gl971–gl973）
 
-状态：已编译打包，待在 S10 上刷机验证。
+状态：gl972 实机日志确认“重启”真正复位并重新开机；gl973 为清理临时日志后的交付版（待实机确认开机、重启、关机）。
 
-## 问题
+## 原问题与证据
 
-iOS 系统“关机 / 重启”时黑屏中间转圈 1–2 秒后停住，COM8 不掉。XNU 的关机/重启最终路径为：
+iOS “关机 / 重启”时黑屏转圈后停住、COM8 不掉。gl971 抓取 `logs/usb-console-gl971-3.txt`：
 
-`reboot_kernel()`（`bsd/kern/kern_shutdown.c`，sync / 卸载文件系统）
-→ `host_reboot()`（`osfmk/kern/machine.c`）
-→ `halt_all_cpus(reboot)`（`osfmk/arm64/machine_routines.c`）
-→ `PEHaltRestart()`（S10 上 `PE_halt_restart` 为 NULL，无实际硬件动作）
-→ `hakios_adreno_stop()`
-→ `hakios_exynos_halt_off(reboot)`
-→ `loader_exit_wanted(reboot)` → `loader_return()`（末尾 `for(;;) wfe`）。
+- line 9809 `Will be calling reboot(2) with flags: 0x0`；
+- line 9813 `launchd quiesce complete`；
+- 之后 36 秒内核仍运行：`cpufreq_gov` 打到 60 s、`acpm: tmu 33-36 C` 持续应答、line 9827-9859 正常启动慢核 CPU1-3（`small_cores_after=28`）；APM 一直未被停止，说明还没走到 `hakios_exynos_halt_off()` 的 `hakios_acpm_stop()`。XNU 标准 `printf` 不在 USB loader_log 中，所以看不到 `syncing disks` / `MACH Reboot`。
 
-gl970 及以前，S10 的 `hakios_exynos_halt_off()` 是 `drivers/core/hakios.stubs.c` 的空 stub（S9 的 `hakios.exynos_poweroff.c` 只在 boot-arg `halt_off=N` 且非 reboot 时动作），所以进程 1/BSD 侧做完 sync 后只停住 boot CPU，没有真正写复位或断电寄存器。旧日志（`logs/usb-console-gl941.txt`）中可见 `CPU halted` / `HALT: PEHaltRestartInternal(type=0)` 后再无复位、其它核与驱动继续打印。
+`refs/hackios-op8pro/docs/TODO.md` 与 `xnu/files/osfmk/arm64/loader_return.c:463` 记载同类 HakiOS 移植上 XNU 自己的 unmount 序列会在 HFS 数据卷停住；`docs/BUG-EL2-EARLYMEM-SRESET.md` line 215-219 记载 S10 上运行中访问 PMU `0x400-0x43F` 会挂死整机，uH 复位写 `0x15863A00 = 3`。
 
-## 原厂依据（Exynos 9820）
+## 最终实现（gl972 验证，gl973 清理日志）
 
-- `CruelKernel/samsung-exynos9820` `drivers/soc/samsung/exynos-reboot.c`，非 `CONFIG_SOC_EXYNOS9810` 分支：
-  - `SWRESET = 0x3A00`，`SWRESET_TRIGGER = (1 << 1)`，写 `2` 触发软复位；
-  - `RST_STAT = 0x0404`，复位前写 0；
-  - `PS_HOLD_CONTROL = 0x030C`，`PS_HOLD_EN = (1 << 8)`，清 bit 8 释放 PMIC 的 PWRHOLD（断电）；
-  - `exynos_reboot()` 先 `exynos_acpm_reboot()`（向 APM 发 ACPM STOP），再写 `RST_STAT`、`SWRESET`，随后 `wfi`；
-  - `exynos_power_off()` 等待电源键松开后同样停 ACPM，再清 `PS_HOLD_CONTROL` bit 8。
-- S10 设备树 `exynos9820.dts` 的 `exynos,reboot` 节点：`pmu_base = <0x15860000>`（即 `hakios.exynos9820_soc.h` 的 `EXYNOS_PMU_PA`）。
-- `include/linux/sec_ext.h`：`EXYNOS_PMU_PS_HOLD_CONTROL = 0x030C`，INFORM2/3 = `0x808` / `0x80C`。
-- `sec_reboot.c` / `sec_power_off()`：有 AC/USB/WPC 充电器或多次关机失败时改为软件复位（S-Boot 进入充电界面），无充电器才真断电。
-- `xnuloader/sboot/hw.h`：`INFORM_NORMAL = 0x12345670`，`INFORM2 = 0x12345678`；软件复位保留 INFORM2/3，S-Boot 按 INFORM3 选择 normal boot。
+XNU `bsd/kern/kern_shutdown.c` `reboot_kernel()`：对非 `RB_PANIC`/`RB_QUICK` 在进入 XNU unmount 序列前直接调用 `hakios_s10_fast_end(howto)`：
 
-## 实现（gl971）
+1. `sync_internal()`（有界 5 s）；
+2. 对所有 `hfs` 挂载点执行 `VFS_SYNC(MNT_WAIT, vfs_context_kernel())`；
+3. `hakios_adreno_stop()` / `hakios_wifi_stop()` / `hakios_adsp_stop()` / `hakios_mpss_stop()`；
+4. `hakios_exynos_halt_off((howto & RB_HALT) ? FALSE : TRUE)`，成功后机器立即复位或断电，不再进入后续 unmount。
 
 `drivers/soc/exynos/hakios.exynos9820_cpu.c`：
 
-- `PMU_SIZE` 从 `0x3000` 扩到 `0x4000`，映射覆盖 `SWRESET +0x3A00`。
-- `pmu_swreset()`：`RST_STAT = 0`，`INFORM2 = 0x12345678`，`INFORM3 = 0x12345670`，`SWRESET = (1 << 1)`，每步 `DSB`。
-- `hakios_exynos_halt_off(boolean_t reboot)`（被 XNU `halt_all_cpus()` 调用）：
-  - 必要时映射 PMU；
-  - `hakios_acpm_stop()` 停 APM；
-  - `reboot == TRUE`：直接 `pmu_swreset()`，真正复位进入 S-Boot 重新开机；
-  - `reboot == FALSE`：读改写 `PS_HOLD_CONTROL` 清 bit 8（PS_HOLD low）；若 1 秒后仍运行（接充电器，或 PS_HOLD 未生效）则 `pmu_swreset()`（与原厂 `sec_power_off()` 一致，接充电器时进入 S-Boot 充电界面，同时避免停在最后画面）；
-  - 最后 `wfi` 等待。
+- `PMU_SIZE = 0x4000`，覆盖 `SWRESET +0x3A00`；
+- `pmu_swreset()`：只写 `PMU SWRESET (0x3A00) = 3`（S10 uH 的复位写法）；**不写 `RST_STAT (0x404)`、不写 INFORM2/3**；
+- `hakios_exynos_halt_off(reboot)`：映射 PMU、`hakios_acpm_stop()`；`reboot=TRUE` 直接 `pmu_swreset()`；`reboot=FALSE` 清 `PS_HOLD_CONTROL (0x030C)` bit 8，等 1 秒仍未断电（接充电器或未生效）则 `pmu_swreset()`（S-Boot 充电/重启）；最后 `wfi` 循环。`halt_all_cpus()` 仍调用同一函数作为兜底。
 
-`drivers/core/hakios.stubs.c`：`hakios_exynos_halt_off` 空 stub 的条件改为
-`#if !defined(HAKIOS_EXYNOS_POWEROFF) && !defined(HAKIOS_EXYNOS_9820_CPU)`，使 S10 绑定真实实现；S9 仍用 `hakios.exynos_poweroff.c`，其它平台保持空 stub。
+## gl972 实测（`logs/usb-console-gl972.txt`）
 
-同时按固化规则清理了相关调试打印/自检：
+- line 11107 `Will be calling reboot(2) with flags: 0x0` → line 11112 `launchd quiesce complete`；
+- line 11113 `gl972: reboot(2) syscall opt=0x0`、11114 checks error=0、11115 `reboot_kernel enter`、11116 `fast_end enter`、11117 `sync_internal done`、11118 `hfs sync done`；
+- 11119-11137 WiFi/PCIe 有序停止；
+- 11138 `calling halt_off`、11139 `halt_off enter reboot=1`、11140 `acpm_stop -> 0`、11141 `pmu_swreset: write SWRESET 0x3a00 = 3`；
+- line 11143 `COM8 lost at 2026-12-22T00:48:10.0189168+08:00`（真正复位，USB 断开）；
+- line 11145 `COM8 opened (#2) at 00:48:37.565`，随后重新出现 S-Boot/内核启动日志并进入 backboardd/SpringBoard 启动阶段。
 
-- `hakios.exynos9820_cpu.c`：删除全部 `say`、`dump_sboot_log()`、INFORM3 `BOOT` 标记自检、PMIC/WDT dump、每次 CPU_ON 前 1 秒 `delay_for_interval` 和读回打印；保留 GRP2/INT_EN/CPUCL LPM 写序列与校验。
-- `hakios.exynos_keys.c`：删除全部 `say` 按键/分钟日志、`presses` 与按键名字段；保留 `gpa2-4` 电源键与 `GPA0` 音量/Bixby 的上拉、输入兜底、10 ms 轮询与 20 ms 去抖上报。
+gl973 删除所有 `gl972:` 临时打印和 `delay(50ms)`；逻辑不变。
 
-## 验证方法
+## 验收
 
-- **重启**：可插 USB；电源菜单“重新启动”应真正复位、经 S-Boot 重新开机到系统，COM8 断开后重新枚举。
-- **关机**：先拔掉 USB 线再点“关机”，约 1–2 秒内黑屏断电，COM8 消失；按电源键能重新开机。
-- 插着 USB 线点“关机”时，VBUS/充电器会让 PMIC 保持供电，本实现按原厂逻辑会在 1 秒后软复位进入 S-Boot 充电界面/重启，不是卡住。
-- 若仍异常，按 AGENTS.md 约定先征得同意再抓 COM8 日志（先等端口出现再计时）。
+- **重启**（可插 USB）：应真正复位、经 S-Boot 重新开机回系统，COM8 先消失再重新枚举；
+- **关机**：先拔掉 USB 线，清 PS_HOLD 后应真断电、COM8 消失，按电源键可重新开机；
+- 插着 USB 线点关机时，VBUS 保持供电，1 秒后走 SWRESET 重启（与原厂 `sec_power_off()` 一致），不是卡住。
