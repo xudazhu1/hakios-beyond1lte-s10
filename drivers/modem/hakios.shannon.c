@@ -2849,11 +2849,43 @@ pdp_over_budget(uint32_t n)
 	return cp.if_kb != 0 && pdp.in_bytes + pdp.out_bytes + n > (uint64_t)cp.if_kb * 1024;
 }
 
+/* gl964: the two system switches for the data path (written by telephonyd and SpringBoard). */
+static int cp_data_enable = 1;          /* kern.hakios.cp.data_enable: cellular data switch */
+static int cp_airplane = 0;             /* kern.hakios.cp.airplane: airplane mode */
+
+/* The internet bearer (pdp_ip0) is blocked by either switch; the IMS bearer (pdp_ip1) only by airplane mode. */
+static bool
+pdp_internet_blocked(void)
+{
+	return cp_data_enable == 0 || cp_airplane != 0;
+}
+
 static errno_t
 pdp_output(ifnet_t ifp, mbuf_t m)
 {
 	size_t n = mbuf_pkthdr_len(m);
 	uint16_t next;
+
+#if CP_S5000AP
+	if (ifp == imsp.ifp) {
+		if (cp_airplane != 0) {
+			lck_mtx_lock(&pdp_lock);
+			imsp.dropped_out++;
+			lck_mtx_unlock(&pdp_lock);
+			ifnet_stat_increment_out(ifp, 0, 0, 1);
+			mbuf_freem(m);
+			return 0;
+		}
+	} else
+#endif
+	if (pdp_internet_blocked()) {
+		lck_mtx_lock(&pdp_lock);
+		pdp.dropped_out++;
+		lck_mtx_unlock(&pdp_lock);
+		ifnet_stat_increment_out(ifp, 0, 0, 1);
+		mbuf_freem(m);
+		return 0;
+	}
 
 #if CP_S5000AP
 	if (ifp == imsp.ifp) {
@@ -2927,7 +2959,7 @@ pdp_drain(void)
 		lck_mtx_unlock(&pdp_lock);
 		uint8_t version = b[0] >> 4;
 
-		if ((version != 4 && version != 6) || pdp_over_budget(n) ||
+		if ((version != 4 && version != 6) || pdp_over_budget(n) || pdp_internet_blocked() ||
 		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + DATA_CID - 1u) << 16)) {
 			pdp.dropped_out++;
 		} else {
@@ -2948,7 +2980,7 @@ pdp_input(const uint8_t *p, uint32_t n)
 	unsigned int chunks = 1;
 	mbuf_t m = NULL;
 
-	if (pdp.ifp == NULL || n == 0 || n > DATA_MAX || pdp_over_budget(n) ||
+	if (pdp.ifp == NULL || n == 0 || n > DATA_MAX || pdp_over_budget(n) || pdp_internet_blocked() ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, n, &chunks, &m) != 0) {
 		pdp.dropped_in++;
 		return;
@@ -4106,6 +4138,11 @@ cp_addr6_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios_cp, OID_AUTO, addr6, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cp_addr6_sysctl, "A",
     "the data context's IPv6 address and DNS servers (root only; empty without one)");
 #endif
+/* gl964: the data path's two system switches, writable by telephonyd and SpringBoard */
+SYSCTL_INT(_kern_hakios_cp, OID_AUTO, data_enable, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cp_data_enable, 0,
+    "cellular data switch (1 on, 0: pdp_ip0 drops all traffic)");
+SYSCTL_INT(_kern_hakios_cp, OID_AUTO, airplane, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cp_airplane, 0,
+    "airplane mode (1 on: pdp_ip0 and the IMS bearer drop all traffic)");
 #if CP_S5000AP
 /*
  * kern.hakios.cellular_*: the names the status bar hook (userland/src/inject_sb.c) and telephonyd
@@ -4188,7 +4225,7 @@ data_received(uint8_t ch, const uint8_t *p, uint32_t n)
 
 #if CP_S5000AP
 	if (ch == (uint8_t)(CH_PDP0 + IMS_CID - 1u) && imsp.ifp != NULL) {
-		if (version == 6 && n >= 40) {
+		if (version == 6 && n >= 40 && cp_airplane == 0) {
 			ims_input(p, n);
 		} else {
 			imsp.dropped_in++;

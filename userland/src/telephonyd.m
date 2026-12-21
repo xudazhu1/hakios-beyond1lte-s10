@@ -61,8 +61,10 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -118,6 +120,7 @@ struct modem {
 	char plmn[8];                   /* gl889: kern.hakios.cellular_plmn (MCC+MNC digits), "" when not registered */
 	char operator_[48];             /* the serving network's name, "" when none */
 	bool data_active;               /* gl899: kern.hakios.cp.info data=1 (an Internet context is up) */
+	int airplane;                   /* gl964: kern.hakios.cp.airplane */
 };
 
 static int
@@ -133,6 +136,9 @@ sysctl_int(const char *name, bool *found)
 	return value;
 }
 
+static int kernel_int(const char *name, int otherwise);
+static bool cellular_data_enabled = true;
+
 static void
 modem_read(struct modem *m)
 {
@@ -145,6 +151,7 @@ modem_read(struct modem *m)
 	m->dbm = sysctl_int("kern.hakios.cellular_dbm", &m->published);
 	m->radio = sysctl_int("kern.hakios.cellular_radio", &m->published);
 	m->sim = sysctl_int("kern.hakios.cellular_sim", &m->published);
+	m->airplane = kernel_int("kern.hakios.cp.airplane", 0) != 0;
 	size = sizeof(m->plmn) - 1;
 	if (sysctlbyname("kern.hakios.cellular_plmn", m->plmn, &size, NULL, 0) != 0) {
 		m->plmn[0] = '\0';
@@ -166,6 +173,9 @@ modem_read(struct modem *m)
 				m->data_active = strtol(p + 5, NULL, 10) == 1;
 			}
 		}
+	}
+	if (!cellular_data_enabled || m->airplane) {
+		m->data_active = false;
 	}
 }
 
@@ -193,11 +203,72 @@ have_subscription(const struct modem *m)
  * replies use the type of the value in the request. Every other request still gets an empty reply
  * ("no value", see the top of this file).
  */
-static bool cellular_data_enabled = true;
-
 static const char *const data_enabled_keys[] = {
 	"kEnableCellularData", "kEnableCellularDataEx", "kCellularDataEnabled",
 };
+static const char *const airplane_keys[] = {
+	"kAirplaneMode", "kAirplaneModeEnabled", "kEnableAirplaneMode",
+};
+
+static int
+kernel_int(const char *name, int otherwise)
+{
+	int value = otherwise;
+	size_t size = sizeof(value);
+
+	if (sysctlbyname(name, &value, &size, NULL, 0) != 0 || size != sizeof(value)) {
+		return otherwise;
+	}
+	return value;
+}
+
+static int
+kernel_set_int(const char *name, int value)
+{
+	return sysctlbyname(name, NULL, NULL, &value, sizeof(value)) == 0 ? 0 : errno;
+}
+
+static void
+telephony_state_diag(const char *format, ...)
+{
+	char msg[256], line[320];
+	va_list ap;
+	int n, fd;
+
+	va_start(ap, format);
+	vsnprintf(msg, sizeof(msg), format, ap);
+	va_end(ap);
+	n = snprintf(line, sizeof(line), "[gl964-diag] telephonyd: %s", msg);
+	if (n > 0) {
+		if (n >= (int)sizeof(line)) {
+			n = (int)sizeof(line) - 1;
+		}
+		fd = open("/dev/console", O_WRONLY);
+		if (fd >= 0) {
+			(void)write(fd, line, (size_t)n);
+			close(fd);
+		}
+	}
+}
+
+static void
+apply_cellular_data_enabled(bool on)
+{
+	int error;
+
+	if (cellular_data_enabled == on) {
+		return;
+	}
+	cellular_data_enabled = on;
+	error = kernel_set_int("kern.hakios.cp.data_enable", on ? 1 : 0);
+	telephony_state_diag("cellular data %d -> kernel %s (errno %d)\n", on ? 1 : 0, error == 0 ? "ok" : "failed", error);
+}
+
+static int
+kernel_airplane(void)
+{
+	return kernel_int("kern.hakios.cp.airplane", 0) != 0;
+}
 
 static void
 reply_bool_or_int(xpc_object_t message, xpc_object_t reply, const char *key, bool on)
@@ -228,8 +299,24 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 			if (value == NULL) {
 				continue;
 			}
-			cellular_data_enabled = xpc_get_type(value) == XPC_TYPE_BOOL ? xpc_dictionary_get_bool(message, key) :
+			apply_cellular_data_enabled(xpc_get_type(value) == XPC_TYPE_BOOL ?
+			    xpc_dictionary_get_bool(message, key) : xpc_dictionary_get_int64(message, key) != 0);
+			xpc_dictionary_set_value(reply, key, value);
+		}
+		for (i = 0; i < sizeof(airplane_keys) / sizeof(airplane_keys[0]); i++) {
+			const char *key = airplane_keys[i];
+			bool on;
+			int error;
+
+			value = xpc_dictionary_get_value(message, key);
+			if (value == NULL) {
+				continue;
+			}
+			on = xpc_get_type(value) == XPC_TYPE_BOOL ? xpc_dictionary_get_bool(message, key) :
 			    xpc_dictionary_get_int64(message, key) != 0;
+			error = kernel_set_int("kern.hakios.cp.airplane", on ? 1 : 0);
+			telephony_state_diag("airplane %d -> kernel %s (errno %d)\n", on ? 1 : 0,
+			    error == 0 ? "ok" : "failed", error);
 			xpc_dictionary_set_value(reply, key, value);
 		}
 		return;
@@ -244,8 +331,15 @@ serve_ctserver(const char *request, xpc_object_t message, xpc_object_t reply)
 			reply_bool_or_int(message, reply, key, cellular_data_enabled);
 		}
 	}
+	for (i = 0; i < sizeof(airplane_keys) / sizeof(airplane_keys[0]); i++) {
+		const char *key = airplane_keys[i];
+
+		if (xpc_dictionary_get_value(message, key) != NULL) {
+			reply_bool_or_int(message, reply, key, kernel_airplane() != 0);
+		}
+	}
 	reply_bool_or_int(message, reply, "kCellularDataCapable", true);
-	reply_bool_or_int(message, reply, "kAirplaneMode", false);
+	reply_bool_or_int(message, reply, "kAirplaneMode", kernel_airplane() != 0);
 	reply_bool_or_int(message, reply, "kCellularDataHideIndicator", false);
 	reply_bool_or_int(message, reply, "kCellularDataHideRatIndicator", false);
 }

@@ -547,6 +547,151 @@ remember_cellular_aggregator(id aggregator)
 	}
 }
 
+/* ---- gl964: airplane mode (RadiosPreferences' plist), the cellular data switch and WiFi state ---- */
+
+static int
+airplane_mode_now(void)
+{
+	return sysctl_int("kern.hakios.cp.airplane") > 0;
+}
+
+static int
+cellular_data_allowed(void)
+{
+	/* -1 when the sysctl is absent (another kernel): data allowed */
+	return sysctl_int("kern.hakios.cp.data_enable") != 0;
+}
+
+static bool
+read_airplane_preference(void)
+{
+	static const char path[] = "/private/var/preferences/SystemConfiguration/com.apple.radios.plist";
+	uint8_t buffer[4096];
+	size_t used = 0;
+	bool on = false, have = false;
+	int fd = open(path, O_RDONLY);
+
+	if (fd >= 0) {
+		for (;;) {
+			ssize_t n = read(fd, buffer + used, sizeof(buffer) - used);
+
+			if (n <= 0) {
+				break;
+			}
+			used += (size_t)n;
+			if (used == sizeof(buffer)) {
+				break;
+			}
+		}
+		close(fd);
+	}
+	if (used > 0) {
+		CFDataRef data = CFDataCreate(NULL, buffer, (CFIndex)used);
+
+		if (data != NULL) {
+			CFPropertyListRef plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+
+			if (plist != NULL) {
+				if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+					CFPropertyListRef value = CFDictionaryGetValue((CFDictionaryRef)plist, CFSTR("AirplaneMode"));
+
+					if (value != NULL) {
+						if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+							on = CFBooleanGetValue((CFBooleanRef)value);
+							have = true;
+						} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+							int n = 0;
+
+							if (CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &n)) {
+								on = n != 0;
+								have = true;
+							}
+						}
+					}
+				}
+				CFRelease(plist);
+			}
+			CFRelease(data);
+		}
+	}
+	if (!have) {
+		Class cls = objc_getClass("RadiosPreferences");
+
+		if (cls != Nil) {
+			id prefs = nil;
+			bool owned = false;
+			SEL shared = sel_registerName("sharedInstance");
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)cls, sel_registerName("respondsToSelector:"), shared)) {
+				prefs = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+			}
+			if (prefs == nil) {
+				id allocated = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+
+				prefs = ((id (*)(id, SEL))objc_msgSend)(allocated, sel_registerName("init"));
+				owned = prefs != nil;
+			}
+			if (prefs != nil) {
+				SEL getter = sel_registerName("airplaneMode");
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(prefs, sel_registerName("respondsToSelector:"), getter)) {
+					on = ((BOOL (*)(id, SEL))objc_msgSend)(prefs, getter);
+					have = true;
+				}
+				if (owned) {
+					((void (*)(id, SEL))objc_msgSend)(prefs, sel_registerName("release"));
+				}
+			}
+		}
+	}
+	(void)have;
+	return on;
+}
+
+static void
+sync_airplane_state(bool force)
+{
+	static uint64_t last_check_ms, last_attempt_ms;
+	static int last_written = -2, last_attempt = -2, last_ok = -2, last_fail = -2;
+	struct timespec ts;
+	uint64_t now_ms;
+	int now, error = 0;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	now_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+	if (!force && last_check_ms != 0 && now_ms - last_check_ms < 200) {
+		return;
+	}
+	last_check_ms = now_ms;
+	now = read_airplane_preference() ? 1 : 0;
+	if (now == last_written) {
+		return;
+	}
+	/* a failed write is retried at most every 2 s (or at once on an airplane-mode event) */
+	if (!force && now == last_attempt && last_attempt_ms != 0 && now_ms - last_attempt_ms < 2000) {
+		return;
+	}
+	last_attempt = now;
+	last_attempt_ms = now_ms;
+	if (sysctl_int("kern.hakios.cp.airplane") != now) {
+		int value = now;
+
+		if (sysctlbyname("kern.hakios.cp.airplane", NULL, NULL, &value, sizeof(value)) != 0) {
+			error = errno;
+		}
+	}
+	if (error == 0) {
+		last_written = now;
+		if (last_ok != now) {
+			csay("hakios: cellular: airplane mode %d -> kernel ok\n", now);
+			last_ok = now;
+		}
+	} else if (last_fail != now) {
+		csay("hakios: cellular: airplane mode %d -> kernel failed (errno %d)\n", now, error);
+		last_fail = now;
+	}
+}
+
 /* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
 struct block_layout {
 	void *isa;
@@ -572,6 +717,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
 	int shown;
 
+	sync_airplane_state(false);
 	remember_cellular_aggregator(self);
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
@@ -582,6 +728,10 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 		if (cellular_said < 8) {
 			csay("hakios: cellular: secondary signal item %ld disabled (no second SIM)\n", item);
 		}
+		return;
+	}
+	if (airplane_mode_now()) {
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
 		return;
 	}
 	if (cellular_said++ < 8) {
@@ -650,12 +800,17 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	char name[64] = "";
 	int registered = sysctl_int("kern.hakios.cellular_registered");
 
+	sync_airplane_state(false);
 	remember_cellular_aggregator(self);
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
 	if (sim == NULL) {
 		/* the second SIM slot's service item: never switch it on */
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		return;
+	}
+	if (airplane_mode_now()) {
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
 		return;
 	}
@@ -701,7 +856,8 @@ set_signal_mode(id self, SEL sel, long mode)
 		said_modes |= 1u << mode;
 		csay("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
 	}
-	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
+	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && !airplane_mode_now() &&
+	    mode != cellular_active_mode) {
 		wanted = cellular_active_mode;
 	}
 	original_set_signal_mode(self, sel, wanted);
@@ -755,13 +911,18 @@ enum {
 	SB_DATA_SERVICE_TYPE = 0x818,
 	SB_DATA_SECONDARY_SERVICE_TYPE = 0x81c,
 	SB_DATA_SERVICE_LENGTH = 100,
+	SB_DATA_WIFI_SIGNAL_RAW = 0x824,
+	SB_DATA_WIFI_SIGNAL_BARS = 0x828,
+	SB_DATA_WIFI_LOW_DATA_MODE = 0x82c,
 	SB_DATA_DATA_NETWORK_TYPE = 0x830,
 	SB_DATA_SECONDARY_DATA_NETWORK_TYPE = 0x834
 };
 static void (*original_post_status_data)(id, SEL, const uint8_t *, int);
 static uint8_t sb_last_status[SB_DATA_BYTES];
 static int sb_have_last_status;
-static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered, sb_applied_radio;
+static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered, sb_applied_radio, sb_applied_airplane,
+    sb_applied_data_enable;
+static int sb_applied_wifi = -2;
 static char sb_applied_operator[48];
 
 /*
@@ -770,6 +931,46 @@ static char sb_applied_operator[48];
  * 11 5G, 12 5G+, 13 5G UWB, 14 5G UC.  -1 means no cellular network type.  The kernel's radio is
  * the QMI number (4 GSM, 5 UMTS, 8 LTE, 12 NR).
  */
+/*
+ * Is WiFi the active data network?  SBWiFiManager's association answer first; the raw status
+ * data's WiFi bars as a fallback (this is what the status bar itself shows).  -1: no way to tell.
+ */
+static int
+wifi_active_state(const void *data)
+{
+	Class cls = objc_getClass("SBWiFiManager");
+
+	if (cls != Nil) {
+		id manager = nil;
+		SEL shared = sel_registerName("sharedInstance");
+
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)cls, sel_registerName("respondsToSelector:"), shared)) {
+			manager = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+		}
+		if (manager != nil) {
+			SEL associated = sel_registerName("isAssociated");
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel_registerName("respondsToSelector:"), associated)) {
+				return ((BOOL (*)(id, SEL))objc_msgSend)(manager, associated) ? 1 : 0;
+			}
+			associated = sel_registerName("_cachedIsAssociated");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel_registerName("respondsToSelector:"), associated)) {
+				return ((BOOL (*)(id, SEL))objc_msgSend)(manager, associated) ? 1 : 0;
+			}
+		}
+	}
+	if (data != NULL) {
+		uint32_t bars = 0;
+
+		memcpy(&bars, (const uint8_t *)data + SB_DATA_WIFI_SIGNAL_BARS, sizeof(bars));
+		if (bars > 0) {
+			return 1;
+		}
+		return 0;
+	}
+	return -1;
+}
+
 static int
 status_data_network_type(int registered, int radio)
 {
@@ -805,7 +1006,11 @@ update_data_network_item(id self, SEL sel, long item, void *data, BOOL primary, 
 	static int said;
 	int registered = sysctl_int("kern.hakios.cellular_registered"), radio = sysctl_int("kern.hakios.cellular_radio");
 	int type = status_data_network_type(registered, radio);
+	int airplane, data_ok;
 
+	sync_airplane_state(false);
+	airplane = airplane_mode_now();
+	data_ok = cellular_data_allowed();
 	if (primary) {
 		remember_cellular_aggregator(self);
 	}
@@ -818,24 +1023,34 @@ update_data_network_item(id self, SEL sel, long item, void *data, BOOL primary, 
 	}
 	{
 		int current = block_int_call(getter);
+		int wifi = wifi_active_state(data);
 
-		if (said++ < 8) {
-			csay("hakios: cellular: data network item %ld: primary %d, data %p, getter %p, setter %p; kernel registered %d radio %d type %d, current %d\n",
-			    item, primary, data, getter, setter, registered, radio, type, current);
+		if (said++ < 16) {
+			csay("hakios: cellular: data network item %ld: current %d wifi %d airplane %d data_ok %d type %d radio %d\n",
+			    item, current, wifi, airplane, data_ok, type, radio);
 		}
-		/* 5 = WiFi, 6 = Hotspot: let those own the network-type field while they are active */
-		if (current == 5 || current == 6) {
+		if (wifi == 1) {
+			if (current != 5 && current != 6 && setter != NULL && data != NULL) {
+				BLOCK_CALL(setter, void (*)(void *, int), 5);
+			}
+			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			return;
 		}
-	}
-	if (registered > 0 && type >= 0 && setter != NULL && data != NULL) {
-		BLOCK_CALL(setter, void (*)(void *, int), type);
-		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
-	} else {
-		if (setter != NULL && data != NULL) {
-			BLOCK_CALL(setter, void (*)(void *, int), 0);
+		if (wifi < 0 && (current == 5 || current == 6)) {
+			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+			return;
 		}
-		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		if (airplane || !data_ok || registered <= 0 || type < 0) {
+			if (setter != NULL && data != NULL) {
+				BLOCK_CALL(setter, void (*)(void *, int), 0);
+			}
+			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+			return;
+		}
+		if (setter != NULL && data != NULL) {
+			BLOCK_CALL(setter, void (*)(void *, int), type);
+		}
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 	}
 }
 
@@ -845,7 +1060,13 @@ status_bar_fill(uint8_t *data)
 	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
 	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
 	int radio = sysctl_int("kern.hakios.cellular_radio");
+	int airplane, data_ok, wifi, t;
 	char operator[48] = "";
+	uint32_t current = 0;
+
+	sync_airplane_state(false);
+	airplane = airplane_mode_now();
+	data_ok = cellular_data_allowed();
 
 	/* this is a single-SIM phone: clear the second-SIM fields that iOS can have enabled after an airplane-mode toggle */
 	data[SB_DATA_SECONDARY_SIGNAL_ENABLED] = 0;
@@ -859,52 +1080,53 @@ status_bar_fill(uint8_t *data)
 	memset(data + SB_DATA_SECONDARY_DATA_NETWORK_TYPE, 0, sizeof(uint32_t));
 
 	hakios_current_operator(operator, sizeof(operator));
-	if (up <= 0 && registered <= 0) {
-		uint32_t current = 0;
+	if (airplane) {
+		/* the airplane icon is SpringBoard's own; hide our cellular signal and carrier */
+		data[SB_DATA_SIGNAL_ENABLED] = 0;
+		data[SB_DATA_SERVICE_ENABLED] = 0;
+		memset(data + SB_DATA_SIGNAL_DBM, 0, sizeof(uint32_t));
+		memset(data + SB_DATA_SIGNAL_BARS, 0, sizeof(uint32_t));
+		data[SB_DATA_SERVICE] = 0;
+		data[SB_DATA_SERVICE_CROSSFADE] = 0;
+		memset(data + SB_DATA_SERVICE_TYPE, 0, sizeof(uint32_t));
+	} else if (up > 0 || registered > 0) {
+		if (bars > 0 || dbm < 0) {
+			uint32_t shown = (uint32_t)(bars > 5 ? 5 : bars), value = (uint32_t)dbm;
 
-		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
-		/* 5 = WiFi, 6 = Hotspot: leave the Wi-Fi icon alone */
-		if (current != 5 && current != 6) {
-			data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
-			memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
-		}
-		return;
-	}
-	if (bars > 0 || dbm < 0) {
-		uint32_t shown = (uint32_t)(bars > 5 ? 5 : bars), value = (uint32_t)dbm;
-
-		if (shown == 0 && dbm < 0) {
-			shown = (uint32_t)(dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1);
-		}
-		data[SB_DATA_SIGNAL_ENABLED] = 1;
-		memcpy(data + SB_DATA_SIGNAL_DBM, &value, sizeof(value));
-		memcpy(data + SB_DATA_SIGNAL_BARS, &shown, sizeof(shown));
-	}
-	if (registered > 0 && operator[0] != '\0') {
-		uint32_t type = 0;
-
-		data[SB_DATA_SERVICE_ENABLED] = 1;
-		memcpy(data + SB_DATA_SERVICE_TYPE, &type, sizeof(type));
-		strlcpy((char *)data + SB_DATA_SERVICE, operator, SB_DATA_SERVICE_LENGTH);
-		strlcpy((char *)data + SB_DATA_SERVICE_CROSSFADE, operator, SB_DATA_SERVICE_LENGTH);
-	}
-	{
-		uint32_t current = 0;
-		int t = status_data_network_type(registered, radio);
-
-		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
-		/* 5 = WiFi, 6 = Hotspot: keep those while they are the active data network */
-		if (current != 5 && current != 6) {
-			if (t >= 0) {
-				uint32_t type = (uint32_t)t;
-
-				data[SB_DATA_DATA_NETWORK_ENABLED] = 1;
-				memcpy(data + SB_DATA_DATA_NETWORK_TYPE, &type, sizeof(type));
-			} else {
-				data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
-				memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
+			if (shown == 0 && dbm < 0) {
+				shown = (uint32_t)(dbm >= -95 ? 4 : dbm >= -105 ? 3 : dbm >= -115 ? 2 : 1);
 			}
+			data[SB_DATA_SIGNAL_ENABLED] = 1;
+			memcpy(data + SB_DATA_SIGNAL_DBM, &value, sizeof(value));
+			memcpy(data + SB_DATA_SIGNAL_BARS, &shown, sizeof(shown));
 		}
+		if (registered > 0 && operator[0] != '\0') {
+			uint32_t type = 0;
+
+			data[SB_DATA_SERVICE_ENABLED] = 1;
+			memcpy(data + SB_DATA_SERVICE_TYPE, &type, sizeof(type));
+			strlcpy((char *)data + SB_DATA_SERVICE, operator, SB_DATA_SERVICE_LENGTH);
+			strlcpy((char *)data + SB_DATA_SERVICE_CROSSFADE, operator, SB_DATA_SERVICE_LENGTH);
+		}
+	}
+	t = status_data_network_type(registered, radio);
+	memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
+	wifi = wifi_active_state(data);
+	if (wifi == 1) {
+		if (current != 5 && current != 6) {
+			uint32_t wt = 5;
+
+			memcpy(data + SB_DATA_DATA_NETWORK_TYPE, &wt, sizeof(wt));
+		}
+		data[SB_DATA_DATA_NETWORK_ENABLED] = 1;
+	} else if (airplane || !data_ok || t < 0) {
+		data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
+		memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
+	} else {
+		uint32_t ct = (uint32_t)t;
+
+		data[SB_DATA_DATA_NETWORK_ENABLED] = 1;
+		memcpy(data + SB_DATA_DATA_NETWORK_TYPE, &ct, sizeof(ct));
 	}
 }
 
@@ -946,19 +1168,28 @@ status_bar_data_hook(void)
 	dispatch_source_set_event_handler(timer, ^{
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
 		int dbm = sysctl_int("kern.hakios.cellular_dbm"), radio = sysctl_int("kern.hakios.cellular_radio");
+		int airplane, data_enable, wifi;
 		char operator[48] = "";
 		uint8_t updated[SB_DATA_BYTES];
 
+		sync_airplane_state(false);
+		airplane = airplane_mode_now();
+		data_enable = cellular_data_allowed();
 		hakios_current_operator(operator, sizeof(operator));
+		wifi = wifi_active_state(sb_have_last_status ? sb_last_status : NULL);
 		if (!sb_have_last_status || ((uint32_t)dbm == sb_applied_dbm && (uint32_t)bars == sb_applied_bars &&
 		    (uint32_t)registered == sb_applied_registered && (uint32_t)radio == sb_applied_radio &&
-		    strcmp(operator, sb_applied_operator) == 0)) {
+		    (uint32_t)airplane == sb_applied_airplane && (uint32_t)data_enable == sb_applied_data_enable &&
+		    wifi == sb_applied_wifi && strcmp(operator, sb_applied_operator) == 0)) {
 			return;
 		}
 		sb_applied_dbm = (uint32_t)dbm;
 		sb_applied_bars = (uint32_t)bars;
 		sb_applied_registered = (uint32_t)registered;
 		sb_applied_radio = (uint32_t)radio;
+		sb_applied_airplane = (uint32_t)airplane;
+		sb_applied_data_enable = (uint32_t)data_enable;
+		sb_applied_wifi = wifi;
 		snprintf(sb_applied_operator, sizeof(sb_applied_operator), "%s", operator);
 		memcpy(updated, sb_last_status, sizeof(updated));
 		status_bar_fill(updated);
@@ -969,9 +1200,58 @@ status_bar_data_hook(void)
 	dispatch_resume(timer);
 }
 
+static void (*original_update_airplane_mode)(id, SEL);
+static void (*original_note_airplane_mode_changed)(id, SEL);
+
+static void
+update_airplane_mode(id self, SEL sel)
+{
+	if (original_update_airplane_mode) {
+		original_update_airplane_mode(self, sel);
+	}
+	sync_airplane_state(true);
+}
+
+static void
+note_airplane_mode_changed(id self, SEL sel)
+{
+	if (original_note_airplane_mode_changed) {
+		original_note_airplane_mode_changed(self, sel);
+	}
+	sync_airplane_state(true);
+}
+
+static void
+install_airplane_hooks(Class cls)
+{
+	static const struct {
+		const char *selector;
+		void **original;
+		IMP replacement;
+	} hooks[] = {
+		{ "_updateAirplaneMode", (void **)&original_update_airplane_mode, (IMP)update_airplane_mode },
+		{ "_noteAirplaneModeChanged", (void **)&original_note_airplane_mode_changed, (IMP)note_airplane_mode_changed },
+	};
+
+	if (cls == Nil) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		Method method = class_getInstanceMethod(cls, sel_registerName(hooks[i].selector));
+
+		if (method == NULL || method_getNumberOfArguments(method) != 2) {
+			continue;
+		}
+		*hooks[i].original = (void *)method_getImplementation(method);
+		method_setImplementation(method, hooks[i].replacement);
+		csay("hakios: cellular: -[SBStatusBarStateAggregator %s] replaced (airplane mode sync)\n", hooks[i].selector);
+	}
+}
+
 static void
 cellular_hook(void)
 {
+	sync_airplane_state(true);
 	signal_view_hook();
 	{
 		const char *service_selector = "_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:"
@@ -1000,6 +1280,7 @@ cellular_hook(void)
 	    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
 	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
 	method_setImplementation(method, (IMP)update_signal_item);
+	install_airplane_hooks(cls);
 	{
 		const char *dn_selector = "_updateDataNetworkItem:withData:primary:dataNetworkTypeGetter:dataNetworkTypeSetter:";
 		Method dn = cls ? class_getInstanceMethod(cls, sel_registerName(dn_selector)) : NULL;
@@ -1045,18 +1326,24 @@ cellular_hook(void)
 
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
-		static int last_registered = -2, last_bars = -2, last_radio = -2;
+		static int last_registered = -2, last_bars = -2, last_radio = -2, last_airplane = -2, last_data_enable = -2;
 		static char last_operator[48];
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
 		int radio = sysctl_int("kern.hakios.cellular_radio");
+		int airplane, data_enable;
 		char operator[48] = "";
 
+		sync_airplane_state(false);
+		airplane = airplane_mode_now();
+		data_enable = cellular_data_allowed();
 		hakios_current_operator(operator, sizeof(operator));
-		if (registered != last_registered || bars != last_bars || radio != last_radio ||
-		    strcmp(operator, last_operator) != 0) {
+		if (registered != last_registered || bars != last_bars || radio != last_radio || airplane != last_airplane ||
+		    data_enable != last_data_enable || strcmp(operator, last_operator) != 0) {
 			last_registered = registered;
 			last_bars = bars;
 			last_radio = radio;
+			last_airplane = airplane;
+			last_data_enable = data_enable;
 			snprintf(last_operator, sizeof(last_operator), "%s", operator);
 			for (int i = 0; i < CELLULAR_AGGREGATORS; i++) {
 				id aggregator = objc_loadWeakRetained(&cellular_aggregators[i]);
