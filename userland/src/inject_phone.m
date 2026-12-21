@@ -1,7 +1,7 @@
 /*
  * libhakios.phone.dylib: inside MobilePhone, route the keypad's call button to the kernel's
  * VoLTE call (kern.hakios.cp.ims.call) and present the in-call page with a DTMF dialpad
- * (gl953: AudioQueue + RFC 4733 DTMF through voicd).
+ * (gl954: runtime digit titles, AudioQueue + RFC 4733 DTMF through voicd).
  */
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -21,19 +21,15 @@
 - (NSString *)text;
 @end
 
-static NSArray<NSString *> *
-keypad_keys(void)
-{
-	return @[@"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"*", @"0", @"#"];
-}
+static const char key_digits[] = "123456789*0#";
 
 static void
 phone_diag(NSString *message)
 {
-	char line[400];
+	char line[500];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl953-diag] phone: %s\n", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl954-diag] phone: %s\n", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -114,6 +110,35 @@ dialable_number(NSString *text)
 	return number;
 }
 
+static UIButton *
+make_key_button(char digit, NSInteger tag, id target)
+{
+	char s[2] = { digit, 0 };
+	UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+
+	[button setTitle:[NSString stringWithFormat:@"%s", s] forState:UIControlStateNormal];
+	button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
+	button.backgroundColor = UIColor.secondarySystemBackgroundColor;
+	button.layer.cornerRadius = 28;
+	button.tag = tag;
+	[button.heightAnchor constraintEqualToConstant:56].active = YES;
+	[button addTarget:target action:@selector(digitTapped:) forControlEvents:UIControlEventTouchUpInside];
+	button.enabled = NO;
+	button.alpha = 0.4;
+	return button;
+}
+
+static UIStackView *
+make_key_row(NSArray<UIButton *> *buttons)
+{
+	UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+
+	row.axis = UILayoutConstraintAxisHorizontal;
+	row.spacing = 12;
+	row.distribution = UIStackViewDistributionFillEqually;
+	return row;
+}
+
 @interface HKCallViewController : UIViewController
 @property(nonatomic, copy) NSString *number;
 @end
@@ -146,39 +171,53 @@ dialable_number(NSString *text)
 	_stateLabel.numberOfLines = 2;
 	_stateLabel.text = @"正在等待网络就绪…";
 
-	NSArray<NSString *> *keys = keypad_keys();
-	NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:keys.count];
+	UIButton *k0 = make_key_button('1', 0, self);
+	UIButton *k1 = make_key_button('2', 1, self);
+	UIButton *k2 = make_key_button('3', 2, self);
+	UIButton *k3 = make_key_button('4', 3, self);
+	UIButton *k4 = make_key_button('5', 4, self);
+	UIButton *k5 = make_key_button('6', 5, self);
+	UIButton *k6 = make_key_button('7', 6, self);
+	UIButton *k7 = make_key_button('8', 7, self);
+	UIButton *k8 = make_key_button('9', 8, self);
+	UIButton *k9 = make_key_button('*', 9, self);
+	UIButton *k10 = make_key_button('0', 10, self);
+	UIButton *k11 = make_key_button('#', 11, self);
+	NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:12];
+
+	[buttons addObject:k0];
+	[buttons addObject:k1];
+	[buttons addObject:k2];
+	[buttons addObject:k3];
+	[buttons addObject:k4];
+	[buttons addObject:k5];
+	[buttons addObject:k6];
+	[buttons addObject:k7];
+	[buttons addObject:k8];
+	[buttons addObject:k9];
+	[buttons addObject:k10];
+	[buttons addObject:k11];
 	UIStackView *keypadRows = [[UIStackView alloc] init];
+
 	keypadRows.axis = UILayoutConstraintAxisVertical;
 	keypadRows.spacing = 10;
 	keypadRows.distribution = UIStackViewDistributionFillEqually;
-	for (NSUInteger r = 0; r < 4; r++) {
-		NSMutableArray<UIButton *> *rowButtons = [NSMutableArray arrayWithCapacity:3];
-		for (NSUInteger c = 0; c < 3; c++) {
-			NSUInteger idx = r * 3 + c;
-			UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-
-			[button setTitle:keys[idx] forState:UIControlStateNormal];
-			button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
-			button.backgroundColor = UIColor.secondarySystemBackgroundColor;
-			button.layer.cornerRadius = 28;
-			button.tag = (NSInteger)idx;
-			[button.heightAnchor constraintEqualToConstant:56].active = YES;
-			[button addTarget:self action:@selector(digitTapped:) forControlEvents:UIControlEventTouchUpInside];
-			button.enabled = NO;
-			button.alpha = 0.4;
-			[rowButtons addObject:button];
-			[buttons addObject:button];
-		}
-		UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:rowButtons];
-
-		row.axis = UILayoutConstraintAxisHorizontal;
-		row.spacing = 12;
-		row.distribution = UIStackViewDistributionFillEqually;
-		[keypadRows addArrangedSubview:row];
-	}
+	[keypadRows addArrangedSubview:make_key_row(@[k0, k1, k2])];
+	[keypadRows addArrangedSubview:make_key_row(@[k3, k4, k5])];
+	[keypadRows addArrangedSubview:make_key_row(@[k6, k7, k8])];
+	[keypadRows addArrangedSubview:make_key_row(@[k9, k10, k11])];
 	_keypad = keypadRows;
 	_digitButtons = buttons;
+	{
+		NSMutableString *titles = [NSMutableString string];
+
+		for (UIButton *button in buttons) {
+			NSString *title = [button titleForState:UIControlStateNormal];
+
+			[titles appendString:title != nil ? title : @"?"];
+		}
+		phone_diag([NSString stringWithFormat:@"keypad buttons=%lu titles=%@", (unsigned long)buttons.count, titles]);
+	}
 
 	_actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 	_actionButton.backgroundColor = UIColor.systemRedColor;
@@ -247,8 +286,10 @@ dialable_number(NSString *text)
 			return;
 		}
 		int error = call_command([@"dial " stringByAppendingString:self.number]);
+		char msg[64];
 
-		phone_diag([NSString stringWithFormat:@"dial errno=%d", error]);
+		snprintf(msg, sizeof(msg), "dial errno=%d", error);
+		phone_diag([NSString stringWithUTF8String:msg]);
 		if (error == 0) {
 			_submitted = YES;
 			_stateLabel.text = @"正在拨号…";
@@ -258,7 +299,8 @@ dialable_number(NSString *text)
 			_stateLabel.text = @"正在等待网络就绪…";
 			return;
 		}
-		[self markEndedWithText:[NSString stringWithFormat:@"拨号请求失败（%d）", error]];
+		_stateLabel.text = [NSString stringWithFormat:@"拨号请求失败（%d）", error];
+		[self markEndedWithText:_stateLabel.text];
 		return;
 	}
 
@@ -289,17 +331,21 @@ dialable_number(NSString *text)
 
 - (void)digitTapped:(UIButton *)sender
 {
-	NSArray<NSString *> *keys = keypad_keys();
+	char cmd[16];
 
-	if (_ended || !_submitted || sender.tag < 0 || (NSUInteger)sender.tag >= keys.count) {
+	if (_ended || !_submitted || sender.tag < 0 || sender.tag >= 12) {
 		return;
 	}
-	int error = call_command([@"dtmf " stringByAppendingString:keys[(NSUInteger)sender.tag]]);
+	snprintf(cmd, sizeof(cmd), "dtmf %c", key_digits[(int)sender.tag]);
+	int error = call_command([NSString stringWithUTF8String:cmd]);
 
 	if (error == 0) {
 		phone_diag(@"dtmf queued");
 	} else {
-		phone_diag([NSString stringWithFormat:@"dtmf errno=%d", error]);
+		char msg[64];
+
+		snprintf(msg, sizeof(msg), "dtmf errno=%d", error);
+		phone_diag([NSString stringWithUTF8String:msg]);
 	}
 }
 

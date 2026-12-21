@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -42,21 +43,24 @@
 #define MIC_PREFILL_SAMPLES 3840    /* 80 ms before the uplink starts */
 #define AQ_BUFFER_FRAMES 960        /* 20 ms at 48 kHz */
 #define AQ_BUFFERS 4
+#define AQ_BUFFER_BYTES (AQ_BUFFER_FRAMES * 4)
 #define DTMF_PACKETS 10             /* 200 ms per digit */
+#define UP_PHASES 6
+#define UP_TAPS 12                  /* 8 kHz -> 48 kHz polyphase FIR taps per phase */
 
 static const uint8_t nb_speech_octets[9] = { 12, 13, 15, 17, 19, 20, 26, 31, 5 };
 
 static void
 diag(const char *fmt, ...)
 {
-	char msg[400], line[440];
+	char msg[640], line[700];
 	va_list ap;
 	int n, fd;
 
 	va_start(ap, fmt);
 	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
-	n = snprintf(line, sizeof(line), "[gl953-diag] voice: %s\n", msg);
+	n = snprintf(line, sizeof(line), "[gl954-diag] voice: %s\n", msg);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -181,6 +185,8 @@ close_mic(void)
 
 /* ---- media state ---------------------------------------------------------------------------------------- */
 static int rtp_fd = -1;
+static int rtp_errno;
+static char rtp_lip[80];
 static struct sockaddr_in6 remote_sa;
 static int remote_valid;
 static void *amr_enc, *amr_dec;
@@ -190,7 +196,8 @@ static int16_t playq[PLAY_QUEUE_SAMPLES];
 static int pq_head, pq_count;
 static int playout_started;
 static uint64_t playout_frames, play_underruns;
-static int16_t last_play_sample;
+static float up_coef[UP_PHASES][UP_TAPS];
+static int16_t up_hist[UP_TAPS];
 
 static int16_t mic_ring[MIC_RING_SAMPLES];
 static int mr_head, mr_count;
@@ -198,7 +205,11 @@ static int mr_head, mr_count;
 static uint16_t rtp_seq;
 static uint32_t rtp_ts, rtp_ssrc;
 static int rtp_first = 1;
-static uint64_t tx_frames, rx_packets, rx_frames, rx_bad;
+static uint64_t tx_frames, tx_errors, rx_packets, rx_frames, rx_bad, rx_missing, rx_clipped;
+static int tx_last_errno;
+static unsigned tx_peak, rx_peak;
+static uint16_t rx_last_seq;
+static int rx_have_seq;
 static int session_active;
 static uint8_t dtmf_event;
 static int dtmf_left;
@@ -208,14 +219,44 @@ static AudioQueueBufferRef aq_buffers[AQ_BUFFERS];
 static pthread_mutex_t aq_lock = PTHREAD_MUTEX_INITIALIZER;
 static int aq_alive;
 
+static void
+resampler_init(void)
+{
+	const int n = UP_PHASES * UP_TAPS;
+	const double center = (n - 1) / 2.0;
+	const double pi = 3.14159265358979323846;
+	double h[UP_PHASES * UP_TAPS];
+
+	for (int k = 0; k < n; k++) {
+		double x = (double)k - center;
+		double arg = 0.90 * x / UP_PHASES;
+		double sv = sin(pi * arg) / (pi * arg);
+		double win = 0.54 - 0.46 * cos(2.0 * pi * k / (n - 1));
+
+		h[k] = 0.90 * sv * win;
+	}
+	for (int p = 0; p < UP_PHASES; p++) {
+		double sum = 0;
+
+		for (int j = 0; j < UP_TAPS; j++) {
+			sum += h[p + j * UP_PHASES];
+		}
+		for (int j = 0; j < UP_TAPS; j++) {
+			up_coef[p][j] = (float)(sum != 0 ? h[p + j * UP_PHASES] / sum : 0);
+		}
+	}
+}
+
 static int
-rtp_open(void)
+rtp_open_bound(const char *lip)
 {
 	int fd = socket(AF_INET6, SOCK_DGRAM, 0);
 	int one = 1;
 	struct sockaddr_in6 a;
 
+	rtp_errno = 0;
 	if (fd < 0) {
+		rtp_errno = errno;
 		return -1;
 	}
 	(void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
@@ -224,13 +265,62 @@ rtp_open(void)
 	a.sin6_family = AF_INET6;
 	a.sin6_addr = in6addr_any;
 	a.sin6_port = htons(RTP_PORT);
+	if (lip != NULL && lip[0] != 0 && inet_pton(AF_INET6, lip, &a.sin6_addr) != 1) {
+		a.sin6_addr = in6addr_any;
+	}
 	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
-		diag("rtp bind 50000 failed errno=%d", errno);
+		rtp_errno = errno;
 		close(fd);
 		return -1;
 	}
 	(void)fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 	return fd;
+}
+
+/* Bind the RTP socket to the IMS bearer's own IPv6 address and port 50000. */
+static void
+rtp_set_local(const char *lip)
+{
+	char want[80];
+
+	if (lip == NULL || lip[0] == 0) {
+		return;
+	}
+	snprintf(want, sizeof(want), "%s", lip);
+	if (strcmp(want, rtp_lip) == 0 && rtp_fd >= 0) {
+		return;
+	}
+	if (rtp_fd >= 0) {
+		close(rtp_fd);
+		rtp_fd = -1;
+	}
+	snprintf(rtp_lip, sizeof(rtp_lip), "%s", want);
+	rtp_fd = rtp_open_bound(want);
+	if (rtp_fd < 0) {
+		int err = rtp_errno;
+
+		diag("rtp bind local failed errno=%d", err);
+		rtp_fd = rtp_open_bound("");
+	} else {
+		diag("rtp bind local ok");
+	}
+}
+
+static void
+rtp_send(const uint8_t *pkt, size_t len)
+{
+	ssize_t r;
+
+	if (!remote_valid || rtp_fd < 0) {
+		return;
+	}
+	r = sendto(rtp_fd, pkt, len, 0, (struct sockaddr *)&remote_sa, sizeof(remote_sa));
+	if (r < 0) {
+		tx_errors++;
+		tx_last_errno = errno;
+	} else {
+		tx_frames++;
+	}
 }
 
 static void
@@ -240,11 +330,17 @@ reset_media(void)
 	pq_head = pq_count = 0;
 	playout_started = 0;
 	playout_frames = play_underruns = 0;
-	last_play_sample = 0;
+	for (int i = 0; i < UP_TAPS; i++) {
+		up_hist[i] = 0;
+	}
 	pthread_mutex_unlock(&pq_lock);
 	mr_head = mr_count = 0;
 	rtp_first = 1;
-	tx_frames = rx_packets = rx_frames = rx_bad = 0;
+	tx_frames = tx_errors = rx_packets = rx_frames = rx_bad = rx_missing = rx_clipped = 0;
+	tx_last_errno = 0;
+	tx_peak = rx_peak = 0;
+	rx_last_seq = 0;
+	rx_have_seq = 0;
 	rtp_ssrc = (uint32_t)(now_ms() * 2654435761u) ^ 0x4e474c39u;
 	rtp_ts = (uint32_t)(now_ms() * 8u);
 	rtp_seq = (uint16_t)(now_ms() & 0x7fff);
@@ -348,17 +444,30 @@ fill_aq_buffer(AudioQueueBufferRef buf)
 	}
 	pthread_mutex_unlock(&pq_lock);
 	for (int i = 0; i < AMR_FRAME_SAMPLES; i++) {
-		int32_t a = last_play_sample, b = in160[i];
+		int16_t x = in160[i];
 
-		for (int j = 0; j < 6; j++) {
-			int16_t v = (int16_t)(a + ((b - a) * j) / 6);
+		for (int j = UP_TAPS - 1; j > 0; j--) {
+			up_hist[j] = up_hist[j - 1];
+		}
+		up_hist[0] = x;
+		for (int p = 0; p < UP_PHASES; p++) {
+			float acc = 0;
+			int v;
 
-			out[(i * 6 + j) * 2] = v;
-			out[(i * 6 + j) * 2 + 1] = v;
+			for (int j = 0; j < UP_TAPS; j++) {
+				acc += up_coef[p][j] * (float)up_hist[j];
+			}
+			v = (int)(acc >= 0 ? acc + 0.5f : acc - 0.5f);
+			if (v > 32767) {
+				v = 32767;
+			} else if (v < -32768) {
+				v = -32768;
+			}
+			out[(i * UP_PHASES + p) * 2] = (int16_t)v;
+			out[(i * UP_PHASES + p) * 2 + 1] = (int16_t)v;
 		}
 	}
-	last_play_sample = in160[AMR_FRAME_SAMPLES - 1];
-	buf->mAudioDataByteSize = AQ_BUFFER_FRAMES * 4;
+	buf->mAudioDataByteSize = AQ_BUFFER_BYTES;
 }
 
 static void
@@ -403,7 +512,7 @@ audio_start(void)
 		return -1;
 	}
 	for (int i = 0; i < AQ_BUFFERS; i++) {
-		status = AudioQueueAllocateBuffer(aq, AQ_BUFFER_FRAMES * 4, &aq_buffers[i]);
+		status = AudioQueueAllocateBuffer(aq, AQ_BUFFER_BYTES, &aq_buffers[i]);
 		if (status != 0) {
 			AudioQueueDispose(aq, true);
 			aq = NULL;
@@ -478,6 +587,23 @@ rx_drain(void)
 			continue;
 		}
 		rx_packets++;
+		{
+			uint16_t seq = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
+
+			if (rx_have_seq) {
+				int16_t d = (int16_t)(seq - rx_last_seq);
+
+				if (d > 1) {
+					rx_missing += (uint16_t)(d - 1);
+				}
+				if (d > 0) {
+					rx_last_seq = seq;
+				}
+			} else {
+				rx_have_seq = 1;
+				rx_last_seq = seq;
+			}
+		}
 		off = 12u + 4u * (size_t)(pkt[0] & 0x0f);
 		if (off + 2 > (size_t)n) {
 			rx_bad++;
@@ -545,6 +671,24 @@ rx_drain(void)
 				lib[0] = (uint8_t)(15u << 3);
 				Decoder_Interface_Decode(amr_dec, lib, pcm, 1);
 			}
+			{
+				int32_t pk = 0;
+
+				for (int k = 0; k < AMR_FRAME_SAMPLES; k++) {
+					int32_t v = pcm[k];
+					int32_t a = v < 0 ? -v : v;
+
+					if (a > pk) {
+						pk = a;
+					}
+					if (a >= 32767) {
+						rx_clipped++;
+					}
+				}
+				if ((unsigned)pk > rx_peak) {
+					rx_peak = (unsigned)pk;
+				}
+			}
 			push_playq(pcm, AMR_FRAME_SAMPLES);
 			rx_frames++;
 		}
@@ -581,10 +725,7 @@ send_dtmf_packet(void)
 	rtp_ts += AMR_FRAME_SAMPLES;
 	rtp_first = 0;
 	dtmf_left--;
-	if (remote_valid) {
-		(void)sendto(rtp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&remote_sa, sizeof(remote_sa));
-		tx_frames++;
-	}
+	rtp_send(pkt, sizeof(pkt));
 }
 
 static void
@@ -613,6 +754,21 @@ tx_tick(void)
 			sum += pcm48[i * 6 + j];
 		}
 		in160[i] = (int16_t)(sum / 6);
+	}
+	{
+		int32_t pk = 0;
+
+		for (int i = 0; i < AMR_FRAME_SAMPLES; i++) {
+			int32_t v = in160[i];
+			int32_t a = v < 0 ? -v : v;
+
+			if (a > pk) {
+				pk = a;
+			}
+		}
+		if ((unsigned)pk > tx_peak) {
+			tx_peak = (unsigned)pk;
+		}
 	}
 	if (dtmf_left > 0) {
 		send_dtmf_packet();
@@ -649,10 +805,7 @@ tx_tick(void)
 	rtp_seq++;
 	rtp_ts += AMR_FRAME_SAMPLES;
 	rtp_first = 0;
-	if (remote_valid) {
-		(void)sendto(rtp_fd, pkt, 12 + plen, 0, (struct sockaddr *)&remote_sa, sizeof(remote_sa));
-		tx_frames++;
-	}
+	rtp_send(pkt, 12 + plen);
 }
 
 int
@@ -666,7 +819,8 @@ main(void)
 
 	amr_enc = Encoder_Interface_init(0);
 	amr_dec = Decoder_Interface_init();
-	rtp_fd = rtp_open();
+	resampler_init();
+	rtp_fd = -1;
 	diag("started rtp_fd=%d enc=%d dec=%d", rtp_fd, amr_enc != NULL, amr_dec != NULL);
 	if (amr_enc == NULL || amr_dec == NULL) {
 		return 1;
@@ -684,6 +838,9 @@ main(void)
 				int in_call;
 
 				st = ns;
+				if (st.lip[0] != 0) {
+					rtp_set_local(st.lip);
+				}
 				in_call = state_in_call(&st);
 				if (strcmp(prev_state, st.state) != 0) {
 					diag("state %s -> %s last=%u remote=%d rport=%u reason=%s",
@@ -698,6 +855,13 @@ main(void)
 					}
 				}
 				if (in_call && !session_active) {
+					if (rtp_fd < 0) {
+						rtp_set_local(st.lip);
+						if (rtp_fd < 0) {
+							rtp_fd = rtp_open_bound("");
+							diag("rtp bind any fd=%d errno=%d", rtp_fd >= 0, rtp_errno);
+						}
+					}
 					reset_media();
 					open_mic();
 					session_active = 1;
@@ -769,9 +933,10 @@ main(void)
 				pthread_mutex_lock(&aq_lock);
 				aqok = aq_alive;
 				pthread_mutex_unlock(&aq_lock);
-				diag("stats tx=%llu rx_pkts=%llu rx_frames=%llu bad=%llu play=%llu underrun=%llu pq=%d started=%d mr=%d aq=%d mic=%d",
-				    (unsigned long long)tx_frames, (unsigned long long)rx_packets,
-				    (unsigned long long)rx_frames, (unsigned long long)rx_bad,
+				diag("stats tx=%llu txerr=%llu txerrno=%d txpeak=%u rx_pkts=%llu rx_frames=%llu bad=%llu miss=%llu rxpeak=%u rxclip=%llu play=%llu underrun=%llu pq=%d started=%d mr=%d aq=%d mic=%d",
+				    (unsigned long long)tx_frames, (unsigned long long)tx_errors, tx_last_errno, tx_peak,
+				    (unsigned long long)rx_packets, (unsigned long long)rx_frames, (unsigned long long)rx_bad,
+				    (unsigned long long)rx_missing, rx_peak, (unsigned long long)rx_clipped,
 				    (unsigned long long)pf, (unsigned long long)underruns,
 				    pq, started, mr_count, aqok, mic_fd >= 0);
 			}
