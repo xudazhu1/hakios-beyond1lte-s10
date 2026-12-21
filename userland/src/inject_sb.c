@@ -4550,7 +4550,7 @@ status_bar_provider(void)
 #define BAR_TIME_IN             7.0
 #define BAR_BATTERY_IN          5.0
 #define BAR_DOWN                4.0
-#define S10_BAR_SHIFT           40.0    /* S10's camera hole: the right-hand group clears it to the left */
+#define S10_BAR_SHIFT           49.0    /* S10's camera hole: the right-hand group clears it to the left (40 + 1/3 icon) */
 #define KEYPAD_UP               41.0
 #define KEYPAD_OFFSET_X         293.667         /* the table's answer for the X's height class */
 
@@ -4635,8 +4635,9 @@ bar_trailing(id self, SEL selector)
  * Its Infinity-O camera hole is in the top-right corner, under the battery and Wi-Fi icons
  * of Split1125's trailing group.  The same edge_insets move as the S9's battery fix (in by
  * the shift, the opposite end out by the same, so the region keeps its width): the whole
- * right-hand group (signal, data/Wi-Fi, battery) moves 40 points left, the battery's right
- * end going from about 10 to about 50 points from the right edge.
+ * right-hand group (signal, data/Wi-Fi, battery) moves 49 points left (40 in gl965, plus
+ * a third of an icon's width on the phone), the battery's right end going from about 10
+ * to about 59 points from the right edge.
  */
 static edge_insets
 bar_trailing_s10(id self, SEL selector)
