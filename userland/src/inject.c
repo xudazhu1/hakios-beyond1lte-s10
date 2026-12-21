@@ -728,11 +728,28 @@ brightness_fixes(void)
 /*
  * CoreBrightness 16.5's color/harmony mitigation reaches -[CBABModuleiOS shouldMitigateHarmony:] with the
  * module's _AABC object nil on this ALS service and dereferences it; this panel has no harmony mitigation.
+ * gl979 diagnostics: log the AABC object and every call; when it is there let the original run.
  */
+static IMP orig_should_mitigate_harmony;
+
 static BOOL
-mitigate_harmony(__unused id self, __unused SEL selector, __unused id argument)
+mitigate_harmony(id self, SEL selector, id argument)
 {
-	return NO;
+	static unsigned calls;
+	void *aabc = self != nil ? *(void **) ((char *) self + 0x20) : NULL;
+	BOOL result = NO;
+
+	if (calls < 30) {
+		say("hakios: als diag: shouldMitigateHarmony call=%u self=%p aabc=%p arg=%p\n", calls, self, aabc, argument);
+	}
+	calls++;
+	if (aabc != NULL && orig_should_mitigate_harmony != NULL) {
+		result = ((BOOL (*)(id, SEL, id)) orig_should_mitigate_harmony)(self, selector, argument);
+		if (calls <= 30) {
+			say("hakios: als diag: shouldMitigateHarmony original -> %d\n", result);
+		}
+	}
+	return result;
 }
 
 static void
@@ -742,8 +759,120 @@ harmony_fixes(void)
 	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("shouldMitigateHarmony:")) : NULL;
 
 	if (method != NULL) {
+		orig_should_mitigate_harmony = method_getImplementation(method);
 		method_setImplementation(method, (IMP)mitigate_harmony);
 	}
+}
+
+/* temporary gl979 diagnostics: where CoreBrightness' ALS handling stops */
+static IMP orig_ab_addhid, orig_ab_handleals, orig_dc_addhid, orig_alsevent_init;
+
+static id
+diag_ab_addhid(id self, SEL selector, id argument)
+{
+	static unsigned calls;
+	if (calls++ < 8) {
+		say("hakios: als diag: CBABModuleiOS addHIDServiceClient self=%p service=%p\n", self, argument);
+	}
+	return orig_ab_addhid ? ((id (*)(id, SEL, id)) orig_ab_addhid)(self, selector, argument) : nil;
+}
+
+static id
+diag_ab_handleals(id self, SEL selector, id argument)
+{
+	static unsigned calls;
+	if (calls++ < 20) {
+		say("hakios: als diag: CBABModuleiOS handleALSEvent self=%p event=%p\n", self, argument);
+	}
+	return orig_ab_handleals ? ((id (*)(id, SEL, id)) orig_ab_handleals)(self, selector, argument) : nil;
+}
+
+static id
+diag_dc_addhid(id self, SEL selector, id argument)
+{
+	static unsigned calls;
+	if (calls++ < 8) {
+		say("hakios: als diag: CBDisplayContaineriOS addHIDServiceClient self=%p service=%p\n", self, argument);
+	}
+	return orig_dc_addhid ? ((id (*)(id, SEL, id)) orig_dc_addhid)(self, selector, argument) : nil;
+}
+
+static id
+diag_alsevent_init(id self, SEL selector, id event)
+{
+	static unsigned calls;
+	if (calls++ < 20) {
+		say("hakios: als diag: CBALSEvent initWithHIDEvent self=%p event=%p\n", self, event);
+	}
+	return orig_alsevent_init ? ((id (*)(id, SEL, id)) orig_alsevent_init)(self, selector, event) : nil;
+}
+
+static void
+diag_hook(const char *clsname, const char *selname, IMP replacement, IMP *original)
+{
+	Class cls = objc_getClass(clsname);
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName(selname)) : NULL;
+
+	if (method == NULL) {
+		say("hakios: als diag: no method %s %s\n", clsname, selname);
+		return;
+	}
+	*original = method_getImplementation(method);
+	method_setImplementation(method, replacement);
+	say("hakios: als diag: hooked %s %s orig=%p\n", clsname, selname, (void *) *original);
+}
+
+static void
+diag_dump_class(const char *name)
+{
+	Class cls = objc_getClass(name);
+	Method *methods;
+	Ivar *ivars;
+	unsigned count, i;
+
+	if (cls == NULL) {
+		say("hakios: als diag: class %s missing\n", name);
+		return;
+	}
+	methods = class_copyMethodList(cls, &count);
+	say("hakios: als diag: class %s methods=%u\n", name, count);
+	for (i = 0; methods != NULL && i < count && i < 80; i++) {
+		say("hakios: als diag: method %s %s enc=%s\n", name, sel_getName(method_getName(methods[i])),
+		    method_getTypeEncoding(methods[i]) ? method_getTypeEncoding(methods[i]) : "?");
+	}
+	free(methods);
+	ivars = class_copyIvarList(cls, &count);
+	if (ivars != NULL) {
+		say("hakios: als diag: class %s ivars=%u\n", name, count);
+		for (i = 0; i < count && i < 40; i++) {
+			say("hakios: als diag: ivar %s %s off=%td type=%s\n", name, ivar_getName(ivars[i]) ? ivar_getName(ivars[i]) : "?",
+			    ivar_getOffset(ivars[i]), ivar_getTypeEncoding(ivars[i]) ? ivar_getTypeEncoding(ivars[i]) : "?");
+		}
+		free(ivars);
+	}
+}
+
+static void
+als_debug_hooks(void)
+{
+	static bool installed;
+	int wait;
+
+	if (installed) {
+		return;
+	}
+	for (wait = 0; objc_getClass("CBABModuleiOS") == NULL && wait < 20; wait++) {
+		usleep(100000);
+	}
+	installed = true;
+	diag_dump_class("CBABModuleiOS");
+	diag_dump_class("CBALSEvent");
+	diag_dump_class("CBALSService");
+	diag_dump_class("CBDisplayContaineriOS");
+	diag_hook("CBABModuleiOS", "addHIDServiceClient:", (IMP)diag_ab_addhid, &orig_ab_addhid);
+	diag_hook("CBABModuleiOS", "handleALSEvent:", (IMP)diag_ab_handleals, &orig_ab_handleals);
+	diag_hook("CBDisplayContaineriOS", "addHIDServiceClient:", (IMP)diag_dc_addhid, &orig_dc_addhid);
+	diag_hook("CBALSEvent", "initWithHIDEvent:", (IMP)diag_alsevent_init, &orig_alsevent_init);
 }
 
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
@@ -1639,6 +1768,7 @@ sensors_thread(void *arg)
 	pthread_setname_np("redwood sensors");
 	/* (the HID system is up well within a second of backboardd's start; ALS sync waits until about three) */
 	sleep(1);
+	als_debug_hooks();
 	for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]) && sensor.light == NULL; i++) {
 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
 		if (client == NULL) {
@@ -1692,28 +1822,13 @@ sensors_thread(void *arg)
 		case HAKIOS_SENSOR_LIGHT: {
 			uint32_t lux = (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]);
 			uint32_t diff = lux > lux_sent ? lux - lux_sent : lux_sent - lux;
-			static uint32_t diag_lux = UINT32_MAX;
-			static uint64_t diag_at;
-			static unsigned diag_n;
-			uint32_t diag_diff = diag_lux == UINT32_MAX ? 0 : (lux > diag_lux ? lux - diag_lux : diag_lux - lux);
 
-			if (diag_n < 50 && (diag_lux == UINT32_MAX || diag_diff >= 2 || now_us - diag_at >= 2000000)) {
-				say("hakios: als diag: sample lux=%u cct=%d interval=%lld light=%p\n", lux, s.v[1],
-				    (long long)(sensor.light_made ? sensor.light_made->interval_us : -2), (void *)sensor.light);
-				diag_lux = lux;
-				diag_at = now_us;
-				diag_n++;
-			}
 			/* on a change of more than 5 % (or 2 lux), and once a second anyway */
 			if (sensor.light != NULL && (lux_sent == UINT32_MAX || diff * 20 > lux_sent || diff > 2 ||
 			    now_us - lux_at > 1000000)) {
-				static unsigned sends;
 				event = IOHIDEventCreateAmbientLightSensorEvent(NULL, s.time, lux, 0);
 				IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, (double)lux);
 				sensor_send(sensor.light, sensor.light_made, event, HID_EVENT_ALS);
-				if (sends++ < 60 || sends % 100 == 0) {
-					say("hakios: als diag: send lux=%u (n=%u)\n", lux, sends);
-				}
 				lux_sent = lux;
 				lux_at = now_us;
 			}
