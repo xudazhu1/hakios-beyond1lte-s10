@@ -1040,22 +1040,15 @@ launchservices_store(const char *name)
 	    strcmp(name + len - (sizeof(tail) - 1), tail) == 0;
 }
 
-static void
-forget_launchservices_on_new_image(void)
+static int
+forget_launchservices_databases(void)
 {
-	static const char kept[] = "/private/var/db/scion-system-stamp",
-	    daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon";
-	char want[128], have[128] = "", buf[4096], names[4096], path[512], victim[800];
+	static const char daemons[] = "/private/var/mobile/Containers/Data/InternalDaemon";
+	char buf[4096], names[4096], path[512], victim[800];
 	off_t position = 0, inner;
 	ssize_t n, m;
 	int fd, cd, removed = 0;
 
-	if (read_whole("/.scion-system-stamp", want, sizeof(want)) <= 0) {
-		return;
-	}
-	if (read_whole(kept, have, sizeof(have)) > 0 && strcmp(want, have) == 0) {
-		return;
-	}
 	/* lsd's container is one of the internal daemons' (its UUID is the volume's own): each one's Library/Caches */
 	fd = open(daemons, O_RDONLY | O_DIRECTORY, 0);
 	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
@@ -1096,14 +1089,64 @@ forget_launchservices_on_new_image(void)
 	if (fd >= 0) {
 		close(fd);
 	}
-	fd = open(kept, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	return removed;
+}
+
+static void
+write_launchservices_stamp(const char *path, const char *want)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
 	if (fd >= 0) {
 		dprintf(fd, "%s", want);
 		fsync(fd);
 		close(fd);
 	}
+}
+
+static void
+forget_launchservices_on_new_image(void)
+{
+	static const char kept[] = "/private/var/db/scion-system-stamp";
+	char want[128], have[128] = "";
+	int removed;
+
+	if (read_whole("/.scion-system-stamp", want, sizeof(want)) <= 0) {
+		return;
+	}
+	if (read_whole(kept, have, sizeof(have)) > 0 && strcmp(want, have) == 0) {
+		return;
+	}
+	removed = forget_launchservices_databases();
+	write_launchservices_stamp(kept, want);
 	want[36] = 0;           /* the stamp is a UUID; libmini's printf has no precision, so cut it here */
 	printf("  a new system image (%s): %d LaunchServices database files removed, lsd registers every bundle again\n",
+	    want, removed);
+}
+
+/*
+ * The same for a bundle whose Info.plist this boot image overlays on the system image (MobilePhone's
+ * voip background mode, see mobilephone_voip_mode below). The system image's own stamp does not change
+ * between such boot images, so lsd would keep the old bundle record; /etc/phone-voip.stamp is new
+ * whenever the overlay changes and makes lsd register every bundle again on that boot.
+ */
+static void
+forget_launchservices_on_boot_overlay(void)
+{
+	static const char kept[] = "/private/var/db/scion-boot-overlay-stamp";
+	char want[128], have[128] = "";
+	int removed;
+
+	if (read_whole(in_image("/etc/phone-voip.stamp"), want, sizeof(want)) <= 0) {
+		return;
+	}
+	if (read_whole(kept, have, sizeof(have)) > 0 && strcmp(want, have) == 0) {
+		return;
+	}
+	removed = forget_launchservices_databases();
+	write_launchservices_stamp(kept, want);
+	want[36] = 0;
+	printf("  a new boot overlay (%s): %d LaunchServices database files removed, lsd registers every bundle again\n",
 	    want, removed);
 }
 
@@ -1301,6 +1344,7 @@ mount_writable(void)
 	if (var_kept) {
 		show_kept_volume();
 		forget_launchservices_on_new_image();
+		forget_launchservices_on_boot_overlay();
 		forget_mobilegestalt_cache();
 	}
 

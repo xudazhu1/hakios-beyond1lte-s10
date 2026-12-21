@@ -1,6 +1,8 @@
 /*
- * libhakios.phone.dylib (gl956): route the stock Phone keypad's call button through Apple's
- * CallKit / callservicesd so InCallService shows the native iOS call UI.  The provider inside
+ * libhakios.phone.dylib (gl957): route the stock Phone keypad's call button through Apple's
+ * CallKit / callservicesd so InCallService shows the native iOS call UI.  The provider is created
+ * lazily on the first call (no prewarm; CallKit resets a provider that is merely sitting idle) and
+ * is recreated if callservicesd resets it.  The provider inside
  * MobilePhone translates CallKit transactions to the kernel VoLTE call sysctl
  * (kern.hakios.cp.ims.call): start -> dial, end -> hangup, mute -> mute <0|1>, DTMF -> dtmf <c>.
  * The same dylib is also injected into InCallService, where it keeps the native full-screen call
@@ -84,7 +86,7 @@ phone_diag(NSString *message)
 	char line[1024];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl956-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl957-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -169,6 +171,7 @@ dialable_number(NSString *text)
 
 @interface HKSystemCall : NSObject <CXProviderDelegate>
 - (void)startNumber:(NSString *)number;
+- (void)makeProvider;
 @end
 
 @implementation HKSystemCall {
@@ -178,8 +181,8 @@ dialable_number(NSString *text)
 	NSString *_number;
 	dispatch_source_t _timer;
 	CXEndCallAction *_endAction;
-	BOOL _submitted, _connected, _ready, _transactionRequested, _waitingReady, _everLive;
-	NSUInteger _startRetries, _presentAttempts;
+	BOOL _submitted, _connected, _ready, _transactionRequested, _waitingReady, _waitingProvider, _everLive;
+	NSUInteger _startRetries, _presentAttempts, _providerRebuilds, _transactionSeq;
 	UIBackgroundTaskIdentifier _backgroundTask;
 	int _presentationToken;
 	NSString *_lastState;
@@ -191,16 +194,21 @@ dialable_number(NSString *text)
 	if (!self) {
 		return nil;
 	}
+	_controller = [[CXCallController alloc] init];
+	_backgroundTask = UIBackgroundTaskInvalid;
+	_presentationToken = -1;
+	[self makeProvider];
+	return self;
+}
+
+- (void)makeProvider
+{
 	CXProviderConfiguration *config = [[CXProviderConfiguration alloc] init];
 	config.supportedHandleTypes = [NSSet setWithObject:@(CXHandleTypePhoneNumber)];
 	config.maximumCallGroups = 1;
 	config.maximumCallsPerCallGroup = 1;
 	_provider = [[CXProvider alloc] initWithConfiguration:config];
-	_controller = [[CXCallController alloc] init];
-	_backgroundTask = UIBackgroundTaskInvalid;
-	_presentationToken = -1;
 	[_provider setDelegate:self queue:dispatch_get_main_queue()];
-	return self;
 }
 
 - (void)clearCall
@@ -220,40 +228,72 @@ dialable_number(NSString *text)
 	_callID = nil;
 	_number = nil;
 	_endAction = nil;
-	_submitted = _connected = _transactionRequested = _waitingReady = _everLive = NO;
+	_submitted = _connected = _transactionRequested = _waitingReady = _waitingProvider = _everLive = NO;
 	_startRetries = 0;
 	_presentAttempts = 0;
+	_providerRebuilds = 0;
+	_transactionSeq++;
 	_lastState = nil;
 }
 
 - (void)startNumber:(NSString *)number
 {
 	if (_callID != nil) {
-		phone_diag(@"start ignored: a system call already exists");
-		return;
+		if (_submitted || _transactionRequested) {
+			phone_diag(@"start ignored: a system call already exists");
+			return;
+		}
+		phone_diag(@"replacing unfinished system call");
+		[self clearCall];
+	}
+	if (!_ready && _providerRebuilds >= 3) {
+		_providerRebuilds = 0;
+		[self makeProvider];
+		phone_diag(@"call provider remade for new call");
 	}
 	_callID = NSUUID.UUID;
 	_number = [number copy];
 	[self observePresentationForCall:_callID];
 	phone_diag([NSString stringWithFormat:@"start requested providerReady=%d", _ready]);
-	if (_ready) {
-		[self requestStart];
-	}
+	[self requestStart];
+	NSUUID *callID = _callID;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		if ([self->_callID isEqual:callID] && !self->_submitted) {
+			char message[128];
+			snprintf(message, sizeof(message), "start not submitted after 8s ready=%d tx=%d",
+			    self->_ready, self->_transactionRequested);
+			phone_diag([NSString stringWithUTF8String:message]);
+			[self clearCall];
+		}
+	});
 }
 
 - (void)requestStart
 {
-	if (!_ready || !_callID || _transactionRequested) {
+	if (!_callID || _transactionRequested || _submitted) {
 		return;
 	}
 	NSUUID *callID = _callID;
+	if (!_ready) {
+		if (!_waitingProvider) {
+			_waitingProvider = YES;
+			phone_diag(@"waiting for call provider");
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if ([self->_callID isEqual:callID] && !self->_submitted && !self->_transactionRequested && !self->_ready) {
+				[self requestStart];
+			}
+		});
+		return;
+	}
+	_waitingProvider = NO;
 	if (!ims_ready()) {
 		if (!_waitingReady) {
 			_waitingReady = YES;
 			phone_diag(@"waiting for IMS ready before start transaction");
 		}
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-			if ([self->_callID isEqual:callID] && !self->_submitted) {
+			if ([self->_callID isEqual:callID] && !self->_submitted && !self->_transactionRequested) {
 				[self requestStart];
 			}
 		});
@@ -261,12 +301,14 @@ dialable_number(NSString *text)
 	}
 	_waitingReady = NO;
 	_transactionRequested = YES;
+	_transactionSeq++;
+	NSUInteger seq = _transactionSeq;
 	CXHandle *handle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:_number];
 	CXStartCallAction *action = [[CXStartCallAction alloc] initWithCallUUID:callID handle:handle];
 	CXTransaction *transaction = [[CXTransaction alloc] initWithAction:action];
 	[_controller requestTransaction:transaction completion:^(NSError *error) {
 		dispatch_async(dispatch_get_main_queue(), ^{
-			if (![self->_callID isEqual:callID] || self->_submitted) {
+			if (![self->_callID isEqual:callID] || self->_submitted || seq != self->_transactionSeq) {
 				return;
 			}
 			if (error == nil) {
@@ -293,7 +335,7 @@ dialable_number(NSString *text)
 		});
 	}];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		if ([self->_callID isEqual:callID] && !self->_submitted) {
+		if ([self->_callID isEqual:callID] && !self->_submitted && seq == self->_transactionSeq) {
 			phone_diag(@"system call transaction timed out");
 			[self clearCall];
 		}
@@ -351,19 +393,45 @@ dialable_number(NSString *text)
 - (void)providerDidBegin:(__unused CXProvider *)provider
 {
 	_ready = YES;
+	_waitingProvider = NO;
 	phone_diag(@"system call provider ready");
-	if (_callID != nil) {
+	if (_callID != nil && !_submitted && !_transactionRequested) {
 		[self requestStart];
 	}
 }
 
 - (void)providerDidReset:(__unused CXProvider *)provider
 {
+	BOOL pending = (_callID != nil);
+	char message[160];
+	snprintf(message, sizeof(message), "system call provider reset submitted=%d pending=%d rebuilds=%lu",
+	    _submitted, pending, (unsigned long)_providerRebuilds);
+	phone_diag([NSString stringWithUTF8String:message]);
 	_ready = NO;
+	_waitingProvider = NO;
 	if (_submitted) {
 		(void)call_command(@"hangup");
+		[self clearCall];
+		return;
 	}
-	phone_diag(@"system call provider reset");
+	if (_providerRebuilds < 3) {
+		_providerRebuilds++;
+		_transactionRequested = NO;
+		_waitingReady = NO;
+		_transactionSeq++;
+		[self makeProvider];
+		phone_diag(@"call provider recreated after reset");
+		if (pending) {
+			NSUUID *callID = _callID;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				if ([self->_callID isEqual:callID] && !self->_submitted && !self->_transactionRequested) {
+					[self requestStart];
+				}
+			});
+		}
+		return;
+	}
+	phone_diag(@"call provider reset repeatedly");
 	[self clearCall];
 }
 
@@ -897,13 +965,5 @@ install_phone_keypad(void)
 		class_replaceMethod(dialer, call, (IMP)keypad_dial, method_getTypeEncoding(callMethod));
 		class_replaceMethod(dialer, update, (IMP)keypad_update, method_getTypeEncoding(updateMethod));
 		phone_diag(@"native call button installed (CallKit)");
-		if (access("/redwood/bin/callservicesd", X_OK) == 0) {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-				HKSystemCall *bridge = system_call();
-				if (bridge != nil) {
-					phone_diag(@"CallKit provider prewarmed");
-				}
-			});
-		}
 	});
 }
