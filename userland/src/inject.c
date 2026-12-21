@@ -1095,6 +1095,24 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
  * the post is what makes SpringBoard's dispatch of it run -- a state set without a post is delivered
  * to nobody, which is why the first try (metal 383) locked nothing (metal 384).
  */
+/*
+ * Boot-arg touch_lat=1: a line for every touch sample, "tl: i TYPE posted US read US sent US" -- when
+ * the kernel stamped it, when this thread had it, when the event system had the event -- in
+ * microseconds of mach_absolute_time, the kernel's own time (tools/latency.py).
+ */
+static bool touch_latency;
+static mach_timebase_info_data_t timebase;
+
+static uint64_t
+micros(uint64_t absolute)
+{
+	return absolute * timebase.numer / timebase.denom / 1000;
+}
+
+#define LOCK_BOUNCE_US  250000ull
+static bool lock_have_release, lock_have_press;
+static uint64_t lock_last_release_us, lock_last_press_us;
+
 static void
 publish_lock_button(bool down)
 {
@@ -1140,15 +1158,42 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 		return;
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
-		/* gl967: the side button goes through the system's own path again. Consumer Power (0x30) reaches iOS
-		 * as the side button, so SpringBoard's SBLockHardwareButton locks and wakes, with its own lock-screen
-		 * animation, backlight fade and long-press timer. (metal 385 sent 0x30 too and saw Siri's sheet for
-		 * every press: the software renderer then took longer between a press and its release than a long
-		 * press lasts; with the GPU renderer and the lock_long_press hook in inject_sb.c, which drops a long
-		 * press whose button was let go long ago, a short press stays a short press.) The Darwin notification
-		 * still carries the button's held/released state for that hook; it no longer drives the lock itself.
+		/*
+		 * gl968: the side button as a short native press. The S10's PMIC INT1 (hakios.exynos_keys.c) reports
+		 * 0x01 (press) and 0x02 (release) on the switch's edges; gl967's log showed "power up (INT1 02)" at
+		 * 23:03:49.546 and a "power down (INT1 01)" 89 ms later with no release after it, so backboardd kept
+		 * the button down (last "[Button] Lock page:0xC usage:0x30 ... down" at 23:03:49.747) and SpringBoard's
+		 * long-press path asked for Siri (com.apple.assistant.analytics, com.apple.siri.client_lite at
+		 * 23:04:05.959/23:04:05.985). So a press gives SpringBoard one Consumer Power (0x30) key down and at
+		 * once its up -- the native short press that locks or wakes with SpringBoard's own transitions -- and
+		 * never a held key; the real release only settles the notification state, and a press within 250 ms
+		 * of a release or of the previous press (switch bounce) is dropped. Long-press Siri is not wanted.
 		 */
-		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
+		uint64_t at_us;
+
+		if (t->type != HAKIOS_BUTTON_DOWN) {
+			publish_lock_button(false);
+			lock_last_release_us = micros(t->time);
+			lock_have_release = true;
+			return;
+		}
+		at_us = micros(t->time);
+		if ((lock_have_release && at_us - lock_last_release_us < LOCK_BOUNCE_US) ||
+		    (lock_have_press && at_us - lock_last_press_us < LOCK_BOUNCE_US)) {
+			return;
+		}
+		lock_have_press = true;
+		lock_last_press_us = at_us;
+		publish_lock_button(false);
+		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, HID_USAGE_POWER, true, 0);
+		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+		IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+		CFRelease(event);
+		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, HID_USAGE_POWER, false, 0);
+		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+		IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+		CFRelease(event);
+		return;
 	}
 	if (usage == 0) {
 		return;
@@ -1157,20 +1202,6 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
 	CFRelease(event);
-}
-
-/*
- * Boot-arg touch_lat=1: a line for every touch sample, "tl: i TYPE posted US read US sent US" -- when
- * the kernel stamped it, when this thread had it, when the event system had the event -- in
- * microseconds of mach_absolute_time, the kernel's own time (tools/latency.py).
- */
-static bool touch_latency;
-static mach_timebase_info_data_t timebase;
-
-static uint64_t
-micros(uint64_t absolute)
-{
-	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
 /* ---- backboardd: the sensors ---------------------------------------------------------------------------- */
