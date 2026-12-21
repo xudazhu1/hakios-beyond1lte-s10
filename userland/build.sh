@@ -355,10 +355,12 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		{ ${LDID:-ldid} -Ssrc/passcoded.entitlements obj/passcoded 2>/dev/null ||
 		  codesign -f -s - --entitlements src/passcoded.entitlements obj/passcoded 2>/dev/null ||
 		  echo "build.sh: no ldid or codesign: passcoded is unsigned, and with keystore_entcheck=2 it cannot change the passcode"; }
+		# the shared MCC/MNC carrier-name resolver and radio-access labels (src/hakios_carrier.c, gl961)
+		$DYN -c src/hakios_carrier.c -o obj/hakios_carrier.o
 		# the stand-in for CommCenter's client services, com.apple.commcenter.xpc and .coretelephony.xpc: "no SIM, no
 		# service" for CoreTelephony's clients (src/telephonyd.m, com.hakios.telephonyd.plist, docs/telephonyd.md)
 		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -framework CallKit \
-			-Wl,-sectcreate,__TEXT,__info_plist,src/telephonyd.info.plist -o obj/telephonyd src/telephonyd.m
+			-Wl,-sectcreate,__TEXT,__info_plist,src/telephonyd.info.plist -o obj/telephonyd src/telephonyd.m obj/hakios_carrier.o
 		{ "${THEOS:-$HOME/theos}/toolchain/linux/iphone/bin/ldid" -Ssrc/telephonyd.entitlements obj/telephonyd 2>/dev/null ||
 		  python3 ../tools/machosign.py obj/telephonyd src/telephonyd.entitlements com.apple.coretelephony ||
 		  echo "build.sh: no ldid: telephonyd is unsigned, and callservicesd will not take it as the telephony provider"; }
@@ -514,7 +516,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
-			-o obj/libhakios.sb.dylib src/inject_sb.c
+			-o obj/libhakios.sb.dylib src/inject_sb.c obj/hakios_carrier.o
 		# ... and inside MobilePhone and InCallService, the VoLTE keypad CallKit path and native call page hooks (src/inject_phone.m, gl956)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
 			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
@@ -527,7 +529,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -fobjc-arc -c src/cellular_settings.m -o obj/cellular_settings.o
 		$DYN -c src/inject_tweaks.c -o obj/inject_tweaks.o
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework Foundation -framework CoreFoundation -lobjc \
-			-o obj/libhakios.tweaks.dylib obj/inject_tweaks.o obj/cellular_settings.o
+			-o obj/libhakios.tweaks.dylib obj/inject_tweaks.o obj/cellular_settings.o obj/hakios_carrier.o
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c

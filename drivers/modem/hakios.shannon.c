@@ -4130,6 +4130,24 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_dbm, CTLFLAG_RD | CTLFLAG_LOCKED, &c
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_radio, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_radio, 0,
     "the radio (QMI NAS): 4 GSM, 5 UMTS, 8 LTE, 12 NR");
 
+/* S5000AP wire technology (Nuxel fmt_rx_rat) to the QMI NAS radio numbers the UI expects. */
+static int
+cellular_radio_from_tech(int tech)
+{
+	switch (tech) {
+	case 33:                /* LTE */
+		return 8;
+	case 36:                /* NR */
+		return 12;
+	case 4: case 5: case 22: case 23: case 24:     /* UMTS, HSDPA, HSUPA, HSPA */
+		return 5;
+	case 1: case 2: case 3: /* GSM, GPRS, EDGE */
+		return 4;
+	default:
+		return 0;
+	}
+}
+
 static void
 cellular_sync(void)
 {
@@ -4141,7 +4159,7 @@ cellular_sync(void)
 	cellular_up = reg ? 1 : 0;
 	cellular_bars = reg ? cp.bars : 0;
 	cellular_dbm = (reg && cp.dbm < 0 && cp.dbm > -200) ? cp.dbm : 0;
-	cellular_radio = (reg && cp.tech == 33) ? 8 : 0;
+	cellular_radio = reg ? cellular_radio_from_tech(cp.tech) : 0;
 	if (reg) {
 		strlcpy(cellular_plmn, cp.oper, sizeof(cellular_plmn));
 		strlcpy(cellular_operator, cp.oper, sizeof(cellular_operator));

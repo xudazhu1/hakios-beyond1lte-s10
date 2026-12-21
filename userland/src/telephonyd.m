@@ -70,6 +70,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "hakios_carrier.h"
 
 /* ---- libxpc: the SDK carries no headers for it, the library is in libSystem (as in gnssd.m) ---------------- */
 
@@ -148,10 +149,8 @@ modem_read(struct modem *m)
 	if (sysctlbyname("kern.hakios.cellular_plmn", m->plmn, &size, NULL, 0) != 0) {
 		m->plmn[0] = '\0';
 	}
-	size = sizeof(m->operator_) - 1;
-	if (sysctlbyname("kern.hakios.cellular_operator", m->operator_, &size, NULL, 0) != 0) {
-		m->operator_[0] = '\0';
-	}
+	m->plmn[sizeof(m->plmn) - 1] = '\0';
+	hakios_current_operator(m->operator_, sizeof(m->operator_));
 	{
 		char info[256] = "";
 		const char *p;
@@ -684,9 +683,11 @@ make_data_status(const struct modem *m)
 	status = [cls new];
 	ct_kvc(status, @"attached", @(m->registered != 0 || data));
 	ct_kvc(status, @"dataSim", @(sim));
-	ct_kvc(status, @"indicator", @(m->registered != 0 ? 7 : 0));
-	ct_kvc(status, @"radioTechnology", @(m->registered != 0 ? 7 : 0));
-	ct_kvc(status, @"dataBearerTechnology", @(m->registered != 0 ? 4 : 0));
+	/* CoreTelephony's data-status numbering: 7 = LTE, 4 = UMTS/3G, 3 = GSM/2G (the bearer enum is 4 for LTE). */
+	long long tech = m->registered ? (m->radio == 8 ? 7 : m->radio == 5 ? 4 : m->radio == 4 ? 3 : m->radio == 12 ? 9 : 0) : 0;
+	ct_kvc(status, @"indicator", @(tech));
+	ct_kvc(status, @"radioTechnology", @(tech));
+	ct_kvc(status, @"dataBearerTechnology", @(m->registered != 0 ? (tech == 7 ? 4 : tech) : 0));
 	ct_kvc(status, @"cellularDataPossible", @YES);
 	ct_kvc(status, @"roamAllowed", @NO);
 	ct_kvc(status, @"inHomeCountry", @YES);
@@ -1013,7 +1014,7 @@ answer_for(NSString *name, const struct modem *modem, TelephonyMethod *method, N
 			text = registration_status_string(modem);
 		} else if (name_has(name, "RadioAccessTechnology") || name_has(name, "WirelessTechnology") ||
 		           name_has(name, "CurrentRat")) {
-			text = (modem->radio == 8 && modem->registered) ? @"LTE" : @"";
+			text = modem->registered ? [NSString stringWithUTF8String:hakios_radio_rat(modem->radio)] : @"";
 		} else if (name_has(name, "SIMStatus")) {
 			text = @"kCTSIMSupportSIMStatusReady";
 		} else if (name_has(name, "MobileSubscriberCountryCode")) {

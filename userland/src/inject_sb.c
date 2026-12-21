@@ -66,6 +66,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
+#include "hakios_carrier.h"
 #include <unistd.h>
 
 static void csay(const char *format, ...);
@@ -554,6 +555,16 @@ struct block_layout {
 };
 #define BLOCK_CALL(block, type, ...) ((type)((struct block_layout *)(block))->invoke)((block), __VA_ARGS__)
 
+/* a block taking no arguments and returning an int (the status-bar getters) */
+static int
+block_int_call(void *block)
+{
+	if (block == NULL) {
+		return -1;
+	}
+	return ((int (*)(void *))((struct block_layout *)block)->invoke)(block);
+}
+
 static void
 update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
 {
@@ -564,6 +575,14 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	remember_cellular_aggregator(self);
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
+	}
+	if (sim == NULL) {
+		/* item 5 is the second SIM slot: this is a single-SIM phone, never switch it on */
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		if (cellular_said < 8) {
+			csay("hakios: cellular: secondary signal item %ld disabled (no second SIM)\n", item);
+		}
+		return;
 	}
 	if (cellular_said++ < 8) {
 		csay("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
@@ -629,14 +648,18 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	static int said;
 	static char shown[64];
 	char name[64] = "";
-	size_t size = sizeof(name) - 1;
 	int registered = sysctl_int("kern.hakios.cellular_registered");
 
 	remember_cellular_aggregator(self);
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
-	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+	if (sim == NULL) {
+		/* the second SIM slot's service item: never switch it on */
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		return;
+	}
+	hakios_current_operator(name, sizeof(name));
 	if (said++ < 4) {
 		csay("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
 		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
@@ -716,32 +739,132 @@ signal_view_hook(void)
 #define SB_DATA_BYTES 0xf28
 enum {
 	SB_DATA_SIGNAL_ENABLED = 4,
+	SB_DATA_SECONDARY_SIGNAL_ENABLED = 5,
 	SB_DATA_SERVICE_ENABLED = 6,
+	SB_DATA_SECONDARY_SERVICE_ENABLED = 7,
+	SB_DATA_DATA_NETWORK_ENABLED = 9,
+	SB_DATA_SECONDARY_DATA_NETWORK_ENABLED = 10,
 	SB_DATA_SIGNAL_DBM = 0x1b0,
+	SB_DATA_SECONDARY_SIGNAL_DBM = 0x1b4,
 	SB_DATA_SIGNAL_BARS = 0x1b8,
+	SB_DATA_SECONDARY_SIGNAL_BARS = 0x1bc,
 	SB_DATA_SERVICE = 0x1c0,
+	SB_DATA_SECONDARY_SERVICE = 0x224,
 	SB_DATA_SERVICE_CROSSFADE = 0x288,
+	SB_DATA_SECONDARY_SERVICE_CROSSFADE = 0x2ec,
 	SB_DATA_SERVICE_TYPE = 0x818,
-	SB_DATA_SERVICE_LENGTH = 100
+	SB_DATA_SECONDARY_SERVICE_TYPE = 0x81c,
+	SB_DATA_SERVICE_LENGTH = 100,
+	SB_DATA_DATA_NETWORK_TYPE = 0x830,
+	SB_DATA_SECONDARY_DATA_NETWORK_TYPE = 0x834
 };
 static void (*original_post_status_data)(id, SEL, const uint8_t *, int);
 static uint8_t sb_last_status[SB_DATA_BYTES];
 static int sb_have_last_status;
-static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered;
+static uint32_t sb_applied_dbm, sb_applied_bars, sb_applied_registered, sb_applied_radio;
 static char sb_applied_operator[48];
+
+/*
+ * UIStatusBarData's dataNetworkType (from UIStatusBarDataNetworkType / SBStatusBarDataNetworkDebugName):
+ * 0 No Service, 1 GPRS, 2 Edge, 3 UMTS, 4 4G, 5 LTE, 12 5G, ...  The kernel's radio is the QMI number.
+ */
+static int
+status_data_network_type(int registered, int radio)
+{
+	if (registered <= 0) {
+		return 0;
+	}
+	switch (radio) {
+	case 8:
+		return 5;       /* LTE */
+	case 5:
+		return 3;       /* UMTS / 3G */
+	case 4:
+		return 1;       /* GSM / GPRS */
+	case 12:
+		return 12;      /* 5G */
+	default:
+		return 0;
+	}
+}
+
+/*
+ * The data network item (the "LTE"/"4G"/"3G" text beside the signal): replace the aggregator's
+ * updater so the primary line uses the kernel's RAT and the second SIM's line stays off.
+ * Item 9 is the primary data network item, item 10 the secondary one (the no-argument
+ * -_updateDataNetworkItem calls this with item 9, primary YES).
+ */
+static void (*original_update_data_network_item)(id self, SEL sel, long item, void *data, BOOL primary, void *getter,
+    void *setter);
+
+static void
+update_data_network_item(id self, SEL sel, long item, void *data, BOOL primary, void *getter, void *setter)
+{
+	static int said;
+	int registered = sysctl_int("kern.hakios.cellular_registered"), radio = sysctl_int("kern.hakios.cellular_radio");
+	int type = status_data_network_type(registered, radio);
+
+	if (primary) {
+		remember_cellular_aggregator(self);
+	}
+	if (original_update_data_network_item) {
+		original_update_data_network_item(self, sel, item, data, primary, getter, setter);
+	}
+	if (!primary) {
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		return;
+	}
+	{
+		int current = block_int_call(getter);
+
+		if (said++ < 8) {
+			csay("hakios: cellular: data network item %ld: primary %d, data %p, getter %p, setter %p; kernel registered %d radio %d type %d, current %d\n",
+			    item, primary, data, getter, setter, registered, radio, type, current);
+		}
+		/* 6 = WiFi, 7 = Hotspot: let those own the network-type field while they are active */
+		if (current == 6 || current == 7) {
+			return;
+		}
+	}
+	if (registered > 0 && type > 0 && setter != NULL && data != NULL) {
+		BLOCK_CALL(setter, void (*)(void *, int), type);
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+	} else {
+		if (setter != NULL && data != NULL) {
+			BLOCK_CALL(setter, void (*)(void *, int), 0);
+		}
+		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+	}
+}
 
 static void
 status_bar_fill(uint8_t *data)
 {
 	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
 	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
+	int radio = sysctl_int("kern.hakios.cellular_radio");
 	char operator[48] = "";
-	size_t operator_size = sizeof(operator) - 1;
 
-	if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
-		operator[0] = '\0';
-	}
+	/* this is a single-SIM phone: clear the second-SIM fields that iOS can have enabled after an airplane-mode toggle */
+	data[SB_DATA_SECONDARY_SIGNAL_ENABLED] = 0;
+	data[SB_DATA_SECONDARY_SERVICE_ENABLED] = 0;
+	data[SB_DATA_SECONDARY_DATA_NETWORK_ENABLED] = 0;
+	memset(data + SB_DATA_SECONDARY_SIGNAL_DBM, 0, sizeof(uint32_t));
+	memset(data + SB_DATA_SECONDARY_SIGNAL_BARS, 0, sizeof(uint32_t));
+	data[SB_DATA_SECONDARY_SERVICE] = 0;
+	data[SB_DATA_SECONDARY_SERVICE_CROSSFADE] = 0;
+	memset(data + SB_DATA_SECONDARY_SERVICE_TYPE, 0, sizeof(uint32_t));
+	memset(data + SB_DATA_SECONDARY_DATA_NETWORK_TYPE, 0, sizeof(uint32_t));
+
+	hakios_current_operator(operator, sizeof(operator));
 	if (up <= 0 && registered <= 0) {
+		uint32_t current = 0;
+
+		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
+		if (current != 6 && current != 7) {
+			data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
+			memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(current));
+		}
 		return;
 	}
 	if (bars > 0 || dbm < 0) {
@@ -761,6 +884,21 @@ status_bar_fill(uint8_t *data)
 		memcpy(data + SB_DATA_SERVICE_TYPE, &type, sizeof(type));
 		strlcpy((char *)data + SB_DATA_SERVICE, operator, SB_DATA_SERVICE_LENGTH);
 		strlcpy((char *)data + SB_DATA_SERVICE_CROSSFADE, operator, SB_DATA_SERVICE_LENGTH);
+	}
+	{
+		uint32_t current = 0, type = (uint32_t)status_data_network_type(registered, radio);
+
+		memcpy(&current, data + SB_DATA_DATA_NETWORK_TYPE, sizeof(current));
+		/* 6 = WiFi, 7 = Hotspot: keep those while they are the active data network */
+		if (current != 6 && current != 7) {
+			if (type != 0) {
+				data[SB_DATA_DATA_NETWORK_ENABLED] = 1;
+				memcpy(data + SB_DATA_DATA_NETWORK_TYPE, &type, sizeof(type));
+			} else {
+				data[SB_DATA_DATA_NETWORK_ENABLED] = 0;
+				memset(data + SB_DATA_DATA_NETWORK_TYPE, 0, sizeof(type));
+			}
+		}
 	}
 }
 
@@ -801,21 +939,20 @@ status_bar_data_hook(void)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
-		int dbm = sysctl_int("kern.hakios.cellular_dbm");
+		int dbm = sysctl_int("kern.hakios.cellular_dbm"), radio = sysctl_int("kern.hakios.cellular_radio");
 		char operator[48] = "";
-		size_t operator_size = sizeof(operator) - 1;
 		uint8_t updated[SB_DATA_BYTES];
 
-		if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
-			operator[0] = '\0';
-		}
+		hakios_current_operator(operator, sizeof(operator));
 		if (!sb_have_last_status || ((uint32_t)dbm == sb_applied_dbm && (uint32_t)bars == sb_applied_bars &&
-		    (uint32_t)registered == sb_applied_registered && strcmp(operator, sb_applied_operator) == 0)) {
+		    (uint32_t)registered == sb_applied_registered && (uint32_t)radio == sb_applied_radio &&
+		    strcmp(operator, sb_applied_operator) == 0)) {
 			return;
 		}
 		sb_applied_dbm = (uint32_t)dbm;
 		sb_applied_bars = (uint32_t)bars;
 		sb_applied_registered = (uint32_t)registered;
+		sb_applied_radio = (uint32_t)radio;
 		snprintf(sb_applied_operator, sizeof(sb_applied_operator), "%s", operator);
 		memcpy(updated, sb_last_status, sizeof(updated));
 		status_bar_fill(updated);
@@ -858,6 +995,20 @@ cellular_hook(void)
 	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
 	method_setImplementation(method, (IMP)update_signal_item);
 	{
+		const char *dn_selector = "_updateDataNetworkItem:withData:primary:dataNetworkTypeGetter:dataNetworkTypeSetter:";
+		Method dn = cls ? class_getInstanceMethod(cls, sel_registerName(dn_selector)) : NULL;
+
+		if (dn != NULL) {
+			csay("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": replaced\n", dn_selector,
+			    (uintptr_t)method_getImplementation(dn) - slide, method_getTypeEncoding(dn));
+			original_update_data_network_item = (void (*)(id, SEL, long, void *, BOOL, void *, void *))
+			    method_getImplementation(dn);
+			method_setImplementation(dn, (IMP)update_data_network_item);
+		} else {
+			csay("hakios: cellular: no -[SBStatusBarStateAggregator %s]\n", dn_selector);
+		}
+	}
+	{
 		/* the whole class, once: which updaters and posters there are */
 		unsigned count = 0;
 		Method *list = class_copyMethodList(cls, &count);
@@ -888,23 +1039,24 @@ cellular_hook(void)
 
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
-		static int last_registered = -2, last_bars = -2;
+		static int last_registered = -2, last_bars = -2, last_radio = -2;
 		static char last_operator[48];
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		int radio = sysctl_int("kern.hakios.cellular_radio");
 		char operator[48] = "";
-		size_t operator_size = sizeof(operator) - 1;
 
-		if (sysctlbyname("kern.hakios.cellular_operator", operator, &operator_size, NULL, 0) != 0) {
-			operator[0] = '\0';
-		}
-		if (registered != last_registered || bars != last_bars || strcmp(operator, last_operator) != 0) {
+		hakios_current_operator(operator, sizeof(operator));
+		if (registered != last_registered || bars != last_bars || radio != last_radio ||
+		    strcmp(operator, last_operator) != 0) {
 			last_registered = registered;
 			last_bars = bars;
+			last_radio = radio;
 			snprintf(last_operator, sizeof(last_operator), "%s", operator);
 			for (int i = 0; i < CELLULAR_AGGREGATORS; i++) {
 				id aggregator = objc_loadWeakRetained(&cellular_aggregators[i]);
 				SEL signal_update = sel_registerName("_updateSignalStrengthItem");
 				SEL service_update = sel_registerName("_updateServiceItem");
+				SEL data_update = sel_registerName("_updateDataNetworkItem");
 
 				if (aggregator == nil) {
 					continue;
@@ -920,6 +1072,13 @@ cellular_hook(void)
 					((void (*)(id, SEL))objc_msgSend)(aggregator, service_update);
 					csay("hakios: cellular: the service item asked to update (registered %d, operator \"%s\")\n", registered,
 					    operator);
+				}
+				if (class_getInstanceMethod(cls, data_update) != NULL) {
+					((void (*)(id, SEL))objc_msgSend)(aggregator, data_update);
+					if (i == 0) {
+						csay("hakios: cellular: the data network item asked to update (registered %d, radio %d)\n",
+						    registered, radio);
+					}
 				}
 				objc_release(aggregator);
 			}
