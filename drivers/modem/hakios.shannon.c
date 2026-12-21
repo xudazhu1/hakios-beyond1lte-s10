@@ -4860,7 +4860,6 @@ ims_sms_handle_sip_reply(int code)
 	if (code < 200) {
 		return;
 	}
-	say("[gl948-diag] cp: ims: MESSAGE final rsp %d active=%u\n", code, (unsigned)ims_tx_active);
 	lck_mtx_lock(&pdp_lock);
 	if (ims_tx_active) {
 		if (code >= 200 && code < 300) {
@@ -4925,13 +4924,11 @@ ims_sms_send_rp_ack(const char *pai_hdr, const char *from_hdr, const char *call_
 	const char *lip_s;
 	unsigned rnd = (unsigned)(now ^ ((unsigned)ref << 13) ^ 0x616bu);
 	size_t ml;
-	int ec;
 	uint8_t body[2];
 
 	if (cp.ims_public_impu[0] == 0 || cp.ims_service_route[0] == 0 || call_id[0] == 0 ||
 	    !((pai_hdr != NULL && pai_hdr[0] != 0 && ims_sip_uri_extract(pai_hdr, uri, sizeof(uri))) ||
 	      ims_sip_uri_extract(from_hdr, uri, sizeof(uri)))) {
-		say("[gl948-diag] cp: ims: mt rp-ack ref=%u skipped\n", (unsigned)ref);
 		return;
 	}
 	memcpy(&a6, cp.ims_ip6, 16);
@@ -4955,13 +4952,10 @@ ims_sms_send_rp_ack(const char *pai_hdr, const char *from_hdr, const char *call_
 	    uri, lip, rnd, cp.ims_public_impu, rnd ^ 0x3c3cu, uri, rnd ^ 0x9e37u, lip,
 	    cp.ims_service_route, cp.ims_public_impu, call_id);
 	if (ml == 0 || ml + sizeof(body) >= sizeof(msg)) {
-		say("[gl948-diag] cp: ims: mt rp-ack ref=%u build failed\n", (unsigned)ref);
 		return;
 	}
 	memcpy(msg + ml, body, sizeof(body));
-	ec = (int)ims_udp_xchg(msg, ml + sizeof(body), 5070, cp.ims_srv_port_s);
-	say("[gl948-diag] cp: ims: mt rp-ack ref=%u sent=%d to %s in-reply-to %s (%zu bytes errno=%d)\n",
-	    (unsigned)ref, ec == 0 ? 1 : 0, uri, call_id, ml + sizeof(body), ec);
+	(void)ims_udp_xchg(msg, ml + sizeof(body), 5070, cp.ims_srv_port_s);
 }
 
 static void
@@ -5139,6 +5133,946 @@ ims_sms_tx_poll(const char *lip, uint64_t now)
 	bzero(tpdu, sizeof(tpdu));
 }
 
+static LCK_MTX_DECLARE(ic_lock, &pdp_lck_grp);
+
+/* ---- VoLTE call: single outgoing SIP INVITE dialog, AMR-NB SDP, media route ------------------------------ */
+#define IMS_CALL_RTP_PORT 50000
+#define IMS_CALL_IDLE 0
+#define IMS_CALL_DIALING 1
+#define IMS_CALL_EARLY 2
+#define IMS_CALL_ACTIVE 3
+#define IMS_CALL_ENDING 4
+#define IMS_CALL_ENDED 5
+#define IMS_CALL_FAILED 6
+
+static struct {
+	uint8_t state;
+	uint32_t local_cseq, invite_cseq, prack_cseq, bye_cseq, rseq;
+	uint32_t rnd;
+	uint32_t dtmf_seq;
+	uint8_t dtmf_digit;
+	uint8_t retrans;
+	uint8_t codec_pt;
+	bool media_ready, ack_sent, bye_sent, cancel_sent, provisional_seen;
+	uint16_t remote_port, local_port;
+	int last_code;
+	uint64_t tx_ms, start_ms, active_ms, ending_ms;
+	char number[40];
+	char call_id[96];
+	char local_tag[40];
+	char remote_tag[48];
+	char target_uri[140];
+	char remote_target[180];
+	char media_ip[64];
+	char invite_branch[48];
+	char invite_msg[1600];
+	char prack_msg[800];
+	char ack_msg[900];
+	char reason[48];
+	size_t invite_len, prack_len, ack_len;
+} ic;
+
+static const char *
+ims_call_state_name(void)
+{
+	switch (ic.state) {
+	case IMS_CALL_DIALING: return "dialing";
+	case IMS_CALL_EARLY: return "early";
+	case IMS_CALL_ACTIVE: return "active";
+	case IMS_CALL_ENDING: return "ending";
+	case IMS_CALL_ENDED: return "ended";
+	case IMS_CALL_FAILED: return "failed";
+	default: return "idle";
+	}
+}
+
+static void
+ims_call_set_reason(const char *s)
+{
+	strlcpy(ic.reason, s != NULL ? s : "", sizeof(ic.reason));
+}
+
+static void
+ims_call_local_ip(char *out, size_t cap)
+{
+	struct in6_addr a6;
+	const char *s;
+
+	memcpy(&a6, cp.ims_ip6, 16);
+	s = ip6_sprintf(&a6);
+	strlcpy(out, s != NULL ? s : "", cap);
+}
+
+static unsigned
+ims_call_uint(const char *s)
+{
+	unsigned v = 0, n = 0;
+
+	while (*s >= '0' && *s <= '9' && n < 9) {
+		v = v * 10u + (unsigned)(*s - '0');
+		s++;
+		n++;
+	}
+	return v;
+}
+
+static bool
+ims_call_body(const uint8_t *b, size_t n, const uint8_t **body, size_t *blen)
+{
+	for (size_t i = 0; i + 4 <= n; i++) {
+		if (b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n') {
+			*body = b + i + 4;
+			*blen = n - (i + 4);
+			return *blen != 0;
+		}
+	}
+	return false;
+}
+
+static bool
+ims_call_param(const char *hdr, const char *key, char *out, size_t cap)
+{
+	const char *p = hdr;
+	size_t kl = strlen(key);
+
+	while ((p = ims_find(p, key)) != NULL) {
+		if (p == hdr || p[-1] == ';' || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '>' || p[-1] == ',') {
+			const char *q = p + kl;
+			size_t n = 0;
+
+			if (*q == '"') {
+				q++;
+			}
+			while (q[n] != 0 && q[n] != ';' && q[n] != '>' && q[n] != ' ' && q[n] != '\t' &&
+			    q[n] != ',' && q[n] != '"' && n + 1 < cap) {
+				out[n] = q[n];
+				n++;
+			}
+			out[n] = 0;
+			return n != 0;
+		}
+		p += kl;
+	}
+	return false;
+}
+
+static int
+ims_call_groups(char *str, uint16_t *out, int max)
+{
+	int n = 0;
+	char *p = str;
+
+	if (*p == 0) {
+		return 0;
+	}
+	for (;;) {
+		int digits = 0;
+		unsigned v = 0;
+
+		while (*p != 0 && *p != ':') {
+			int h;
+
+			if (*p >= '0' && *p <= '9') {
+				h = *p - '0';
+			} else if (*p >= 'a' && *p <= 'f') {
+				h = *p - 'a' + 10;
+			} else if (*p >= 'A' && *p <= 'F') {
+				h = *p - 'A' + 10;
+			} else {
+				return -1;
+			}
+			v = (v << 4) | (unsigned)h;
+			if (++digits > 4) {
+				return -1;
+			}
+			p++;
+		}
+		if (digits == 0 || n >= max) {
+			return -1;
+		}
+		out[n++] = (uint16_t)v;
+		if (*p == 0) {
+			break;
+		}
+		p++;
+		if (*p == 0) {
+			return -1;
+		}
+	}
+	return n;
+}
+
+static bool
+ims_call_ip6_parse(const char *s, uint8_t out[16])
+{
+	char tmp[72], *p = tmp, *dc;
+	uint16_t w[8], t[8];
+	int nl = 0, nr = 0, n = 0;
+
+	if (s == NULL) {
+		return false;
+	}
+	while (*s != 0 && *s != '/' && *s != '%' && *s != ' ' && *s != '\r' && *s != '\n') {
+		if (p >= tmp + sizeof(tmp) - 1) {
+			return false;
+		}
+		*p++ = *s++;
+	}
+	*p = 0;
+	if (tmp[0] == 0) {
+		return false;
+	}
+	dc = (char *)ims_find(tmp, "::");
+	if (dc != NULL) {
+		if (ims_find(dc + 2, "::") != NULL) {
+			return false;
+		}
+		*dc = 0;
+		nl = ims_call_groups(tmp, w, 8);
+		nr = ims_call_groups(dc + 2, t, 8);
+		if (nl < 0 || nr < 0 || nl + nr > 8) {
+			return false;
+		}
+		n = 8 - nl - nr;
+		for (int i = 0; i < nr; i++) {
+			w[8 - nr + i] = t[i];
+		}
+		for (int i = 0; i < n; i++) {
+			w[nl + i] = 0;
+		}
+		nl = 8;
+	} else {
+		nl = ims_call_groups(tmp, w, 8);
+		if (nl != 8) {
+			return false;
+		}
+	}
+	for (int i = 0; i < 8; i++) {
+		out[2 * i] = (uint8_t)(w[i] >> 8);
+		out[2 * i + 1] = (uint8_t)(w[i] & 0xff);
+	}
+	return true;
+}
+
+static void
+ims_call_route_media(void)
+{
+	static uint8_t routed[4][16];
+	static int nrouted;
+	uint8_t a[16];
+	struct {
+		struct rt_msghdr h;
+		struct sockaddr_in6 dst;
+		struct sockaddr_dl gw;
+		struct sockaddr_in6 mask;
+	} msg;
+	socket_t sor = NULL;
+	struct iovec iov;
+	struct msghdr mh;
+	size_t sent = 0;
+
+	if (!ic.media_ready || !ims_call_ip6_parse(ic.media_ip, a) || imsp.ifp == NULL) {
+		return;
+	}
+	for (int i = 0; i < nrouted; i++) {
+		if (memcmp(routed[i], a, 16) == 0) {
+			return;
+		}
+	}
+	if (sock_socket(PF_ROUTE, SOCK_RAW, AF_INET6, NULL, NULL, &sor) != 0) {
+		return;
+	}
+	bzero(&msg, sizeof(msg));
+	msg.h.rtm_msglen = sizeof(msg);
+	msg.h.rtm_version = RTM_VERSION;
+	msg.h.rtm_type = RTM_ADD;
+	msg.h.rtm_flags = RTF_UP | RTF_STATIC | RTF_HOST;
+	msg.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+	msg.h.rtm_seq = 1;
+	msg.dst.sin6_len = msg.mask.sin6_len = sizeof(struct sockaddr_in6);
+	msg.dst.sin6_family = msg.mask.sin6_family = AF_INET6;
+	memcpy(&msg.dst.sin6_addr, a, 16);
+	memset(&msg.mask.sin6_addr, 0xff, 16);
+	msg.gw.sdl_len = sizeof(msg.gw);
+	msg.gw.sdl_family = AF_LINK;
+	msg.gw.sdl_index = (u_short)ifnet_index(imsp.ifp);
+	msg.gw.sdl_type = IFT_CELLULAR;
+	bzero(&mh, sizeof(mh));
+	bzero(&iov, sizeof(iov));
+	iov.iov_base = &msg;
+	iov.iov_len = sizeof(msg);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	(void)sock_send(sor, &mh, 0, &sent);
+	sock_close(sor);
+	if (nrouted < 4) {
+		memcpy(routed[nrouted++], a, 16);
+	}
+}
+
+static size_t
+ims_call_sdp(char *out, size_t cap, uint16_t port, const char *ip, uint64_t now)
+{
+	int n = snprintf(out, cap,
+	    "v=0\r\n"
+	    "o=- %u 1 IN IP6 %s\r\n"
+	    "s=-\r\n"
+	    "t=0 0\r\n"
+	    "c=IN IP6 %s\r\n"
+	    "m=audio %u RTP/AVP 98 101\r\n"
+	    "a=sendrecv\r\n"
+	    "a=rtpmap:98 AMR/8000/1\r\n"
+	    "a=fmtp:98 mode-set=0,1,2,3,4,5,6,7;octet-align=1;mode-change-capability=2;max-red=0\r\n"
+	    "a=rtpmap:101 telephone-event/8000\r\n"
+	    "a=fmtp:101 0-15\r\n"
+	    "a=ptime:20\r\n",
+	    (unsigned)(now & 0x7fffffffu), ip, ip, (unsigned)port);
+	return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+static bool
+ims_call_parse_sdp(const uint8_t *body, size_t blen)
+{
+	char buf[1400], addr[64] = "";
+	char *p, *line;
+	unsigned port = 0;
+	bool has_addr = false, has_amr = false;
+
+	if (body == NULL || blen == 0 || blen >= sizeof(buf)) {
+		return false;
+	}
+	memcpy(buf, body, blen);
+	buf[blen] = 0;
+	p = buf;
+	while (p != NULL && *p != 0) {
+		char *nl = strchr(p, '\n');
+		size_t ll, k;
+
+		if (nl != NULL) {
+			*nl = 0;
+			line = p;
+			p = nl + 1;
+		} else {
+			line = p;
+			p = NULL;
+		}
+		ll = strlen(line);
+		while (ll > 0 && (line[ll - 1] == '\r' || line[ll - 1] == ' ')) {
+			line[--ll] = 0;
+		}
+		if (strncmp(line, "c=IN ", 5) == 0) {
+			char *sp = strchr(line + 5, ' ');
+
+			if (sp != NULL && sp - (line + 5) == 3 && memcmp(line + 5, "IP6", 3) == 0) {
+				char *a = sp + 1;
+				size_t al = strlen(a);
+
+				if (al > 0 && al < sizeof(addr)) {
+					strlcpy(addr, a, sizeof(addr));
+					has_addr = true;
+				}
+			}
+		} else if (strncmp(line, "m=audio ", 8) == 0) {
+			char *q = line + 8;
+			char *sp = strchr(q, ' ');
+			unsigned pt = 0;
+
+			if (sp != NULL) {
+				*sp = 0;
+				pt = ims_call_uint(q);
+				if (pt > 0 && pt <= 65535) {
+					char *r = sp + 1;
+
+					while (*r != 0) {
+						char *e;
+						size_t tl;
+
+						while (*r == ' ') {
+							r++;
+						}
+						if (*r == 0) {
+							break;
+						}
+						e = r;
+						while (*e != 0 && *e != ' ') {
+							e++;
+						}
+						tl = (size_t)(e - r);
+						if (tl == 2 && r[0] == '9' && r[1] == '8') {
+							has_amr = true;
+						}
+						r = e;
+					}
+					port = pt;
+				}
+			}
+		}
+	}
+	if (!has_addr || !has_amr || port == 0) {
+		say("[gl953-diag] cp: call: SDP unsupported (addr=%d amr98=%d port=%u)\n",
+		    has_addr ? 1 : 0, has_amr ? 1 : 0, port);
+		return false;
+	}
+	strlcpy(ic.media_ip, addr, sizeof(ic.media_ip));
+	ic.remote_port = (uint16_t)port;
+	ic.codec_pt = 98;
+	ic.media_ready = true;
+	ims_call_route_media();
+	say("[gl953-diag] cp: call: SDP ok port=%u pt=98\n", port);
+	return true;
+}
+
+static void
+ims_call_reply(const uint8_t *b, size_t n, int code, const char *reason, const char *ctype,
+    const uint8_t *body, size_t blen, uint64_t now)
+{
+	char via[320], from[200], to[240], callid[120], cseq[80], tofull[280];
+	static char resp[1800];
+	int rl;
+
+	if (!ims_hdr_copy(b, n, "via", via, sizeof(via)) ||
+	    !ims_hdr_copy(b, n, "from", from, sizeof(from)) ||
+	    !ims_hdr_copy(b, n, "to", to, sizeof(to)) ||
+	    !ims_hdr_copy(b, n, "call-id", callid, sizeof(callid)) ||
+	    !ims_hdr_copy(b, n, "cseq", cseq, sizeof(cseq))) {
+		return;
+	}
+	if (ims_find(to, ";tag=") == NULL) {
+		snprintf(tofull, sizeof(tofull), "%s;tag=hakios%08x", to, (unsigned)(now ^ 0x7a11u));
+	} else {
+		strlcpy(tofull, to, sizeof(tofull));
+	}
+	if (body != NULL && blen != 0) {
+		rl = snprintf(resp, sizeof(resp),
+		    "SIP/2.0 %d %s\r\n"
+		    "Via: %s\r\n"
+		    "From: %s\r\n"
+		    "To: %s\r\n"
+		    "Call-ID: %s\r\n"
+		    "CSeq: %s\r\n"
+		    "Content-Type: %s\r\n"
+		    "Content-Length: %u\r\n\r\n",
+		    code, reason != NULL ? reason : "OK", via, from, tofull, callid, cseq,
+		    ctype != NULL ? ctype : "application/sdp", (unsigned)blen);
+	} else {
+		rl = snprintf(resp, sizeof(resp),
+		    "SIP/2.0 %d %s\r\n"
+		    "Via: %s\r\n"
+		    "From: %s\r\n"
+		    "To: %s\r\n"
+		    "Call-ID: %s\r\n"
+		    "CSeq: %s\r\n"
+		    "Content-Length: 0\r\n\r\n",
+		    code, reason != NULL ? reason : "OK", via, from, tofull, callid, cseq);
+	}
+	if (rl <= 0 || (size_t)rl >= sizeof(resp)) {
+		return;
+	}
+	if (body != NULL && blen != 0) {
+		if ((size_t)rl + blen >= sizeof(resp)) {
+			return;
+		}
+		memcpy(resp + rl, body, blen);
+		rl += (int)blen;
+	}
+	(void)ims_udp_xchg(resp, (size_t)rl, 5070, cp.ims_srv_port_s);
+}
+
+static bool
+ims_call_send_invite_locked(const char *number, uint64_t now)
+{
+	char lip[64], sdp[600];
+	size_t sdp_len;
+	int n, ec;
+	uint64_t rnd = now ^ 0x5c3a91u;
+
+	bzero(&ic, sizeof(ic));
+	strlcpy(ic.number, number, sizeof(ic.number));
+	ic.local_port = IMS_CALL_RTP_PORT;
+	ic.codec_pt = 98;
+	ic.start_ms = now;
+	ic.tx_ms = now;
+	ic.rnd = (uint32_t)rnd;
+	ims_call_local_ip(lip, sizeof(lip));
+	if (lip[0] == 0) {
+		ic.state = IMS_CALL_FAILED;
+		ims_call_set_reason("no local ip");
+		return false;
+	}
+	/* China Telecom IMS: the called party is a TEL URI, not sip:<number>@home-domain
+	 * (without ;user=phone the network plays "number incorrect"; Honor CN113542512B). */
+	if (snprintf(ic.target_uri, sizeof(ic.target_uri), "tel:%s", number) >= (int)sizeof(ic.target_uri)) {
+		ic.state = IMS_CALL_FAILED;
+		ims_call_set_reason("uri too long");
+		return false;
+	}
+	snprintf(ic.local_tag, sizeof(ic.local_tag), "hakios%08x%04x", (unsigned)ic.rnd,
+	    (unsigned)((ic.rnd >> 16) ^ 0x51a7u) & 0xffffu);
+	ic.rnd = ic.rnd * 1103515245u + 12345u;
+	snprintf(ic.invite_branch, sizeof(ic.invite_branch), "z9hG4bKhakios%08x", (unsigned)ic.rnd);
+	ic.rnd = ic.rnd * 1103515245u + 12345u;
+	snprintf(ic.call_id, sizeof(ic.call_id), "hakios-call-%08x@[%s]", (unsigned)ic.rnd, lip);
+	sdp_len = ims_call_sdp(sdp, sizeof(sdp), ic.local_port, lip, now);
+	if (sdp_len == 0) {
+		ic.state = IMS_CALL_FAILED;
+		ims_call_set_reason("sdp build failed");
+		return false;
+	}
+	n = snprintf(ic.invite_msg, sizeof(ic.invite_msg),
+	    "INVITE %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=%s\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=%s\r\n"
+	    "To: <%s>\r\n"
+	    "Call-ID: %s\r\n"
+	    "CSeq: 1 INVITE\r\n"
+	    "Route: %s\r\n"
+	    "Contact: <sip:%s@[%s]:5071;transport=udp>\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
+	    "Allow: INVITE, ACK, CANCEL, BYE, PRACK, UPDATE, OPTIONS, MESSAGE, NOTIFY, INFO\r\n"
+	    "Supported: 100rel\r\n"
+	    "User-Agent: Hakios/voLTE\r\n"
+	    "Content-Type: application/sdp\r\n"
+	    "Content-Length: %u\r\n\r\n",
+	    ic.target_uri, lip, ic.invite_branch, cp.ims_public_impu, ic.local_tag, ic.target_uri,
+	    ic.call_id, cp.ims_service_route, cp.imsi, lip, cp.ims_public_impu, (unsigned)sdp_len);
+	if (n <= 0 || (size_t)n + sdp_len >= sizeof(ic.invite_msg)) {
+		ic.state = IMS_CALL_FAILED;
+		ims_call_set_reason("invite build failed");
+		return false;
+	}
+	memcpy(ic.invite_msg + n, sdp, sdp_len);
+	ic.invite_len = (size_t)n + sdp_len;
+	ic.invite_cseq = 1;
+	ic.local_cseq = 1;
+	ic.state = IMS_CALL_DIALING;
+	ec = (int)ims_udp_xchg(ic.invite_msg, ic.invite_len, 5070, cp.ims_srv_port_s);
+	say("[gl953-diag] cp: call: INVITE sent=%d len=%u\n", ec == 0 ? 1 : 0, (unsigned)ic.invite_len);
+	return true;
+}
+
+static void
+ims_call_send_prack_locked(uint32_t rseq, uint64_t now)
+{
+	char lip[64], branch[48], extra[80];
+	int n;
+
+	ic.local_cseq++;
+	ic.prack_cseq = ic.local_cseq;
+	ic.rnd = ic.rnd * 1103515245u + 12345u;
+	snprintf(branch, sizeof(branch), "z9hG4bKhakios%08x", (unsigned)ic.rnd);
+	ims_call_local_ip(lip, sizeof(lip));
+	snprintf(extra, sizeof(extra), "RAck: %u %u INVITE\r\n", (unsigned)rseq, (unsigned)ic.invite_cseq);
+	n = snprintf(ic.prack_msg, sizeof(ic.prack_msg),
+	    "PRACK %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=%s\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=%s\r\n"
+	    "To: <%s>;tag=%s\r\n"
+	    "Call-ID: %s\r\n"
+	    "CSeq: %u PRACK\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "%s"
+	    "Content-Length: 0\r\n\r\n",
+	    ic.remote_target[0] ? ic.remote_target : ic.target_uri, lip, branch,
+	    cp.ims_public_impu, ic.local_tag, ic.target_uri, ic.remote_tag, ic.call_id,
+	    (unsigned)ic.prack_cseq, cp.ims_service_route, cp.ims_public_impu, extra);
+	if (n <= 0 || (size_t)n >= sizeof(ic.prack_msg)) {
+		ic.prack_len = 0;
+		return;
+	}
+	ic.prack_len = (size_t)n;
+	(void)ims_udp_xchg(ic.prack_msg, ic.prack_len, 5070, cp.ims_srv_port_s);
+	say("[gl953-diag] cp: call: PRACK sent rseq=%u cseq=%u\n", (unsigned)rseq, (unsigned)ic.prack_cseq);
+}
+
+static bool
+ims_call_send_ack_locked(uint64_t now)
+{
+	char lip[64], branch[48];
+	int n;
+
+	ic.rnd = ic.rnd * 1103515245u + 12345u;
+	snprintf(branch, sizeof(branch), "z9hG4bKhakios%08x", (unsigned)ic.rnd);
+	ims_call_local_ip(lip, sizeof(lip));
+	n = snprintf(ic.ack_msg, sizeof(ic.ack_msg),
+	    "ACK %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=%s\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=%s\r\n"
+	    "To: <%s>;tag=%s\r\n"
+	    "Call-ID: %s\r\n"
+	    "CSeq: %u ACK\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "Content-Length: 0\r\n\r\n",
+	    ic.remote_target[0] ? ic.remote_target : ic.target_uri, lip, branch,
+	    cp.ims_public_impu, ic.local_tag, ic.target_uri, ic.remote_tag, ic.call_id,
+	    (unsigned)ic.invite_cseq, cp.ims_service_route, cp.ims_public_impu);
+	if (n <= 0 || (size_t)n >= sizeof(ic.ack_msg)) {
+		ic.ack_len = 0;
+		return false;
+	}
+	ic.ack_len = (size_t)n;
+	(void)ims_udp_xchg(ic.ack_msg, ic.ack_len, 5070, cp.ims_srv_port_s);
+	say("[gl953-diag] cp: call: ACK sent cseq=%u\n", (unsigned)ic.invite_cseq);
+	return true;
+}
+
+static void
+ims_call_send_bye_locked(uint64_t now)
+{
+	char lip[64], branch[48], msg[900];
+	int n;
+
+	if (ic.bye_sent) {
+		return;
+	}
+	ic.local_cseq++;
+	ic.bye_cseq = ic.local_cseq;
+	ic.rnd = ic.rnd * 1103515245u + 12345u;
+	snprintf(branch, sizeof(branch), "z9hG4bKhakios%08x", (unsigned)ic.rnd);
+	ims_call_local_ip(lip, sizeof(lip));
+	n = snprintf(msg, sizeof(msg),
+	    "BYE %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=%s\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=%s\r\n"
+	    "To: <%s>;tag=%s\r\n"
+	    "Call-ID: %s\r\n"
+	    "CSeq: %u BYE\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "Content-Length: 0\r\n\r\n",
+	    ic.remote_target[0] ? ic.remote_target : ic.target_uri, lip, branch,
+	    cp.ims_public_impu, ic.local_tag, ic.target_uri, ic.remote_tag, ic.call_id,
+	    (unsigned)ic.bye_cseq, cp.ims_service_route, cp.ims_public_impu);
+	if (n > 0 && (size_t)n < sizeof(msg)) {
+		(void)ims_udp_xchg(msg, (size_t)n, 5070, cp.ims_srv_port_s);
+		ic.bye_sent = true;
+		ic.state = IMS_CALL_ENDING;
+		if (ic.ending_ms == 0) {
+			ic.ending_ms = now;
+		}
+		say("[gl953-diag] cp: call: BYE sent cseq=%u\n", (unsigned)ic.bye_cseq);
+	}
+}
+
+static void
+ims_call_send_cancel_locked(uint64_t now)
+{
+	char lip[64], msg[900];
+	int n;
+
+	if (ic.cancel_sent) {
+		return;
+	}
+	ims_call_local_ip(lip, sizeof(lip));
+	n = snprintf(msg, sizeof(msg),
+	    "CANCEL %s SIP/2.0\r\n"
+	    "Via: SIP/2.0/UDP [%s]:5071;branch=%s\r\n"
+	    "Max-Forwards: 70\r\n"
+	    "From: <%s>;tag=%s\r\n"
+	    "To: <%s>\r\n"
+	    "Call-ID: %s\r\n"
+	    "CSeq: %u CANCEL\r\n"
+	    "Route: %s\r\n"
+	    "P-Preferred-Identity: <%s>\r\n"
+	    "Content-Length: 0\r\n\r\n",
+	    ic.target_uri, lip, ic.invite_branch, cp.ims_public_impu, ic.local_tag, ic.target_uri,
+	    ic.call_id, (unsigned)ic.invite_cseq, cp.ims_service_route, cp.ims_public_impu);
+	if (n > 0 && (size_t)n < sizeof(msg)) {
+		(void)ims_udp_xchg(msg, (size_t)n, 5070, cp.ims_srv_port_s);
+		ic.cancel_sent = true;
+		ic.state = IMS_CALL_ENDING;
+		if (ic.ending_ms == 0) {
+			ic.ending_ms = now;
+		}
+		say("[gl953-diag] cp: call: CANCEL sent cseq=%u\n", (unsigned)ic.invite_cseq);
+	}
+}
+
+static void
+ims_call_hangup_locked(uint64_t now)
+{
+	if (ic.state == IMS_CALL_IDLE || ic.state == IMS_CALL_ENDED || ic.state == IMS_CALL_FAILED ||
+	    ic.state == IMS_CALL_ENDING) {
+		return;
+	}
+	if (ic.state == IMS_CALL_ACTIVE) {
+		ims_call_send_bye_locked(now);
+	} else {
+		ims_call_send_cancel_locked(now);
+	}
+}
+
+static bool
+ims_call_handle_response_locked(const uint8_t *b, size_t n, int code, uint64_t now)
+{
+	char cid[120], cseq[80], to[240], contact[240], tmp[80], method[24];
+	const uint8_t *body = NULL;
+	size_t blen = 0;
+	char *m;
+	size_t k;
+
+	if (ic.state == IMS_CALL_IDLE || ic.state == IMS_CALL_ENDED || ic.state == IMS_CALL_FAILED) {
+		return false;
+	}
+	if (!ims_hdr_copy(b, n, "call-id", cid, sizeof(cid)) || strcmp(cid, ic.call_id) != 0) {
+		return false;
+	}
+	if (!ims_hdr_copy(b, n, "cseq", cseq, sizeof(cseq))) {
+		return false;
+	}
+	m = cseq;
+	while (*m >= '0' && *m <= '9') {
+		m++;
+	}
+	while (*m == ' ' || *m == '\t') {
+		m++;
+	}
+	strlcpy(method, m, sizeof(method));
+	for (k = strlen(method); k > 0 && (method[k - 1] == ' ' || method[k - 1] == '\t' ||
+	    method[k - 1] == '\r'); k--) {
+		method[k - 1] = 0;
+	}
+	(void)ims_call_body(b, n, &body, &blen);
+	ic.last_code = code;
+	if (code < 200) {
+		ic.provisional_seen = true;
+		if (code > 100) {
+			if (ims_hdr_copy(b, n, "to", to, sizeof(to)) && ims_call_param(to, "tag=", tmp, sizeof(tmp)) &&
+			    ic.remote_tag[0] == 0) {
+				strlcpy(ic.remote_tag, tmp, sizeof(ic.remote_tag));
+			}
+			if (ic.remote_target[0] == 0 && ims_hdr_copy(b, n, "contact", contact, sizeof(contact))) {
+				(void)ims_sip_uri_extract(contact, ic.remote_target, sizeof(ic.remote_target));
+			}
+			if (ic.state == IMS_CALL_DIALING) {
+				ic.state = IMS_CALL_EARLY;
+			}
+			if (body != NULL && blen > 0 && body[0] == 'v') {
+				(void)ims_call_parse_sdp(body, blen);
+			}
+		}
+		if (ims_hdr_copy(b, n, "rseq", tmp, sizeof(tmp))) {
+			uint32_t rs = ims_call_uint(tmp);
+
+			if (rs > 0) {
+				if (rs == ic.rseq) {
+					if (ic.prack_len != 0) {
+						(void)ims_udp_xchg(ic.prack_msg, ic.prack_len, 5070, cp.ims_srv_port_s);
+					}
+				} else {
+					ic.rseq = rs;
+					ims_call_send_prack_locked(rs, now);
+				}
+			}
+		}
+		if (code > 100) {
+			char rh[72];
+
+			rh[0] = 0;
+			(void)ims_hdr_copy(b, n, "reason", rh, sizeof(rh));
+			say("[gl953-diag] cp: call: rsp %d early method=%s reason=%s\n", code, method,
+			    rh[0] != 0 ? rh : "-");
+		}
+		return true;
+	}
+	if (strcmp(method, "INVITE") == 0) {
+		if (code >= 200 && code < 300) {
+			if (ims_hdr_copy(b, n, "to", to, sizeof(to)) && ims_call_param(to, "tag=", tmp, sizeof(tmp))) {
+				strlcpy(ic.remote_tag, tmp, sizeof(ic.remote_tag));
+			}
+			if (ims_hdr_copy(b, n, "contact", contact, sizeof(contact))) {
+				(void)ims_sip_uri_extract(contact, ic.remote_target, sizeof(ic.remote_target));
+			}
+			if (ic.remote_target[0] == 0) {
+				strlcpy(ic.remote_target, ic.target_uri, sizeof(ic.remote_target));
+			}
+			if (body != NULL && blen > 0 && body[0] == 'v') {
+				(void)ims_call_parse_sdp(body, blen);
+			}
+			if (ic.remote_tag[0] == 0) {
+				ic.state = IMS_CALL_FAILED;
+				ims_call_set_reason("no to-tag");
+				return true;
+			}
+			if (!ic.ack_sent) {
+				(void)ims_call_send_ack_locked(now);
+				ic.ack_sent = true;
+			} else if (ic.ack_len != 0) {
+				(void)ims_udp_xchg(ic.ack_msg, ic.ack_len, 5070, cp.ims_srv_port_s);
+			}
+			if (ic.cancel_sent) {
+				ims_call_send_bye_locked(now);
+			} else if (ic.media_ready) {
+				ic.state = IMS_CALL_ACTIVE;
+				ic.active_ms = now;
+			} else {
+				ic.state = IMS_CALL_FAILED;
+				ims_call_set_reason("no media");
+			}
+		} else {
+			if (ic.cancel_sent && code == 487) {
+				ic.state = IMS_CALL_ENDED;
+				ims_call_set_reason("cancelled");
+			} else {
+				ic.state = IMS_CALL_FAILED;
+				snprintf(ic.reason, sizeof(ic.reason), "sip %d", code);
+			}
+		}
+	} else if (strcmp(method, "BYE") == 0) {
+		if (code >= 200) {
+			ic.state = IMS_CALL_ENDED;
+		}
+	} else if (strcmp(method, "PRACK") == 0) {
+		if (code >= 300) {
+			say("[gl953-diag] cp: call: PRACK failed %d\n", code);
+		}
+	} else if (strcmp(method, "CANCEL") == 0) {
+		/* final response to CANCEL; the INVITE's 487 ends the call */
+	} else if (strcmp(method, "UPDATE") == 0) {
+		if (code >= 300) {
+			say("[gl953-diag] cp: call: UPDATE failed %d\n", code);
+		}
+	}
+	say("[gl953-diag] cp: call: rsp %d method=%s state=%s\n", code, method, ims_call_state_name());
+	return true;
+}
+
+static void
+ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
+{
+	bool is_bye = n >= 4 && memcmp(b, "BYE ", 4) == 0;
+	bool is_ack = n >= 4 && memcmp(b, "ACK ", 4) == 0;
+	bool is_cancel = n >= 7 && memcmp(b, "CANCEL ", 7) == 0;
+	bool is_invite = n >= 7 && memcmp(b, "INVITE ", 7) == 0;
+	bool is_update = n >= 7 && memcmp(b, "UPDATE ", 7) == 0;
+	bool is_prack = n >= 6 && memcmp(b, "PRACK ", 6) == 0;
+	bool is_info = n >= 5 && memcmp(b, "INFO ", 5) == 0;
+	char cid[120];
+	const uint8_t *body = NULL;
+	size_t blen = 0;
+
+	if (!ims_hdr_copy(b, n, "call-id", cid, sizeof(cid))) {
+		return;
+	}
+	if (ic.state != IMS_CALL_IDLE && strcmp(cid, ic.call_id) == 0) {
+		if (is_bye) {
+			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
+			ic.state = IMS_CALL_ENDED;
+			ims_call_set_reason("remote bye");
+			say("[gl953-diag] cp: call: remote BYE\n");
+		} else if (is_update) {
+			if (ims_call_body(b, n, &body, &blen) && blen > 0) {
+				char sdp[600], lip[64];
+				size_t sl;
+
+				ims_call_local_ip(lip, sizeof(lip));
+				sl = ims_call_sdp(sdp, sizeof(sdp), ic.local_port, lip, now);
+				if (sl != 0) {
+					ims_call_reply(b, n, 200, "OK", "application/sdp", (const uint8_t *)sdp, sl, now);
+				} else {
+					ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
+				}
+			} else {
+				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
+			}
+			say("[gl953-diag] cp: call: UPDATE answered\n");
+		} else if (is_invite) {
+			char sdp[600], lip[64];
+			size_t sl;
+
+			ims_call_local_ip(lip, sizeof(lip));
+			sl = ims_call_sdp(sdp, sizeof(sdp), ic.local_port, lip, now);
+			if (sl != 0) {
+				ims_call_reply(b, n, 200, "OK", "application/sdp", (const uint8_t *)sdp, sl, now);
+			} else {
+				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
+			}
+			say("[gl953-diag] cp: call: re-INVITE answered\n");
+		} else if (is_cancel || is_prack || is_info) {
+			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
+		}
+		return;
+	}
+	if (is_invite) {
+		ims_call_reply(b, n, 486, "Busy Here", NULL, NULL, 0, now);
+		say("[gl953-diag] cp: call: incoming INVITE refused\n");
+	}
+}
+
+static void
+ims_call_tick_locked(uint64_t now)
+{
+	if (ic.state == IMS_CALL_DIALING) {
+		uint64_t interval = 500u << (ic.retrans > 3 ? 3 : ic.retrans);
+
+		if (ic.start_ms != 0 && now - ic.start_ms > 32000u) {
+			ic.state = IMS_CALL_FAILED;
+			ims_call_set_reason("timeout");
+		} else if (!ic.provisional_seen && ic.invite_len != 0 && now - ic.tx_ms >= interval) {
+			(void)ims_udp_xchg(ic.invite_msg, ic.invite_len, 5070, cp.ims_srv_port_s);
+			ic.tx_ms = now;
+			if (ic.retrans < 8) {
+				ic.retrans++;
+			}
+		}
+	} else if (ic.state == IMS_CALL_EARLY) {
+		if (ic.start_ms != 0 && now - ic.start_ms > 120000u) {
+			ims_call_hangup_locked(now);
+		}
+	} else if (ic.state == IMS_CALL_ENDING) {
+		if (ic.ending_ms == 0) {
+			ic.ending_ms = now;
+		}
+		if (now - ic.ending_ms > 8000u) {
+			ic.state = IMS_CALL_ENDED;
+		}
+	}
+}
+
+static bool
+ims_call_is_request(const uint8_t *b, size_t n)
+{
+	if (n < 5) {
+		return false;
+	}
+	return memcmp(b, "INVITE ", 7) == 0 || memcmp(b, "ACK ", 4) == 0 || memcmp(b, "BYE ", 4) == 0 ||
+	    memcmp(b, "CANCEL ", 7) == 0 || memcmp(b, "PRACK ", 6) == 0 || memcmp(b, "UPDATE ", 7) == 0 ||
+	    memcmp(b, "INFO ", 5) == 0;
+}
+
+static bool
+ims_call_handle_response(const uint8_t *b, size_t n, int code, uint64_t now)
+{
+	bool r;
+
+	lck_mtx_lock(&ic_lock);
+	r = ims_call_handle_response_locked(b, n, code, now);
+	lck_mtx_unlock(&ic_lock);
+	return r;
+}
+
+static void
+ims_call_handle_request(const uint8_t *b, size_t n, uint64_t now)
+{
+	lck_mtx_lock(&ic_lock);
+	ims_call_handle_request_locked(b, n, now);
+	lck_mtx_unlock(&ic_lock);
+}
+
+static void
+ims_call_tick(uint64_t now)
+{
+	lck_mtx_lock(&ic_lock);
+	ims_call_tick_locked(now);
+	lck_mtx_unlock(&ic_lock);
+}
+
 static void
 ims_rx_drain(uint64_t now, int *reg_code)
 {
@@ -5167,6 +6101,10 @@ ims_rx_drain(uint64_t now, int *reg_code)
 			ims_sms_handle_request(b, rl, now);
 			continue;
 		}
+		if (ims_call_is_request(b, rl)) {
+			ims_call_handle_request(b, rl, now);
+			continue;
+		}
 		if (memcmp(b, "SIP/2.0 ", 8) == 0 && b[8] >= '1' && b[8] <= '6' &&
 		    b[9] >= '0' && b[9] <= '9' && b[10] >= '0' && b[10] <= '9') {
 			int code = (b[8] - '0') * 100 + (b[9] - '0') * 10 + (b[10] - '0');
@@ -5174,6 +6112,7 @@ ims_rx_drain(uint64_t now, int *reg_code)
 			bool is_reg, is_msg;
 
 			if (code < 200) {
+				(void)ims_call_handle_response(b, rl, code, now);
 				continue;       /* provisional response */
 			}
 			is_reg = ims_hdr_copy(b, rl, "cseq", cseq, sizeof(cseq)) &&
@@ -5197,6 +6136,8 @@ ims_rx_drain(uint64_t now, int *reg_code)
 				*reg_code = code;
 			} else if (is_msg) {
 				ims_sms_handle_sip_reply(code);
+			} else {
+				(void)ims_call_handle_response(b, rl, code, now);
 			}
 		}
 	}
@@ -5363,6 +6304,138 @@ ims_sms_rx_sysctl SYSCTL_HANDLER_ARGS
 	return e;
 }
 
+static bool
+ims_call_emergency(const char *num)
+{
+	static const char *const list[] = { "110", "112", "119", "120", "122", "911", "999", "000",
+	    "101", "111", "118", "102", NULL };
+
+	for (int i = 0; list[i] != NULL; i++) {
+		if (strcmp(num, list[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int
+ims_call_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[640], cmd[128], lip[64];
+	size_t len;
+	int e;
+	uint64_t now = now_ms();
+
+	if (req->newptr != USER_ADDR_NULL) {
+		if (!ims_sms_cred_ok()) {
+			return EPERM;
+		}
+		if (req->newlen == 0 || req->newlen >= sizeof(cmd)) {
+			return EINVAL;
+		}
+		bzero(cmd, sizeof(cmd));
+		e = SYSCTL_IN(req, cmd, req->newlen);
+		if (e != 0) {
+			return e;
+		}
+		cmd[sizeof(cmd) - 1] = 0;
+		len = strlen(cmd);
+		while (len > 0 && (cmd[len - 1] == '\n' || cmd[len - 1] == '\r' || cmd[len - 1] == ' ' ||
+		    cmd[len - 1] == '\t')) {
+			cmd[--len] = 0;
+		}
+		if (strncmp(cmd, "dial ", 5) == 0) {
+			char *num = cmd + 5;
+
+			while (*num == ' ' || *num == '\t') {
+				num++;
+			}
+			len = strlen(num);
+			if (len == 0 || len >= sizeof(ic.number)) {
+				return EINVAL;
+			}
+			for (size_t i = 0; i < len; i++) {
+				char c = num[i];
+
+				if (!((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')) {
+					return EINVAL;
+				}
+			}
+			if (ims_call_emergency(num)) {
+				return ENOTSUP;
+			}
+			lck_mtx_lock(&ic_lock);
+			if (ic.state != IMS_CALL_IDLE && ic.state != IMS_CALL_ENDED &&
+			    ic.state != IMS_CALL_FAILED) {
+				lck_mtx_unlock(&ic_lock);
+				return EBUSY;
+			}
+			if (!cp.ims_registered || cp.ims_public_impu[0] == 0 || cp.ims_service_route[0] == 0 ||
+			    !imsp.addressed || cp.imsi[0] == 0) {
+				lck_mtx_unlock(&ic_lock);
+				return ENETDOWN;
+			}
+			(void)ims_call_send_invite_locked(num, now);
+			e = ic.state == IMS_CALL_FAILED ? EIO : 0;
+			lck_mtx_unlock(&ic_lock);
+			return e;
+		}
+		if (strncmp(cmd, "dtmf ", 5) == 0) {
+			const char *d = cmd + 5;
+			uint8_t code;
+
+			while (*d == ' ' || *d == '\t') {
+				d++;
+			}
+			if (d[0] == 0 || d[1] != 0) {
+				return EINVAL;
+			}
+			if (d[0] >= '0' && d[0] <= '9') {
+				code = (uint8_t)(d[0] - '0');
+			} else if (d[0] == '*') {
+				code = 10;
+			} else if (d[0] == '#') {
+				code = 11;
+			} else {
+				return EINVAL;
+			}
+			lck_mtx_lock(&ic_lock);
+			if (ic.state != IMS_CALL_ACTIVE) {
+				lck_mtx_unlock(&ic_lock);
+				return EAGAIN;
+			}
+			ic.dtmf_digit = code;
+			ic.dtmf_seq++;
+			lck_mtx_unlock(&ic_lock);
+			return 0;
+		}
+		if (strcmp(cmd, "hangup") == 0 || strcmp(cmd, "cancel") == 0) {
+			lck_mtx_lock(&ic_lock);
+			ims_call_hangup_locked(now);
+			lck_mtx_unlock(&ic_lock);
+			return 0;
+		}
+		return EINVAL;
+	}
+	if (!ims_sms_cred_ok()) {
+		return EPERM;
+	}
+	ims_call_local_ip(lip, sizeof(lip));
+	lck_mtx_lock(&ic_lock);
+	snprintf(line, sizeof(line),
+	    "state=%s number=%s remote=%s rport=%u lip=%s codec=AMR-NB pt=%u last=%d reason=%s elapsed_ms=%llu dtmf_seq=%u dtmf_digit=%u",
+	    ims_call_state_name(), ic.number, ic.media_ready ? ic.media_ip : "", (unsigned)ic.remote_port,
+	    imsp.addressed ? lip : "", (unsigned)ic.codec_pt, ic.last_code, ic.reason,
+	    (unsigned long long)(ic.state == IMS_CALL_ACTIVE && now >= ic.active_ms ? now - ic.active_ms :
+	      (ic.start_ms != 0 && now >= ic.start_ms && ic.state != IMS_CALL_IDLE ? now - ic.start_ms : 0)),
+	    (unsigned)ic.dtmf_seq, (unsigned)ic.dtmf_digit);
+	lck_mtx_unlock(&ic_lock);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, call, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    ims_call_sysctl, "A", "VoLTE call: write dial <number>, dtmf <digit> or hangup; read call state/media (root and mobile)");
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     ims_sms_status_sysctl, "A", "IMS registration and SMS readiness (root and mobile)");
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_tx, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
@@ -5597,6 +6670,7 @@ ims_probe(void)
 		}
 		ims_rx_drain(now, NULL);
 		ims_sms_tx_poll(lip, now);
+		ims_call_tick(now);
 		if (now < cp.ims_refresh_ms) {
 			return;
 		}

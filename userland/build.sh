@@ -225,7 +225,8 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
-/redwood/lib/libhakios.sb.dylib SpringBoard MobilePhone InCallService
+/redwood/lib/libhakios.sb.dylib SpringBoard InCallService
+/redwood/lib/libhakios.phone.dylib MobilePhone
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
@@ -511,6 +512,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.dylib src/inject.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
 			-o obj/libhakios.sb.dylib src/inject_sb.c
+		# ... and inside MobilePhone, the VoLTE keypad call path and in-call page (src/inject_phone.m, gl950)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -fobjc-arc -lobjc \
+			-o obj/libhakios.phone.dylib src/inject_phone.m
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -fobjc-arc -c src/cellular_settings.m -o obj/cellular_settings.o
@@ -529,6 +533,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# ... and inside imagent, the SMS over IMS bridge for Messages (src/inject_imagent.m, sms_pdu.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.im.dylib -fobjc-arc -framework Foundation \
 			-o obj/libhakios.im.dylib src/inject_imagent.m src/sms_pdu.c
+		# voicd: VoLTE AMR-NB media + audio daemon (src/voicd.c, third_party/opencore-amr, gl950)
+		$DYN -Ithird_party/opencore-amr/include -framework AudioToolbox -framework CoreFoundation -lobjc \
+			-o obj/voicd src/voicd.c third_party/opencore-amr/libopencore-amrnb.a
 		# ... and inside bluetoothd, so that its iAP PTY cannot stop its stack (BT=1, src/inject_bluetoothd.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
 			-o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
@@ -712,6 +719,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/jb_seed ] && cp obj/jb_seed root/bin/
 	[ -f obj/passcoded ] && cp obj/passcoded root/bin/
 	[ -f obj/telephonyd ] && cp obj/telephonyd root/bin/
+	[ -f obj/voicd ] && cp obj/voicd root/bin/
 	[ -f obj/cputop ] && cp obj/cputop root/bin/
 	[ -f obj/var_sync ] && cp obj/var_sync root/bin/
 	[ -f obj/devname ] && cp obj/devname root/bin/
@@ -850,6 +858,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ -f obj/libhakios.locationd.dylib ] && cp obj/libhakios.locationd.dylib root/lib/
 	[ -f obj/libhakios.im.dylib ] && cp obj/libhakios.im.dylib root/lib/
+	[ -f obj/libhakios.phone.dylib ] && cp obj/libhakios.phone.dylib root/lib/
 	if [ -n "$BT" ]; then
 		[ -f obj/libhakios.bluetool.dylib ] && cp obj/libhakios.bluetool.dylib root/lib/
 		[ -f obj/libhakios.bluetoothd.dylib ] && cp obj/libhakios.bluetoothd.dylib root/lib/
@@ -996,6 +1005,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ ! -f root/bin/usbmuxd ] || cp com.hakios.usbmuxd.plist root/LaunchDaemons/
 	# CoreTelephony's server, saying "no SIM" (src/telephonyd.m, docs/telephonyd.md)
 	[ ! -f root/bin/telephonyd ] || cp com.hakios.telephonyd.plist root/LaunchDaemons/
+	[ ! -f root/bin/voicd ] || cp com.hakios.voicd.plist root/LaunchDaemons/
 	[ -z "$JB_KEPT_ONLY" ] || : > root/etc/jb.kept-only     # init: no graft on a memory filesystem (src/init.c)
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"

@@ -80,6 +80,7 @@ __pycache__/
 !/userland/var/
 !/userland/webclips/
 !/userland/bluetool/
+!/userland/third_party/
 
 /sysimage/*
 !/sysimage/unpack.sh

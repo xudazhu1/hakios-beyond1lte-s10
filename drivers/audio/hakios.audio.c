@@ -363,7 +363,7 @@ hakios_audio_volume_held(uint32_t *below, bool *muted, uint32_t *generation)
  * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-audio is opened only by root and by the audio
  * server that hosts CoreAudio's HAL and HakiosAudio.driver (mediaserverd on 16.5, audiomxd on 27)
  */
-static const char *const audio_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", NULL };
+static const char *const audio_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd", NULL };
 
 static int
 audio_open_strict(dev_t dev, int flags, int type, struct proc *p)
@@ -491,7 +491,7 @@ input_close(__unused dev_t dev, __unused int flags, __unused int type, __unused 
  * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-mic is opened only by root and by the audio
  * server that hosts CoreAudio's HAL and HakiosAudio.driver (mediaserverd on 16.5, audiomxd on 27)
  */
-static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", NULL };
+static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd", NULL };
 
 static int
 input_open_strict(dev_t dev, int flags, int type, struct proc *p)

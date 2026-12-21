@@ -17,7 +17,6 @@
  *    to imagent's -[SMSServiceSession _processReceivedSMSMessage:storageContext:withCompletionBlock:]
  *    as a plain SMS object, which stores it and updates the conversation.
  *
- * Temporary [gl948-diag] diagnostics go to /dev/console while the bridge is being verified.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -56,29 +55,6 @@
 - (NSString *)contentType;
 - (NSData *)data;
 @end
-
-static void
-ims_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
-static void
-ims_diag(const char *fmt, ...)
-{
-	char msg[700], line[760];
-	va_list ap;
-	int n, fd;
-
-	va_start(ap, fmt);
-	vsnprintf(msg, sizeof(msg), fmt, ap);
-	va_end(ap);
-	n = snprintf(line, sizeof(line), "[gl948-diag] %s\n", msg);
-	fd = open("/dev/console", O_WRONLY);
-	if (fd >= 0) {
-		if (n > 0) {
-			(void)write(fd, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
-		}
-		close(fd);
-	}
-}
 
 /* ---- the kernel's SMS interface (kern.hakios.cp.ims) ---------------------------------------------------- */
 
@@ -216,7 +192,6 @@ static NSMutableDictionary<NSString *, HakiSMSParts *> *multipart_groups;
 static void
 ims_send_result(id session, uint32_t messageID, int error)
 {
-	ims_diag("Messages send completion errno=%d", error);
 	if (session != nil &&
 	    [session respondsToSelector:@selector(_processSMSOrSMSMessageSentWithContext:success:messageID:err1:err2:isSMS:)]) {
 		[session _processSMSOrSMSMessageSentWithContext:nil success:(error == 0) messageID:messageID
@@ -242,7 +217,6 @@ ims_send_poll(id session)
 	}
 	if (item.inflight) {
 		if ([NSDate timeIntervalSinceReferenceDate] - item.inflightAt > 45.0) {
-			ims_diag("send part timeout");
 			[outgoing removeObjectAtIndex:0];
 			ims_send_result(item.session, item.messageID, ETIMEDOUT);
 		}
@@ -254,16 +228,6 @@ ims_send_poll(id session)
 		return;
 	}
 	if (!ims_ready()) {
-		static BOOL said;
-
-		if (!said) {
-			char state[256] = "";
-			size_t len = sizeof(state);
-			int e = sysctlbyname("kern.hakios.cp.ims.status", state, &len, NULL, 0) != 0 ? errno : 0;
-
-			said = YES;
-			ims_diag("waiting for IMS SMS ready (status errno=%d)", e);
-		}
 		return;
 	}
 	part = &item->encoded.parts[item.part];
@@ -277,15 +241,12 @@ ims_send_poll(id session)
 		if (err == EAGAIN) {
 			return;
 		}
-		ims_diag("sms_tx part %lu/%zu failed errno=%d", (unsigned long)item.part + 1, item->encoded.count, err);
 		[outgoing removeObjectAtIndex:0];
 		ims_send_result(item.session, item.messageID, err != 0 ? err : EIO);
 		return;
 	}
 	item.inflight = YES;
 	item.inflightAt = [NSDate timeIntervalSinceReferenceDate];
-	ims_diag("sms tx part %lu/%zu submitted (%zu bytes): %s", (unsigned long)item.part + 1,
-	    item->encoded.count, part->len, hex);
 }
 
 static void
@@ -303,9 +264,7 @@ ims_tx_event(BOOL ok, int code)
 	item.inflight = NO;
 	if (ok) {
 		item.part++;
-		ims_diag("sms tx acked part %lu/%zu", (unsigned long)item.part, item->encoded.count);
 	} else {
-		ims_diag("sms tx failed code=%d", code);
 		[outgoing removeObjectAtIndex:0];
 		ims_send_result(item.session, item.messageID, code > 0 ? code : EIO);
 	}
@@ -331,7 +290,6 @@ ims_send_sms(id center, SEL selector, id message, BOOL more, uint32_t *tracking)
 	contentType = [part respondsToSelector:@selector(contentType)] ? [part contentType] : nil;
 	if (recipients.count != 1 || parts.count != 1 || ![recipient respondsToSelector:@selector(digits)] ||
 	    contentType == nil || [contentType caseInsensitiveCompare:@"text/plain"] != NSOrderedSame) {
-		ims_diag("send outside plain SMS path, items=%lu", (unsigned long)parts.count);
 		return original_send_sms(center, selector, message, more, tracking);
 	}
 	number = [recipient digits];
@@ -344,14 +302,12 @@ ims_send_sms(id center, SEL selector, id message, BOOL more, uint32_t *tracking)
 	data = [part respondsToSelector:@selector(data)] ? [part data] : nil;
 	body = data.length != 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
 	if (number.length == 0 || body.length == 0) {
-		ims_diag("invalid SMS recipient or text errno=%d", EINVAL);
 		return (HakiSMSError){ 1, EINVAL };
 	}
 	item = [[HakiSMSOutgoing alloc] init];
 	memset(&item->encoded, 0, sizeof(item->encoded));
 	if (!sms_encode_utf8(number.UTF8String, body.UTF8String, 0, (uint8_t)arc4random_uniform(256), &item->encoded) ||
 	    item->encoded.count == 0) {
-		ims_diag("sms encode failed (chars=%lu)", (unsigned long)body.length);
 		return (HakiSMSError){ 1, EINVAL };
 	}
 	item.number = number;
@@ -372,7 +328,6 @@ ims_send_sms(id center, SEL selector, id message, BOOL more, uint32_t *tracking)
 			return;
 		}
 		[outgoing addObject:item];
-		ims_diag("send queued parts=%zu ucs2=%d", item->encoded.count, item->encoded.ucs2 ? 1 : 0);
 		if (outgoing.count == 1) {
 			ims_send_poll(item.session);
 		}
@@ -439,7 +394,6 @@ ims_install_sender(id session)
 	}
 	original_send_sms = (HakiSMSError (*)(id, SEL, id, BOOL, uint32_t *))method_getImplementation(send);
 	method_setImplementation(send, (IMP)ims_send_sms);
-	ims_diag("sender installed");
 	util = NSClassFromString(@"IMCTSubscriptionUtilities");
 	if (util != nil) {
 		subscription = class_getInstanceMethod(util, sel_registerName("ctSubscriptionInfoWithError:"));
@@ -502,33 +456,26 @@ ims_handle_tpdu(const char *hex, id session)
 
 	(void)session;
 	if ((hn & 1u) != 0 || n == 0 || n > SMS_MAX_PDU) {
-		ims_diag("rx tpdu bad length %zu", hn);
 		return;
 	}
 	for (i = 0; i < n; i++) {
 		int hi = ims_hexval(hex[2 * i]), lo = ims_hexval(hex[2 * i + 1]);
 		if (hi < 0 || lo < 0) {
-			ims_diag("rx tpdu bad hex");
 			return;
 		}
 		tpdu[i] = (uint8_t)((hi << 4) | lo);
 	}
 	if (!sms_decode_deliver(tpdu, n, sender, sizeof(sender), text, sizeof(text), &concat, &cref, &part, &total,
 	    stamp, sizeof(stamp))) {
-		ims_diag("rx tpdu decode failed (%zu bytes)", n);
 		return;
 	}
 	for (const unsigned char *c = (const unsigned char *)text; *c != 0; c++) {
 		if ((*c < 0x20 && *c != '\t' && *c != '\n' && *c != '\r') || *c == 0x7f) {
-			ims_diag("rx non-text TPDU from %s skipped (%zu bytes)", sender, n);
 			return;
 		}
 	}
-	ims_diag("rx tpdu %zu bytes from %s at %s part %u/%u concat=%d: %s", n, sender, stamp,
-	    (unsigned)part, (unsigned)total, concat ? 1 : 0, text);
 	body = [NSString stringWithUTF8String:text];
 	if (body == nil) {
-		ims_diag("rx text not UTF-8, skipped");
 		return;
 	}
 	stampStr = [NSString stringWithUTF8String:stamp];
@@ -539,7 +486,6 @@ ims_handle_tpdu(const char *hex, id session)
 		NSMutableString *all;
 
 		if (total > 8 || part < 1 || part > total) {
-			ims_diag("rx bad concat part %u/%u", (unsigned)part, (unsigned)total);
 			return;
 		}
 		if (multipart_groups == nil) {
@@ -554,7 +500,6 @@ ims_handle_tpdu(const char *hex, id session)
 		group = multipart_groups[key];
 		if (group == nil) {
 			if (multipart_groups.count >= 16) {
-				ims_diag("rx too many concat groups");
 				return;
 			}
 			group = [[HakiSMSParts alloc] init];
@@ -564,13 +509,10 @@ ims_handle_tpdu(const char *hex, id session)
 			multipart_groups[key] = group;
 		}
 		if (group.parts[@(part)] != nil) {
-			ims_diag("rx duplicate part %u/%u skipped", (unsigned)part, (unsigned)total);
 			return;
 		}
 		group.parts[@(part)] = body;
 		if (group.parts.count < total) {
-			ims_diag("rx part %u/%u queued, have %lu", (unsigned)part, (unsigned)total,
-			    (unsigned long)group.parts.count);
 			return;
 		}
 		all = [[NSMutableString alloc] init];
@@ -597,11 +539,9 @@ ims_handle_tpdu(const char *hex, id session)
 		deliver_queue = [[NSMutableArray alloc] init];
 	}
 	if (deliver_queue.count >= 16) {
-		ims_diag("deliver queue full, dropped");
 		return;
 	}
 	[deliver_queue addObject:pend];
-	ims_diag("SMS from %s queued for Messages (%lu chars)", sender, (unsigned long)body.length);
 }
 
 static void
@@ -616,10 +556,7 @@ ims_deliver_one(id session)
 	pend = deliver_queue.firstObject;
 	[deliver_queue removeObjectAtIndex:0];
 	deliver_busy = YES;
-	ims_diag("delivering SMS from %s to Messages", pend.sender.UTF8String);
 	[session _processReceivedSMSMessage:pend.sms storageContext:nil withCompletionBlock:^(BOOL accepted, NSError *failure) {
-		ims_diag("Messages completion accepted=%d error=%ld", accepted ? 1 : 0,
-		    (long)(failure != nil ? failure.code : 0));
 		dispatch_async(dispatch_get_main_queue(), ^{
 			deliver_busy = NO;
 			ims_deliver_one(session);
@@ -630,7 +567,6 @@ ims_deliver_one(id session)
 static void
 ims_poll_main(void)
 {
-	static BOOL saw_session;
 	id account = [NSClassFromString(@"IMDAccountController") sharedAccountController];
 	id session = [account anySessionForServiceName:@"SMS"];
 	int k;
@@ -638,10 +574,6 @@ ims_poll_main(void)
 	if (session == nil ||
 	    ![session respondsToSelector:@selector(_processReceivedSMSMessage:storageContext:withCompletionBlock:)]) {
 		return;
-	}
-	if (!saw_session) {
-		saw_session = YES;
-		ims_diag("SMS session found");
 	}
 	ims_install_sender(session);
 	for (k = 0; k < 8; k++) {
@@ -675,7 +607,6 @@ haki_sms_bridge_start(void)
 	dispatch_async(dispatch_get_main_queue(), ^{
 		static dispatch_source_t timer;
 
-		ims_diag("imagent SMS bridge loaded");
 		timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
 		    500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
