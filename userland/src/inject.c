@@ -1534,24 +1534,45 @@ sensor_due(struct service *made, uint64_t now_us)
 	return true;
 }
 
-/* the services, on the touch screen's client; ambient light first, for CoreBrightness's start */
-static void
-make_sensor_services(void)
+/* The ambient light service: CoreBrightness starts its ALS sync a little more than three seconds into backboardd's
+ * start, before input_thread's three-second sleep has let the touch screen's client make this service. Make it on a
+ * client of its own as soon as the HID system is up, so CoreBrightness finds it when it starts. The other sensors
+ * stay on the touch screen's client. */
+static bool
+make_light_service(IOHIDEventSystemClientRef client)
 {
-	CFMutableDictionaryRef proximity = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	CFMutableDictionaryRef light = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-	    &kCFTypeDictionaryValueCallBacks);
-	CFNumberRef one = number(1);
+	CFMutableDictionaryRef light;
+	CFNumberRef one;
 
-	CFDictionarySetValue(proximity, CFSTR("Placement"), one);
+	if (client == NULL || sensor.light != NULL) {
+		return sensor.light != NULL;
+	}
+	light = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	one = number(1);
 	CFDictionarySetValue(light, CFSTR("ALSSensorType"), one);
 	CFDictionarySetValue(light, CFSTR("Orientation"), one);
 	CFDictionarySetValue(light, CFSTR("Placement"), one);
 	CFDictionarySetValue(light, CFSTR("crgb"), kCFBooleanFalse);
 	CFDictionarySetValue(light, CFSTR("ColorSupport"), kCFBooleanFalse);
-	sensor.light = make_service_with(hid_client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
+	sensor.light = make_service_with(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
 	    HID_USAGE_AMBIENT_LIGHT, false, light, &sensor.light_made);
+	CFRelease(one);
+	CFRelease(light);
+	return sensor.light != NULL;
+}
+
+/* the other sensor services, on the touch screen's client (ambient light: see make_light_service()) */
+static void
+make_sensor_services(void)
+{
+	CFMutableDictionaryRef proximity = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef one = number(1);
+
+	CFDictionarySetValue(proximity, CFSTR("Placement"), one);
+	if (sensor.light == NULL) {
+		make_light_service(hid_client);
+	}
 	sensor.accel = make_service_with(hid_client, "HakiOS accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER,
 	    false, NULL, &sensor.accel_made);
 	sensor.proximity = make_service_with(hid_client, "HakiOS proximity sensor", HID_PAGE_APPLE_VENDOR,
@@ -1564,13 +1585,14 @@ make_sensor_services(void)
 	    (void *)sensor.light, (void *)sensor.accel, (void *)sensor.proximity, (void *)sensor.gyro, (void *)sensor.compass);
 	CFRelease(one);
 	CFRelease(proximity);
-	CFRelease(light);
 	sensor_rates_changed();
 }
 
 static void *
 sensors_thread(void *arg)
 {
+	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
+	IOHIDEventSystemClientRef client = NULL;
 	int device = (int)(intptr_t)arg;
 	struct hakios_sensor_sample s;
 	uint64_t count[8] = { 0 };
@@ -1579,6 +1601,19 @@ sensors_thread(void *arg)
 	uint64_t lux_at = 0;
 
 	pthread_setname_np("redwood sensors");
+	/* (the HID system is up well within a second of backboardd's start; ALS sync waits until about three) */
+	sleep(1);
+	for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]) && sensor.light == NULL; i++) {
+		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+		if (client == NULL) {
+			continue;
+		}
+		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.sensors", NULL));
+		if (!make_light_service(client)) {
+			CFRelease(client);
+			client = NULL;
+		}
+	}
 	while (hid_client == NULL) {
 		usleep(100000);
 	}
