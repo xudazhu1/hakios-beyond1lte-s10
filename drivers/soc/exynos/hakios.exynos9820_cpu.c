@@ -259,37 +259,51 @@ hakios_psci_cpu_on_prepare(__unused int cpu, uint32_t mpidr)
 static void
 pmu_swreset(void)
 {
-	wr(pmu, PMU_RST_STAT, 0);
-	wr(pmu, PMU_INFORM2, PMU_INFORM2_NORMAL);
-	wr(pmu, PMU_INFORM3, PMU_INFORM3_NORMAL);
+	say("gl972: pmu_swreset: write SWRESET 0x%x = 3\n", PMU_SWRESET);
+	delay(50000);
+	wr(pmu, PMU_SWRESET, 3u);       /* bit 0 | bit 1: the word the S10's uH writes to reset the SoC */
 	__builtin_arm_dsb(0xF);
-	wr(pmu, PMU_SWRESET, PMU_SWRESET_TRIGGER);
-	__builtin_arm_dsb(0xF);
+	say("gl972: pmu_swreset: SWRESET written\n");
 }
 
 /*
- * halt_all_cpus() on the Galaxy S10: a halt releases PS_HOLD (the PMIC drops PWRHOLD), a restart writes SWRESET.
- * Both ask the APM to stop first, as Samsung's exynos_acpm_reboot() does. Should the phone still be running a
- * second after PS_HOLD went low (a charger feeds the system, or it did not take), it is restarted instead, which
- * is what Samsung's sec_power_off() does with a cable attached: S-Boot shows its charging screen. That also keeps
- * a failed halt from leaving the last frame on the panel. Never returns: the reset takes effect, or the CPU waits.
+ * halt_all_cpus() / reboot_kernel() on the Galaxy S10: a halt releases PS_HOLD (the PMIC drops PWRHOLD), a restart
+ * writes SWRESET. Both ask the APM to stop first, as Samsung's exynos_acpm_reboot() does. Should the phone still be
+ * running a second after PS_HOLD went low (a charger feeds the system, or it did not take), it is restarted instead,
+ * which is what Samsung's sec_power_off() does with a cable attached: S-Boot shows its charging screen. That also
+ * keeps a failed halt from leaving the last frame on the panel. Never returns: the reset takes effect, or the CPU waits.
+ *
+ * RST_STAT (+0x404) is NOT touched: on this board reading PMU 0x400-0x43F at run time hangs (docs/BUG-EL2-EARLYMEM-SRESET.md).
  */
 void
 hakios_exynos_halt_off(boolean_t reboot)
 {
+	say("gl972: halt_off enter reboot=%d\n", reboot);
 	if (pmu == 0) {
 		pmu = ml_io_map(PMU_PA, PMU_SIZE);
 		if (pmu == 0) {
+			say("gl972: halt_off: PMU map failed\n");
 			return;
 		}
+		say("gl972: halt_off: PMU mapped %#lx\n", (unsigned long)pmu);
 	}
-	(void)hakios_acpm_stop();
+	{
+		int error = hakios_acpm_stop();
+
+		say("gl972: halt_off: acpm_stop -> %d\n", error);
+	}
 	if (!reboot) {
-		wr(pmu, PMU_PS_HOLD_CONTROL, rd(pmu, PMU_PS_HOLD_CONTROL) & ~PMU_PS_HOLD_EN);
+		uint32_t v = rd(pmu, PMU_PS_HOLD_CONTROL);
+
+		say("gl972: halt_off: PS_HOLD_CONTROL %08x -> clear bit 8\n", v);
+		wr(pmu, PMU_PS_HOLD_CONTROL, v & ~PMU_PS_HOLD_EN);
 		__builtin_arm_dsb(0xF);
+		say("gl972: halt_off: PS_HOLD low, wait 1 s\n");
 		delay(1000 * 1000);
+		say("gl972: halt_off: still running after 1 s, PS_HOLD %08x\n", rd(pmu, PMU_PS_HOLD_CONTROL));
 	}
 	pmu_swreset();
+	say("gl972: halt_off: after SWRESET, wfi forever\n");
 	for (;;) {
 		__asm__ volatile ("wfi");
 	}
