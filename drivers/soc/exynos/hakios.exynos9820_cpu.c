@@ -269,7 +269,12 @@ pmu_swreset(void)
  * RST_STAT (+0x404) is NOT touched: on this board reading PMU 0x400-0x43F at run time hangs
  * (docs/BUG-EL2-EARLYMEM-SRESET.md). SWRESET +0x3A00 gets 3, the word the S10's uH writes to reset the SoC
  * (same document); exynos-reboot.c's 1<<1 alone was not tried on this board.
+ *
+ * A halt clears the S2MPS19's WTSR/SMPL watchdogs over ACPM before stopping the APM and dropping PS_HOLD: S-Boot
+ * leaves them armed and they re-power the phone ~20 s after PS_HOLD low even on battery (gl973 feedback).
  */
+extern void hakios_pmic_wtsr_clear(void);
+
 void
 hakios_exynos_halt_off(boolean_t reboot)
 {
@@ -278,6 +283,9 @@ hakios_exynos_halt_off(boolean_t reboot)
 		if (pmu == 0) {
 			return;
 		}
+	}
+	if (!reboot) {
+		hakios_pmic_wtsr_clear();
 	}
 	(void)hakios_acpm_stop();
 	if (!reboot) {

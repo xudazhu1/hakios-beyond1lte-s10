@@ -96,6 +96,35 @@ hakios_reset_test(void)
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hakios_reset_test);
 
 /*
+ * S2MPS19 WTSR/SMPL (RTC register 0x01 bits 6 and 7, CAPSEL 0x03 bit 3): S-Boot leaves WTSR/SMPL armed and nothing in
+ * this kernel feeds them; when PS_HOLD goes low the PMIC cuts power and the WTSR/SMPL timer then powers the phone
+ * back on about 20 s later. Samsung's RTC driver clears them during shutdown (s2m_rtc_shutdown); clear them over ACPM
+ * before the APM is stopped and PS_HOLD is dropped. (Same S2MPS19 fix as Galaxy S20 mainline, z3s-mainline-linux
+ * docs/POWEROFF.md: ACPM channel 2, RTC type 0x02, register 0x01.)
+ */
+static int
+hakios_quiet_say(__unused const char *format, ...)
+{
+	return 0;
+}
+
+void
+hakios_pmic_wtsr_clear(void)
+{
+	uint8_t v = 0, v3 = 0;
+
+	if (!hakios_acpm_init(hakios_quiet_say)) {
+		return;
+	}
+	if (hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_RTC, 0x01, &v) == 0 && (v & 0xc0) != 0) {
+		(void)hakios_acpm_pmic_write(HAKIOS_ACPM_PMIC_RTC, 0x01, (uint8_t)(v & ~0xc0));
+	}
+	if (hakios_acpm_pmic_read(HAKIOS_ACPM_PMIC_RTC, 0x03, &v3) == 0 && (v3 & 0x08) != 0) {
+		(void)hakios_acpm_pmic_write(HAKIOS_ACPM_PMIC_RTC, 0x03, (uint8_t)(v3 & ~0x08));
+	}
+}
+
+/*
  * wtsr_off=1: the S2MPS19's RTC watchdog (WTSR, RTC register 0x01 bit 6) and SMPL (bit 7), left armed by S-Boot, are
  * cleared over ACPM. The WTSR resets the AP when it expires, which on this port is what a PINRESET is, and nothing here
  * had fed it.

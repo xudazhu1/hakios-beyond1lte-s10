@@ -40,6 +40,19 @@ gl973 删除所有 `gl972:` 临时打印和 `delay(50ms)`；逻辑不变。
 
 ## 验收
 
-- **重启**（可插 USB）：应真正复位、经 S-Boot 重新开机回系统，COM8 先消失再重新枚举；
-- **关机**：先拔掉 USB 线，清 PS_HOLD 后应真断电、COM8 消失，按电源键可重新开机；
+- **重启**（可插 USB）：应真正复位、经 S-Boot 重新开机回系统，COM8 先消失再重新枚举（gl972/gl973 已确认）；
+- **关机**：先拔掉 USB 线，清 PS_HOLD 后应真断电、COM8 消失，**且保持关机不再自动开机**；
 - 插着 USB 线点关机时，VBUS 保持供电，1 秒后走 SWRESET 重启（与原厂 `sec_power_off()` 一致），不是卡住。
+
+## gl974：关机后自动重新开机（WTSR/SMPL）
+
+gl973 实机反馈关机（未插 USB）后仍会自动启动。原因是 S10 主 PMIC **S2MPS19** 的 RTC 看门狗被 S-Boot 置位：RTC 寄存器 `0x01` bit 6（WTSR，Watchdog Timer Software Reset）与 bit 7（SMPL，Sudden Momentary Power Loss）；本内核没有 RTC 驱动去喂/关它们。PS_HOLD 拉低后 PMIC 正常断电，但约 15–25 秒后 WTSR/SMPL 到期会把整机重新上电。
+
+依据：`Bentlybro/z3s-mainline-linux` `docs/POWEROFF.md`（Galaxy S20 Exynos 990，同一 S2MPS19）给出同一现象与验证过的修复：ACPM 通道 2、S2MPS19 RTC 子地址/type `0x02`、寄存器 `0x01`（实测 `0xe3`，bit6/7 置位），在 APM STOP 之前读改写清 bit6/7；SUB_SMPL 是 RTC 寄存器 `0x03` bit3。原厂三星内核在 `s2m_rtc_shutdown` 清这些位。本地 `hakios.platform.c` 原本已有 `wtsr_off=1` 的同类代码（当前 cmdline 仅 `pmic_src=1` 只读，未清）。
+
+gl974 修复：
+
+- `drivers/core/hakios.platform.c` 新增 `hakios_pmic_wtsr_clear()`：静默 `hakios_acpm_init`，经 ACPM 通道 2/type RTC=2 读 RTC `0x01`，若 `v & 0xc0` 则写回 `v & ~0xc0`；再读 `0x03`，若 bit3 置位则清 bit3。无日志。
+- `hakios_exynos_halt_off(reboot=FALSE)` 在 `hakios_acpm_stop()` 之前调用它（APM 还在运行才能转发 PMIC 请求），之后才停 APM、清 `PS_HOLD_CONTROL` bit8；1 秒 fallback SWRESET 仅用于接充电器或异常情况。
+
+镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl974.tar` 34,140,160 字节 sha256 `210f6ebb7d6e061ceaa6b81aaf1acd788e2d9aa451ffca3b8775d1979f59b6f2`；kernel 16,920,864 字节 sha256 `f05144faaa120c2e0a566c41e57c5e439e6e44eeb958840a177ac10b4e8ba153`；ramdisk/cmdline/loader 与 gl973 相同。
