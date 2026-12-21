@@ -2814,6 +2814,7 @@ ip_sum(const uint8_t *p, uint32_t n, uint32_t sum)
 
 static LCK_GRP_DECLARE(pdp_lck_grp, "hakios.pdp");
 static LCK_MTX_DECLARE(pdp_lock, &pdp_lck_grp);
+static unsigned imsp_rtp_logged;
 
 /* up: packets the stack gave pdp_ip0, waiting for the modem's thread to put them in the data ring */
 static struct {
@@ -2856,6 +2857,18 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 
 #if CP_S5000AP
 	if (ifp == imsp.ifp) {
+		uint8_t hdr[48];
+		size_t hl = n < sizeof(hdr) ? n : sizeof(hdr);
+		uint16_t sport = 0, dport = 0;
+		bool rtp_like = false;
+
+		if (hl >= 44 && mbuf_copydata(m, 0, hl, hdr) == 0 && (hdr[0] >> 4) == 6 && hdr[6] == 17) {
+			sport = (uint16_t)(((uint16_t)hdr[40] << 8) | hdr[41]);
+			dport = (uint16_t)(((uint16_t)hdr[42] << 8) | hdr[43]);
+			if (dport != 5070 && dport != 5060 && dport != cp.ims_srv_port_s) {
+				rtp_like = true;
+			}
+		}
 		lck_mtx_lock(&pdp_lock);
 		next = (uint16_t)((imsp.tail + 1) % PDP_QUEUE);
 		if (n < 20 || n > DATA_MAX || next == imsp.head || mbuf_copydata(m, 0, n, imsp.pkt[imsp.tail]) != 0) {
@@ -2868,6 +2881,10 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 		imsp.len[imsp.tail] = (uint16_t)n;
 		imsp.tail = next;
 		lck_mtx_unlock(&pdp_lock);
+		if (rtp_like && imsp_rtp_logged < 8) {
+			imsp_rtp_logged++;
+			say("[gl955-diag] cp: pdp1 out n=%zu sport=%u dport=%u\n", n, (unsigned)sport, (unsigned)dport);
+		}
 		ifnet_stat_increment_out(ifp, 1, (u_int32_t)n, 0);
 		mbuf_freem(m);
 		return 0;
@@ -3508,9 +3525,11 @@ static void
 ims_drain(void)
 {
 	static uint8_t b[DATA_MAX];
+	static unsigned rtp_logged;
 
 	for (;;) {
-		uint16_t n;
+		uint16_t n, sport = 0, dport = 0;
+		bool rtp_like = false, ok = false;
 
 		lck_mtx_lock(&pdp_lock);
 		if (imsp.head == imsp.tail) {
@@ -3521,12 +3540,26 @@ ims_drain(void)
 		memcpy(b, imsp.pkt[imsp.head], n);
 		imsp.head = (uint16_t)((imsp.head + 1) % PDP_QUEUE);
 		lck_mtx_unlock(&pdp_lock);
-		if ((b[0] >> 4) != 6 ||
-		    !ring_send(RING_DATA, b, n, true, (CH_PDP0 + IMS_CID - 1u) << 16)) {
+		if (n >= 44 && (b[0] >> 4) == 6 && b[6] == 17) {
+			sport = (uint16_t)(((uint16_t)b[40] << 8) | b[41]);
+			dport = (uint16_t)(((uint16_t)b[42] << 8) | b[43]);
+			if (dport != 5070 && dport != 5060 && dport != cp.ims_srv_port_s) {
+				rtp_like = true;
+			}
+		}
+		if ((b[0] >> 4) == 6) {
+			ok = ring_send(RING_DATA, b, n, true, (CH_PDP0 + IMS_CID - 1u) << 16);
+		}
+		if (!ok) {
 			imsp.dropped_out++;
 		} else {
 			imsp.out++;
 			imsp.out_bytes += n;
+		}
+		if (rtp_like && rtp_logged < 8) {
+			rtp_logged++;
+			say("[gl955-diag] cp: ims_drain out n=%u sport=%u dport=%u ok=%d\n", (unsigned)n,
+			    (unsigned)sport, (unsigned)dport, ok ? 1 : 0);
 		}
 		bzero(b, n);
 	}
@@ -5151,6 +5184,7 @@ static struct {
 	uint32_t rnd;
 	uint32_t dtmf_seq;
 	uint8_t dtmf_digit;
+	uint8_t muted;
 	uint8_t retrans;
 	uint8_t codec_pt;
 	bool media_ready, ack_sent, bye_sent, cancel_sent, provisional_seen;
@@ -5372,7 +5406,7 @@ ims_call_route_media(void)
 	size_t sent = 0;
 
 	if (!ic.media_ready || !ims_call_ip6_parse(ic.media_ip, a) || imsp.ifp == NULL) {
-		say("[gl954-diag] cp: call: media route skipped ready=%d parse=%d if=%d\n",
+		say("[gl955-diag] cp: call: media route skipped ready=%d parse=%d if=%d\n",
 		    ic.media_ready ? 1 : 0, ims_call_ip6_parse(ic.media_ip, a) ? 1 : 0, imsp.ifp != NULL ? 1 : 0);
 		return;
 	}
@@ -5382,7 +5416,7 @@ ims_call_route_media(void)
 		}
 	}
 	if (sock_socket(PF_ROUTE, SOCK_RAW, AF_INET6, NULL, NULL, &sor) != 0) {
-		say("[gl954-diag] cp: call: media route no route socket\n");
+		say("[gl955-diag] cp: call: media route no route socket\n");
 		return;
 	}
 	bzero(&msg, sizeof(msg));
@@ -5409,7 +5443,7 @@ ims_call_route_media(void)
 	{
 		errno_t er = sock_send(sor, &mh, 0, &sent);
 
-		say("[gl954-diag] cp: call: media route rc=%d sent=%zu if=%u\n", (int)er, sent,
+		say("[gl955-diag] cp: call: media route rc=%d sent=%zu if=%u\n", (int)er, sent,
 		    (unsigned)ifnet_index(imsp.ifp));
 	}
 	sock_close(sor);
@@ -5517,7 +5551,7 @@ ims_call_parse_sdp(const uint8_t *body, size_t blen)
 		}
 	}
 	if (!has_addr || !has_amr || port == 0) {
-		say("[gl954-diag] cp: call: SDP unsupported (addr=%d amr98=%d port=%u)\n",
+		say("[gl955-diag] cp: call: SDP unsupported (addr=%d amr98=%d port=%u)\n",
 		    has_addr ? 1 : 0, has_amr ? 1 : 0, port);
 		return false;
 	}
@@ -5526,7 +5560,7 @@ ims_call_parse_sdp(const uint8_t *body, size_t blen)
 	ic.codec_pt = 98;
 	ic.media_ready = true;
 	ims_call_route_media();
-	say("[gl954-diag] cp: call: SDP ok port=%u pt=98 media=%s\n", port, ic.media_ip);
+	say("[gl955-diag] cp: call: SDP ok port=%u pt=98 media=%s\n", port, ic.media_ip);
 	return true;
 }
 
@@ -5656,7 +5690,7 @@ ims_call_send_invite_locked(const char *number, uint64_t now)
 	ic.local_cseq = 1;
 	ic.state = IMS_CALL_DIALING;
 	ec = (int)ims_udp_xchg(ic.invite_msg, ic.invite_len, 5070, cp.ims_srv_port_s);
-	say("[gl954-diag] cp: call: INVITE sent=%d len=%u\n", ec == 0 ? 1 : 0, (unsigned)ic.invite_len);
+	say("[gl955-diag] cp: call: INVITE sent=%d len=%u\n", ec == 0 ? 1 : 0, (unsigned)ic.invite_len);
 	return true;
 }
 
@@ -5693,7 +5727,7 @@ ims_call_send_prack_locked(uint32_t rseq, uint64_t now)
 	}
 	ic.prack_len = (size_t)n;
 	(void)ims_udp_xchg(ic.prack_msg, ic.prack_len, 5070, cp.ims_srv_port_s);
-	say("[gl954-diag] cp: call: PRACK sent rseq=%u cseq=%u\n", (unsigned)rseq, (unsigned)ic.prack_cseq);
+	say("[gl955-diag] cp: call: PRACK sent rseq=%u cseq=%u\n", (unsigned)rseq, (unsigned)ic.prack_cseq);
 }
 
 static bool
@@ -5725,7 +5759,7 @@ ims_call_send_ack_locked(uint64_t now)
 	}
 	ic.ack_len = (size_t)n;
 	(void)ims_udp_xchg(ic.ack_msg, ic.ack_len, 5070, cp.ims_srv_port_s);
-	say("[gl954-diag] cp: call: ACK sent cseq=%u\n", (unsigned)ic.invite_cseq);
+	say("[gl955-diag] cp: call: ACK sent cseq=%u\n", (unsigned)ic.invite_cseq);
 	return true;
 }
 
@@ -5764,7 +5798,7 @@ ims_call_send_bye_locked(uint64_t now)
 		if (ic.ending_ms == 0) {
 			ic.ending_ms = now;
 		}
-		say("[gl954-diag] cp: call: BYE sent cseq=%u\n", (unsigned)ic.bye_cseq);
+		say("[gl955-diag] cp: call: BYE sent cseq=%u\n", (unsigned)ic.bye_cseq);
 	}
 }
 
@@ -5798,7 +5832,7 @@ ims_call_send_cancel_locked(uint64_t now)
 		if (ic.ending_ms == 0) {
 			ic.ending_ms = now;
 		}
-		say("[gl954-diag] cp: call: CANCEL sent cseq=%u\n", (unsigned)ic.invite_cseq);
+		say("[gl955-diag] cp: call: CANCEL sent cseq=%u\n", (unsigned)ic.invite_cseq);
 	}
 }
 
@@ -5884,7 +5918,7 @@ ims_call_handle_response_locked(const uint8_t *b, size_t n, int code, uint64_t n
 
 			rh[0] = 0;
 			(void)ims_hdr_copy(b, n, "reason", rh, sizeof(rh));
-			say("[gl954-diag] cp: call: rsp %d early method=%s reason=%s\n", code, method,
+			say("[gl955-diag] cp: call: rsp %d early method=%s reason=%s\n", code, method,
 			    rh[0] != 0 ? rh : "-");
 		}
 		return true;
@@ -5938,16 +5972,16 @@ ims_call_handle_response_locked(const uint8_t *b, size_t n, int code, uint64_t n
 		}
 	} else if (strcmp(method, "PRACK") == 0) {
 		if (code >= 300) {
-			say("[gl954-diag] cp: call: PRACK failed %d\n", code);
+			say("[gl955-diag] cp: call: PRACK failed %d\n", code);
 		}
 	} else if (strcmp(method, "CANCEL") == 0) {
 		/* final response to CANCEL; the INVITE's 487 ends the call */
 	} else if (strcmp(method, "UPDATE") == 0) {
 		if (code >= 300) {
-			say("[gl954-diag] cp: call: UPDATE failed %d\n", code);
+			say("[gl955-diag] cp: call: UPDATE failed %d\n", code);
 		}
 	}
-	say("[gl954-diag] cp: call: rsp %d method=%s state=%s\n", code, method, ims_call_state_name());
+	say("[gl955-diag] cp: call: rsp %d method=%s state=%s\n", code, method, ims_call_state_name());
 	return true;
 }
 
@@ -5973,7 +6007,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			ic.state = IMS_CALL_ENDED;
 			ims_call_set_reason("remote bye");
-			say("[gl954-diag] cp: call: remote BYE\n");
+			say("[gl955-diag] cp: call: remote BYE\n");
 		} else if (is_update) {
 			if (ims_call_body(b, n, &body, &blen) && blen > 0) {
 				char sdp[600], lip[64];
@@ -5989,7 +6023,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			} else {
 				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			}
-			say("[gl954-diag] cp: call: UPDATE answered\n");
+			say("[gl955-diag] cp: call: UPDATE answered\n");
 		} else if (is_invite) {
 			char sdp[600], lip[64];
 			size_t sl;
@@ -6001,7 +6035,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			} else {
 				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			}
-			say("[gl954-diag] cp: call: re-INVITE answered\n");
+			say("[gl955-diag] cp: call: re-INVITE answered\n");
 		} else if (is_cancel || is_prack || is_info) {
 			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 		}
@@ -6009,7 +6043,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 	}
 	if (is_invite) {
 		ims_call_reply(b, n, 486, "Busy Here", NULL, NULL, 0, now);
-		say("[gl954-diag] cp: call: incoming INVITE refused\n");
+		say("[gl955-diag] cp: call: incoming INVITE refused\n");
 	}
 }
 
@@ -6330,7 +6364,7 @@ static int
 ims_call_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char line[640], cmd[128], lip[64];
+	char line[768], cmd[128], lip[64];
 	size_t len;
 	int e;
 	uint64_t now = now_ms();
@@ -6418,6 +6452,20 @@ ims_call_sysctl SYSCTL_HANDLER_ARGS
 			lck_mtx_unlock(&ic_lock);
 			return 0;
 		}
+		if (strncmp(cmd, "mute ", 5) == 0) {
+			const char *v = cmd + 5;
+
+			while (*v == ' ' || *v == '\t') {
+				v++;
+			}
+			if ((v[0] != '0' && v[0] != '1') || v[1] != 0) {
+				return EINVAL;
+			}
+			lck_mtx_lock(&ic_lock);
+			ic.muted = (uint8_t)(v[0] == '1');
+			lck_mtx_unlock(&ic_lock);
+			return 0;
+		}
 		if (strcmp(cmd, "hangup") == 0 || strcmp(cmd, "cancel") == 0) {
 			lck_mtx_lock(&ic_lock);
 			ims_call_hangup_locked(now);
@@ -6432,18 +6480,18 @@ ims_call_sysctl SYSCTL_HANDLER_ARGS
 	ims_call_local_ip(lip, sizeof(lip));
 	lck_mtx_lock(&ic_lock);
 	snprintf(line, sizeof(line),
-	    "state=%s number=%s remote=%s rport=%u lip=%s codec=AMR-NB pt=%u last=%d reason=%s elapsed_ms=%llu dtmf_seq=%u dtmf_digit=%u",
+	    "state=%s number=%s remote=%s rport=%u lip=%s codec=AMR-NB pt=%u last=%d reason=%s elapsed_ms=%llu dtmf_seq=%u dtmf_digit=%u muted=%u",
 	    ims_call_state_name(), ic.number, ic.media_ready ? ic.media_ip : "", (unsigned)ic.remote_port,
 	    imsp.addressed ? lip : "", (unsigned)ic.codec_pt, ic.last_code, ic.reason,
 	    (unsigned long long)(ic.state == IMS_CALL_ACTIVE && now >= ic.active_ms ? now - ic.active_ms :
 	      (ic.start_ms != 0 && now >= ic.start_ms && ic.state != IMS_CALL_IDLE ? now - ic.start_ms : 0)),
-	    (unsigned)ic.dtmf_seq, (unsigned)ic.dtmf_digit);
+	    (unsigned)ic.dtmf_seq, (unsigned)ic.dtmf_digit, (unsigned)ic.muted);
 	lck_mtx_unlock(&ic_lock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, call, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
-    ims_call_sysctl, "A", "VoLTE call: write dial <number>, dtmf <digit> or hangup; read call state/media (root and mobile)");
+    ims_call_sysctl, "A", "VoLTE call: write dial <number>, dtmf <digit>, mute <0|1> or hangup; read call state/media (root and mobile)");
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
     ims_sms_status_sysctl, "A", "IMS registration and SMS readiness (root and mobile)");
 SYSCTL_PROC(_kern_hakios_cp_ims, OID_AUTO, sms_tx, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,

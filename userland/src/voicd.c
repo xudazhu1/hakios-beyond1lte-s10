@@ -53,14 +53,14 @@ static const uint8_t nb_speech_octets[9] = { 12, 13, 15, 17, 19, 20, 26, 31, 5 }
 static void
 diag(const char *fmt, ...)
 {
-	char msg[640], line[700];
+	char msg[860], line[920];
 	va_list ap;
 	int n, fd;
 
 	va_start(ap, fmt);
 	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
-	n = snprintf(line, sizeof(line), "[gl954-diag] voice: %s\n", msg);
+	n = snprintf(line, sizeof(line), "[gl955-diag] voice: %s\n", msg);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -81,7 +81,7 @@ now_ms(void)
 
 struct call_status {
 	char state[24], remote[80], lip[80], reason[48], number[48];
-	unsigned rport, last, dtmf_seq, dtmf_digit;
+	unsigned rport, last, dtmf_seq, dtmf_digit, muted;
 	long long elapsed;
 };
 
@@ -139,6 +139,8 @@ read_status(struct call_status *st)
 			st->dtmf_seq = (unsigned)strtoul(val, NULL, 10);
 		} else if (strcmp(p, "dtmf_digit") == 0) {
 			st->dtmf_digit = (unsigned)strtoul(val, NULL, 10);
+		} else if (strcmp(p, "muted") == 0) {
+			st->muted = (unsigned)strtoul(val, NULL, 10);
 		} else if (strcmp(p, "elapsed_ms") == 0) {
 			st->elapsed = strtoll(val, NULL, 10);
 		}
@@ -207,9 +209,11 @@ static uint32_t rtp_ts, rtp_ssrc;
 static int rtp_first = 1;
 static uint64_t tx_frames, tx_errors, rx_packets, rx_frames, rx_bad, rx_missing, rx_clipped;
 static int tx_last_errno;
-static unsigned tx_peak, rx_peak;
+static unsigned tx_peak, tx_raw_peak, rx_peak;
 static uint16_t rx_last_seq;
 static int rx_have_seq;
+static int tx_amr_logged, rx_src_logged;
+static int muted_now;
 static int session_active;
 static uint8_t dtmf_event;
 static int dtmf_left;
@@ -338,9 +342,11 @@ reset_media(void)
 	rtp_first = 1;
 	tx_frames = tx_errors = rx_packets = rx_frames = rx_bad = rx_missing = rx_clipped = 0;
 	tx_last_errno = 0;
-	tx_peak = rx_peak = 0;
+	tx_peak = tx_raw_peak = rx_peak = 0;
 	rx_last_seq = 0;
 	rx_have_seq = 0;
+	tx_amr_logged = 0;
+	rx_src_logged = 0;
 	rtp_ssrc = (uint32_t)(now_ms() * 2654435761u) ^ 0x4e474c39u;
 	rtp_ts = (uint32_t)(now_ms() * 8u);
 	rtp_seq = (uint16_t)(now_ms() & 0x7fff);
@@ -568,7 +574,9 @@ rx_drain(void)
 		return;
 	}
 	for (;;) {
-		ssize_t n = recv(rtp_fd, pkt, sizeof(pkt), 0);
+		struct sockaddr_in6 from6;
+		socklen_t fromlen = sizeof(from6);
+		ssize_t n;
 		size_t off, plen;
 		uint8_t *pay;
 		uint8_t fts[8];
@@ -577,6 +585,8 @@ rx_drain(void)
 		size_t need = 0, idx;
 		int bad = 0;
 
+		memset(&from6, 0, sizeof(from6));
+		n = recvfrom(rtp_fd, pkt, sizeof(pkt), 0, (struct sockaddr *)(void *)&from6, &fromlen);
 		if (n <= 0) {
 			break;
 		}
@@ -587,6 +597,24 @@ rx_drain(void)
 			continue;
 		}
 		rx_packets++;
+		if (!rx_src_logged) {
+			rx_src_logged = 1;
+			if (fromlen >= sizeof(from6) && from6.sin6_family == AF_INET6) {
+				int match = memcmp(&from6.sin6_addr, &remote_sa.sin6_addr, 16) == 0 &&
+				    from6.sin6_port == remote_sa.sin6_port;
+
+				if (match) {
+					diag("rx0 source match sport=%u", (unsigned)ntohs(from6.sin6_port));
+				} else {
+					char sip[INET6_ADDRSTRLEN], dip[INET6_ADDRSTRLEN];
+
+					inet_ntop(AF_INET6, &from6.sin6_addr, sip, sizeof(sip));
+					inet_ntop(AF_INET6, &remote_sa.sin6_addr, dip, sizeof(dip));
+					diag("rx0 source mismatch sport=%u rport=%u sip=%s dip=%s",
+					    (unsigned)ntohs(from6.sin6_port), (unsigned)ntohs(remote_sa.sin6_port), sip, dip);
+				}
+			}
+		}
 		{
 			uint16_t seq = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
 
@@ -766,6 +794,35 @@ tx_tick(void)
 				pk = a;
 			}
 		}
+		if ((unsigned)pk > tx_raw_peak) {
+			tx_raw_peak = (unsigned)pk;
+		}
+		if (muted_now) {
+			memset(in160, 0, sizeof(in160));
+			pk = 0;
+		} else if (pk > 150) {
+			int32_t gain = (8000 * 256) / pk;
+
+			if (gain > 4 * 256) {
+				gain = 4 * 256;
+			}
+			if (gain > 256) {
+				for (int i = 0; i < AMR_FRAME_SAMPLES; i++) {
+					int32_t v = ((int32_t)in160[i] * gain) / 256;
+
+					if (v > 32767) {
+						v = 32767;
+					} else if (v < -32768) {
+						v = -32768;
+					}
+					in160[i] = (int16_t)v;
+				}
+				pk = (int32_t)((pk * gain) / 256);
+			}
+		}
+		if (pk > 32767) {
+			pk = 32767;
+		}
 		if ((unsigned)pk > tx_peak) {
 			tx_peak = (unsigned)pk;
 		}
@@ -804,6 +861,12 @@ tx_tick(void)
 	pkt[11] = (uint8_t)rtp_ssrc;
 	rtp_seq++;
 	rtp_ts += AMR_FRAME_SAMPLES;
+	if (!tx_amr_logged && remote_valid && rtp_fd >= 0) {
+		tx_amr_logged = 1;
+		diag("tx0 len=%zu pt=%u cmr=%02x toc=%02x seq=%u ts=%u el=%d enc0=%02x", 12 + plen,
+		    (unsigned)(pkt[1] & 0x7f), (unsigned)pkt[12], (unsigned)pkt[13], (unsigned)rtp_seq,
+		    (unsigned)rtp_ts, el, (unsigned)enc_out[0]);
+	}
 	rtp_first = 0;
 	rtp_send(pkt, 12 + plen);
 }
@@ -838,6 +901,7 @@ main(void)
 				int in_call;
 
 				st = ns;
+				muted_now = st.muted != 0;
 				if (st.lip[0] != 0) {
 					rtp_set_local(st.lip);
 				}
@@ -933,8 +997,9 @@ main(void)
 				pthread_mutex_lock(&aq_lock);
 				aqok = aq_alive;
 				pthread_mutex_unlock(&aq_lock);
-				diag("stats tx=%llu txerr=%llu txerrno=%d txpeak=%u rx_pkts=%llu rx_frames=%llu bad=%llu miss=%llu rxpeak=%u rxclip=%llu play=%llu underrun=%llu pq=%d started=%d mr=%d aq=%d mic=%d",
-				    (unsigned long long)tx_frames, (unsigned long long)tx_errors, tx_last_errno, tx_peak,
+				diag("stats tx=%llu txerr=%llu txerrno=%d txraw=%u txpeak=%u muted=%d rx_pkts=%llu rx_frames=%llu bad=%llu miss=%llu rxpeak=%u rxclip=%llu play=%llu underrun=%llu pq=%d started=%d mr=%d aq=%d mic=%d",
+				    (unsigned long long)tx_frames, (unsigned long long)tx_errors, tx_last_errno, tx_raw_peak,
+				    tx_peak, muted_now,
 				    (unsigned long long)rx_packets, (unsigned long long)rx_frames, (unsigned long long)rx_bad,
 				    (unsigned long long)rx_missing, rx_peak, (unsigned long long)rx_clipped,
 				    (unsigned long long)pf, (unsigned long long)underruns,

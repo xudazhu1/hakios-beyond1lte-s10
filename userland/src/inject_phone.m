@@ -1,7 +1,7 @@
 /*
  * libhakios.phone.dylib: inside MobilePhone, route the keypad's call button to the kernel's
- * VoLTE call (kern.hakios.cp.ims.call) and present the in-call page with a DTMF dialpad
- * (gl954: runtime digit titles, AudioQueue + RFC 4733 DTMF through voicd).
+ * VoLTE call (kern.hakios.cp.ims.call) and present the in-call page (gl955: custom drawn
+ * function bar and summoned DTMF keypad; mute and DTMF reach voicd through sysctl).
  */
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
@@ -26,10 +26,10 @@ static const char key_digits[] = "123456789*0#";
 static void
 phone_diag(NSString *message)
 {
-	char line[500];
+	char line[600];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl954-diag] phone: %s\n", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl955-diag] phone: %s\n", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
@@ -42,7 +42,7 @@ phone_diag(NSString *message)
 static NSString *
 call_status_line(void)
 {
-	char buf[768];
+	char buf[1024];
 	size_t len = sizeof(buf);
 
 	if (sysctlbyname("kern.hakios.cp.ims.call", buf, &len, NULL, 0) != 0 || len == 0) {
@@ -110,34 +110,181 @@ dialable_number(NSString *text)
 	return number;
 }
 
-static UIButton *
-make_key_button(char digit, NSInteger tag, id target)
-{
-	char s[2] = { digit, 0 };
-	UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+/* One view draws the whole 3x4 DTMF keypad and picks the key from the touch point. */
+@interface HKKeypadView : UIView
+@property(nonatomic, copy) void (^onDigit)(NSInteger index);
+@property(nonatomic, getter=isEnabled) BOOL enabled;
+@end
 
-	[button setTitle:[NSString stringWithFormat:@"%s", s] forState:UIControlStateNormal];
-	button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
-	button.backgroundColor = UIColor.secondarySystemBackgroundColor;
-	button.layer.cornerRadius = 28;
-	button.tag = tag;
-	[button.heightAnchor constraintEqualToConstant:56].active = YES;
-	[button addTarget:target action:@selector(digitTapped:) forControlEvents:UIControlEventTouchUpInside];
-	button.enabled = NO;
-	button.alpha = 0.4;
-	return button;
+@implementation HKKeypadView
+
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		self.backgroundColor = [UIColor clearColor];
+		self.opaque = NO;
+		self.contentMode = UIViewContentModeRedraw;
+		_enabled = NO;
+		self.userInteractionEnabled = NO;
+	}
+	return self;
 }
 
-static UIStackView *
-make_key_row(NSArray<UIButton *> *buttons)
+- (void)setEnabled:(BOOL)enabled
 {
-	UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:buttons];
-
-	row.axis = UILayoutConstraintAxisHorizontal;
-	row.spacing = 12;
-	row.distribution = UIStackViewDistributionFillEqually;
-	return row;
+	_enabled = enabled;
+	self.userInteractionEnabled = enabled;
+	self.alpha = enabled ? 1.0 : 0.4;
+	[self setNeedsDisplay];
 }
+
+- (CGRect)rectForIndex:(NSInteger)idx
+{
+	const CGFloat gap = 12.0, rowGap = 10.0;
+	CGFloat w = (self.bounds.size.width - 2 * gap) / 3.0;
+	CGFloat h = (self.bounds.size.height - 3 * rowGap) / 4.0;
+	NSInteger row = idx / 3, col = idx % 3;
+
+	return CGRectMake(col * (w + gap), row * (h + rowGap), w, h);
+}
+
+- (void)drawRect:(CGRect)rect
+{
+	NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+	NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+
+	para.alignment = NSTextAlignmentCenter;
+	[attrs setObject:[UIFont systemFontOfSize:28 weight:UIFontWeightRegular] forKey:NSFontAttributeName];
+	[attrs setObject:UIColor.systemBlueColor forKey:NSForegroundColorAttributeName];
+	[attrs setObject:para forKey:NSParagraphStyleAttributeName];
+	for (NSInteger idx = 0; idx < 12; idx++) {
+		CGRect r = [self rectForIndex:idx];
+		UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:r.size.height / 2.0];
+		NSString *digit = [NSString stringWithFormat:@"%c", key_digits[idx]];
+		CGSize size = [digit sizeWithAttributes:attrs];
+
+		[UIColor.secondarySystemBackgroundColor setFill];
+		[path fill];
+		[digit drawInRect:CGRectMake(CGRectGetMidX(r) - size.width / 2.0, CGRectGetMidY(r) - size.height / 2.0,
+		    size.width, size.height) withAttributes:attrs];
+	}
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	UITouch *touch = [touches anyObject];
+
+	if (!self.enabled || touch == nil) {
+		[super touchesEnded:touches withEvent:event];
+		return;
+	}
+	CGPoint p = [touch locationInView:self];
+	for (NSInteger idx = 0; idx < 12; idx++) {
+		if (CGRectContainsPoint([self rectForIndex:idx], p)) {
+			if (self.onDigit != nil) {
+				self.onDigit(idx);
+			}
+			return;
+		}
+	}
+}
+
+@end
+
+/* One view draws the three circular function keys (mute, keypad, speaker). */
+@interface HKFunctionBar : UIView
+@property(nonatomic, copy) void (^onTap)(NSInteger index);
+@property(nonatomic) BOOL muted;
+@property(nonatomic) BOOL keypadShown;
+@property(nonatomic) BOOL speakerOn;
+@end
+
+@implementation HKFunctionBar
+
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		self.backgroundColor = [UIColor clearColor];
+		self.opaque = NO;
+		self.contentMode = UIViewContentModeRedraw;
+	}
+	return self;
+}
+
+- (void)setMuted:(BOOL)muted
+{
+	_muted = muted;
+	[self setNeedsDisplay];
+}
+
+- (void)setKeypadShown:(BOOL)keypadShown
+{
+	_keypadShown = keypadShown;
+	[self setNeedsDisplay];
+}
+
+- (void)setSpeakerOn:(BOOL)speakerOn
+{
+	_speakerOn = speakerOn;
+	[self setNeedsDisplay];
+}
+
+- (CGRect)rectForIndex:(NSInteger)idx
+{
+	CGFloat diameter = MIN(66.0, self.bounds.size.height - 8.0);
+	CGFloat cell = self.bounds.size.width / 3.0;
+	CGFloat cx = cell * (idx + 0.5);
+
+	return CGRectMake(cx - diameter / 2.0, (self.bounds.size.height - diameter) / 2.0, diameter, diameter);
+}
+
+- (void)drawRect:(CGRect)rect
+{
+	for (NSInteger idx = 0; idx < 3; idx++) {
+		CGRect r = [self rectForIndex:idx];
+		BOOL selected = idx == 0 ? self.muted : idx == 1 ? self.keypadShown : self.speakerOn;
+		NSString *title = idx == 0 ? @"静音" : idx == 1 ? @"键盘" : @"免提";
+		NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+		NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+		UIBezierPath *path = [UIBezierPath bezierPathWithOvalInRect:r];
+		CGSize size;
+
+		para.alignment = NSTextAlignmentCenter;
+		[attrs setObject:[UIFont systemFontOfSize:17 weight:UIFontWeightMedium] forKey:NSFontAttributeName];
+		[attrs setObject:(selected ? UIColor.whiteColor : UIColor.systemBlueColor) forKey:NSForegroundColorAttributeName];
+		[attrs setObject:para forKey:NSParagraphStyleAttributeName];
+		[(selected ? UIColor.systemBlueColor : UIColor.secondarySystemBackgroundColor) setFill];
+		[path fill];
+		size = [title sizeWithAttributes:attrs];
+		[title drawInRect:CGRectMake(CGRectGetMidX(r) - size.width / 2.0, CGRectGetMidY(r) - size.height / 2.0,
+		    size.width, size.height) withAttributes:attrs];
+	}
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event
+{
+	UITouch *touch = [touches anyObject];
+	CGPoint p;
+	NSInteger idx;
+
+	if (touch == nil) {
+		[super touchesEnded:touches withEvent:event];
+		return;
+	}
+	p = [touch locationInView:self];
+	idx = (NSInteger)(p.x / (self.bounds.size.width / 3.0));
+	if (idx < 0 || idx > 2) {
+		[super touchesEnded:touches withEvent:event];
+		return;
+	}
+	if (self.onTap != nil) {
+		self.onTap(idx);
+	}
+}
+
+@end
 
 @interface HKCallViewController : UIViewController
 @property(nonatomic, copy) NSString *number;
@@ -145,13 +292,16 @@ make_key_row(NSArray<UIButton *> *buttons)
 
 @implementation HKCallViewController {
 	UILabel *_numberLabel, *_stateLabel;
-	UIStackView *_keypad;
-	NSArray<UIButton *> *_digitButtons;
+	HKKeypadView *_keypad;
+	HKFunctionBar *_functionBar;
 	UIButton *_actionButton;
 	NSTimer *_timer;
 	NSString *_state;
 	BOOL _submitted;
 	BOOL _ended;
+	BOOL _muted;
+	BOOL _keypadShown;
+	BOOL _speakerOn;
 }
 
 - (void)viewDidLoad
@@ -171,53 +321,23 @@ make_key_row(NSArray<UIButton *> *buttons)
 	_stateLabel.numberOfLines = 2;
 	_stateLabel.text = @"正在等待网络就绪…";
 
-	UIButton *k0 = make_key_button('1', 0, self);
-	UIButton *k1 = make_key_button('2', 1, self);
-	UIButton *k2 = make_key_button('3', 2, self);
-	UIButton *k3 = make_key_button('4', 3, self);
-	UIButton *k4 = make_key_button('5', 4, self);
-	UIButton *k5 = make_key_button('6', 5, self);
-	UIButton *k6 = make_key_button('7', 6, self);
-	UIButton *k7 = make_key_button('8', 7, self);
-	UIButton *k8 = make_key_button('9', 8, self);
-	UIButton *k9 = make_key_button('*', 9, self);
-	UIButton *k10 = make_key_button('0', 10, self);
-	UIButton *k11 = make_key_button('#', 11, self);
-	NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:12];
+	__weak HKCallViewController *weakSelf = self;
 
-	[buttons addObject:k0];
-	[buttons addObject:k1];
-	[buttons addObject:k2];
-	[buttons addObject:k3];
-	[buttons addObject:k4];
-	[buttons addObject:k5];
-	[buttons addObject:k6];
-	[buttons addObject:k7];
-	[buttons addObject:k8];
-	[buttons addObject:k9];
-	[buttons addObject:k10];
-	[buttons addObject:k11];
-	UIStackView *keypadRows = [[UIStackView alloc] init];
+	_keypad = [[HKKeypadView alloc] init];
+	_keypad.translatesAutoresizingMaskIntoConstraints = NO;
+	_keypad.hidden = YES;
+	_keypad.onDigit = ^(NSInteger index) {
+		[weakSelf digitSelected:index];
+	};
+	[[_keypad.heightAnchor constraintEqualToConstant:254] setActive:YES];
 
-	keypadRows.axis = UILayoutConstraintAxisVertical;
-	keypadRows.spacing = 10;
-	keypadRows.distribution = UIStackViewDistributionFillEqually;
-	[keypadRows addArrangedSubview:make_key_row(@[k0, k1, k2])];
-	[keypadRows addArrangedSubview:make_key_row(@[k3, k4, k5])];
-	[keypadRows addArrangedSubview:make_key_row(@[k6, k7, k8])];
-	[keypadRows addArrangedSubview:make_key_row(@[k9, k10, k11])];
-	_keypad = keypadRows;
-	_digitButtons = buttons;
-	{
-		NSMutableString *titles = [NSMutableString string];
-
-		for (UIButton *button in buttons) {
-			NSString *title = [button titleForState:UIControlStateNormal];
-
-			[titles appendString:title != nil ? title : @"?"];
-		}
-		phone_diag([NSString stringWithFormat:@"keypad buttons=%lu titles=%@", (unsigned long)buttons.count, titles]);
-	}
+	_functionBar = [[HKFunctionBar alloc] init];
+	_functionBar.translatesAutoresizingMaskIntoConstraints = NO;
+	_functionBar.hidden = YES;
+	_functionBar.onTap = ^(NSInteger index) {
+		[weakSelf functionTapped:index];
+	};
+	[[_functionBar.heightAnchor constraintEqualToConstant:82] setActive:YES];
 
 	_actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 	_actionButton.backgroundColor = UIColor.systemRedColor;
@@ -226,9 +346,9 @@ make_key_row(NSArray<UIButton *> *buttons)
 	[_actionButton setTitle:@"挂断" forState:UIControlStateNormal];
 	[_actionButton addTarget:self action:@selector(actionTapped) forControlEvents:UIControlEventTouchUpInside];
 
-	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_numberLabel, _stateLabel, _keypad, _actionButton]];
+	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_numberLabel, _stateLabel, _keypad, _functionBar, _actionButton]];
 	stack.axis = UILayoutConstraintAxisVertical;
-	stack.spacing = 18;
+	stack.spacing = 16;
 	stack.alignment = UIStackViewAlignmentFill;
 	stack.translatesAutoresizingMaskIntoConstraints = NO;
 	[self.view addSubview:stack];
@@ -258,19 +378,12 @@ make_key_row(NSArray<UIButton *> *buttons)
 	_timer = nil;
 }
 
-- (void)setKeypadEnabled:(BOOL)enabled
-{
-	_keypad.alpha = enabled ? 1.0 : 0.4;
-	for (UIButton *button in _digitButtons) {
-		button.enabled = enabled;
-	}
-}
-
 - (void)markEndedWithText:(NSString *)text
 {
 	_stateLabel.text = text;
 	_ended = YES;
-	[self setKeypadEnabled:NO];
+	_keypad.hidden = YES;
+	_functionBar.hidden = YES;
 	_actionButton.backgroundColor = UIColor.systemGrayColor;
 	[_actionButton setTitle:@"完成" forState:UIControlStateNormal];
 }
@@ -299,8 +412,7 @@ make_key_row(NSArray<UIButton *> *buttons)
 			_stateLabel.text = @"正在等待网络就绪…";
 			return;
 		}
-		_stateLabel.text = [NSString stringWithFormat:@"拨号请求失败（%d）", error];
-		[self markEndedWithText:_stateLabel.text];
+		[self markEndedWithText:[NSString stringWithFormat:@"拨号请求失败（%d）", error]];
 		return;
 	}
 
@@ -309,7 +421,12 @@ make_key_row(NSArray<UIButton *> *buttons)
 	NSString *last = line != nil ? field_of(line, @"last") : @"";
 	BOOL active = [state isEqualToString:@"active"];
 
-	[self setKeypadEnabled:active];
+	_functionBar.hidden = !active;
+	_keypad.hidden = !(active && _keypadShown);
+	_keypad.enabled = active && _keypadShown;
+	_functionBar.muted = _muted;
+	_functionBar.keypadShown = _keypadShown;
+	_functionBar.speakerOn = _speakerOn;
 	if (![state isEqualToString:_state]) {
 		phone_diag([NSString stringWithFormat:@"call state %@ -> %@ last=%@", _state ?: @"", state, last]);
 		_state = [state copy];
@@ -329,14 +446,39 @@ make_key_row(NSArray<UIButton *> *buttons)
 	}
 }
 
-- (void)digitTapped:(UIButton *)sender
+- (void)functionTapped:(NSInteger)index
+{
+	if (_ended || !_submitted) {
+		return;
+	}
+	if (index == 0) {
+		_muted = !_muted;
+		(void)call_command(_muted ? @"mute 1" : @"mute 0");
+		_functionBar.muted = _muted;
+		phone_diag(_muted ? @"mute on" : @"mute off");
+	} else if (index == 1) {
+		_keypadShown = !_keypadShown;
+		_functionBar.keypadShown = _keypadShown;
+		[UIView animateWithDuration:0.2 animations:^{
+			self->_keypad.hidden = !(self->_keypadShown && !self->_ended);
+		}];
+		_keypad.enabled = _keypadShown;
+		phone_diag(_keypadShown ? @"keypad shown" : @"keypad hidden");
+	} else if (index == 2) {
+		_speakerOn = !_speakerOn;
+		_functionBar.speakerOn = _speakerOn;
+		phone_diag(_speakerOn ? @"speaker on" : @"speaker off");
+	}
+}
+
+- (void)digitSelected:(NSInteger)index
 {
 	char cmd[16];
 
-	if (_ended || !_submitted || sender.tag < 0 || sender.tag >= 12) {
+	if (_ended || !_submitted || index < 0 || index >= 12) {
 		return;
 	}
-	snprintf(cmd, sizeof(cmd), "dtmf %c", key_digits[(int)sender.tag]);
+	snprintf(cmd, sizeof(cmd), "dtmf %c", key_digits[index]);
 	int error = call_command([NSString stringWithUTF8String:cmd]);
 
 	if (error == 0) {
