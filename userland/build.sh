@@ -226,7 +226,8 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard InCallService
-/redwood/lib/libhakios.phone.dylib MobilePhone
+/redwood/lib/libhakios.phone.dylib MobilePhone InCallService
+/redwood/lib/libhakios.call.dylib callservicesd
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
@@ -516,6 +517,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
 			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
 			-fobjc-arc -lobjc -o obj/libhakios.phone.dylib src/inject_phone.m
+		# ... and inside callservicesd, let the stock Phone provider pass the VoIP background-mode check (src/inject_call.m, gl959)
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.call.dylib -framework Foundation -fobjc-arc -lobjc \
+			-o obj/libhakios.call.dylib src/inject_call.m
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -fobjc-arc -c src/cellular_settings.m -o obj/cellular_settings.o
@@ -860,6 +864,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.locationd.dylib ] && cp obj/libhakios.locationd.dylib root/lib/
 	[ -f obj/libhakios.im.dylib ] && cp obj/libhakios.im.dylib root/lib/
 	[ -f obj/libhakios.phone.dylib ] && cp obj/libhakios.phone.dylib root/lib/
+	[ -f obj/libhakios.call.dylib ] && cp obj/libhakios.call.dylib root/lib/
 	if [ -n "$BT" ]; then
 		[ -f obj/libhakios.bluetool.dylib ] && cp obj/libhakios.bluetool.dylib root/lib/
 		[ -f obj/libhakios.bluetoothd.dylib ] && cp obj/libhakios.bluetoothd.dylib root/lib/

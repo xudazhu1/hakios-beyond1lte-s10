@@ -2883,7 +2883,7 @@ pdp_output(ifnet_t ifp, mbuf_t m)
 		lck_mtx_unlock(&pdp_lock);
 		if (rtp_like && imsp_rtp_logged < 8) {
 			imsp_rtp_logged++;
-			say("[gl958-diag] cp: pdp1 out n=%zu sport=%u dport=%u\n", n, (unsigned)sport, (unsigned)dport);
+			say("[gl959-diag] cp: pdp1 out n=%zu sport=%u dport=%u\n", n, (unsigned)sport, (unsigned)dport);
 		}
 		ifnet_stat_increment_out(ifp, 1, (u_int32_t)n, 0);
 		mbuf_freem(m);
@@ -3558,7 +3558,7 @@ ims_drain(void)
 		}
 		if (rtp_like && rtp_logged < 8) {
 			rtp_logged++;
-			say("[gl958-diag] cp: ims_drain out n=%u sport=%u dport=%u ok=%d\n", (unsigned)n,
+			say("[gl959-diag] cp: ims_drain out n=%u sport=%u dport=%u ok=%d\n", (unsigned)n,
 			    (unsigned)sport, (unsigned)dport, ok ? 1 : 0);
 		}
 		bzero(b, n);
@@ -5406,7 +5406,7 @@ ims_call_route_media(void)
 	size_t sent = 0;
 
 	if (!ic.media_ready || !ims_call_ip6_parse(ic.media_ip, a) || imsp.ifp == NULL) {
-		say("[gl958-diag] cp: call: media route skipped ready=%d parse=%d if=%d\n",
+		say("[gl959-diag] cp: call: media route skipped ready=%d parse=%d if=%d\n",
 		    ic.media_ready ? 1 : 0, ims_call_ip6_parse(ic.media_ip, a) ? 1 : 0, imsp.ifp != NULL ? 1 : 0);
 		return;
 	}
@@ -5416,7 +5416,7 @@ ims_call_route_media(void)
 		}
 	}
 	if (sock_socket(PF_ROUTE, SOCK_RAW, AF_INET6, NULL, NULL, &sor) != 0) {
-		say("[gl958-diag] cp: call: media route no route socket\n");
+		say("[gl959-diag] cp: call: media route no route socket\n");
 		return;
 	}
 	bzero(&msg, sizeof(msg));
@@ -5443,7 +5443,7 @@ ims_call_route_media(void)
 	{
 		errno_t er = sock_send(sor, &mh, 0, &sent);
 
-		say("[gl958-diag] cp: call: media route rc=%d sent=%zu if=%u\n", (int)er, sent,
+		say("[gl959-diag] cp: call: media route rc=%d sent=%zu if=%u\n", (int)er, sent,
 		    (unsigned)ifnet_index(imsp.ifp));
 	}
 	sock_close(sor);
@@ -5551,7 +5551,7 @@ ims_call_parse_sdp(const uint8_t *body, size_t blen)
 		}
 	}
 	if (!has_addr || !has_amr || port == 0) {
-		say("[gl958-diag] cp: call: SDP unsupported (addr=%d amr98=%d port=%u)\n",
+		say("[gl959-diag] cp: call: SDP unsupported (addr=%d amr98=%d port=%u)\n",
 		    has_addr ? 1 : 0, has_amr ? 1 : 0, port);
 		return false;
 	}
@@ -5560,7 +5560,7 @@ ims_call_parse_sdp(const uint8_t *body, size_t blen)
 	ic.codec_pt = 98;
 	ic.media_ready = true;
 	ims_call_route_media();
-	say("[gl958-diag] cp: call: SDP ok port=%u pt=98 media=%s\n", port, ic.media_ip);
+	say("[gl959-diag] cp: call: SDP ok port=%u pt=98 media=%s\n", port, ic.media_ip);
 	return true;
 }
 
@@ -5690,7 +5690,7 @@ ims_call_send_invite_locked(const char *number, uint64_t now)
 	ic.local_cseq = 1;
 	ic.state = IMS_CALL_DIALING;
 	ec = (int)ims_udp_xchg(ic.invite_msg, ic.invite_len, 5070, cp.ims_srv_port_s);
-	say("[gl958-diag] cp: call: INVITE sent=%d len=%u\n", ec == 0 ? 1 : 0, (unsigned)ic.invite_len);
+	say("[gl959-diag] cp: call: INVITE sent=%d len=%u\n", ec == 0 ? 1 : 0, (unsigned)ic.invite_len);
 	return true;
 }
 
@@ -5727,7 +5727,7 @@ ims_call_send_prack_locked(uint32_t rseq, uint64_t now)
 	}
 	ic.prack_len = (size_t)n;
 	(void)ims_udp_xchg(ic.prack_msg, ic.prack_len, 5070, cp.ims_srv_port_s);
-	say("[gl958-diag] cp: call: PRACK sent rseq=%u cseq=%u\n", (unsigned)rseq, (unsigned)ic.prack_cseq);
+	say("[gl959-diag] cp: call: PRACK sent rseq=%u cseq=%u\n", (unsigned)rseq, (unsigned)ic.prack_cseq);
 }
 
 static bool
@@ -5759,7 +5759,7 @@ ims_call_send_ack_locked(uint64_t now)
 	}
 	ic.ack_len = (size_t)n;
 	(void)ims_udp_xchg(ic.ack_msg, ic.ack_len, 5070, cp.ims_srv_port_s);
-	say("[gl958-diag] cp: call: ACK sent cseq=%u\n", (unsigned)ic.invite_cseq);
+	say("[gl959-diag] cp: call: ACK sent cseq=%u\n", (unsigned)ic.invite_cseq);
 	return true;
 }
 
@@ -5798,7 +5798,7 @@ ims_call_send_bye_locked(uint64_t now)
 		if (ic.ending_ms == 0) {
 			ic.ending_ms = now;
 		}
-		say("[gl958-diag] cp: call: BYE sent cseq=%u\n", (unsigned)ic.bye_cseq);
+		say("[gl959-diag] cp: call: BYE sent cseq=%u\n", (unsigned)ic.bye_cseq);
 	}
 }
 
@@ -5832,7 +5832,7 @@ ims_call_send_cancel_locked(uint64_t now)
 		if (ic.ending_ms == 0) {
 			ic.ending_ms = now;
 		}
-		say("[gl958-diag] cp: call: CANCEL sent cseq=%u\n", (unsigned)ic.invite_cseq);
+		say("[gl959-diag] cp: call: CANCEL sent cseq=%u\n", (unsigned)ic.invite_cseq);
 	}
 }
 
@@ -5918,7 +5918,7 @@ ims_call_handle_response_locked(const uint8_t *b, size_t n, int code, uint64_t n
 
 			rh[0] = 0;
 			(void)ims_hdr_copy(b, n, "reason", rh, sizeof(rh));
-			say("[gl958-diag] cp: call: rsp %d early method=%s reason=%s\n", code, method,
+			say("[gl959-diag] cp: call: rsp %d early method=%s reason=%s\n", code, method,
 			    rh[0] != 0 ? rh : "-");
 		}
 		return true;
@@ -5972,16 +5972,16 @@ ims_call_handle_response_locked(const uint8_t *b, size_t n, int code, uint64_t n
 		}
 	} else if (strcmp(method, "PRACK") == 0) {
 		if (code >= 300) {
-			say("[gl958-diag] cp: call: PRACK failed %d\n", code);
+			say("[gl959-diag] cp: call: PRACK failed %d\n", code);
 		}
 	} else if (strcmp(method, "CANCEL") == 0) {
 		/* final response to CANCEL; the INVITE's 487 ends the call */
 	} else if (strcmp(method, "UPDATE") == 0) {
 		if (code >= 300) {
-			say("[gl958-diag] cp: call: UPDATE failed %d\n", code);
+			say("[gl959-diag] cp: call: UPDATE failed %d\n", code);
 		}
 	}
-	say("[gl958-diag] cp: call: rsp %d method=%s state=%s\n", code, method, ims_call_state_name());
+	say("[gl959-diag] cp: call: rsp %d method=%s state=%s\n", code, method, ims_call_state_name());
 	return true;
 }
 
@@ -6007,7 +6007,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			ic.state = IMS_CALL_ENDED;
 			ims_call_set_reason("remote bye");
-			say("[gl958-diag] cp: call: remote BYE\n");
+			say("[gl959-diag] cp: call: remote BYE\n");
 		} else if (is_update) {
 			if (ims_call_body(b, n, &body, &blen) && blen > 0) {
 				char sdp[600], lip[64];
@@ -6023,7 +6023,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			} else {
 				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			}
-			say("[gl958-diag] cp: call: UPDATE answered\n");
+			say("[gl959-diag] cp: call: UPDATE answered\n");
 		} else if (is_invite) {
 			char sdp[600], lip[64];
 			size_t sl;
@@ -6035,7 +6035,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 			} else {
 				ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 			}
-			say("[gl958-diag] cp: call: re-INVITE answered\n");
+			say("[gl959-diag] cp: call: re-INVITE answered\n");
 		} else if (is_cancel || is_prack || is_info) {
 			ims_call_reply(b, n, 200, "OK", NULL, NULL, 0, now);
 		}
@@ -6043,7 +6043,7 @@ ims_call_handle_request_locked(const uint8_t *b, size_t n, uint64_t now)
 	}
 	if (is_invite) {
 		ims_call_reply(b, n, 486, "Busy Here", NULL, NULL, 0, now);
-		say("[gl958-diag] cp: call: incoming INVITE refused\n");
+		say("[gl959-diag] cp: call: incoming INVITE refused\n");
 	}
 }
 

@@ -86,7 +86,7 @@ phone_diag(NSString *message)
 	char line[1024];
 	int n, fd;
 
-	n = snprintf(line, sizeof(line), "[gl958-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
+	n = snprintf(line, sizeof(line), "[gl959-diag] %s: %s\n", proc != NULL ? proc : "?", message.UTF8String);
 	fd = open("/dev/console", O_WRONLY);
 	if (fd >= 0) {
 		if (n > 0) {
