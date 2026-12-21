@@ -114,7 +114,7 @@ static bool ramp_is_auto;
 static int last_sent_row = -1;
 static uint32_t last_sent_aor = UINT32_MAX;
 
-static int auto_brightness = 1;         /* 1: kernel ALS auto-brightness (synced back to iOS UI via auto_seq/auto_target) */
+static int auto_brightness;             /* default 0: iOS CoreBrightness controls the panel; kern.hakios.auto_brightness=1 re-enables the kernel ALS curve */
 static int auto_target = -1;            /* latest auto-brightness target [0..255], -1 none yet */
 static uint32_t auto_seq;               /* increments each time auto_target updates */
 static uint32_t als_filt_x16;
@@ -1015,7 +1015,7 @@ hakios_s6e3ha9_init(void)
 		panel_write = write_arg != 0;
 	}
 	{
-		uint32_t ab_arg = 1;
+		uint32_t ab_arg = 0;
 
 		if (PE_parse_boot_argn("auto_brightness", &ab_arg, sizeof(ab_arg))) {
 			auto_brightness = ab_arg != 0;

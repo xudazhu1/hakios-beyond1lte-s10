@@ -725,6 +725,27 @@ brightness_fixes(void)
 	method_setImplementation(method, (IMP)wait_for_als_arrival);
 }
 
+/*
+ * CoreBrightness 16.5's color/harmony mitigation reaches -[CBABModuleiOS shouldMitigateHarmony:] with the
+ * module's _AABC object nil on this ALS service and dereferences it; this panel has no harmony mitigation.
+ */
+static BOOL
+mitigate_harmony(__unused id self, __unused SEL selector, __unused id argument)
+{
+	return NO;
+}
+
+static void
+harmony_fixes(void)
+{
+	Class cls = objc_getClass("CBABModuleiOS");
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("shouldMitigateHarmony:")) : NULL;
+
+	if (method != NULL) {
+		method_setImplementation(method, (IMP)mitigate_harmony);
+	}
+}
+
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
 
 /* IOKit's HID event system, the part that has no public header on Darwin (prototypes checked against 20F66) */
@@ -1519,11 +1540,18 @@ make_sensor_services(void)
 {
 	CFMutableDictionaryRef proximity = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef light = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
 	CFNumberRef one = number(1);
 
 	CFDictionarySetValue(proximity, CFSTR("Placement"), one);
+	CFDictionarySetValue(light, CFSTR("ALSSensorType"), one);
+	CFDictionarySetValue(light, CFSTR("Orientation"), one);
+	CFDictionarySetValue(light, CFSTR("Placement"), one);
+	CFDictionarySetValue(light, CFSTR("crgb"), kCFBooleanFalse);
+	CFDictionarySetValue(light, CFSTR("ColorSupport"), kCFBooleanFalse);
 	sensor.light = make_service_with(hid_client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
-	    HID_USAGE_AMBIENT_LIGHT, false, NULL, &sensor.light_made);
+	    HID_USAGE_AMBIENT_LIGHT, false, light, &sensor.light_made);
 	sensor.accel = make_service_with(hid_client, "HakiOS accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER,
 	    false, NULL, &sensor.accel_made);
 	sensor.proximity = make_service_with(hid_client, "HakiOS proximity sensor", HID_PAGE_APPLE_VENDOR,
@@ -1536,6 +1564,7 @@ make_sensor_services(void)
 	    (void *)sensor.light, (void *)sensor.accel, (void *)sensor.proximity, (void *)sensor.gyro, (void *)sensor.compass);
 	CFRelease(one);
 	CFRelease(proximity);
+	CFRelease(light);
 	sensor_rates_changed();
 }
 
@@ -2008,6 +2037,7 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
+		harmony_fixes();
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the

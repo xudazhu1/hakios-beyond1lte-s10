@@ -4115,12 +4115,17 @@ static void
 brightness_bridge(const char *arguments)
 {
 	const char *arg = scion_boot_arg_in(arguments, "brightness_bridge", NULL);
+	const char *native = scion_boot_arg_in(arguments, "backlight", NULL);
 	int mode;
 	void *library;
 	dispatch_source_t timer;
 	IMP original;
 
 	if (arg == NULL || (mode = atoi(arg)) <= 0) {
+		return;
+	}
+	/* CoreBrightness drives the panel natively through AppleARMBacklight (backlight=2); no SpringBoard bridge */
+	if (native != NULL && atoi(native) >= 2) {
 		return;
 	}
 	library = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);

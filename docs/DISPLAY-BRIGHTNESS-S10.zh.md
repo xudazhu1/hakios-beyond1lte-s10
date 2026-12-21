@@ -51,3 +51,15 @@
   - 结论：只发布 `AppleARMBacklight` 不够，反而会崩；`gl780` 回到 `gl778` 的行为（不带 `backlight=2`，内核自动亮度开）。
   - **暂缓计划（以后再做）**：逆向 `CoreBrightness`（补齐 `CBDisplayContaineriOS` 缺失子服务 + MobileGestalt `ambient-light-sensor` 开关）先记下留待以后再做。
 - **`gl781` 滑条平滑优化**：在 `userland/src/inject_sb.c`（`libhakios.sb.dylib`）为自动亮度同步加入 30 Hz（33 ms）缓动插值动画（步进 `0.14 * diff`，范围 `0.004..0.035`，同步更新 `BKSDisplayBrightnessSet`），手动拖动或外部改动滑条时立即停止动画不抢手；新增可复用的无损单文件重封脚本 `scripts/repack-ramdisk-file.sh`。
+
+## 5. iOS 原生 CoreBrightness 控制（`gl975`）
+
+- **根因（gl779 崩溃）**：`backboardd` 的 CoreBrightness（20F66）找到 `AppleARMBacklight` 后走 `setColorMitigations` → `-[CBABModuleiOS shouldMitigateHarmony:]`（`0x1af03a028`）；该模块的 `_AABC` 成员为 nil，函数直接读 `[x8+0x1c8]` 导致 `SIGSEGV`（`pc 0x1af0a2030`，fault `0x1c8`）。`refs/hackios-op8pro/docs/subsystems/display.md` 的 iOS 16.5 路线已验证：在 `inject.c` 里把该方法替换为返回 `NO` 即可，且 CoreBrightness 在该 ALS HID 服务（`0xff00/4`，lux 事件 `0xC000B` + `copyEvent`）上运行原生自动亮度。
+- **改动**：
+  - `drivers/display/panel/hakios.backlight.cpp`：`AppleARMBacklight` 发布 `backlight-control=true` 与 `IODisplayParameters.brightness{min 0,max 65536,value}`；接受 `backlight-level`/`brightness`/`linear-brightness`，按原 `inject_sb.c` 的 floor 8 + 平方曲线把 0–65536 映射为面板 0–255 级（0 为黑，非 0 最低 8）；`backlight=2`（S10 默认）并发布 `IOService("als")`（`PrimaryUsagePage=0xff00`、`PrimaryUsage=4`、`Built-In=true`），让 MobileGestalt 的 `ambient-light-sensor` 为真、设置里出现“自动亮度”；移除探测日志。
+  - `userland/src/inject.c`：hook `-[CBABModuleiOS shouldMitigateHarmony:]` 返回 `NO`；ALS HID 服务补充 `ALSSensorType=1`、`Orientation=1`、`Placement=1`、`crgb=false`、`ColorSupport=false`。
+  - `drivers/display/panel/hakios.s6e3ha9.c`：`auto_brightness` 默认 0（停止内核 ALS 自动曲线，仍保留 `auto_brightness=1`）。
+  - `userland/src/inject_sb.c`：boot-arg `backlight=2` 时跳过 `brightness_bridge`，滑块与自动亮度全部由 CoreBrightness 通过 `AppleARMBacklight` 控制。
+  - `scripts/pack-replace-kernel.sh`：cmdline 追加 `backlight=2`（540 字节）。
+- **产物**：`libhakios.dylib` 93,864 字节 sha256 `37edb42471e92ea0c51b36e901ba41248fc8a8156cd84fae70aa3729865e9aeb`；`libhakios.sb.dylib` 157,080 字节 sha256 `7e5313ea1bc40b0723692b1dbab7c95363ae83c577c31a9549d9fe1abcf2a137`；新基底 `dist/boot-beyond1lte-batt-c8-gpu-gl975-base.tar` sha256 `ce7bbdc2b15673e565b53531f66874d2aa005dd00e42caf2b7c28b97ee8295fd`（ramdisk 611 条目，仅替换两库，ramdisk sha256 `c3212044468dac7d4786bd22bedab781630fe4264107ec7dde98f7ce8b500338`）；镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl975.tar` 34,140,160 字节 sha256 `4bfcffcc52c352b37df631d6ffb838a7030a04e2bff47bd23a5ae160136b373a`；kernel 16,920,408 字节 sha256 `a69598142e4988dfd7971b4c71ed45445b8ebc6b042733a4675b5b4fc687ecf2`；cmdline 540 字节（`backlight=2` 与 `cp=6` 各 1 次）。
+- **验证状态**：待刷机确认设置出现“自动亮度”、遮挡光感/强光下原生自动调节、控制中心滑块直接生效、`backboardd` 不崩溃。

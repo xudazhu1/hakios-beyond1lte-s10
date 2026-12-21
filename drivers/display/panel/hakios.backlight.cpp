@@ -1,36 +1,29 @@
 /* SPDX-License-Identifier: MIT-0 */
 /*
  * The panel's brightness, whichever phone: a panel driver that can set it registers here
- * (hakios_panel_register()), and what iOS asks for reaches it through hakios_panel_brightness(), 0-255. Today the
- * Galaxy S9's S6E3HA8 (drivers/display/panel/hakios.s6e3ha8.c, panel=1) registers; no other phone's driver does, and there
- * hakios_panel_brightness() says ENODEV, as the stub it replaces did. Two ways in:
+ * (hakios_panel_register()), and what iOS asks for reaches it through hakios_panel_brightness(), 0-255. The
+ * Galaxy S10's S6E3HA9 registers (drivers/display/panel/hakios.s6e3ha9.c, panel=1).
  *
- *   the display service (MiniIOMobileFramebuffer.cpp, patch 1500): a key named "brightness" set on IOMobileFramebuffer,
- *   as before. Every phone, nothing published for it.
+ * AppleARMBacklight (boot-arg backlight=1 or 2; boot-arg auto for S10 when its panel is registered): the
+ * class iOS's CoreBrightness looks for, published under the display service with the "brightness" range of
+ * IODisplayParameters. CoreBrightness sends "backlight-level"/"brightness" as a 0-65536 fraction; it maps
+ * through the same floor-8, square curve the user-space slider bridge used, so a given slider position keeps
+ * its panel luminance. backlight=1 only publishes the service; backlight=2 also takes the keys.
  *
- *   AppleARMBacklight (boot-arg backlight=1 or 2; nothing without it): the class XNU itself knows as an ARM phone's
- *   backlight (IOPMrootDomain::idleSleepPreventersCount), published under the display service with the parameters of
- *   a display's brightness as IOGraphics names them (IOGraphicsTypes.h: "IODisplayParameters", whose "brightness" and
- *   "linear-brightness" are {min, max, value}, set by name and then "commit"). Which of these iOS 16's CoreBrightness
- *   looks for and sets is not known here: this service says in the log, process by process, every key it is set
- *   (with its value, a level down into a dictionary) and every property asked of it that it does not have, and who
- *   opens it. backlight=1 only says so; backlight=2 also takes "brightness" and "linear-brightness" (a number, or a
- *   dictionary with "value"), 0 to max, as the panel's brightness. Every key is accepted, so that nothing is retried
- *   or given up on because of a refusal. Without a panel driver (QEMU, the POCO) it says what it would have set.
- *
- * Off by default: the POCO and QEMU run as before unless backlight= is given.
+ * With backlight=2 an IOService named "als" (PrimaryUsagePage 0xff00, PrimaryUsage 4) is also registered, so
+ * MobileGestalt reports ambient-light-sensor and iOS exposes its own Auto-Brightness control.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
-#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
-#include <sys/proc.h>
 
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
@@ -40,13 +33,36 @@ void hakios_backlight_publish(IOService * display);
 }
 
 #define BACKLIGHT_MAX   65536                   /* the range "brightness" is published with: 0-65536 */
-#define SAID_SETS       96                      /* how many keys set are said in the log */
-#define SAID_ASKED      48                      /* ... and properties asked for and missing */
+#define BACKLIGHT_FLOOR 8                       /* lowest level for a non-zero slider (matches user-space bridge) */
 
 static const char * gPanelName;
 static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
+
+/* a 0-65536 brightness fraction to the panel driver's 0-255 level: 0 stays dark, else floor + square curve */
+static int
+backlight_level(uint32_t raw)
+{
+	uint64_t sq, scale = (uint64_t) BACKLIGHT_MAX * BACKLIGHT_MAX;
+	int level;
+
+	if (raw == 0) {
+		return 0;
+	}
+	if (raw > BACKLIGHT_MAX) {
+		raw = BACKLIGHT_MAX;
+	}
+	sq = (uint64_t) raw * raw;
+	level = BACKLIGHT_FLOOR + (int) (((uint64_t) (255 - BACKLIGHT_FLOOR) * sq + scale / 2) / scale);
+	if (level < BACKLIGHT_FLOOR) {
+		level = BACKLIGHT_FLOOR;
+	}
+	if (level > 255) {
+		level = 255;
+	}
+	return level;
+}
 
 /* a panel driver that can set its brightness, 0-255: once, at its start */
 int
@@ -57,7 +73,6 @@ hakios_panel_register(const char * name, int (*set)(int level))
 	}
 	gPanelName = name;
 	gPanelSet = set;
-	IOLog("hakios: panel brightness: %s registered\n", name);
 	return 0;
 }
 
@@ -91,86 +106,66 @@ class AppleARMBacklight : public IOService
 	OSDeclareDefaultStructors(AppleARMBacklight);
 
 public:
-	using IOService::copyProperty;
-	using IOService::newUserClient;
-
 	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
-	virtual OSPtr<OSObject> copyProperty(const char * aKey) const APPLE_KEXT_OVERRIDE;
-	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
-	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
 
 	void publishParameters(uint32_t value);
 
 private:
-	void take(const char * who, const char * key, OSObject * value);
+	void take(const char * key, OSObject * value);
 };
 
 OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
 
-/* IODisplayParameters: brightness and linear-brightness {min 0, max 65536, value}, and commit */
+/* IODisplayParameters: brightness {min 0, max 65536, value} */
 void
 AppleARMBacklight::publishParameters(uint32_t value)
 {
-	OSDictionary * parameters = OSDictionary::withCapacity(3);
-	const char * const names[] = { "brightness", "linear-brightness" };
+	OSDictionary * parameters = OSDictionary::withCapacity(1);
+	OSDictionary * brightness = OSDictionary::withCapacity(3);
+	OSNumber * min = OSNumber::withNumber((unsigned long long) 0, 32);
+	OSNumber * max = OSNumber::withNumber((unsigned long long) BACKLIGHT_MAX, 32);
+	OSNumber * now = OSNumber::withNumber((unsigned long long) value, 32);
 
-	if (parameters == NULL) {
-		return;
+	if (parameters != NULL && brightness != NULL && min != NULL && max != NULL && now != NULL) {
+		brightness->setObject("min", min);
+		brightness->setObject("max", max);
+		brightness->setObject("value", now);
+		parameters->setObject("brightness", brightness);
+		setProperty("IODisplayParameters", parameters);
 	}
-	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-		OSDictionary * range = OSDictionary::withCapacity(3);
-		OSNumber * min = OSNumber::withNumber(0ULL, 32), * max = OSNumber::withNumber(BACKLIGHT_MAX, 32);
-		OSNumber * now = OSNumber::withNumber(value, 32);
-
-		if (range != NULL && min != NULL && max != NULL && now != NULL) {
-			range->setObject("min", min);
-			range->setObject("max", max);
-			range->setObject("value", now);
-			parameters->setObject(names[i], range);
-		}
-		OSSafeReleaseNULL(min);
-		OSSafeReleaseNULL(max);
-		OSSafeReleaseNULL(now);
-		OSSafeReleaseNULL(range);
-	}
-	OSDictionary * commit = OSDictionary::withCapacity(1);
-	OSNumber * zero = OSNumber::withNumber(0ULL, 32);
-
-	if (commit != NULL && zero != NULL) {
-		commit->setObject("reg", zero);
-		parameters->setObject("commit", commit);
-	}
-	OSSafeReleaseNULL(zero);
-	OSSafeReleaseNULL(commit);
-	setProperty("IODisplayParameters", parameters);
-	parameters->release();
+	OSSafeReleaseNULL(parameters);
+	OSSafeReleaseNULL(brightness);
+	OSSafeReleaseNULL(min);
+	OSSafeReleaseNULL(max);
+	OSSafeReleaseNULL(now);
 }
 
-/* a key that is a brightness (backlight=2): a number, or a dictionary with "value", 0-65536 */
+/* a key that is a brightness (backlight=2): "backlight-level", "brightness" or "linear-brightness", a number or a
+ * dictionary with "value", 0-65536 */
 void
-AppleARMBacklight::take(const char * who, const char * key, OSObject * value)
+AppleARMBacklight::take(const char * key, OSObject * value)
 {
 	OSDictionary * inside = OSDynamicCast(OSDictionary, value);
 	OSNumber * number = OSDynamicCast(OSNumber, inside != NULL ? inside->getObject("value") : value);
 	uint64_t raw;
 	int level, error;
 
-	if (number == NULL || (strcmp(key, "brightness") != 0 && strcmp(key, "linear-brightness") != 0)) {
+	if (number == NULL || (strcmp(key, "brightness") != 0 && strcmp(key, "linear-brightness") != 0 &&
+	    strcmp(key, "backlight-level") != 0)) {
 		return;
 	}
 	raw = number->unsigned64BitValue();
-	raw = raw > BACKLIGHT_MAX ? BACKLIGHT_MAX : raw;
-	level = (int) ((raw * 255 + BACKLIGHT_MAX / 2) / BACKLIGHT_MAX);
+	if (raw > BACKLIGHT_MAX) {
+		raw = BACKLIGHT_MAX;
+	}
+	level = backlight_level((uint32_t) raw);
 	if (gBacklightStep < 2) {
-		IOLog("AppleARMBacklight: (backlight=1: %s's %s %llu would be level %d; not set)\n", who, key, raw, level);
 		return;
 	}
 	error = hakios_panel_brightness(level);
 	if (error == 0) {
 		publishParameters((uint32_t) raw);
 	}
-	IOLog("AppleARMBacklight: %s's %s %llu: level %d %s\n", who, key, raw, level,
-	    error == 0 ? "set" : error == ENODEV ? "(no panel driver: not set)" : "NOT SET (the panel driver failed)");
 }
 
 IOReturn
@@ -179,8 +174,6 @@ AppleARMBacklight::setProperties(OSObject * properties)
 	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
 	OSCollectionIterator * keys;
 	OSObject * next;
-	static unsigned said;
-	char who[32] = "?";
 
 	if (dict == NULL) {
 		return kIOReturnBadArgument;
@@ -189,82 +182,45 @@ AppleARMBacklight::setProperties(OSObject * properties)
 	if (keys == NULL) {
 		return kIOReturnNoMemory;
 	}
-	proc_selfname(who, sizeof(who));
 	while ((next = keys->getNextObject()) != NULL) {
 		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
-		OSObject * value = key ? dict->getObject(key) : NULL;
-		OSNumber * number = OSDynamicCast(OSNumber, value);
-		OSDictionary * inside = OSDynamicCast(OSDictionary, value);
+		OSDictionary * inside = key ? OSDynamicCast(OSDictionary, dict->getObject(key)) : NULL;
 
 		if (key == NULL) {
 			continue;
 		}
-		if (said < SAID_SETS) {
-			said++;
-			if (number != NULL) {
-				IOLog("AppleARMBacklight: %s sets %s = %llu\n", who, key->getCStringNoCopy(), number->unsigned64BitValue());
-			} else {
-				IOLog("AppleARMBacklight: %s sets %s (%s)\n", who, key->getCStringNoCopy(),
-				    value ? value->getMetaClass()->getClassName() : "?");
-			}
-			if (inside != NULL) {
-				OSCollectionIterator * more = OSCollectionIterator::withCollection(inside);
-				const OSSymbol * k;
-
-				while (more != NULL && (k = OSDynamicCast(OSSymbol, more->getNextObject())) != NULL) {
-					OSNumber * n = OSDynamicCast(OSNumber, inside->getObject(k));
-
-					if (n != NULL) {
-						IOLog("AppleARMBacklight:   %s.%s = %llu\n", key->getCStringNoCopy(), k->getCStringNoCopy(),
-						    n->unsigned64BitValue());
-					} else {
-						IOLog("AppleARMBacklight:   %s.%s (%s)\n", key->getCStringNoCopy(), k->getCStringNoCopy(),
-						    inside->getObject(k) ? inside->getObject(k)->getMetaClass()->getClassName() : "?");
-					}
-				}
-				OSSafeReleaseNULL(more);
-			}
-		}
-		take(who, key->getCStringNoCopy(), value);
+		take(key->getCStringNoCopy(), dict->getObject(key));
 		/* (IODisplayParameters set whole: its brightness taken as well) */
 		if (inside != NULL && strcmp(key->getCStringNoCopy(), "IODisplayParameters") == 0) {
-			take(who, "brightness", inside->getObject("brightness"));
+			take("brightness", inside->getObject("brightness"));
 		}
 	}
 	keys->release();
 	return kIOReturnSuccess;
 }
 
-/* what is asked of the service by name (IORegistryEntryCreateCFProperty, IOKit's matching): said when it is missing */
-OSPtr<OSObject>
-AppleARMBacklight::copyProperty(const char * aKey) const
+/* MobileGestalt's ambient-light-sensor (and so iOS's own Auto-Brightness setting) is an IOService with
+ * PrimaryUsagePage 0xff00 and PrimaryUsage 4; the kernel driver's ALS data reaches CoreBrightness through the
+ * HID service backboardd publishes (userland/src/inject.c). */
+static void
+hakios_als_publish(IOService * platform)
 {
-	OSPtr<OSObject> object = IOService::copyProperty(aKey);
-	static unsigned said;
+	IOService * als;
 
-	if (!object && aKey != NULL && said < SAID_ASKED) {
-		char who[32] = "?";
-
-		said++;
-		proc_selfname(who, sizeof(who));
-		IOLog("AppleARMBacklight: %s asks for %s: not there\n", who, aKey);
+	if (platform == NULL) {
+		return;
 	}
-	return object;
-}
-
-IOReturn
-AppleARMBacklight::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
-    IOUserClient ** handler)
-{
-	static unsigned said;
-	char who[32] = "?";
-
-	if (said < 8) {
-		said++;
-		proc_selfname(who, sizeof(who));
-		IOLog("AppleARMBacklight: %s opens it (type %u): no user client, refused\n", who, (unsigned) type);
+	als = OSTypeAlloc(IOService);
+	if (als == NULL || !als->init() || !als->attach(platform)) {
+		OSSafeReleaseNULL(als);
+		return;
 	}
-	return IOService::newUserClient(owningTask, securityID, type, properties, handler);
+	als->setName("als");
+	als->setProperty("PrimaryUsagePage", (unsigned long long) 0xff00, 32);
+	als->setProperty("PrimaryUsage", (unsigned long long) 4, 32);
+	als->setProperty("Built-In", kOSBooleanTrue);
+	als->registerService();
+	als->release();
 }
 
 /* boot-arg backlight=1 or 2: the service, under the display service (IOMobileFramebuffer::start) */
@@ -274,20 +230,22 @@ hakios_backlight_publish(IOService * display)
 	AppleARMBacklight * backlight;
 	uint32_t value;
 
-	if (!PE_parse_boot_argn("backlight", &gBacklightStep, sizeof(gBacklightStep)) || gBacklightStep == 0 ||
-	    display == NULL) {
+	if (!PE_parse_boot_argn("backlight", &gBacklightStep, sizeof(gBacklightStep))) {
+		gBacklightStep = (gPanelSet != NULL && gPanelName != NULL && strcmp(gPanelName, "s6e3ha9") == 0) ? 2 : 0;
+	}
+	if (gBacklightStep == 0 || display == NULL) {
 		gBacklightStep = 0;
 		return;
 	}
 	backlight = OSTypeAlloc(AppleARMBacklight);
 	if (backlight == NULL || !backlight->init()) {
 		OSSafeReleaseNULL(backlight);
-		IOLog("AppleARMBacklight: not made\n");
 		return;
 	}
 	/* (until something is set, the panel's level if it was set at start, else the top of the range) */
 	value = gPanelLevel >= 0 ? (uint32_t) ((gPanelLevel * BACKLIGHT_MAX + 127) / 255) : BACKLIGHT_MAX;
 	backlight->publishParameters(value);
+	backlight->setProperty("backlight-control", kOSBooleanTrue);
 	if (!backlight->attach(display)) {
 		backlight->release();
 		return;
@@ -299,7 +257,8 @@ hakios_backlight_publish(IOService * display)
 		return;
 	}
 	backlight->registerService();
-	IOLog("AppleARMBacklight: published (backlight=%u: %s); panel driver: %s\n", gBacklightStep,
-	    gBacklightStep >= 2 ? "brightness taken" : "keys only said", gPanelName != NULL ? gPanelName : "none (yet)");
 	backlight->release();           /* (the registry holds it) */
+	if (gBacklightStep >= 2) {
+		hakios_als_publish(display);
+	}
 }

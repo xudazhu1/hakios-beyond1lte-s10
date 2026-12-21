@@ -88,6 +88,13 @@ for name, data in entries:
             # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
             data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
             print('cmdline: + shub=%s' % shub)
+        if b'backlight=' not in data:
+            # iOS 原生 CoreBrightness 背光（AppleARMBacklight）与原生自动亮度
+            s = ' '.join(data.rstrip(b'\0').decode('ascii').split()) + ' backlight=2'
+            if len(s) >= 608:
+                sys.exit('cmdline exceeds BOOT_LINE_LENGTH(608): %d' % (len(s) + 1))
+            data = s.encode('ascii') + b'\0'
+            print('cmdline: + backlight=2 (%d bytes)' % len(data))
         torch_slot = b'brightness_bridge=1        '
         torch_fill = b'brightness_bridge=1 torch=3'
         if torch_slot in data and b'torch=' not in data:
