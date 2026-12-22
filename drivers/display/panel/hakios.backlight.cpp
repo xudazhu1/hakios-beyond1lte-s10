@@ -25,8 +25,6 @@
 #include <string.h>
 #include <sys/errno.h>
 
-extern "C" int hakios_say(const char *format, ...);
-
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
 int hakios_panel_brightness(int level);
@@ -35,37 +33,11 @@ void hakios_backlight_publish(IOService * display);
 }
 
 #define BACKLIGHT_MAX   65536                   /* the range "brightness" is published with: 0-65536 */
-#define BACKLIGHT_FLOOR 8                       /* lowest level for a non-zero slider (matches user-space bridge) */
 
 static const char * gPanelName;
 static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
-static unsigned gDiagProps, gDiagTakes;         /* temporary gl982 diagnostics */
-
-/* a 0-65536 brightness fraction to the panel driver's 0-255 level: 0 stays dark, else floor + square curve */
-static int
-backlight_level(uint32_t raw)
-{
-	uint64_t sq, scale = (uint64_t) BACKLIGHT_MAX * BACKLIGHT_MAX;
-	int level;
-
-	if (raw == 0) {
-		return 0;
-	}
-	if (raw > BACKLIGHT_MAX) {
-		raw = BACKLIGHT_MAX;
-	}
-	sq = (uint64_t) raw * raw;
-	level = BACKLIGHT_FLOOR + (int) (((uint64_t) (255 - BACKLIGHT_FLOOR) * sq + scale / 2) / scale);
-	if (level < BACKLIGHT_FLOOR) {
-		level = BACKLIGHT_FLOOR;
-	}
-	if (level > 255) {
-		level = 255;
-	}
-	return level;
-}
 
 /* a panel driver that can set its brightness, 0-255: once, at its start */
 int
@@ -151,7 +123,6 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 	OSDictionary * inside = OSDynamicCast(OSDictionary, value);
 	OSNumber * number = OSDynamicCast(OSNumber, inside != NULL ? inside->getObject("value") : value);
 	uint64_t raw;
-	int level, error;
 
 	if (number == NULL || (strcmp(key, "brightness") != 0 && strcmp(key, "linear-brightness") != 0 &&
 	    strcmp(key, "backlight-level") != 0)) {
@@ -161,18 +132,15 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 	if (raw > BACKLIGHT_MAX) {
 		raw = BACKLIGHT_MAX;
 	}
-	level = backlight_level((uint32_t) raw);
 	if (gBacklightStep < 2) {
 		return;
 	}
-	error = hakios_panel_brightness(level);
-	if (gDiagTakes < 150) {
-		gDiagTakes++;
-		hakios_say("als diag: backlight take %s raw=%llu level=%d err=%d\n", key, (unsigned long long) raw, level, error);
-	}
-	if (error == 0) {
-		publishParameters((uint32_t) raw);
-	}
+	/*
+	 * CoreBrightness keeps AppleARMBacklight as its display and reads the value back, but the panel itself is
+	 * driven by the kernel ALS curve and SpringBoard's brightness bridge (kern.hakios.brightness); writing the
+	 * panel from here too would make the two fight.
+	 */
+	publishParameters((uint32_t) raw);
 }
 
 IOReturn
@@ -195,19 +163,6 @@ AppleARMBacklight::setProperties(OSObject * properties)
 
 		if (key == NULL) {
 			continue;
-		}
-		if (gDiagProps < 40) {
-			OSObject * value = dict->getObject(key);
-			OSNumber * number = value != NULL ? OSDynamicCast(OSNumber, value) : NULL;
-			OSDictionary * d = value != NULL ? OSDynamicCast(OSDictionary, value) : NULL;
-
-			gDiagProps++;
-			if (number != NULL) {
-				hakios_say("als diag: backlight prop %s num=%llu\n", key->getCStringNoCopy(),
-				    number->unsigned64BitValue());
-			} else {
-				hakios_say("als diag: backlight prop %s %s\n", key->getCStringNoCopy(), d != NULL ? "dict" : "other");
-			}
 		}
 		take(key->getCStringNoCopy(), dict->getObject(key));
 		/* (IODisplayParameters set whole: its brightness taken as well) */
@@ -239,10 +194,7 @@ hakios_als_publish(IOService * platform)
 	als->setProperty("PrimaryUsagePage", (unsigned long long) 0xff00, 32);
 	als->setProperty("PrimaryUsage", (unsigned long long) 4, 32);
 	als->setProperty("Built-In", kOSBooleanTrue);
-	/* CoreBrightness' AABC reads ALSSAvailable (CFBoolean) from this service; without it AABC+0x150 stays 0 */
-	als->setProperty("ALSSAvailable", kOSBooleanTrue);
 	als->registerService();
-	hakios_say("als diag: als service published\n");
 	als->release();
 }
 
