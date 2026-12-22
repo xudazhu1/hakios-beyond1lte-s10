@@ -339,6 +339,31 @@ static uint64_t sink_frames, sink_taken;
 static int16_t period_buf[PERIOD_FRAMES * 2];
 static boolean_t cspl_diag_started;
 extern void hakios_cs35l40_dump_cspl(const char *when);
+extern bool hakios_cs35l40_dual_media(void);
+
+/*
+ * The receiver (slot 0, left channel) is the small top speaker.  A 2-stage 200 Hz high-pass keeps the low
+ * frequencies that over-excurse the receiver out of the media dual-speaker mix; the bottom speaker (right
+ * channel) is untouched, and calls (receiver-only route) are not filtered.
+ */
+#define RECEIVER_HPF_Q15 31921          /* exp(-2*pi*200/48000) in Q15 */
+static int32_t receiver_hp_x[2], receiver_hp_y[2];
+
+static int32_t
+receiver_hp_stage(int32_t x, int stage)
+{
+	int64_t v = (int64_t)RECEIVER_HPF_Q15 * ((int64_t)receiver_hp_y[stage] + x - receiver_hp_x[stage]);
+	int32_t y = (int32_t)(v >> 15);
+
+	if (y > 32767) {
+		y = 32767;
+	} else if (y < -32768) {
+		y = -32768;
+	}
+	receiver_hp_x[stage] = x;
+	receiver_hp_y[stage] = y;
+	return y;
+}
 
 static uint64_t
 now_us(void)
@@ -404,6 +429,17 @@ fill_period(vm_offset_t ring, uint32_t p)
 		}
 	}
 	bzero(period_buf + 2 * n, (PERIOD_FRAMES - n) * 4);
+	if (hakios_cs35l40_dual_media()) {
+		for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
+			int32_t l = period_buf[2 * i];
+
+			l = receiver_hp_stage(l, 0);
+			l = receiver_hp_stage(l, 1);
+			period_buf[2 * i] = (int16_t)l;
+		}
+	} else {
+		receiver_hp_x[0] = receiver_hp_y[0] = receiver_hp_x[1] = receiver_hp_y[1] = 0;
+	}
 	memcpy((void *)(ring + p * PERIOD_FRAMES * 4), period_buf, PERIOD_FRAMES * 4);
 }
 

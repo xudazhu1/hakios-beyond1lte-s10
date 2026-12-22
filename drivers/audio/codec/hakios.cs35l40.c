@@ -104,6 +104,7 @@
 #define CS35L40_RECEIVER_GAIN   4u              /* vendor handset Analog PCM Volume: 4 (4.5 dB) */
 #define CS35L40_RECEIVER_VOL_MEDIA 0xBE40u      /* vendor Digital PCM Volume 761 (-7 dB) + HPF */
 #define CS35L40_RECEIVER_VOL_CALL  0xBF20u      /* vendor Digital PCM Volume 789 (-3.5 dB) + HPF */
+#define CS35L40_RECEIVER_VOL_DUAL  0xBF20u      /* media dual-speaker receiver: -3.5 dB + HPF with the left-channel crossover */
 #define CS35L40_MEDIA_GAIN      17u             /* vendor gain-media-dual-speaker Analog PCM Volume: 17 (17.5 dB) */
 #define CS35L40_MEDIA_VOL       0x8000u         /* vendor Digital PCM Volume 817 (0 dB) + HPF */
 #define CS35L40_OTP_TRIM_30     0x00007418u
@@ -918,8 +919,9 @@ setup_one(uint8_t addr, bool right, const char *name)
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
 		(void)cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, CS35L40_AMP_MUTE, 0);   /* unmute (bit4) */
 		if (dsp_ok) {
-			/* vendor gain-media-dual-speaker: Analog PCM Gain 17, Digital PCM Volume 817 (0 dB + HPF) */
-			(void)amp_volume(addr, CS35L40_MEDIA_GAIN, CS35L40_MEDIA_VOL);
+			/* media dual-speaker: bottom 17/817 (0 dB), receiver 17/789 (-3.5 dB) with the receiver crossover */
+			(void)amp_volume(addr, CS35L40_MEDIA_GAIN,
+			    right ? CS35L40_MEDIA_VOL : CS35L40_RECEIVER_VOL_DUAL);
 		} else if (!right) {
 			/* no protection DSP: conservative receiver volume (vendor handset media) */
 			(void)amp_volume(addr, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_MEDIA);
@@ -1000,9 +1002,9 @@ hakios_cs35l40_output(uint32_t output)
 		if (dsp_bot_ok && dsp_rcv_ok) {
 			/* with the vendor protection DSP running, use the vendor mixer_gains.xml values */
 			if (output == HAKIOS_OUTPUT_MEDIA) {
-				/* gain-media-dual-speaker: Left/Right AMP PCM Gain 17, Digital PCM Volume 817 (0 dB) */
+				/* gain-media-dual-speaker: both AMP PCM Gain 17; bottom 0 dB, receiver -3.5 dB + crossover */
 				ok = amp_volume(0x40, CS35L40_MEDIA_GAIN, CS35L40_MEDIA_VOL) &&
-				    amp_volume(0x41, CS35L40_MEDIA_GAIN, CS35L40_MEDIA_VOL);
+				    amp_volume(0x41, CS35L40_MEDIA_GAIN, CS35L40_RECEIVER_VOL_DUAL);
 			} else if (output == HAKIOS_OUTPUT_RECEIVER) {
 				/* gain-incall/volte-cp-handset: Left AMP PCM Gain 4, Digital PCM Volume 789 (-3.5 dB) */
 				ok = amp_volume(0x41, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_CALL);
@@ -1023,6 +1025,13 @@ hakios_cs35l40_output(uint32_t output)
 	}
 	lck_mtx_unlock(&cs35l40_lock);
 	return ok;
+}
+
+/* true while the media dual-speaker route is active: the receiver left-channel crossover applies */
+bool
+hakios_cs35l40_dual_media(void)
+{
+	return output_wanted == HAKIOS_OUTPUT_MEDIA;
 }
 
 /* Read the running CSPL algorithm's internal XM state from both amplifiers (diagnostic). */
