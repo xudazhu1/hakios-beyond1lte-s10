@@ -134,11 +134,15 @@
 #define  DSP_RATE_MASK                0x0000001Fu
 #define CS35L40_DSP1_RX1_SRC          0x00004C40u
 #define CS35L40_DSP1_RX2_SRC          0x00004C44u
+#define CS35L40_DSP1_RX3_SRC          0x00004C48u
+#define CS35L40_DSP1_RX4_SRC          0x00004C4Cu
 #define CS35L40_DSP1_RX5_SRC          0x00004C50u
 #define CS35L40_DSP1_RX6_SRC          0x00004C54u
 #define CS35L40_DSP1_RX7_SRC          0x00004C58u
 #define CS35L40_DSP1_RX8_SRC          0x00004C5Cu
 #define  INPUT_SRC_ASPRX1             0x08u
+#define  INPUT_SRC_VMON               0x18u
+#define  INPUT_SRC_IMON               0x19u
 #define  INPUT_SRC_CLASSH             0x21u
 #define  INPUT_SRC_VPMON              0x28u
 #define  INPUT_SRC_TEMPMON            0x3Au
@@ -722,7 +726,10 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 		say("cs35l40: %s: DSP core disable write failed\n", name);
 		return false;
 	}
-	if (cs35l40_write(addr, CS35L40_DSP1_RX2_SRC, INPUT_SRC_ASPRX1) != 0 ||
+	if (cs35l40_write(addr, CS35L40_DSP1_RX1_SRC, INPUT_SRC_ASPRX1) != 0 ||
+	    cs35l40_write(addr, CS35L40_DSP1_RX2_SRC, INPUT_SRC_ASPRX1) != 0 ||
+	    cs35l40_write(addr, CS35L40_DSP1_RX3_SRC, INPUT_SRC_VMON) != 0 ||
+	    cs35l40_write(addr, CS35L40_DSP1_RX4_SRC, INPUT_SRC_IMON) != 0 ||
 	    cs35l40_write(addr, CS35L40_DSP1_RX5_SRC, INPUT_SRC_VPMON) != 0 ||
 	    cs35l40_write(addr, CS35L40_DSP1_RX6_SRC, INPUT_SRC_CLASSH) != 0 ||
 	    cs35l40_write(addr, CS35L40_DSP1_RX7_SRC, INPUT_SRC_TEMPMON) != 0 ||
@@ -870,6 +877,8 @@ setup_one(uint8_t addr, bool right, const char *name)
 	/* vendor mixer_paths defaults: hardware VPBR limiter and 0.5ms PCM soft ramp */
 	(void)cs35l40_update(addr, CS35L40_PWR_CTRL3, VPBR_EN, VPBR_EN);
 	(void)cs35l40_write(addr, CS35L40_VPBR_CFG, VPBR_CFG_VENDOR);
+	/* stock DAPM keeps all five monitor ADCs feeding DSP1 on: VMON(12), IMON(13), VPMON(8), VBSTMON(9), TEMPMON(10) */
+	(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x3700u, 0x3700u);
 	(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, SRC_ASPRX1);
 
 	/* 6. the vendor speaker-protection firmware (cs35l40-rcv/bot-dsp1-spk-prot): load it into the HALO
@@ -930,6 +939,18 @@ setup_one(uint8_t addr, bool right, const char *name)
 			say("cs35l40: %s: on: PWR_CTRL1 %08x (GLOBAL_EN), PWR_CTRL2 %08x (BST_EN, AMP_EN), "
 			    "PWR_CTRL3 %08x (VPBR_EN), DIG_VOL %08x, PCM1_SRC %08x, VPBR_CFG %08x, VPBR_STS %08x, "
 			    "DSP RX1/RX2 %08x/%08x\n", name, p1, p2, p3, vol, src, vcfg, vsts, rx1, rx2);
+			{
+				uint32_t rx3 = 0, rx4 = 0, rx5 = 0, rx6 = 0, rx7 = 0, rx8 = 0;
+
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX3_SRC, &rx3);
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX4_SRC, &rx4);
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX5_SRC, &rx5);
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX6_SRC, &rx6);
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX7_SRC, &rx7);
+				(void)cs35l40_read(addr, CS35L40_DSP1_RX8_SRC, &rx8);
+				say("cs35l40: %s: RXSRC %06x/%06x/%06x/%06x/%06x/%06x/%06x/%06x, PWR_CTRL2 now %08x\n",
+				    name, rx1, rx2, rx3, rx4, rx5, rx6, rx7, rx8, p2);
+			}
 		}
 	}
 
@@ -1013,7 +1034,7 @@ hakios_cs35l40_dump_cspl(const char *when)
 		0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92,
 	};
 	uint32_t v[sizeof(offs) / sizeof(offs[0])];
-	uint32_t halo = 0, mbox = 0, vsts = 0;
+	uint32_t halo = 0, mbox = 0, vsts = 0, misc = 0;
 	int idx, i;
 
 	lck_mtx_lock(&cs35l40_lock);
@@ -1035,11 +1056,12 @@ hakios_cs35l40_dump_cspl(const char *when)
 		(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
 		(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
 		(void)cs35l40_read(addr, CS35L40_VPBR_STATUS, &vsts);
+		(void)cs35l40_read(addr, CS35L40_PWR_CTRL2, &misc);
 		say("cs35l40: %s: CSPL %s: en %x cmd %x st %x model %x temp %x gain %x cal %x/%x/%x "
-		    "bd %x/%x/%x/%x/%x red %x pwr %x i %x v %x halo %x mbox %x vpbr %x\n",
+		    "bd %x/%x/%x/%x/%x red %x pwr %x i %x v %x halo %x mbox %x vpbr %x ctl2 %x\n",
 		    name, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
 		    v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17],
-		    halo & 0xffffffu, mbox & 0xffffffu, vsts & 0xffffffu);
+		    halo & 0xffffffu, mbox & 0xffffffu, vsts & 0xffffffu, misc);
 	}
 	lck_mtx_unlock(&cs35l40_lock);
 }

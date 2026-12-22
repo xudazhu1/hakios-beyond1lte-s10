@@ -415,20 +415,16 @@ static void
 cspl_diag_thread(__unused void *arg, __unused wait_result_t result)
 {
 	uint64_t last = sink_frames;
-	uint32_t dumps = 0, idle = 0;
+	uint32_t dumps = 0;
 
 	for (;;) {
 		delay(1000000);
 		if (sink_frames == last) {
-			if (dumps != 0 && ++idle >= 2) {
-				break;
-			}
 			continue;
 		}
-		idle = 0;
 		last = sink_frames;
 		hakios_cs35l40_dump_cspl("playing");
-		if (++dumps >= 24) {
+		if (++dumps >= 60) {
 			break;
 		}
 	}
