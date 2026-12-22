@@ -17,6 +17,10 @@
  *
  * With backlight=2 an IOService named "als" (PrimaryUsagePage 0xff00, PrimaryUsage 4) is also registered, so
  * MobileGestalt reports ambient-light-sensor and iOS exposes its own Auto-Brightness control.
+ *
+ * The initial brightness comes from kern.hakios.backlight_boot (the last panel level saved by
+ * userland/src/inject.c in /private/var/db/hakios-backlight); without a saved value it is the 50% slider
+ * position (32768, about 47 nits, panel level 84) instead of the old full-scale 65536.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -30,6 +34,9 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
+
+SYSCTL_DECL(_kern_hakios);
 
 extern "C" int hakios_say(const char *format, ...);
 
@@ -48,9 +55,16 @@ static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
 static uint32_t gNitsCap;                       /* brightness-nits-cap last set by CoreBrightness (16.16 nits) */
+static int gBootLevel = -1;                     /* saved panel level 0-255; -1 = 50% default */
 static unsigned gDiagProps, gDiagTakes;         /* temporary gl982 diagnostics */
 
 #define PANEL_MAX_NITS  420
+/* CoreBrightness's marketing table: 17 equally spaced slider positions, 16.16 nits, 2..420. */
+static const uint32_t gMarketingNits[] = {
+	2u << 16, 3u << 16, 5u << 16, 7u << 16, 11u << 16, 16u << 16, 23u << 16, 33u << 16,
+	47u << 16, 65u << 16, 90u << 16, 120u << 16, 160u << 16, 210u << 16, 270u << 16,
+	345u << 16, PANEL_MAX_NITS << 16,
+};
 /* S6E3HA9's 74 gamma rows: luminance in nits and the panel level that selects each (ha9_rows/ha9_row_level). */
 static const struct { uint16_t nits; uint8_t level; } gPanelNits[] = {
 	{2,0}, {3,7}, {4,14}, {5,21}, {6,28}, {7,35}, {8,36}, {9,38}, {10,40}, {11,42}, {12,44},
@@ -101,6 +115,94 @@ backlight_nits_raw(uint32_t nits_q16)
 	uint64_t raw = (uint64_t)nits_q16 * BACKLIGHT_MAX / max;
 
 	return raw > BACKLIGHT_MAX ? BACKLIGHT_MAX : (uint32_t)raw;
+}
+
+/* 16.16 nits -> the slider position (0-65536) in the marketing table */
+static uint32_t
+backlight_nits_slider(uint32_t nits_q16)
+{
+	const unsigned segs = (unsigned)(sizeof(gMarketingNits) / sizeof(gMarketingNits[0])) - 1;
+	const uint32_t step = BACKLIGHT_MAX / segs;
+	unsigned i;
+
+	if (nits_q16 <= gMarketingNits[0]) {
+		return 0;
+	}
+	if (nits_q16 >= gMarketingNits[segs]) {
+		return BACKLIGHT_MAX;
+	}
+	for (i = 1; i <= segs; i++) {
+		if (nits_q16 <= gMarketingNits[i]) {
+			uint64_t lo = gMarketingNits[i - 1], hi = gMarketingNits[i];
+			uint64_t frac = (uint64_t)(nits_q16 - lo) * step / (hi - lo);
+
+			return (uint32_t)((i - 1) * step + frac);
+		}
+	}
+	return BACKLIGHT_MAX;
+}
+
+/* the slider position (0-65536) in the marketing table -> 16.16 nits */
+static uint32_t
+backlight_slider_nits(uint32_t raw)
+{
+	const unsigned segs = (unsigned)(sizeof(gMarketingNits) / sizeof(gMarketingNits[0])) - 1;
+	const uint32_t step = BACKLIGHT_MAX / segs;
+	unsigned seg;
+	uint64_t frac;
+
+	if (raw >= BACKLIGHT_MAX) {
+		return gMarketingNits[segs];
+	}
+	seg = raw / step;
+	frac = raw - (uint64_t)seg * step;
+	return (uint32_t)(gMarketingNits[seg] + frac * (gMarketingNits[seg + 1] - gMarketingNits[seg]) / step);
+}
+
+/* a saved panel level (0-255) -> 16.16 nits from the S6E3HA9 table */
+static uint32_t
+backlight_level_nits(int level)
+{
+	const unsigned n = (unsigned)(sizeof(gPanelNits) / sizeof(gPanelNits[0]));
+	unsigned i;
+
+	if (level <= (int)gPanelNits[0].level) {
+		return (uint32_t)gPanelNits[0].nits << 16;
+	}
+	if (level >= (int)gPanelNits[n - 1].level) {
+		return (uint32_t)gPanelNits[n - 1].nits << 16;
+	}
+	for (i = 1; i < n; i++) {
+		if (level <= (int)gPanelNits[i].level) {
+			uint64_t lo = (uint64_t)gPanelNits[i - 1].nits << 16;
+			uint64_t hi = (uint64_t)gPanelNits[i].nits << 16;
+			unsigned span = (unsigned)(gPanelNits[i].level - gPanelNits[i - 1].level);
+			uint64_t nits = lo + (uint64_t)(level - (int)gPanelNits[i - 1].level) * (hi - lo) / (span ? span : 1);
+
+			return (uint32_t)nits;
+		}
+	}
+	return (uint32_t)gPanelNits[n - 1].nits << 16;
+}
+
+/* saved panel level (0-255) or the 50% default -> IODisplayParameters brightness (0-65536) and panel level */
+static uint32_t
+backlight_boot_raw(int * level_out)
+{
+	int level;
+	uint32_t raw;
+
+	if (gBootLevel >= 0 && gBootLevel <= 255) {
+		level = gBootLevel;
+		raw = backlight_nits_slider(backlight_level_nits(level));
+	} else {
+		raw = BACKLIGHT_MAX / 2;        /* 50% slider: about 47 nits, panel level 84 */
+		level = backlight_nits_level(backlight_slider_nits(raw));
+	}
+	if (level_out != NULL) {
+		*level_out = level;
+	}
+	return raw;
 }
 
 /* a 0-65536 brightness fraction to the panel driver's 0-255 level: 0 stays dark, else floor + square curve */
@@ -323,6 +425,51 @@ AppleARMBacklight::setProperties(OSObject * properties)
 	return kIOReturnSuccess;
 }
 
+static AppleARMBacklight * gBacklight;          /* the published service, for kern.hakios.backlight_boot */
+static unsigned gDiagBoot;                      /* temporary gl988 diagnostics */
+
+/* apply gBootLevel (or its 50% default) to an already published AppleARMBacklight */
+static void
+backlight_apply_boot(void)
+{
+	int level = -1, error = 0;
+	uint32_t raw = backlight_boot_raw(&level);
+
+	if (gBacklight != NULL) {
+		gBacklight->publishParameters(raw);
+	}
+	if (gBacklightStep >= 2 && gPanelSet != NULL) {
+		error = hakios_panel_brightness(level);
+	}
+	if (gDiagBoot < 8) {
+		gDiagBoot++;
+		hakios_say("als diag: backlight_boot level=%d raw=%u panel=%d err=%d\n", gBootLevel, raw, level, error);
+	}
+}
+
+static int
+backlight_sysctl_boot(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = gBootLevel, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < -1 || value > 255) {
+		return EINVAL;
+	}
+	gBootLevel = value;
+	if (gBacklight != NULL) {
+		backlight_apply_boot();
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, backlight_boot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,
+    NULL, 0, backlight_sysctl_boot, "I",
+    "saved boot brightness level 0-255 (-1: 50% default); applied to AppleARMBacklight and the panel at startup");
+
 /* MobileGestalt's ambient-light-sensor (and so iOS's own Auto-Brightness setting) is an IOService with
  * PrimaryUsagePage 0xff00 and PrimaryUsage 4; the kernel driver's ALS data reaches CoreBrightness through the
  * HID service backboardd publishes (userland/src/inject.c). */
@@ -356,6 +503,7 @@ hakios_backlight_publish(IOService * display)
 {
 	AppleARMBacklight * backlight;
 	uint32_t value;
+	int initial_level = 0;
 
 	if (!PE_parse_boot_argn("backlight", &gBacklightStep, sizeof(gBacklightStep))) {
 		gBacklightStep = (gPanelSet != NULL && gPanelName != NULL && strcmp(gPanelName, "s6e3ha9") == 0) ? 2 : 0;
@@ -369,8 +517,8 @@ hakios_backlight_publish(IOService * display)
 		OSSafeReleaseNULL(backlight);
 		return;
 	}
-	/* (until something is set, the panel's level if it was set at start, else the top of the range) */
-	value = gPanelLevel >= 0 ? (uint32_t) ((gPanelLevel * BACKLIGHT_MAX + 127) / 255) : BACKLIGHT_MAX;
+	/* until something is set: the saved panel level (kern.hakios.backlight_boot), else the 50% slider default */
+	value = backlight_boot_raw(&initial_level);
 	backlight->publishParameters(value);
 	backlight->setProperty("backlight-control", kOSBooleanTrue);
 	if (!backlight->attach(display)) {
@@ -383,16 +531,13 @@ hakios_backlight_publish(IOService * display)
 		backlight->release();
 		return;
 	}
+	gBacklight = backlight;
+	backlight_apply_boot();
 	if (gBacklightStep >= 2) {
 		/* iOS 16.5 20F66 CoreBrightness's new brightness architecture (MiniAppleARMBacklight.cpp notes):
 		 * new-backlight-architecture, backlight-marketing-table (16.16 nits) and all nine
 		 * backlight-calibration-parameters keys (16.16). Without them CoreBrightness stays in the old
 		 * ambient/slope=0 path and does not apply AABC's auto-brightness output. */
-		static const uint32_t marketing[] = {
-			2u << 16, 3u << 16, 5u << 16, 7u << 16, 11u << 16, 16u << 16, 23u << 16, 33u << 16,
-			47u << 16, 65u << 16, 90u << 16, 120u << 16, 160u << 16, 210u << 16, 270u << 16,
-			345u << 16, PANEL_MAX_NITS << 16,
-		};
 		static const struct { const char * key; unsigned long long value; } calibration[] = {
 			{ "current-for-max-backlight", 20ULL << 16 },
 			{ "current-for-mid-backlight", 350617ULL },
@@ -404,9 +549,9 @@ hakios_backlight_publish(IOService * display)
 			{ "lMidPanel", 140ULL << 16 },
 			{ "lMinPanel", 2ULL << 16 },
 		};
-		OSData * mkt = OSData::withBytes(marketing, sizeof(marketing));
+		OSData * mkt = OSData::withBytes(gMarketingNits, sizeof(gMarketingNits));
 		unsigned ncal = (unsigned)(sizeof(calibration) / sizeof(calibration[0]));
-		unsigned nmkt = (unsigned)(sizeof(marketing) / sizeof(marketing[0]));
+		unsigned nmkt = (unsigned)(sizeof(gMarketingNits) / sizeof(gMarketingNits[0]));
 		OSDictionary * cal = OSDictionary::withCapacity(ncal);
 		unsigned i;
 

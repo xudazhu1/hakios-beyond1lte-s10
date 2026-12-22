@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include "scion_bootline.h"
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -2288,6 +2289,119 @@ watch_metallib_lookups(const char *arguments)
 	    ca_metallib ? ca_metallib : "");
 }
 
+/* The last steady panel brightness (0-255), saved on the persistent HFS Plus data volume (/private/var,
+ * /dev/ufs_userdata_data). On backboardd's start the saved value goes to the kernel before CoreBrightness
+ * reads AppleARMBacklight; without a saved value the kernel uses the 50% slider default. */
+#define BACKLIGHT_STORE "/private/var/db/hakios-backlight"
+
+static int
+backlight_store_read(void)
+{
+	char buf[32];
+	int fd, n, level = 0;
+	bool any = false;
+
+	fd = open(BACKLIGHT_STORE, O_RDONLY);
+	if (fd < 0) {
+		return -1;
+	}
+	n = (int)read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return -1;
+	}
+	for (int i = 0; i < n; i++) {
+		if (buf[i] >= '0' && buf[i] <= '9') {
+			any = true;
+			level = level * 10 + (buf[i] - '0');
+			if (level > 255) {
+				return -1;
+			}
+		} else if (any) {
+			break;
+		}
+	}
+	return any ? level : -1;
+}
+
+static void
+backlight_store_write(int level)
+{
+	char buf[16];
+	int fd, n;
+
+	n = snprintf(buf, sizeof(buf), "%d\n", level);
+	if (n <= 0) {
+		return;
+	}
+	(void)mkdir("/private/var/db", 0755);
+	fd = open(BACKLIGHT_STORE ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	if (write(fd, buf, (size_t)n) != n) {
+		close(fd);
+		(void)unlink(BACKLIGHT_STORE ".tmp");
+		return;
+	}
+	close(fd);
+	if (rename(BACKLIGHT_STORE ".tmp", BACKLIGHT_STORE) != 0) {
+		(void)unlink(BACKLIGHT_STORE ".tmp");
+	}
+}
+
+static void
+backlight_boot_restore(void)
+{
+	int saved = backlight_store_read();
+	int value = saved;              /* -1: the kernel's 50% default */
+
+	if (sysctlbyname("kern.hakios.backlight_boot", NULL, NULL, &value, sizeof(value)) != 0) {
+		say("hakios: backlight boot: kern.hakios.backlight_boot write failed (%s)\n", strerror(errno));
+		return;
+	}
+	say("hakios: backlight boot: %s level %d\n", saved >= 0 ? "stored" : "default (50%)", saved);
+}
+
+static void *
+backlight_persist_thread(void *arg)
+{
+	int last = backlight_store_read();
+	int previous = -1;
+	unsigned same = 0, printed = 0;
+
+	(void)arg;
+	pthread_setname_np("hakios backlight");
+	/* after CoreBrightness and the ambient light have settled: the saved value is a steady screen's
+	 * brightness, not the boot default or a fade still running */
+	sleep(25);
+	for (;;) {
+		int level = -1;
+		size_t len = sizeof(level);
+
+		if (sysctlbyname("kern.hakios.brightness", &level, &len, NULL, 0) == 0 &&
+		    level >= 0 && level <= 255) {
+			if (level == previous) {
+				if (same < 2) {
+					same++;
+				}
+			} else {
+				previous = level;
+				same = 0;
+			}
+			if (same >= 1 && level != last) {
+				backlight_store_write(level);
+				last = level;
+				if (printed++ < 4) {
+					say("hakios: backlight persist: level %d saved\n", level);
+				}
+			}
+		}
+		sleep(3);
+	}
+	return NULL;
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2302,6 +2416,13 @@ hakios_init(void)
 	slide = (uintptr_t)cache - CACHE_BASE;
 	if (strcmp(name, "backboardd") == 0) {
 		const char *arguments = scion_boot_line();
+		pthread_t backlight_thread;
+
+		/* before CoreBrightness reads AppleARMBacklight: the previous run's steady brightness */
+		backlight_boot_restore();
+		if (pthread_create(&backlight_thread, NULL, backlight_persist_thread, NULL) == 0) {
+			pthread_detach(backlight_thread);
+		}
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh
