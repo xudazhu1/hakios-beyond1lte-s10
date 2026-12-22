@@ -176,6 +176,7 @@ static uint64_t mic_frames, mic_began_us, mic_said_us;
 static uint64_t mic_squares[2];
 static uint32_t mic_peaks[2], mic_zeroes[2];
 static uint32_t mic_channels = 1;               /* selected when the capture starts */
+static uint32_t mic_active_source = HAKIOS_MIC_MAIN;
 static int16_t mic_pcm[MIC_PERIOD_BYTES / MIC_FRAME_BYTES * 2];     /* mono samples or interleaved L/R */
 
 static const char *
@@ -231,14 +232,14 @@ mic_stop(const char *why)
 	divisor = mic_frames * mic_channels;
 	if (mic_channels == 2) {
 		say("cs35l40_abox: mic: %s: %s, 2 channels: L RMS %u peak %u zeros %u; R RMS %u peak %u zeros %u; "
-		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(hakios_audio_input_source()),
+		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(mic_active_source),
 		    mic_frames ? mic_isqrt(mic_squares[0] / mic_frames) : 0, mic_peaks[0], mic_zeroes[0],
 		    mic_frames ? mic_isqrt(mic_squares[1] / mic_frames) : 0, mic_peaks[1], mic_zeroes[1],
 		    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
 		    rd(g_abox, UAIF0_STATUS));
 	} else {
 		say("cs35l40_abox: mic: %s: %s, %llu.%02llu s heard (RMS %u, peak %u of 32768, %u samples exactly 0); "
-		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(hakios_audio_input_source()),
+		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(mic_active_source),
 		    mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
 		    divisor ? mic_isqrt(squares / divisor) : 0, mic_peaks[0], mic_zeroes[0],
 		    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
@@ -255,8 +256,9 @@ mic_start(void)
 
 	mic_count++;
 	mic_channels = hakios_audio_input_channels() == 2 ? 2 : 1;
+	mic_active_source = hakios_audio_input_source();
 	say("cs35l40_abox: mic: iOS listens (%u): source %s, %u channel(s): UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, into /dev/hakios-mic\n",
-	    mic_count, mic_source_name(hakios_audio_input_source()), mic_channels);
+	    mic_count, mic_source_name(mic_active_source), mic_channels);
 	if (mic_ring == 0) {
 		mic_ring = hakios_physmap_wc(MIC_RING_PA, MIC_RING_BYTES);
 	}
@@ -389,7 +391,7 @@ mic_follow(void)
 			    mic_frames ? mic_isqrt(mic_squares[1] / mic_frames) : 0, mic_peaks[1], mic_zeroes[1]);
 		} else {
 			say("cs35l40_abox: mic: first second: source %s, RMS %u, peak %u (of 32768), %u samples exactly 0\n",
-			    mic_source_name(hakios_audio_input_source()),
+			    mic_source_name(mic_active_source),
 			    mic_frames ? mic_isqrt(mic_squares[0] / mic_frames) : 0, mic_peaks[0], mic_zeroes[0]);
 		}
 		mic_said_us = 0;
@@ -406,6 +408,12 @@ follow_mic(void)
 		return;
 	}
 	wanted = hakios_audio_input_wanted();
+	if (wanted && mic_live &&
+	    (mic_channels != (hakios_audio_input_channels() == 2 ? 2 : 1) ||
+	     mic_active_source != hakios_audio_input_source())) {
+		mic_stop("the microphone source changed");
+		mic_refused = false;
+	}
 	if (wanted && !mic_live && !mic_refused) {
 		mic_refused = !mic_start();
 	} else if (!wanted && mic_live) {

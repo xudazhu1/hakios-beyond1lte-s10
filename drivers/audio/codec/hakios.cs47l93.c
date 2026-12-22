@@ -730,7 +730,8 @@ step_mic(void)
 	    !set("ADC_DIGITAL_VOLUME_3L (unmuted; IN_VU taken)", ADC_DIGITAL_VOLUME_3L, 0x01FF, (uint16_t)(mic_vol & 0xFF)) ||
 	    !set("IN4L_CONTROL (HPF, DMIC clock from MICBIAS1)", IN4L_CONTROL, 0x8000 | 0x1800, 0x8000 | 1u << 11) ||
 	    !set("DMIC4L_CONTROL (OSR 3.072 MHz)", DMIC4L_CONTROL, 0x0700, 5u << 8) ||
-	    !set("ADC_DIGITAL_VOLUME_4L (unmuted, digital volume)", ADC_DIGITAL_VOLUME_4L, 0x01FF, (uint16_t)(mic2_vol & 0xFF)) ||
+	    update(ADC_DIGITAL_VOLUME_4L, 0x03FF, (uint16_t)(0x0200 | (mic2_vol & 0xFF))) != 0 ||      /* IN_VU reads 0 */
+	    !set("ADC_DIGITAL_VOLUME_4L (unmuted; IN_VU taken)", ADC_DIGITAL_VOLUME_4L, 0x01FF, (uint16_t)(mic2_vol & 0xFF)) ||
 	    !set("INPUT_ENABLES (IN3L)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
 		return false;
 	}
@@ -757,7 +758,8 @@ ensure_headset_mic(void)
 	delay(2000);
 	if (!set("IN1L_CONTROL (analog, HPF, PGA gain)", IN1L_CONTROL, 0x8000 | 0x0400 | 0x00FE,
 	    0x8000 | (uint16_t)((hs_pga & 0x7F) << 1)) ||
-	    !set("ADC_DIGITAL_VOLUME_1L (Mux B/IN1BL, unmuted, 0 dB)", ADC_DIGITAL_VOLUME_1L, 0x41FF, 0x4000 | 0x0080)) {
+	    update(ADC_DIGITAL_VOLUME_1L, 0x63FF, 0x4000 | 0x0200 | 0x0080) != 0 ||      /* IN_VU reads 0 */
+	    !set("ADC_DIGITAL_VOLUME_1L (Mux B/IN1BL, unmuted; IN_VU taken)", ADC_DIGITAL_VOLUME_1L, 0x61FF, 0x4000 | 0x0080)) {
 		return false;
 	}
 	delay(2000);
