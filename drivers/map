@@ -76,6 +76,7 @@ audio/abox bsd/dev/hakios.exynos_abox.c
 audio/codec bsd/dev/hakios.max98512.c
 audio/codec bsd/dev/hakios.cs47l93.c
 audio/codec bsd/dev/hakios.cs35l40.c
+audio/codec bsd/dev/hakios.cs35l40_fw.h
 audio/codec bsd/dev/hakios.cs35l40_abox.c
 
 power    bsd/dev/hakios.battery.c
