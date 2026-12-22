@@ -1,6 +1,6 @@
 /*
  * libhi.dylib: AppSync-style signature validation bypass for HakiOS installd,
- * plus the App Store thinning device-list bypass (gl1006).
+ * plus the App Store thinning device-list bypass.
  * Injected into installd via /redwood/etc/inject.conf.
  *
  * In iOS 16.5, MobileInstallation.framework and libmis.dylib both live in the dyld shared cache,
@@ -16,13 +16,8 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
-#include <fcntl.h>
-#include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/utsname.h>
-#include <unistd.h>
 
 extern const CFStringRef kMISValidationInfoSigningID;
 extern const CFStringRef kMISValidationInfoTeamID;
@@ -33,36 +28,6 @@ extern const CFStringRef kMISValidationInfoValidatedByLocalProfile;
 extern const CFStringRef kMISValidationInfoValidatedByUniversalProfile;
 extern const CFStringRef kMISValidationInfoCdHash;
 extern const CFStringRef kMISValidationInfoCDVersion;
-
-/* temporary gl1006 diagnostics (bounded, removed in the finalized build) */
-static void
-hi_diag(const char *format, ...)
-{
-	static int lines;
-	char line[512];
-	va_list ap;
-	int n, fd;
-
-	if (__sync_fetch_and_add(&lines, 1) >= 48) {
-		return;
-	}
-	n = snprintf(line, sizeof(line), "[gl1006-diag] libhi: ");
-	if (n > 0 && n < (int)sizeof(line)) {
-		va_start(ap, format);
-		vsnprintf(line + n, sizeof(line) - (size_t)n, format, ap);
-		va_end(ap);
-	}
-	n = (int)strlen(line);
-	if (n > 0 && line[n - 1] != '\n' && n + 1 < (int)sizeof(line)) {
-		line[n++] = '\n';
-		line[n] = 0;
-	}
-	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
-	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
-		close(fd);
-	}
-}
 
 typedef NSDictionary *(*validate_imp_t)(id, SEL, NSURL *, NSDictionary *, NSError **);
 static validate_imp_t orig_validate = NULL;
@@ -140,7 +105,7 @@ hakios_allow_adhoc(id self, SEL _cmd)
 	return YES;
 }
 
-/* ---- gl1006: ignore the thinned IPA's UISupportedDevices model list ---- */
+/* ---- ignore the thinned IPA's UISupportedDevices model list ---- */
 
 typedef NSArray *(*supported_imp_t)(id, SEL);
 static supported_imp_t orig_supported_devices = NULL;
@@ -164,7 +129,6 @@ hakios_thinning_ok(id self, SEL _cmd, NSError **error)
 	if (error != NULL) {
 		*error = nil;
 	}
-	hi_diag("thinningMatchesCurrentDeviceWithError bypassed\n");
 	return YES;
 }
 
@@ -186,8 +150,6 @@ hakios_supported_devices(id self, SEL _cmd)
 
 	if (device != nil && ![devices containsObject:device]) {
 		[devices addObject:device];
-		hi_diag("supportedDevices: added %s (was %lu)\n",
-		    device.UTF8String, (unsigned long)base.count);
 	}
 	return devices;
 }
@@ -198,35 +160,24 @@ hook_thinning_methods(void)
 	Class bundle = objc_getClass("MIBundle");
 
 	if (bundle == Nil) {
-		hi_diag("MIBundle not loaded yet; trying InstalledContentLibrary\n");
 		(void)dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary", RTLD_NOW);
 		bundle = objc_getClass("MIBundle");
 	}
 	if (bundle == Nil) {
-		hi_diag("MIBundle not found; trying MIExecutableBundle\n");
 		bundle = objc_getClass("MIExecutableBundle");
 	}
 	if (bundle == Nil) {
-		hi_diag("no MIBundle/MIExecutableBundle class\n");
 		return;
 	}
 
 	Method thinning = class_getInstanceMethod(bundle, sel_registerName("thinningMatchesCurrentDeviceWithError:"));
 	if (thinning != NULL) {
-		IMP old = method_setImplementation(thinning, (IMP)hakios_thinning_ok);
-		hi_diag("hooked -[%s thinningMatchesCurrentDeviceWithError:] old=%p\n",
-		    class_getName(bundle), (void *)old);
-	} else {
-		hi_diag("-[%s thinningMatchesCurrentDeviceWithError:] not found\n", class_getName(bundle));
+		(void)method_setImplementation(thinning, (IMP)hakios_thinning_ok);
 	}
 
 	Method supported = class_getInstanceMethod(bundle, sel_registerName("supportedDevices"));
 	if (supported != NULL) {
 		orig_supported_devices = (supported_imp_t)method_setImplementation(supported, (IMP)hakios_supported_devices);
-		hi_diag("hooked -[%s supportedDevices] old=%p\n",
-		    class_getName(bundle), (void *)orig_supported_devices);
-	} else {
-		hi_diag("-[%s supportedDevices] not found\n", class_getName(bundle));
 	}
 
 	Class cfg = objc_getClass("MIDaemonConfiguration");
@@ -234,9 +185,6 @@ hook_thinning_methods(void)
 		Method skip = class_getInstanceMethod(cfg, sel_registerName("skipThinningCheck"));
 		if (skip != NULL) {
 			(void)method_setImplementation(skip, (IMP)hakios_skip_thinning_ok);
-			hi_diag("hooked -[MIDaemonConfiguration skipThinningCheck]\n");
-		} else {
-			hi_diag("-[MIDaemonConfiguration skipThinningCheck] not found\n");
 		}
 	}
 }
@@ -255,8 +203,6 @@ hakios_installd_init(void)
 		if (mAdhoc != NULL) {
 			method_setImplementation(mAdhoc, (IMP)hakios_allow_adhoc);
 		}
-	} else {
-		hi_diag("MICodeSigningVerifier not found\n");
 	}
 	hook_thinning_methods();
 }
