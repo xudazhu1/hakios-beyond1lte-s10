@@ -88,6 +88,13 @@
 #define CS35L40_WKFET_CFG       0x00006804
 #define CS35L40_NG_CFG          0x00006808
 #define CS35L40_AMP_GAIN_CTRL   0x00006C04
+#define CS35L40_AMP_GAIN_PCM_MASK 0x000003E0u   /* Analog PCM Volume [9:5] (0.5 dB + 1 dB steps) */
+#define CS35L40_AMP_GAIN_PCM_SHIFT 5
+#define CS35L40_AMP_DIG_HPF     0x00008000u
+#define CS35L40_AMP_DIG_VOL_MASK 0x0000BFF8u    /* HPF bit15 + AMP_VOL_PCM [13:3] */
+#define CS35L40_RECEIVER_GAIN   4u              /* vendor handset Analog PCM Volume: 4.5 dB */
+#define CS35L40_RECEIVER_VOL_MEDIA 0xBE40u      /* vendor Digital PCM Volume 761 (-7 dB) + HPF */
+#define CS35L40_RECEIVER_VOL_CALL  0xBF20u      /* vendor Digital PCM Volume 789 (-3.5 dB) + HPF */
 #define CS35L40_OTP_TRIM_30     0x00007418
 
 #define SRC_ASPRX1              0x08
@@ -173,6 +180,17 @@ cs35l40_update(uint8_t addr, uint32_t reg, uint32_t mask, uint32_t value)
 		return EIO;
 	}
 	return cs35l40_write(addr, reg, (v & ~mask) | (value & mask));
+}
+
+/* Analog PCM gain (0.5 dB + 1 dB steps, 0..20) and digital PCM volume (with the PCM HPF enabled). */
+static bool
+amp_volume(uint8_t addr, uint32_t pcm_gain, uint16_t digital)
+{
+	if (pcm_gain > 0x14u) {
+		return false;
+	}
+	return cs35l40_update(addr, CS35L40_AMP_GAIN_CTRL, CS35L40_AMP_GAIN_PCM_MASK, pcm_gain << CS35L40_AMP_GAIN_PCM_SHIFT) == 0 &&
+	    cs35l40_update(addr, CS35L40_AMP_DIG_VOL_CTRL, CS35L40_AMP_DIG_VOL_MASK, digital) == 0;
 }
 
 static bool
@@ -277,6 +295,10 @@ setup_one(uint8_t addr, bool right, const char *name)
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
 		(void)cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, CS35L40_AMP_MUTE, 0);   /* unmute (bit4) */
+		if (!right) {
+			/* the receiver: vendor handset gain (Analog PCM Volume 4, digital -7 dB, HPF on) */
+			(void)amp_volume(addr, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_MEDIA);
+		}
 		{
 			uint32_t p1 = 0, p2 = 0, vol = 0;
 
@@ -330,6 +352,13 @@ hakios_cs35l40_output(uint32_t output)
 		return false;
 	}
 	ok = amp_output(0x40, bottom) && amp_output(0x41, receiver);
+	if (ok) {
+		uint16_t digital = output == HAKIOS_OUTPUT_RECEIVER ? CS35L40_RECEIVER_VOL_CALL :
+		    CS35L40_RECEIVER_VOL_MEDIA;
+
+		/* the receiver is always set to the vendor handset gain; calls get the call digital volume */
+		ok = amp_volume(0x41, CS35L40_RECEIVER_GAIN, digital);
+	}
 	if (ok) {
 		output_wanted = output;
 	}
