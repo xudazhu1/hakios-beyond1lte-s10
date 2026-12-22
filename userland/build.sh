@@ -379,8 +379,6 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -framework CoreFoundation -framework AVFoundation -lobjc -o obj/record_test src/record_test.c &&
 			{ ${LDID:-ldid} -Ssrc/record_test.entitlements obj/record_test 2>/dev/null ||
 			  echo "build.sh: no ldid: record_test is unsigned, and the system may not let it record"; }
-		# gl990 bring-up: select a microphone source on /dev/hakios-mic and report per-channel levels
-		$DYN -framework CoreFoundation -o obj/mic_test src/mic_test.c
 		$DYN -o obj/cpu_test src/cpu_test.c
 		# the Galaxy S9's GPU through HakiosMali, without Mesa (src/mali_test.c)
 		$DYN -framework IOKit -o obj/mali_test src/mali_test.c
@@ -517,10 +515,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
-		# gl991 temporary microphone test page (src/mic_ui.m) in SpringBoard
-		$DYN -fobjc-arc -Wno-deprecated-declarations -c -o obj/mic_ui.o src/mic_ui.m
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -framework UIKit -lobjc \
-			-o obj/libhakios.sb.dylib src/inject_sb.c obj/hakios_carrier.o obj/mic_ui.o
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
+			-o obj/libhakios.sb.dylib src/inject_sb.c obj/hakios_carrier.o
 		# ... and inside MobilePhone and InCallService, the VoLTE keypad CallKit path and native call page hooks (src/inject_phone.m, gl956)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
 			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
@@ -770,7 +766,6 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/mfc_http ] && cp obj/mfc_http root/bin/
 	[ -f obj/camera_avtest ] && cp obj/camera_avtest root/bin/
 	[ -f obj/record_test ] && cp obj/record_test root/bin/
-	[ -f obj/mic_test ] && cp obj/mic_test root/bin/
 	# The same binary as the application below, under /redwood/bin, for its --layer mode:
 	# a CAMetalLayer with no window and no UIKit, driven once. That mode cannot say whether
 	# a frame reaches the panel, and it answers the two questions that come before it -- does

@@ -577,9 +577,7 @@ input_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag,
  * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-mic is opened only by root and by the audio
  * server that hosts CoreAudio's HAL and HakiosAudio.driver (mediaserverd on 16.5, audiomxd on 27)
  */
-static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd",
-	"/redwood/bin/mic_test", "/bin/mic_test",
-	"/System/Library/CoreServices/SpringBoard.app/SpringBoard", NULL };   /* SpringBoard: temporary gl991 microphone test UI */
+static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd", NULL };
 
 static int
 input_open_strict(dev_t dev, int flags, int type, struct proc *p)

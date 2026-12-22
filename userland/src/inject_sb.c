@@ -69,9 +69,6 @@
 
 static void csay(const char *format, ...);
 
-/* gl991 temporary microphone test page (src/mic_ui.m) */
-extern void hakios_mic_test_show(void);
-
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
@@ -4802,10 +4799,6 @@ hakios_springboard_init(void)
 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
-		/* gl991 temporary microphone test page (src/mic_ui.m): shown after SpringBoard has settled */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			hakios_mic_test_show();
-		});
 	});
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();

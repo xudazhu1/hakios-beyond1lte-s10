@@ -706,7 +706,6 @@ static bool mic_on;
 static bool aif_on;
 static bool hs_mic_ready;               /* MICBIAS2/2A and IN1L configured */
 static uint32_t mic_source_wanted = HAKIOS_MIC_MAIN;
-static volatile uint32_t mic_source_active = 0xffffffffu;
 
 static bool
 step_mic(void)
@@ -737,8 +736,7 @@ step_mic(void)
 	}
 	delay(20000);
 	(void)reg_read(INPUT_ENABLES_STATUS, &status);
-	say("cs47l93: 5: INPUT_ENABLES_STATUS %04x (IN3L's bit 5 %s, IN4L's bit 7 %s)\n", status,
-	    (status & IN3L_ENA) ? "on" : "NOT on", (status & IN4L_ENA) ? "on" : "NOT on");
+	say("cs47l93: 5: INPUT_ENABLES_STATUS %04x (IN3L's bit 5 %s)\n", status, (status & IN3L_ENA) ? "on" : "NOT on");
 	mic_on = true;
 	return true;
 }
@@ -765,19 +763,6 @@ ensure_headset_mic(void)
 	delay(2000);
 	hs_mic_ready = true;
 	return true;
-}
-
-static const char *
-mic_source_name(uint32_t source)
-{
-	switch (source) {
-	case HAKIOS_MIC_MAIN:        return "main";
-	case HAKIOS_MIC_SECOND:      return "second";
-	case HAKIOS_MIC_HEADSET:     return "headset";
-	case HAKIOS_MIC_DUAL:        return "dual";
-	case HAKIOS_MIC_DUAL_INVERT: return "dual-invert";
-	default:                     return "?";
-	}
 }
 
 /* choose the codec's microphone route; called at boot and from /dev/hakios-mic's ioctl */
@@ -815,14 +800,10 @@ apply_mic_source(uint32_t source)
 	default:
 		return false;
 	}
-	if (!set("AIF1TX1MIX source (microphone)", AIF1TX1MIX_INPUT_1_SOURCE, 0x00FF, tx1) ||
-	    !set("AIF1TX2MIX source (microphone)", AIF1TX2MIX_INPUT_1_SOURCE, 0x00FF, tx2) ||
-	    !set("INPUT_ENABLES (microphone source)", INPUT_ENABLES, MIC_BIAS_SWITCHES, enables)) {
+	if (update(AIF1TX1MIX_INPUT_1_SOURCE, 0x00FF, tx1) != 0 ||
+	    update(AIF1TX2MIX_INPUT_1_SOURCE, 0x00FF, tx2) != 0 ||
+	    update(INPUT_ENABLES, MIC_BIAS_SWITCHES, enables) != 0) {
 		return false;
-	}
-	if (mic_source_active != source) {
-		mic_source_active = source;
-		say("cs47l93: microphone source %s (AIF1TX1 %02x, AIF1TX2 %02x)\n", mic_source_name(source), tx1, tx2);
 	}
 	return true;
 }
@@ -900,7 +881,7 @@ step_aif(void)
 	if (!apply_mic_source(mic_source_wanted)) {
 		return false;
 	}
-	say("cs47l93: 6: AIF1 sends the selected microphone on both slots once UAIF0 clocks it: \"abox rec S\" records it\n");
+	say("cs47l93: 6: AIF1 sends the selected microphone on both slots once UAIF0 clocks it\n");
 	return true;
 }
 

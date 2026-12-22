@@ -273,17 +273,6 @@ say(const char *format, ...)
 	write(2, line, (size_t)n);
 }
 
-static const char *
-mic_source_name(UInt32 source)
-{
-	switch (source) {
-	case MIC_SOURCE_MAIN:    return "Bottom";
-	case MIC_SOURCE_SECOND:  return "Top";
-	case MIC_SOURCE_HEADSET: return "Headset";
-	default:                 return "?";
-	}
-}
-
 static int
 mic_source_kernel(UInt32 source)
 {
@@ -304,10 +293,7 @@ mic_source_apply(void)
 	if (mic < 0 || source.source > HAKIOS_MIC_DUAL_INVERT) {
 		return;
 	}
-	if (ioctl(mic, HAKIOS_MIC_SET_SOURCE, &source) < 0) {
-		say("hakios: audio: microphone source %s could not be set (%s)\n", mic_source_name(mic_source_id),
-		    strerror(errno));
-	}
+	(void)ioctl(mic, HAKIOS_MIC_SET_SOURCE, &source);
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
@@ -965,8 +951,7 @@ codec_open(void)
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
 	mic_source_apply();
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s, source %s)\n", mic < 0 ? strerror(errno) : "open",
-	    mic_source_name(mic_source_id));
+	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
 }
 
 static void
