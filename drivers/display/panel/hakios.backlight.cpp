@@ -239,6 +239,8 @@ hakios_als_publish(IOService * platform)
 	als->setProperty("PrimaryUsagePage", (unsigned long long) 0xff00, 32);
 	als->setProperty("PrimaryUsage", (unsigned long long) 4, 32);
 	als->setProperty("Built-In", kOSBooleanTrue);
+	/* CoreBrightness' AABC reads ALSSAvailable (CFBoolean) from this service; without it AABC+0x150 stays 0 */
+	als->setProperty("ALSSAvailable", kOSBooleanTrue);
 	als->registerService();
 	hakios_say("als diag: als service published\n");
 	als->release();
