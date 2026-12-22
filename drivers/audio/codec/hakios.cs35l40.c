@@ -184,6 +184,7 @@ static vm_offset_t gpio;
 static bool amps_ready;                 /* both amplifiers set up: the output route can be switched */
 static bool dsp_bot_ok, dsp_rcv_ok;     /* vendor speaker-protection firmware running on 0x40 / 0x41 */
 static uint32_t trim30_amp[2], trim31_amp[2];    /* [0] bottom 0x40, [1] receiver 0x41: OTP trims for DSP path */
+static uint32_t dsp_xm_base[2];                  /* [0] bottom 0x40, [1] receiver 0x41: CSPL algorithm XM base */
 static uint32_t output_wanted = HAKIOS_OUTPUT_MEDIA;
 static LCK_GRP_DECLARE(cs35l40_lck_grp, "hakios-cs35l40");
 static LCK_MTX_DECLARE(cs35l40_lock, &cs35l40_lck_grp);
@@ -758,6 +759,7 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 	    "CSPL_ENABLE %08x STATE %08x HALO_STATE %08x MBOX %08x PCM1_SRC set %08x cap %08x\n",
 	    name, 0xcd, alg_xm_base, alg_ym_base, cal[0], cal[1], cal[2], cal[3], ccm, clk, sysid,
 	    enable & 0xffffffu, state & 0xffffffu, halo & 0xffffffu, mbox, pcm_set, pcm_cap);
+	dsp_xm_base[right ? 0 : 1] = alg_xm_base;
 	return true;
 fail:
 	(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
@@ -1000,6 +1002,46 @@ hakios_cs35l40_output(uint32_t output)
 	}
 	lck_mtx_unlock(&cs35l40_lock);
 	return ok;
+}
+
+/* Read the running CSPL algorithm's internal XM state from both amplifiers (diagnostic). */
+void
+hakios_cs35l40_dump_cspl(const char *when)
+{
+	static const uint32_t offs[] = {
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0a,
+		0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92,
+	};
+	uint32_t v[sizeof(offs) / sizeof(offs[0])];
+	uint32_t halo = 0, mbox = 0, vsts = 0;
+	int idx, i;
+
+	lck_mtx_lock(&cs35l40_lock);
+	for (idx = 0; idx < 2; idx++) {
+		uint8_t addr = idx == 0 ? 0x40 : 0x41;
+		const char *name = idx == 0 ? "bottom" : "receiver";
+		bool ready = idx == 0 ? dsp_bot_ok : dsp_rcv_ok;
+		uint32_t base;
+
+		if (!ready) {
+			continue;
+		}
+		base = CS35L40_DSP1_XMEM_UNPACK24_0 + dsp_xm_base[idx] * 4u;
+		for (i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++) {
+			v[i] = 0;
+			(void)cs35l40_read(addr, base + offs[i] * 4u, &v[i]);
+			v[i] &= 0xffffffu;
+		}
+		(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
+		(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
+		(void)cs35l40_read(addr, CS35L40_VPBR_STATUS, &vsts);
+		say("cs35l40: %s: CSPL %s: en %x cmd %x st %x model %x temp %x gain %x cal %x/%x/%x "
+		    "bd %x/%x/%x/%x/%x red %x pwr %x i %x v %x halo %x mbox %x vpbr %x\n",
+		    name, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
+		    v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17],
+		    halo & 0xffffffu, mbox & 0xffffffu, vsts & 0xffffffu);
+	}
+	lck_mtx_unlock(&cs35l40_lock);
 }
 
 static void

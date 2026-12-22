@@ -337,6 +337,8 @@ static volatile uint32_t sink_head, sink_tail;
 static volatile uint32_t sink_below;            /* eighths of a dB under the loudest (hakios.audio.h) */
 static uint64_t sink_frames, sink_taken;
 static int16_t period_buf[PERIOD_FRAMES * 2];
+static boolean_t cspl_diag_started;
+extern void hakios_cs35l40_dump_cspl(const char *when);
 
 static uint64_t
 now_us(void)
@@ -406,6 +408,34 @@ fill_period(vm_offset_t ring, uint32_t p)
 }
 
 /*
+ * Diagnostic reader for the running CSPL protection algorithm: while iOS's sound is being sunk, read both
+ * amplifiers' CSPL XM state once a second, then exit a couple of seconds after playback stops.
+ */
+static void
+cspl_diag_thread(__unused void *arg, __unused wait_result_t result)
+{
+	uint64_t last = sink_frames;
+	uint32_t dumps = 0, idle = 0;
+
+	for (;;) {
+		delay(1000000);
+		if (sink_frames == last) {
+			if (dumps != 0 && ++idle >= 2) {
+				break;
+			}
+			continue;
+		}
+		idle = 0;
+		last = sink_frames;
+		hakios_cs35l40_dump_cspl("playing");
+		if (++dumps >= 24) {
+			break;
+		}
+	}
+	thread_terminate(current_thread());
+}
+
+/*
  * The feeder: a period every 10.667 ms, two ahead of the clock. RDMA0 loops the ring (572's tone ran on); its STATUS
  * turned out to count within SPUS's sample bank (384 at 2 s, not a ring position), so the clock paces the refill and a
  * late period would be silence only if the feeder were 2 periods late.
@@ -418,6 +448,14 @@ sink_run(vm_offset_t ring, vm_offset_t abox)
 	uint32_t next_fill = 0;
 
 	hakios_audio_set_sink("ABOX: RDMA0 -> UAIF1 -> the CS35L40s", abox_sink);
+	if (!cspl_diag_started) {
+		thread_t cspl_thread;
+
+		cspl_diag_started = TRUE;
+		if (kernel_thread_start(cspl_diag_thread, NULL, &cspl_thread) == KERN_SUCCESS) {
+			thread_deallocate(cspl_thread);
+		}
+	}
 	say("cs35l40_abox: iOS's sound: the sink is in, %u periods of %u frames in the ring at %08x\n", PERIODS,
 	    PERIOD_FRAMES, (uint32_t)ABOX_BUF_PA);
 	if (mic_wanted && hakios_audio_input_create("ABOX: UAIF0 -> NSRC0 -> SIFM0 -> WDMA1 -> the CS47L93's DMIC1")) {
