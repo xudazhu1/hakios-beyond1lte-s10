@@ -52,6 +52,7 @@
 #define  AMP_EN                 0x00000001
 #define CS35L40_PWR_CTRL3       0x0000201C
 #define CS35L40_AMP_OUT_MUTE    0x00002024
+#define CS35L40_AMP_MUTE        0x00000010u     /* bit4: AMP_OUT_MUTE (Cirrus CS35L41_AMP_MUTE_MASK) */
 #define CS35L40_PLL_CLK_CTRL    0x00002C04
 #define  PLL_SEL_MASK           0x00000007
 #define  PLL_EN                 0x00000010
@@ -275,7 +276,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 		delay(1000);
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
-		(void)cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, 1u, 0);          /* unmute */
+		(void)cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, CS35L40_AMP_MUTE, 0);   /* unmute (bit4) */
 		{
 			uint32_t p1 = 0, p2 = 0, vol = 0;
 
@@ -300,17 +301,12 @@ setup_one(uint8_t addr, bool right, const char *name)
 	return true;
 }
 
-/* mute or unmute one amplifier's output stage; read back the bit */
+/* mute or unmute one amplifier's output stage (AMP_OUT_MUTE bit4); true if the I2C write went through */
 static bool
 amp_output(uint8_t addr, bool on)
 {
-	uint32_t v = 0;
-
-	if (cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, 1u, on ? 0u : 1u) != 0 ||
-	    cs35l40_read(addr, CS35L40_AMP_OUT_MUTE, &v) != 0) {
-		return false;
-	}
-	return (v & 1u) == (on ? 0u : 1u);
+	return cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, CS35L40_AMP_MUTE,
+	    on ? 0u : CS35L40_AMP_MUTE) == 0;
 }
 
 /*
