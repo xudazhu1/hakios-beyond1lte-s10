@@ -4449,10 +4449,10 @@ bar_trailing(id self, SEL selector)
 }
 
 /*
- * Galaxy S10 (beyond1lte): 1125 x 2376 at 3x, six points taller than the S9's 1125 x 2313.
- * Its Infinity-O camera hole is in the top-right corner, under the battery and Wi-Fi icons
- * of Split1125's trailing group.  The same edge_insets move as the S9's battery fix (in by
- * the shift, the opposite end out by the same, so the region keeps its width): the whole
+ * Galaxy S10 (beyond1lte): 1125 x 2436 at 3x (the iPhone X's own size since gl1008; before that
+ * 1125 x 2376). Its Infinity-O camera hole is in the top-right corner, under the battery and
+ * Wi-Fi icons of Split1125's trailing group.  The same edge_insets move as the S9's battery fix
+ * (in by the shift, the opposite end out by the same, so the region keeps its width): the whole
  * right-hand group (signal, data/Wi-Fi, battery) moves 49 points left (40 in gl965, plus
  * a third of an icon's width on the phone), the battery's right end going from about 10
  * to about 59 points from the right edge.
@@ -4580,8 +4580,9 @@ home_screen_layout(void)
 	void *lookup, *root, *root_widgets;
 	long *once = (long *)(SCREEN_TYPE_ONCE + slide), *value = (long *)(SCREEN_TYPE_VALUE + slide);
 
-	/* Galaxy S10 (beyond1lte): 1125 x 2376 at 3x; only the status bar's right group needs moving */
-	if (screen_width == 1125 && screen_height == 2376 && screen_scale == 3) {
+	/* Galaxy S10 (beyond1lte): gl1008 uses the iPhone X's 1125 x 2436 at 3x (was 1125 x 2376);
+	 * only the status bar's right group needs moving */
+	if (screen_width == 1125 && (screen_height == 2436 || screen_height == 2376) && screen_scale == 3) {
 		original_bar_trailing = (edge_insets (*)(id, SEL))replace_method("_UIStatusBarVisualProvider_FixedSplit",
 		    "trailingEdgeInsets", 0x189ab10c4UL, (IMP)bar_trailing_s10);
 		say("hakios: SpringBoard: status bar: S10 camera hole, right icons %s (%.0f points left)\n",
