@@ -47,6 +47,7 @@
 #include <sys/proc.h>
 #include <sys/hakios.audio.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/uio.h>
 #include <vm/vm_kern.h>
 #include "hakios.dev_strict.h"
@@ -301,6 +302,95 @@ hakios_audio_set_route(bool jack, bool headphones)
 	printf("hakios-audio: the jack: %s; the sound goes to the %s\n", jack ? "something plugged in" : "nothing plugged in",
 	    headphones ? "headphones" : "speakers");
 }
+
+/*
+ * The call output routing (kern.hakios.voice_call and voice_speaker):
+ *   voice_call = 0             media and ringtones: both speakers (HAKIOS_OUTPUT_MEDIA)
+ *   voice_call = 1, speaker=0  a call held to the ear: the receiver alone
+ *   voice_call = 1, speaker=1  a call on speakerphone: the bottom speaker alone
+ * The CS35L40 amplifiers are switched by hakios.cs35l40.c.
+ */
+static bool voice_call;
+static bool voice_speaker;
+static LCK_GRP_DECLARE(voice_lck_grp, "hakios-audio-voice");
+static LCK_MTX_DECLARE(voice_lock, &voice_lck_grp);
+
+static int
+voice_output_apply(void)
+{
+	uint32_t output;
+
+	if (!voice_call) {
+		output = HAKIOS_OUTPUT_MEDIA;
+	} else if (voice_speaker) {
+		output = HAKIOS_OUTPUT_SPEAKER;
+	} else {
+		output = HAKIOS_OUTPUT_RECEIVER;
+	}
+	return hakios_cs35l40_output(output) ? 0 : ENXIO;
+}
+
+static int
+voice_call_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = voice_call ? 1 : 0;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&voice_lock);
+	{
+		bool was = voice_call;
+
+		voice_call = value != 0;
+		error = voice_output_apply();
+		if (error != 0) {
+			voice_call = was;
+		}
+	}
+	lck_mtx_unlock(&voice_lock);
+	return error;
+}
+
+static int
+voice_speaker_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = voice_speaker ? 1 : 0;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&voice_lock);
+	{
+		bool was = voice_speaker;
+
+		voice_speaker = value != 0;
+		if (voice_call) {
+			error = voice_output_apply();
+			if (error != 0) {
+				voice_speaker = was;
+			}
+		}
+	}
+	lck_mtx_unlock(&voice_lock);
+	return error;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_call, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    voice_call_sysctl, "I", "a call is using the call output (0 media, 1 call)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, voice_speaker, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
+    voice_speaker_sysctl, "I", "the call on the bottom speaker (1) or the receiver (0)");
 
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)

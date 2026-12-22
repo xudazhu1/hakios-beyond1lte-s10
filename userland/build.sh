@@ -226,6 +226,7 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard MobilePhone InCallService
+/redwood/lib/libhakios.call.dylib callservicesd
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
@@ -521,7 +522,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
 			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
 			-fobjc-arc -lobjc -o obj/libhakios.phone.dylib src/inject_phone.m
-		# ... and inside callservicesd, let the stock Phone provider pass the VoIP background-mode check (src/inject_call.m, gl959)
+		# ... and inside callservicesd, a call's receiver and speaker routes (src/inject_call.m, gl994)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.call.dylib -framework Foundation -fobjc-arc -lobjc \
 			-o obj/libhakios.call.dylib src/inject_call.m
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a

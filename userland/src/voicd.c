@@ -871,6 +871,31 @@ tx_tick(void)
 	rtp_send(pkt, 12 + plen);
 }
 
+/* the call's sound route in the kernel: 1 a call is running; speaker 0 the receiver, 1 the bottom speaker */
+static void
+voice_route_start(void)
+{
+	int value = 0;
+
+	if (sysctlbyname("kern.hakios.voice_speaker", NULL, NULL, &value, sizeof(value)) != 0) {
+		diag("voice route: speaker errno=%d", errno);
+	}
+	value = 1;
+	if (sysctlbyname("kern.hakios.voice_call", NULL, NULL, &value, sizeof(value)) != 0) {
+		diag("voice route: call errno=%d", errno);
+	}
+}
+
+static void
+voice_route_end(void)
+{
+	int value = 0;
+
+	if (sysctlbyname("kern.hakios.voice_call", NULL, NULL, &value, sizeof(value)) != 0) {
+		diag("voice route: call off errno=%d", errno);
+	}
+}
+
 int
 main(void)
 {
@@ -911,6 +936,7 @@ main(void)
 					    prev_state, st.state, st.last, st.remote[0] != 0, st.rport, st.reason);
 					snprintf(prev_state, sizeof(prev_state), "%s", st.state);
 					if (!in_call && session_active) {
+						voice_route_end();
 						session_active = 0;
 						audio_stop();
 						close_mic();
@@ -919,6 +945,7 @@ main(void)
 					}
 				}
 				if (in_call && !session_active) {
+					voice_route_start();
 					if (rtp_fd < 0) {
 						rtp_set_local(st.lip);
 						if (rtp_fd < 0) {

@@ -247,6 +247,9 @@ bool hakios_abox_headphones(__unused bool on) { return false; }      /* the code
 void hakios_cs47l93_console(__unused const char *arg) {}        /* the USB console's "codec": nothing to drive */
 void hakios_cs47l93_quiesce(void) {}
 #endif
+#ifndef HAKIOS_CS35L40
+bool hakios_cs35l40_output(__unused uint32_t output) { return false; }   /* no speaker amplifiers: no call route */
+#endif
 #ifndef HAKIOS_MAX98512
 void hakios_max98512_quiesce(void) {}
 #endif

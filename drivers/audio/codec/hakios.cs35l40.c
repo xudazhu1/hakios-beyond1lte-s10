@@ -23,6 +23,7 @@
  *      the A0 errata patch; read back. No boost, no ClassH, no DSP: those come next, with ABOX's stream.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -30,6 +31,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/hakios.audio.h>
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.exynos9820_soc.h>
 #include <sys/hakios.log.h>
@@ -105,6 +107,10 @@ static struct hakios_hsi2c bus = {
 
 static uint32_t steps;
 static vm_offset_t gpio;
+static bool amps_ready;                 /* both amplifiers set up: the output route can be switched */
+static uint32_t output_wanted = HAKIOS_OUTPUT_MEDIA;
+static LCK_GRP_DECLARE(cs35l40_lck_grp, "hakios-cs35l40");
+static LCK_MTX_DECLARE(cs35l40_lock, &cs35l40_lck_grp);
 
 static uint32_t
 gpio_rd(uint32_t off)
@@ -197,7 +203,7 @@ static const uint32_t errata_a0[][2] = {
 	{ CS35L40_TEST_KEY_CTL, 0x0000CCCC }, { CS35L40_TEST_KEY_CTL, 0x00003333 },
 };
 
-static void
+static bool
 setup_one(uint8_t addr, bool right, const char *name)
 {
 	uint32_t v = 0;
@@ -217,7 +223,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 	for (i = 0; i < (int)(sizeof(errata_a0) / sizeof(errata_a0[0])); i++) {
 		if (cs35l40_write(addr, errata_a0[i][0], errata_a0[i][1]) != 0) {
 			say("cs35l40: %s: the A0 errata write %08x failed\n", name, errata_a0[i][0]);
-			return;
+			return false;
 		}
 	}
 
@@ -232,7 +238,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 	    cs35l40_write(addr, CS35L40_SP_ENABLES, 0x00030000) != 0 ||          /* ASPRX1 and ASPRX2 */
 	    cs35l40_write(addr, CS35L40_SP_HIZ_CTRL, 0x03) != 0) {               /* the device tree's asp-sdout-hiz */
 		say("cs35l40: %s: the ASP could not be set\n", name);
-		return;
+		return false;
 	}
 
 	/* 4. the PLL from SCLK, in Cirrus's order (cs35l41_codec_set_sysclk) */
@@ -243,7 +249,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 	    cs35l40_update(addr, CS35L40_PLL_CLK_CTRL, PLL_OPENLOOP, 0) != 0 ||
 	    cs35l40_update(addr, CS35L40_PLL_CLK_CTRL, PLL_EN, PLL_EN) != 0) {
 		say("cs35l40: %s: the PLL could not be set\n", name);
-		return;
+		return false;
 	}
 
 	/* 5. the ClassH/boost settings from the device tree (cs35l41_codec_probe), and PCM from ASPRX1 */
@@ -291,12 +297,54 @@ setup_one(uint8_t addr, bool right, const char *name)
 		say("cs35l40: %s: SP_FORMAT %08x (DSP_A, slave, sclk inverted, 16-bit), RX_SLOT %08x (%s on slot %u), "
 		    "PCM1_SRC %08x, PLL_CLK_CTRL %08x\n", name, v, slot, right ? "right" : "left", right ? 1 : 0, pcm, pll);
 	}
+	return true;
+}
+
+/* mute or unmute one amplifier's output stage; read back the bit */
+static bool
+amp_output(uint8_t addr, bool on)
+{
+	uint32_t v = 0;
+
+	if (cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, 1u, on ? 0u : 1u) != 0 ||
+	    cs35l40_read(addr, CS35L40_AMP_OUT_MUTE, &v) != 0) {
+		return false;
+	}
+	return (v & 1u) == (on ? 0u : 1u);
+}
+
+/*
+ * The running output route: HAKIOS_OUTPUT_MEDIA (both amplifiers), HAKIOS_OUTPUT_RECEIVER (the
+ * receiver 0x41 alone) or HAKIOS_OUTPUT_SPEAKER (0x40 alone, for speakerphone). Called from
+ * kern.hakios.voice_* (hakios.audio.c); false if the amplifiers are not ready or the bus failed.
+ */
+bool
+hakios_cs35l40_output(uint32_t output)
+{
+	bool bottom, receiver, ok;
+
+	if (output > HAKIOS_OUTPUT_SPEAKER) {
+		return false;
+	}
+	bottom = output != HAKIOS_OUTPUT_RECEIVER;
+	receiver = output != HAKIOS_OUTPUT_SPEAKER;
+	lck_mtx_lock(&cs35l40_lock);
+	if (!amps_ready) {
+		lck_mtx_unlock(&cs35l40_lock);
+		return false;
+	}
+	ok = amp_output(0x40, bottom) && amp_output(0x41, receiver);
+	if (ok) {
+		output_wanted = output;
+	}
+	lck_mtx_unlock(&cs35l40_lock);
+	return ok;
 }
 
 static void
 run(void)
 {
-	bool bot, rcv;
+	bool bot, rcv, bot_ok = false, rcv_ok = false;
 
 	say("cs35l40: the speaker amplifiers, %u step%s\n", steps, steps == 1 ? "" : "s");
 	gpio = ml_io_map(EXYNOS_GPIO_PERIC1_PA, 0x1000);
@@ -325,11 +373,14 @@ run(void)
 		return;
 	}
 	if (bot) {
-		setup_one(0x40, true, "the bottom speaker (right)");
+		bot_ok = setup_one(0x40, true, "the bottom speaker (right)");
 	}
 	if (rcv) {
-		setup_one(0x41, false, "the receiver (left)");
+		rcv_ok = setup_one(0x41, false, "the receiver (left)");
 	}
+	lck_mtx_lock(&cs35l40_lock);
+	amps_ready = bot_ok && rcv_ok;
+	lck_mtx_unlock(&cs35l40_lock);
 }
 
 static void
