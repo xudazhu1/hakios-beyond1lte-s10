@@ -38,8 +38,6 @@
 
 SYSCTL_DECL(_kern_hakios);
 
-extern "C" int hakios_say(const char *format, ...);
-
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
 int hakios_panel_brightness(int level);
@@ -56,7 +54,6 @@ static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
 static uint32_t gNitsCap;                       /* brightness-nits-cap last set by CoreBrightness (16.16 nits) */
 static int gBootLevel = -1;                     /* saved panel level 0-255; -1 = 50% default */
-static unsigned gDiagProps, gDiagTakes;         /* temporary gl982 diagnostics */
 
 #define PANEL_MAX_NITS  420
 /* CoreBrightness's marketing table: 17 equally spaced slider positions, 16.16 nits, 2..420. */
@@ -333,11 +330,6 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 			return;
 		}
 		error = hakios_panel_brightness(level);
-		if (gDiagTakes < 300) {
-			gDiagTakes++;
-			hakios_say("als diag: backlight take %s nits=%u.%02u level=%d err=%d\n", key,
-			    (unsigned)(nits >> 16), (unsigned)(((nits & 0xffff) * 100) >> 16), level, error);
-		}
 		if (error == 0) {
 			publishParameters(backlight_nits_raw((uint32_t)nits));
 		}
@@ -352,10 +344,6 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 		return;
 	}
 	error = hakios_panel_brightness(level);
-	if (gDiagTakes < 300) {
-		gDiagTakes++;
-		hakios_say("als diag: backlight take %s raw=%llu level=%d err=%d\n", key, (unsigned long long) raw, level, error);
-	}
 	if (error == 0) {
 		publishParameters((uint32_t) raw);
 	}
@@ -382,17 +370,6 @@ AppleARMBacklight::setProperties(OSObject * properties)
 
 		if (key == NULL) {
 			continue;
-		}
-		if (gDiagProps < 40) {
-			OSNumber * number = value != NULL ? OSDynamicCast(OSNumber, value) : NULL;
-
-			gDiagProps++;
-			if (number != NULL) {
-				hakios_say("als diag: backlight prop %s num=%llu\n", key->getCStringNoCopy(),
-				    number->unsigned64BitValue());
-			} else {
-				hakios_say("als diag: backlight prop %s %s\n", key->getCStringNoCopy(), inside != NULL ? "dict" : "other");
-			}
 		}
 		if (strcmp(key->getCStringNoCopy(), "brightness-nits-cap") == 0) {
 			OSNumber * number = OSDynamicCast(OSNumber, value);
@@ -426,24 +403,19 @@ AppleARMBacklight::setProperties(OSObject * properties)
 }
 
 static AppleARMBacklight * gBacklight;          /* the published service, for kern.hakios.backlight_boot */
-static unsigned gDiagBoot;                      /* temporary gl988 diagnostics */
 
 /* apply gBootLevel (or its 50% default) to an already published AppleARMBacklight */
 static void
 backlight_apply_boot(void)
 {
-	int level = -1, error = 0;
+	int level = -1;
 	uint32_t raw = backlight_boot_raw(&level);
 
 	if (gBacklight != NULL) {
 		gBacklight->publishParameters(raw);
 	}
 	if (gBacklightStep >= 2 && gPanelSet != NULL) {
-		error = hakios_panel_brightness(level);
-	}
-	if (gDiagBoot < 8) {
-		gDiagBoot++;
-		hakios_say("als diag: backlight_boot level=%d raw=%u panel=%d err=%d\n", gBootLevel, raw, level, error);
+		(void)hakios_panel_brightness(level);
 	}
 }
 
@@ -493,7 +465,6 @@ hakios_als_publish(IOService * platform)
 	/* CoreBrightness' AABC reads ALSSAvailable (CFBoolean) from this service; without it AABC+0x150 stays 0 */
 	als->setProperty("ALSSAvailable", kOSBooleanTrue);
 	als->registerService();
-	hakios_say("als diag: als service published\n");
 	als->release();
 }
 
@@ -551,7 +522,6 @@ hakios_backlight_publish(IOService * display)
 		};
 		OSData * mkt = OSData::withBytes(gMarketingNits, sizeof(gMarketingNits));
 		unsigned ncal = (unsigned)(sizeof(calibration) / sizeof(calibration[0]));
-		unsigned nmkt = (unsigned)(sizeof(gMarketingNits) / sizeof(gMarketingNits[0]));
 		OSDictionary * cal = OSDictionary::withCapacity(ncal);
 		unsigned i;
 
@@ -572,8 +542,6 @@ hakios_backlight_publish(IOService * display)
 			cal->release();
 		}
 		backlight->setProperty("new-backlight-architecture", kOSBooleanTrue);
-		hakios_say("als diag: new-backlight-architecture published (max %u nits, %u-entry table, %u calibration keys)\n",
-		    (unsigned)PANEL_MAX_NITS, nmkt, ncal);
 	}
 	backlight->registerService();
 	backlight->release();           /* (the registry holds it) */
