@@ -517,8 +517,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libhakios.dylib src/inject.c
-		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -lobjc \
-			-o obj/libhakios.sb.dylib src/inject_sb.c obj/hakios_carrier.o
+		# gl991 temporary microphone test page (src/mic_ui.m) in SpringBoard
+		$DYN -fobjc-arc -Wno-deprecated-declarations -c -o obj/mic_ui.o src/mic_ui.m
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.sb.dylib -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework IOSurface -framework UIKit -lobjc \
+			-o obj/libhakios.sb.dylib src/inject_sb.c obj/hakios_carrier.o obj/mic_ui.o
 		# ... and inside MobilePhone and InCallService, the VoLTE keypad CallKit path and native call page hooks (src/inject_phone.m, gl956)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.phone.dylib -framework Foundation -framework UIKit -framework CallKit \
 			-F"${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" -framework FrontBoardServices \
