@@ -48,6 +48,25 @@ struct hakios_audio_volume {
 #define HAKIOS_MIC_CHANNELS    1
 
 /*
+ * /dev/hakios-mic microphone sources (HAKIOS_MIC_GET_SOURCE / HAKIOS_MIC_SET_SOURCE).
+ * MAIN and SECOND are mono (the selected input on both I2S slots); DUAL is stereo interleaved
+ * (left MAIN, right SECOND); DUAL_INVERT is stereo interleaved (left SECOND, right MAIN).
+ * SET_SOURCE may be changed while open; buffered audio from the old source is dropped.
+ */
+#define HAKIOS_MIC_MAIN        0       /* IN3L / DMIC1 (bottom main microphone) */
+#define HAKIOS_MIC_SECOND      1       /* IN4L / DMIC2 (second internal microphone) */
+#define HAKIOS_MIC_HEADSET     2       /* IN1L analog (headset microphone) */
+#define HAKIOS_MIC_DUAL        3       /* L: IN3L, R: IN4L */
+#define HAKIOS_MIC_DUAL_INVERT 4       /* L: IN4L, R: IN3L */
+
+struct hakios_mic_source {
+	uint32_t source;                /* one of HAKIOS_MIC_* */
+	uint32_t channels;              /* 1 or 2 (filled by GET) */
+};
+#define HAKIOS_MIC_GET_SOURCE _IOR('r', 3, struct hakios_mic_source)
+#define HAKIOS_MIC_SET_SOURCE _IOW('r', 4, struct hakios_mic_source)
+
+/*
  * ioctl(HAKIOS_AUDIO_GET_ROUTE) on /dev/hakios-audio: where what is written goes now. `jack': something is plugged into
  * the headphone jack; `headphones': the sound goes to it, not to the speakers (on the Galaxy S9 only with boot-arg
  * cs47l93_hp=1). `generation' counts the changes, so a reader that polls sees one it would otherwise miss.

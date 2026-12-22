@@ -103,3 +103,24 @@ RMS/peak 非零、`samples exactly 0` 远小于总样本数，就说明数据真
 - `drivers/audio/hakios.audio.c`：`/dev/hakios-mic` 的环与 `/dev/hakios-audio`。
 - `drivers/soc/exynos/hakios.exynos_acpm.c`：PMIC（ACPM）访问。
 - `docs/AUDIO.zh.md`：S9 的扬声器/耳机/麦克风完整记录（本次重构的事实来源）。
+
+## 10. gl990：补全三颗麦克风（2026-12-22，待实机验证）
+
+从 S10 原厂 AP 固件的 `vendor.img` 解包核对 `vendor/etc/mixer_paths.xml` 与 `vendor/etc/mixer_gains.xml`，S10 经 CS47L93 的物理麦克风共三颗：
+
+| 麦克风 | 芯片接口 / 供电 | 原厂路由 |
+|---|---|---|
+| 主麦 | `DMIC1 / IN3L / MICBIAS1A` | `dev-main-mic`（已通） |
+| 副麦 | `DMIC2 / IN4L / MICBIAS1B` | `dev-2nd-mic`、`dev-dual-mic` |
+| 耳机麦 | `IN1BL → IN1L / MICBIAS2A` | `dev-headset-mic` |
+
+原厂路径：`dev-dual-mic` 为左 `IN3L` / 右 `IN4L`，`dev-dual-invert-mic` 反向，`dev-headset-mic` 走 IN1L；录音增益 `IN3L/IN4L Digital Volume = 0x74`，耳机麦 `IN1L Volume` 模拟 PGA + `IN1L Digital Volume`；通话路径 `incall_nb-handset-mic` 用双麦、`incall_nb-speaker-mic` 用反向双麦、`incall_nb-dex-speaker-mic` 用副麦、`incall_nb-headset-mic` 用耳机麦。
+
+gl990 内核改动：
+- `drivers/audio/codec/hakios.cs47l93.c`：开机 `step_mic` 打开 `MICBIAS1B` 并配置 `IN4L/DMIC2`（OSR 3.072 MHz、增益、`IN4L_ENA`）；按需打开 `MICBIAS2 2.8 V`、`MICBIAS2A`、`IN1L`（模拟、Mux B/IN1BL、HPF、PGA、数字音量）；`apply_mic_source` 切换 AIF1TX1/TX2 与 `INPUT_ENABLES`，支持 `main/second/headset/dual/dual-invert`；新增引导参数 `cs47l93_mic2_vol`、`cs47l93_hs_pga`。DTS 供电值：MICVDD 3.0 V、MICBIAS1 1.8 V、MICBIAS2 2.8 V，`dmic-ref` 第三/四项为 1（MICBIAS1）。
+- `drivers/audio/hakios.audio.c` 与 `bsd/sys/hakios.audio.h`：`/dev/hakios-mic` 采集环扩成 2 声道容量；新增 `HAKIOS_MIC_GET_SOURCE` / `HAKIOS_MIC_SET_SOURCE` ioctl（`struct hakios_mic_source`，源 `0..4`，双麦输出 2 声道交织 L/R）；新增 `hakios_audio_input_put_stereo()`、`hakios_audio_input_channels()`、`hakios_audio_input_source()`；默认仍是主麦单声道；单声道源可热切换，双麦切换清空旧缓冲。
+- `drivers/audio/codec/hakios.cs35l40_abox.c`：WDMA1 仍采 2 slot；`mic_follow()` 根据 `hakios_audio_input_channels()` 输出单声道（取左 slot）或双声道交织；首秒日志打印源名称与左/右声道 RMS/peak/零样本数。
+- `userland/src/audio_plugin.c`：`Codec` 数据源扩展为 Bottom(main)/Top(second)/Headset；打开 `/dev/hakios-mic` 后用 ioctl 设置内核源；默认仍为 `imic`。
+- `userland/src/mic_test.c`（临时诊断工具，安装 `/bin/mic_test`）：直接读 `/dev/hakios-mic`，用法 `mic_test [SECONDS] [main|second|headset|dual|dual-invert]`，输出各声道 dBFS/peak/零样本占比；`audio_plugin` strict 打开列表已放行 `/redwood/bin/mic_test`、`/bin/mic_test`。
+- 产物（gl990 诊断版）：镜像 `dist/boot-beyond1lte-batt-c8-gpu-gl990.tar` 34,140,160 字节 sha256 `290cb0a8713c74153d0df81357d0a8575c44eaa34908124511d18092b687011a`；基底 `dist/boot-beyond1lte-batt-c8-gpu-gl990-base.tar` 34,119,680 字节 sha256 `66326d6ad11216c74eee0e88d5d49c9ca5c663277188146c35cd701900a43995`（ramdisk 14,954,496 字节 sha256 `0cc51488acc5155c7f2b2ccf76442b5d6b94b18c770ae9d7f06092210e1a5826`，612 条目，替换 `/lib/HakiosAudio.driver/HakiosAudio`、新增 `/bin/mic_test`）；kernel 16,921,776 字节 sha256 `6a6c94b25342b82c0dae8736d40219a67335add12dd83dec3c4422305884f358`（33 条已知 warning、0 error）；`/lib/HakiosAudio.driver/HakiosAudio` 69,144 字节 sha256 `263449569b917cbc2c3c24e0162480e7dc44267401a32f372e467d6e033240a4`；`/bin/mic_test` 66,672 字节 sha256 `f395eec090b05efd984657815f50131eb4a5468b50b556bdc58af844d9b19972`；`libhakios.dylib`/`libhakios.sb.dylib` 与 gl989 相同。
+- 待实机验证：`mic_test 3 main/ second/headset/dual` 分别对不同位置发声，确认各源非零且双麦左右声道不同；确认后清理临时日志/诊断并打 `bootable-glNNN` tag。耳机播放（OUT2/UAIF0）和听筒/扬声器路由仍属后续输出路由任务。

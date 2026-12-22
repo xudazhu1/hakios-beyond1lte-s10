@@ -677,14 +677,36 @@ step_clocks(void)
 #define LDO2_CONTROL_1          0x0213  /* LDO2_VSEL [10:5] */
 #define MIC_BIAS_CTRL_1         0x0218  /* MICB1_ENA 0, BYPASS 1, DISCH 2, RATE 3, LVL [8:5], EXT_CAP 15 */
 #define MIC_BIAS_CTRL_5         0x021C  /* MICB1A_ENA 0, MICB1A_DISCH 1, MICB1B 4-5, MICB1C 8-9 */
-#define INPUT_ENABLES           0x0300  /* IN3L_ENA 5 */
+#define INPUT_ENABLES           0x0300  /* IN1L_ENA 1, IN3L_ENA 5, IN4L_ENA 7 */
 #define INPUT_ENABLES_STATUS    0x0301
+#define IN1L_CONTROL            0x0310  /* HPF 15, MODE 10 (0 analog, 1 digital), PGA vol [7:1] (0x40..0x5f) */
+#define ADC_DIGITAL_VOLUME_1L   0x0311  /* Mux B 14, IN1L_SE 13, mute 8, digital vol [7:0] (0x80 = 0 dB) */
 #define IN3L_CONTROL            0x0320  /* IN3L_HPF 15, IN3_DMIC_SUP [12:11] */
 #define ADC_DIGITAL_VOLUME_3L   0x0321  /* IN_VU 9, IN3L_MUTE 8, IN3L_DIG_VOL [7:0] */
 #define DMIC3L_CONTROL          0x0322  /* IN3_OSR [10:8]: 5 is 3.072 MHz */
+#define IN4L_CONTROL            0x0328  /* IN4L_HPF 15, IN4_DMIC_SUP [12:11] */
+#define ADC_DIGITAL_VOLUME_4L   0x0329  /* IN4L_MUTE 8, IN4L_DIG_VOL [7:0] */
+#define DMIC4L_CONTROL          0x032A  /* IN4_OSR [10:8]: 5 is 3.072 MHz */
+#define MIC_BIAS_CTRL_2         0x0219  /* MICBIAS2 base: LVL [8:5], EXT_CAP 15, ENA 0 */
+#define MIC_BIAS_CTRL_6         0x021E  /* MICBIAS2A/2B switches: MICB2A_ENA 0, MICB2A_DISCH 1, MICB2B 4-5 */
+#define IN1L_ENA                0x0002
+#define IN3L_ENA                0x0020
+#define IN4L_ENA                0x0080
+#define MIC_BIAS_SWITCHES       0x00A2  /* IN1L, IN3L, IN4L */
+#define SRC_IN1L                0x10
+#define SRC_IN3L                0x14
+#define SRC_IN4L                0x16
+#define AIF1TX1MIX_INPUT_1_SOURCE 0x0700
+#define AIF1TX2MIX_INPUT_1_SOURCE 0x0708
 
 static uint32_t mic_vol = 0x90;
+static uint32_t mic2_vol = 0x90;        /* IN4L digital volume: 0x80 = 0 dB, 0.5 dB a step */
+static uint32_t hs_pga = 0x4C;          /* IN1L analog PGA: 0x40 = 0 dB, 1 dB a step (0x4C = 12 dB) */
 static bool mic_on;
+static bool aif_on;
+static bool hs_mic_ready;               /* MICBIAS2/2A and IN1L configured */
+static uint32_t mic_source_wanted = HAKIOS_MIC_MAIN;
+static volatile uint32_t mic_source_active = 0xffffffffu;
 
 static bool
 step_mic(void)
@@ -698,7 +720,7 @@ step_mic(void)
 	delay(3000);
 	if (!set("MIC_BIAS_CTRL_1 (MICBIAS1 1.8 V, external cap, on)", MIC_BIAS_CTRL_1, 0x8000 | 0x01E0 | 0x000B,
 	    0x8000 | 3u << 5 | 0x0001) ||
-	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A on, active discharge)", MIC_BIAS_CTRL_5, 0x0003, 0x0003)) {
+	    !set("MIC_BIAS_CTRL_5 (MICBIAS1A and MICBIAS1B on, active discharge)", MIC_BIAS_CTRL_5, 0x0033, 0x0033)) {
 		return false;
 	}
 	delay(5000);
@@ -706,14 +728,114 @@ step_mic(void)
 	    !set("DMIC3L_CONTROL (OSR 3.072 MHz)", DMIC3L_CONTROL, 0x0700, 5u << 8) ||
 	    update(ADC_DIGITAL_VOLUME_3L, 0x03FF, (uint16_t)(0x0200 | (mic_vol & 0xFF))) != 0 ||      /* IN_VU reads 0 */
 	    !set("ADC_DIGITAL_VOLUME_3L (unmuted; IN_VU taken)", ADC_DIGITAL_VOLUME_3L, 0x01FF, (uint16_t)(mic_vol & 0xFF)) ||
-	    !set("INPUT_ENABLES (IN3L)", INPUT_ENABLES, 0x0020, 0x0020)) {
+	    !set("IN4L_CONTROL (HPF, DMIC clock from MICBIAS1)", IN4L_CONTROL, 0x8000 | 0x1800, 0x8000 | 1u << 11) ||
+	    !set("DMIC4L_CONTROL (OSR 3.072 MHz)", DMIC4L_CONTROL, 0x0700, 5u << 8) ||
+	    !set("ADC_DIGITAL_VOLUME_4L (unmuted, digital volume)", ADC_DIGITAL_VOLUME_4L, 0x01FF, (uint16_t)(mic2_vol & 0xFF)) ||
+	    !set("INPUT_ENABLES (IN3L)", INPUT_ENABLES, IN3L_ENA, IN3L_ENA)) {
 		return false;
 	}
 	delay(20000);
 	(void)reg_read(INPUT_ENABLES_STATUS, &status);
-	say("cs47l93: 5: INPUT_ENABLES_STATUS %04x (IN3L's bit 5 %s)\n", status, (status & 0x20) ? "on" : "NOT on");
+	say("cs47l93: 5: INPUT_ENABLES_STATUS %04x (IN3L's bit 5 %s, IN4L's bit 7 %s)\n", status,
+	    (status & IN3L_ENA) ? "on" : "NOT on", (status & IN4L_ENA) ? "on" : "NOT on");
 	mic_on = true;
 	return true;
+}
+
+/* the headset microphone's analog front end: MICBIAS2 2.8 V (MICVDD 3.0 V), MICBIAS2A, IN1BL -> IN1L */
+static bool
+ensure_headset_mic(void)
+{
+	if (hs_mic_ready) {
+		return true;
+	}
+	if (!set("MIC_BIAS_CTRL_2 (MICBIAS2 2.8 V, external cap, on)", MIC_BIAS_CTRL_2, 0x8000 | 0x01E0 | 0x000B,
+	    0x8000 | 13u << 5 | 0x0001) ||
+	    !set("MIC_BIAS_CTRL_6 (MICBIAS2A on, active discharge)", MIC_BIAS_CTRL_6, 0x0003, 0x0003)) {
+		return false;
+	}
+	delay(2000);
+	if (!set("IN1L_CONTROL (analog, HPF, PGA gain)", IN1L_CONTROL, 0x8000 | 0x0400 | 0x00FE,
+	    0x8000 | (uint16_t)((hs_pga & 0x7F) << 1)) ||
+	    !set("ADC_DIGITAL_VOLUME_1L (Mux B/IN1BL, unmuted, 0 dB)", ADC_DIGITAL_VOLUME_1L, 0x41FF, 0x4000 | 0x0080)) {
+		return false;
+	}
+	delay(2000);
+	hs_mic_ready = true;
+	return true;
+}
+
+static const char *
+mic_source_name(uint32_t source)
+{
+	switch (source) {
+	case HAKIOS_MIC_MAIN:        return "main";
+	case HAKIOS_MIC_SECOND:      return "second";
+	case HAKIOS_MIC_HEADSET:     return "headset";
+	case HAKIOS_MIC_DUAL:        return "dual";
+	case HAKIOS_MIC_DUAL_INVERT: return "dual-invert";
+	default:                     return "?";
+	}
+}
+
+/* choose the codec's microphone route; called at boot and from /dev/hakios-mic's ioctl */
+static bool
+apply_mic_source(uint32_t source)
+{
+	uint16_t tx1, tx2, enables;
+
+	switch (source) {
+	case HAKIOS_MIC_MAIN:
+		tx1 = tx2 = SRC_IN3L;
+		enables = IN3L_ENA;
+		break;
+	case HAKIOS_MIC_SECOND:
+		tx1 = tx2 = SRC_IN4L;
+		enables = IN4L_ENA;
+		break;
+	case HAKIOS_MIC_HEADSET:
+		if (!ensure_headset_mic()) {
+			return false;
+		}
+		tx1 = tx2 = SRC_IN1L;
+		enables = IN1L_ENA;
+		break;
+	case HAKIOS_MIC_DUAL:
+		tx1 = SRC_IN3L;
+		tx2 = SRC_IN4L;
+		enables = IN3L_ENA | IN4L_ENA;
+		break;
+	case HAKIOS_MIC_DUAL_INVERT:
+		tx1 = SRC_IN4L;
+		tx2 = SRC_IN3L;
+		enables = IN3L_ENA | IN4L_ENA;
+		break;
+	default:
+		return false;
+	}
+	if (!set("AIF1TX1MIX source (microphone)", AIF1TX1MIX_INPUT_1_SOURCE, 0x00FF, tx1) ||
+	    !set("AIF1TX2MIX source (microphone)", AIF1TX2MIX_INPUT_1_SOURCE, 0x00FF, tx2) ||
+	    !set("INPUT_ENABLES (microphone source)", INPUT_ENABLES, MIC_BIAS_SWITCHES, enables)) {
+		return false;
+	}
+	if (mic_source_active != source) {
+		mic_source_active = source;
+		say("cs47l93: microphone source %s (AIF1TX1 %02x, AIF1TX2 %02x)\n", mic_source_name(source), tx1, tx2);
+	}
+	return true;
+}
+
+bool
+hakios_cs47l93_mic_select(uint32_t source)
+{
+	if (source > HAKIOS_MIC_DUAL_INVERT) {
+		return false;
+	}
+	mic_source_wanted = source;
+	if (!aif_on) {
+		return true;            /* step_aif applies it once AIF1 is up */
+	}
+	return apply_mic_source(source);
 }
 
 /* ---- step 6: AIF1, ABOX's UAIF0 -------------------------------------------------------------------------------------- */
@@ -741,14 +863,9 @@ step_mic(void)
 #define AIF1_RX_ENABLES         0x051A
 #define OUT2LMIX_INPUT_1_SOURCE 0x0690
 #define OUT2RMIX_INPUT_1_SOURCE 0x0698
-#define AIF1TX1MIX_INPUT_1_SOURCE 0x0700
-#define AIF1TX2MIX_INPUT_1_SOURCE 0x0708
-#define SRC_IN3L                0x14
 #define SRC_AIF1RX1             0x20
 #define SRC_AIF1RX2             0x21
 #define MIX_0DB                 0x80    /* 0x40 << 1 */
-
-static bool aif_on;
 
 static bool
 step_aif(void)
@@ -778,7 +895,10 @@ step_aif(void)
 		return false;
 	}
 	aif_on = true;
-	say("cs47l93: 6: AIF1 sends IN3L (the main microphone) on both slots once UAIF0 clocks it: \"abox rec S\" records it\n");
+	if (!apply_mic_source(mic_source_wanted)) {
+		return false;
+	}
+	say("cs47l93: 6: AIF1 sends the selected microphone on both slots once UAIF0 clocks it: \"abox rec S\" records it\n");
 	return true;
 }
 
@@ -1084,6 +1204,12 @@ cs47l93_init(void)
 	}
 	if (PE_parse_boot_argn("cs47l93_mic_vol", &div, sizeof(div)) && div <= 0xBF) {
 		mic_vol = div;          /* IN3L's digital volume: 0x80 is 0 dB, 0.5 dB a step; at most +31.5 dB */
+	}
+	if (PE_parse_boot_argn("cs47l93_mic2_vol", &div, sizeof(div)) && div <= 0xBF) {
+		mic2_vol = div;         /* IN4L's digital volume */
+	}
+	if (PE_parse_boot_argn("cs47l93_hs_pga", &div, sizeof(div)) && div >= 0x40 && div <= 0x5f) {
+		hs_pga = div;           /* IN1L's analog PGA: 0x40 is 0 dB, 1 dB a step */
 	}
 	PE_parse_boot_argn("cs47l93_hp", &hp_enabled, sizeof(hp_enabled));
 	if (PE_parse_boot_argn("cs47l93_hp_vol", &div, sizeof(div)) && div <= 0x80) {

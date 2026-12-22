@@ -384,11 +384,13 @@ static const struct cdevsw audio_cdevsw = {
 
 /*
  * What the microphone hears goes into a ring, and the device gives it to Darwin's audio server: 16-bit samples, one
- * channel, 48 kHz. A read never waits: it gives what has come, keeping the reader about 40 ms behind the microphone,
- * and nothing until that much is there; the audio server makes up the rest with silence. (Moved here from hakios.mic.c,
- * which had it for the POCO's microphone alone, when the Galaxy S9's came: the same numbers.)
+ * channel (or two interleaved channels for the dual-microphone sources), 48 kHz. A read never waits: it gives what has
+ * come, keeping the reader about 40 ms behind the microphone, and nothing until that much is there; the audio server
+ * makes up the rest with silence. (Moved here from hakios.mic.c, which had it for the POCO's microphone alone, when the
+ * Galaxy S9's came: the same numbers.)
  */
 #define IN_RING_FRAMES          16384           /* 341 ms; a power of two */
+#define IN_CHANNELS_MAX         2
 #define IN_KEEP                 1920            /* 40 ms: how far behind the microphone a reader is kept */
 #define IN_MOST                 4800            /* 100 ms: more than this waiting, and the oldest is skipped */
 
@@ -398,19 +400,69 @@ static uint64_t in_read;                        /* frames taken from it (one rea
 static bool in_primed;                          /* the reader is IN_KEEP behind; false after it ran dry */
 static uint64_t in_skipped, in_dry;             /* frames skipped, reads that found too little, since begin */
 static volatile uint32_t in_open;               /* the device is open */
+static volatile uint32_t in_source = HAKIOS_MIC_MAIN;   /* HAKIOS_MIC_* */
+static volatile uint32_t in_channels = 1;               /* 1, or 2 for DUAL / DUAL_INVERT */
+
+static uint32_t
+input_channels_for(uint32_t source)
+{
+	return (source == HAKIOS_MIC_DUAL || source == HAKIOS_MIC_DUAL_INVERT) ? 2 : 1;
+}
 
 void
 hakios_audio_input_put(const int16_t *samples, uint32_t count)
 {
+	uint32_t ch = in_channels;
 	uint64_t at = in_written;
 
 	if (in_ring == NULL) {
 		return;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		in_ring[(at + i) % IN_RING_FRAMES] = samples[i];
+		uint64_t at_frame = (at + i) % IN_RING_FRAMES;
+
+		if (ch == 2) {
+			in_ring[at_frame * 2] = samples[i];
+			in_ring[at_frame * 2 + 1] = samples[i];
+		} else {
+			in_ring[at_frame] = samples[i];
+		}
 	}
 	__atomic_store_n(&in_written, at + count, __ATOMIC_RELEASE);
+}
+
+void
+hakios_audio_input_put_stereo(const int16_t *frames, uint32_t count)
+{
+	uint32_t ch = in_channels;
+	uint64_t at = in_written;
+
+	if (in_ring == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t at_frame = (at + i) % IN_RING_FRAMES;
+
+		if (ch == 2) {
+			in_ring[at_frame * 2] = frames[2 * i];
+			in_ring[at_frame * 2 + 1] = frames[2 * i + 1];
+		} else {
+			in_ring[at_frame] = frames[2 * i];
+		}
+	}
+	__atomic_store_n(&in_written, at + count, __ATOMIC_RELEASE);
+}
+
+uint32_t
+hakios_audio_input_channels(void)
+{
+	return in_channels;
+}
+
+uint32_t
+hakios_audio_input_source(void)
+{
+	return in_source;
 }
 
 bool
@@ -437,13 +489,15 @@ hakios_audio_input_counts(uint64_t *skipped, uint64_t *dry)
 static int
 input_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
+	uint32_t ch = in_channels;
+	uint32_t frame_bytes = ch * (uint32_t)sizeof(int16_t);
 	uint64_t written = __atomic_load_n(&in_written, __ATOMIC_ACQUIRE), avail, want;
 	int error = 0;
 
-	if (in_ring == NULL || uio_resid(uio) < 2) {
+	if (in_ring == NULL || uio_resid(uio) < (user_ssize_t)frame_bytes) {
 		return 0;
 	}
-	want = (uint64_t)uio_resid(uio) / 2;
+	want = (uint64_t)uio_resid(uio) / frame_bytes;
 	avail = written - in_read;
 	if (avail > IN_MOST) {
 		in_skipped += avail - IN_KEEP;
@@ -464,7 +518,7 @@ input_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		uint64_t at = in_read % IN_RING_FRAMES, n = want < avail ? want : avail;
 
 		n = n < IN_RING_FRAMES - at ? n : IN_RING_FRAMES - at;
-		error = uiomove((caddr_t)&in_ring[at], (int)(n * 2), uio);
+		error = uiomove((caddr_t)&in_ring[at * ch], (int)(n * frame_bytes), uio);
 		in_read += n;
 		want -= n;
 		avail -= n;
@@ -487,11 +541,44 @@ input_close(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 	return 0;
 }
 
+static int
+input_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	struct hakios_mic_source *source = (struct hakios_mic_source *)data;
+	uint32_t wanted, channels;
+
+	if (data == NULL) {
+		return EINVAL;
+	}
+	if (command == HAKIOS_MIC_GET_SOURCE) {
+		source->source = in_source;
+		source->channels = in_channels;
+		return 0;
+	}
+	if (command != HAKIOS_MIC_SET_SOURCE) {
+		return ENOTTY;
+	}
+	wanted = source->source;
+	if (wanted > HAKIOS_MIC_DUAL_INVERT) {
+		return EINVAL;
+	}
+	channels = input_channels_for(wanted);
+	if (!hakios_cs47l93_mic_select(wanted)) {
+		return ENODEV;
+	}
+	in_source = wanted;
+	in_channels = channels;
+	in_primed = false;
+	in_read = __atomic_load_n(&in_written, __ATOMIC_ACQUIRE);      /* drop what the old source left */
+	return 0;
+}
+
 /*
  * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-mic is opened only by root and by the audio
  * server that hosts CoreAudio's HAL and HakiosAudio.driver (mediaserverd on 16.5, audiomxd on 27)
  */
-static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd", NULL };
+static const char *const input_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/audiomxd", "/redwood/bin/voicd",
+	"/redwood/bin/mic_test", "/bin/mic_test", NULL };
 
 static int
 input_open_strict(dev_t dev, int flags, int type, struct proc *p)
@@ -504,7 +591,7 @@ input_open_strict(dev_t dev, int flags, int type, struct proc *p)
 
 static const struct cdevsw input_cdevsw = {
 	.d_open = input_open_strict, .d_close = input_close, .d_read = input_read, .d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = input_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
@@ -517,7 +604,7 @@ hakios_audio_input_create(const char *source)
 	if (made) {
 		return true;
 	}
-	in_ring = kalloc_data(IN_RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
+	in_ring = kalloc_data(IN_RING_FRAMES * IN_CHANNELS_MAX * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	major = cdevsw_add(-1, &input_cdevsw);
 	if (in_ring == NULL || major < 0 ||
 	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {

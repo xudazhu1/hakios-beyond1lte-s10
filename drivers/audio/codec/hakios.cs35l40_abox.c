@@ -172,9 +172,24 @@ static bool mic_live, mic_refused;              /* WDMA1 runs; it did not start:
 static uint32_t mic_count;
 static vm_offset_t mic_ring;
 static uint32_t mic_last;                       /* how far into the ring the samples have been taken */
-static uint64_t mic_frames, mic_squares, mic_began_us, mic_said_us;
-static uint32_t mic_peak, mic_zeroes;
-static int16_t mic_mono[MIC_PERIOD_BYTES / MIC_FRAME_BYTES];
+static uint64_t mic_frames, mic_began_us, mic_said_us;
+static uint64_t mic_squares[2];
+static uint32_t mic_peaks[2], mic_zeroes[2];
+static uint32_t mic_channels = 1;               /* selected when the capture starts */
+static int16_t mic_pcm[MIC_PERIOD_BYTES / MIC_FRAME_BYTES * 2];     /* mono samples or interleaved L/R */
+
+static const char *
+mic_source_name(uint32_t source)
+{
+	switch (source) {
+	case HAKIOS_MIC_MAIN:        return "main";
+	case HAKIOS_MIC_SECOND:      return "second";
+	case HAKIOS_MIC_HEADSET:     return "headset";
+	case HAKIOS_MIC_DUAL:        return "dual";
+	case HAKIOS_MIC_DUAL_INVERT: return "dual-invert";
+	default:                     return "?";
+	}
+}
 
 static uint32_t
 mic_isqrt(uint64_t v)
@@ -200,6 +215,8 @@ static void
 mic_stop(const char *why)
 {
 	uint32_t i;
+	uint64_t squares;
+	uint32_t divisor;
 
 	if (!mic_live) {
 		return;
@@ -210,12 +227,23 @@ mic_stop(const char *why)
 	for (i = 0; i < 100 && (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS); i++) {
 		delay(1000);
 	}
-	say("cs35l40_abox: mic: %s: %llu.%02llu s heard (RMS %u, peak %u of 32768, %u samples exactly 0); WDMA1 %s "
-	    "(STATUS %08x), UAIF0 STATUS %08x\n", why, mic_frames / HAKIOS_AUDIO_RATE,
-	    mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
-	    mic_frames ? mic_isqrt(mic_squares / mic_frames) : 0, mic_peak, mic_zeroes,
-	    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
-	    rd(g_abox, UAIF0_STATUS));
+	squares = mic_squares[0] + (mic_channels == 2 ? mic_squares[1] : 0);
+	divisor = mic_frames * mic_channels;
+	if (mic_channels == 2) {
+		say("cs35l40_abox: mic: %s: %s, 2 channels: L RMS %u peak %u zeros %u; R RMS %u peak %u zeros %u; "
+		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(hakios_audio_input_source()),
+		    mic_frames ? mic_isqrt(mic_squares[0] / mic_frames) : 0, mic_peaks[0], mic_zeroes[0],
+		    mic_frames ? mic_isqrt(mic_squares[1] / mic_frames) : 0, mic_peaks[1], mic_zeroes[1],
+		    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
+		    rd(g_abox, UAIF0_STATUS));
+	} else {
+		say("cs35l40_abox: mic: %s: %s, %llu.%02llu s heard (RMS %u, peak %u of 32768, %u samples exactly 0); "
+		    "WDMA1 %s (STATUS %08x), UAIF0 STATUS %08x\n", why, mic_source_name(hakios_audio_input_source()),
+		    mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
+		    divisor ? mic_isqrt(squares / divisor) : 0, mic_peaks[0], mic_zeroes[0],
+		    (rd(g_abox, W1(WDMA_STATUS)) & WDMA_PROGRESS) ? "has NOT stopped" : "stopped", rd(g_abox, W1(WDMA_STATUS)),
+		    rd(g_abox, UAIF0_STATUS));
+	}
 }
 
 static bool
@@ -226,7 +254,9 @@ mic_start(void)
 	uint32_t v;
 
 	mic_count++;
-	say("cs35l40_abox: mic: iOS listens (%u): UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, into /dev/hakios-mic\n", mic_count);
+	mic_channels = hakios_audio_input_channels() == 2 ? 2 : 1;
+	say("cs35l40_abox: mic: iOS listens (%u): source %s, %u channel(s): UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, into /dev/hakios-mic\n",
+	    mic_count, mic_source_name(hakios_audio_input_source()), mic_channels);
 	if (mic_ring == 0) {
 		mic_ring = hakios_physmap_wc(MIC_RING_PA, MIC_RING_BYTES);
 	}
@@ -289,9 +319,11 @@ mic_start(void)
 	say("cs35l40_abox: mic: WDMA1 runs (STATUS %08x after %llu us): UAIF0 -> NSRC0 -> SIFM0 -> WDMA1, the ring at %08x\n",
 	    status, now_us() - start, (uint32_t)MIC_RING_PA);
 	mic_last = 0;
-	mic_frames = mic_squares = 0;
-	mic_peak = mic_zeroes = 0;
+	mic_frames = 0;
 	mic_began_us = mic_said_us = now_us();
+	mic_squares[0] = mic_squares[1] = 0;
+	mic_peaks[0] = mic_peaks[1] = 0;
+	mic_zeroes[0] = mic_zeroes[1] = 0;
 	hakios_audio_input_begin();
 	mic_live = true;
 	return true;
@@ -318,24 +350,48 @@ mic_follow(void)
 		if (bytes == 0) {
 			break;
 		}
-		bytes = bytes > sizeof(mic_mono) * 2 ? (uint32_t)sizeof(mic_mono) * 2 : bytes;
+		bytes = bytes > sizeof(mic_pcm) ? (uint32_t)sizeof(mic_pcm) : bytes;
 		frames = bytes / MIC_FRAME_BYTES;
-		for (uint32_t i = 0; i < frames; i++) {
-			int32_t s = stereo[2 * i];
-			uint32_t a = (uint32_t)(s < 0 ? -s : s);
+		if (mic_channels == 2) {
+			for (uint32_t i = 0; i < frames; i++) {
+				int32_t l = stereo[2 * i], r = stereo[2 * i + 1];
+				uint32_t al = (uint32_t)(l < 0 ? -l : l), ar = (uint32_t)(r < 0 ? -r : r);
 
-			mic_mono[i] = (int16_t)s;
-			mic_squares += (uint64_t)((int64_t)s * s);
-			mic_peak = a > mic_peak ? a : mic_peak;
-			mic_zeroes += s == 0;
+				mic_pcm[2 * i] = (int16_t)l;
+				mic_pcm[2 * i + 1] = (int16_t)r;
+				mic_squares[0] += (uint64_t)((int64_t)l * l);
+				mic_squares[1] += (uint64_t)((int64_t)r * r);
+				mic_peaks[0] = al > mic_peaks[0] ? al : mic_peaks[0];
+				mic_peaks[1] = ar > mic_peaks[1] ? ar : mic_peaks[1];
+				mic_zeroes[0] += l == 0;
+				mic_zeroes[1] += r == 0;
+			}
+			hakios_audio_input_put_stereo(mic_pcm, frames);
+		} else {
+			for (uint32_t i = 0; i < frames; i++) {
+				int32_t s = stereo[2 * i];
+				uint32_t a = (uint32_t)(s < 0 ? -s : s);
+
+				mic_pcm[i] = (int16_t)s;
+				mic_squares[0] += (uint64_t)((int64_t)s * s);
+				mic_peaks[0] = a > mic_peaks[0] ? a : mic_peaks[0];
+				mic_zeroes[0] += s == 0;
+			}
+			hakios_audio_input_put(mic_pcm, frames);
 		}
-		hakios_audio_input_put(mic_mono, frames);
 		mic_frames += frames;
 		mic_last = (mic_last + frames * MIC_FRAME_BYTES) % MIC_RING_BYTES;
 	}
 	if (mic_count == 1 && mic_said_us != 0 && now_us() - mic_said_us >= 1000000) {
-		say("cs35l40_abox: mic: its first second: RMS %u, peak %u (of 32768), %u samples exactly 0\n",
-		    mic_frames ? mic_isqrt(mic_squares / mic_frames) : 0, mic_peak, mic_zeroes);
+		if (mic_channels == 2) {
+			say("cs35l40_abox: mic: first second: L RMS %u peak %u zeros %u; R RMS %u peak %u zeros %u\n",
+			    mic_frames ? mic_isqrt(mic_squares[0] / mic_frames) : 0, mic_peaks[0], mic_zeroes[0],
+			    mic_frames ? mic_isqrt(mic_squares[1] / mic_frames) : 0, mic_peaks[1], mic_zeroes[1]);
+		} else {
+			say("cs35l40_abox: mic: first second: source %s, RMS %u, peak %u (of 32768), %u samples exactly 0\n",
+			    mic_source_name(hakios_audio_input_source()),
+			    mic_frames ? mic_isqrt(mic_squares[0] / mic_frames) : 0, mic_peaks[0], mic_zeroes[0]);
+		}
 		mic_said_us = 0;
 	}
 }

@@ -379,6 +379,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -framework CoreFoundation -framework AVFoundation -lobjc -o obj/record_test src/record_test.c &&
 			{ ${LDID:-ldid} -Ssrc/record_test.entitlements obj/record_test 2>/dev/null ||
 			  echo "build.sh: no ldid: record_test is unsigned, and the system may not let it record"; }
+		# gl990 bring-up: select a microphone source on /dev/hakios-mic and report per-channel levels
+		$DYN -framework CoreFoundation -o obj/mic_test src/mic_test.c
 		$DYN -o obj/cpu_test src/cpu_test.c
 		# the Galaxy S9's GPU through HakiosMali, without Mesa (src/mali_test.c)
 		$DYN -framework IOKit -o obj/mali_test src/mali_test.c
@@ -766,6 +768,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/mfc_http ] && cp obj/mfc_http root/bin/
 	[ -f obj/camera_avtest ] && cp obj/camera_avtest root/bin/
 	[ -f obj/record_test ] && cp obj/record_test root/bin/
+	[ -f obj/mic_test ] && cp obj/mic_test root/bin/
 	# The same binary as the application below, under /redwood/bin, for its --layer mode:
 	# a CAMetalLayer with no window and no UIKit, driven once. That mode cannot say whether
 	# a frame reaches the panel, and it answers the two questions that come before it -- does

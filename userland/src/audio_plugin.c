@@ -238,7 +238,9 @@ static struct device devices[] = {
  * has them as a data source control on the input, which the HAL answers those properties from. There
  * is one microphone here, at the bottom: 'imic', the iPhone's internal (bottom) one.
  */
-#define MIC_SOURCE              'imic'
+#define MIC_SOURCE_MAIN         'imic'
+#define MIC_SOURCE_SECOND       'tmic'
+#define MIC_SOURCE_HEADSET      'lmic'
 #define MANUFACTURER            CFSTR("redwood")
 /* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
 #define TIMESTAMP_PERIOD        16384
@@ -252,6 +254,8 @@ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched 
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
 static Boolean route_known;             /* the kernel answers HAKIOS_AUDIO_GET_ROUTE: the speaker has a jack */
 static struct hakios_audio_route route; /* what it answered last */
+static int mic = -1;                    /* /dev/hakios-mic */
+static UInt32 mic_source_id = MIC_SOURCE_MAIN;
 
 static void
 say(const char *format, ...)
@@ -267,6 +271,43 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+}
+
+static const char *
+mic_source_name(UInt32 source)
+{
+	switch (source) {
+	case MIC_SOURCE_MAIN:    return "Bottom";
+	case MIC_SOURCE_SECOND:  return "Top";
+	case MIC_SOURCE_HEADSET: return "Headset";
+	default:                 return "?";
+	}
+}
+
+static int
+mic_source_kernel(UInt32 source)
+{
+	switch (source) {
+	case MIC_SOURCE_MAIN:    return HAKIOS_MIC_MAIN;
+	case MIC_SOURCE_SECOND:  return HAKIOS_MIC_SECOND;
+	case MIC_SOURCE_HEADSET: return HAKIOS_MIC_HEADSET;
+	default:                 return -1;
+	}
+}
+
+/* Tell the kernel which microphone the Codec input uses; only while /dev/hakios-mic is open. */
+static void
+mic_source_apply(void)
+{
+	struct hakios_mic_source source = { (uint32_t)mic_source_kernel(mic_source_id), 0 };
+
+	if (mic < 0 || source.source > HAKIOS_MIC_DUAL_INVERT) {
+		return;
+	}
+	if (ioctl(mic, HAKIOS_MIC_SET_SOURCE, &source) < 0) {
+		say("hakios: audio: microphone source %s could not be set (%s)\n", mic_source_name(mic_source_id),
+		    strerror(errno));
+	}
 }
 
 /* The volume control's scale: a straight line of decibels over VOLUME_RANGE_DB. */
@@ -523,12 +564,26 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			WORD(0);
 			break;
 		case kAudioSelectorControlPropertyCurrentItem:
+			WORD(mic_source_id);
+			break;
 		case kAudioSelectorControlPropertyAvailableItems:
-			WORD(MIC_SOURCE);
+			LIST(MIC_SOURCE_MAIN);
+			LIST(MIC_SOURCE_SECOND);
+			LIST(MIC_SOURCE_HEADSET);
 			break;
 		case kAudioSelectorControlPropertyItemName:
-			if (qualifier_size == sizeof(UInt32) && qualifier != NULL && *(const UInt32 *)qualifier == MIC_SOURCE) {
-				STRING(CFSTR("Bottom"));
+			if (qualifier_size == sizeof(UInt32) && qualifier != NULL) {
+				STRING(CFSTR(""));
+				v.u.string = NULL;
+				v.size = sizeof(CFStringRef);
+				switch (*(const UInt32 *)qualifier) {
+				case MIC_SOURCE_MAIN:    v.u.string = CFSTR("Bottom"); break;
+				case MIC_SOURCE_SECOND:  v.u.string = CFSTR("Top"); break;
+				case MIC_SOURCE_HEADSET: v.u.string = CFSTR("Headset"); break;
+				}
+				if (v.u.string == NULL) {
+					STRING(CFSTR(""));
+				}
 			} else {
 				STRING(CFSTR(""));
 			}
@@ -857,9 +912,19 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		return 0;
 	}
 	if (object == OBJECT_CODEC_SOURCE) {
-		/* the one microphone there is */
-		return size == sizeof(UInt32) ? (*(const UInt32 *)data == MIC_SOURCE ? 0 : kAudioHardwareIllegalOperationError) :
-		       kAudioHardwareBadPropertySizeError;
+		/* the microphones there are: Bottom (main), Top (second), Headset */
+		UInt32 wanted;
+
+		if (size != sizeof(UInt32)) {
+			return kAudioHardwareBadPropertySizeError;
+		}
+		wanted = *(const UInt32 *)data;
+		if (wanted != MIC_SOURCE_MAIN && wanted != MIC_SOURCE_SECOND && wanted != MIC_SOURCE_HEADSET) {
+			return kAudioHardwareIllegalOperationError;
+		}
+		mic_source_id = wanted;
+		mic_source_apply();
+		return 0;
 	}
 	if (address->mSelector == kAudioStreamPropertyIsActive) {
 		if (size != sizeof(UInt32)) {
@@ -890,7 +955,6 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
  * listens only while it is open. A read gives what has come and never waits; what it does not
  * give is silence. Said when it starts and stops, with how much came.
  */
-static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static int mic_peak;
 
@@ -900,7 +964,9 @@ codec_open(void)
 	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
 	mic_frames = mic_heard = mic_short = 0;
 	mic_peak = 0;
-	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
+	mic_source_apply();
+	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s, source %s)\n", mic < 0 ? strerror(errno) : "open",
+	    mic_source_name(mic_source_id));
 }
 
 static void
