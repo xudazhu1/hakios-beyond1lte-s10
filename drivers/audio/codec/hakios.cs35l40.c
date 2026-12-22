@@ -707,7 +707,7 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 	const struct dsp_fw *fw = right ? &dsp_fw_bot : &dsp_fw_rcv;
 	uint32_t clk = 0, sysid = 0, alg_xm_base = 0, alg_ym_base = 0, ccm = 0;
 	uint32_t cal[4] = { 0, 0, 0, 0 };
-	uint32_t enable = 0, state = 0, halo = 0, mbox = 0;
+	uint32_t enable = 0, state = 0, halo = 0, mbox = 0, pcm_set = 0, pcm_cap = 0;
 
 	if (cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0) != 0) {
 		say("cs35l40: %s: DSP core disable write failed\n", name);
@@ -734,20 +734,22 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 	if (!dsp_write_cal(addr, alg_xm_base, name, cal)) {
 		goto fail;
 	}
-	cap_trim_dsp(addr, right);
 	if (cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP) != 0) {
 		say("cs35l40: %s: DSP PCM source switch failed\n", name);
 		goto fail;
 	}
+	(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &pcm_set);
+	cap_trim_dsp(addr, right);
+	(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &pcm_cap);
 	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + alg_xm_base * 4u, &enable);
 	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + (alg_xm_base + 2u) * 4u, &state);
 	(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
 	(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
 	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &ccm);
 	say("cs35l40: %s: DSP prepared: alg %x/%x/%x cal %u/%u/%u/%u ccm %08x clk %08x sysid %08x "
-	    "CSPL_ENABLE %08x STATE %08x HALO_STATE %08x MBOX %08x\n",
+	    "CSPL_ENABLE %08x STATE %08x HALO_STATE %08x MBOX %08x PCM1_SRC set %08x cap %08x\n",
 	    name, 0xcd, alg_xm_base, alg_ym_base, cal[0], cal[1], cal[2], cal[3], ccm, clk, sysid,
-	    enable & 0xffffffu, state & 0xffffffu, halo & 0xffffffu, mbox);
+	    enable & 0xffffffu, state & 0xffffffu, halo & 0xffffffu, mbox, pcm_set, pcm_cap);
 	return true;
 fail:
 	(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
@@ -873,6 +875,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 			{ 0x00000040, 0x00000055 }, { 0x00000040, 0x000000AA }, { 0x00002084, 0x002F1AA0 },
 			{ 0x00000040, 0x000000CC }, { 0x00000040, 0x00000033 },
 		};
+		uint32_t route = 0;
 
 		for (i = 0; i < (int)(sizeof(pup) / sizeof(pup[0])); i++) {
 			(void)cs35l40_write(addr, pup[i][0], pup[i][1]);
@@ -882,6 +885,8 @@ setup_one(uint8_t addr, bool right, const char *name)
 		if (dsp_ok) {
 			/* stock order: mains amp GLOBAL_EN first, then mailbox RESUME with firmware ACK */
 			(void)cspl_resume(addr, name);
+			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
+			say("cs35l40: %s: after RESUME PCM1_SRC %08x\n", name, route);
 		}
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
@@ -889,6 +894,10 @@ setup_one(uint8_t addr, bool right, const char *name)
 		if (dsp_ok) {
 			/* vendor gain-media-dual-speaker: Analog PCM Gain 17, Digital PCM Volume 817 (0 dB + HPF) */
 			(void)amp_volume(addr, CS35L40_MEDIA_GAIN, CS35L40_MEDIA_VOL);
+			/* the route must be DSP after the mailbox handshake */
+			(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP);
+			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
+			say("cs35l40: %s: rewrote route after amp on: PCM1_SRC %08x\n", name, route);
 		} else if (!right) {
 			/* no protection DSP: conservative receiver volume (vendor handset media) */
 			(void)amp_volume(addr, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_MEDIA);
