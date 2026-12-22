@@ -727,12 +727,26 @@ brightness_fixes(void)
 
 /*
  * CoreBrightness 16.5's color/harmony mitigation reaches -[CBABModuleiOS shouldMitigateHarmony:] with the
- * module's _AABC object nil on this ALS service and dereferences it; this panel has no harmony mitigation.
+ * module's _AABC object nil on this ALS service and dereferences it. With _AABC created (als_fixes below)
+ * the original method can run; while it is still nil this panel has no harmony mitigation and says NO.
  */
+static IMP orig_should_mitigate_harmony;
+
 static BOOL
-mitigate_harmony(__unused id self, __unused SEL selector, __unused id argument)
+mitigate_harmony(id self, SEL selector, id argument)
 {
-	return NO;
+	static unsigned calls;
+	void *aabc = self != nil ? *(void **) ((char *) self + 0x20) : NULL;
+	BOOL result = NO;
+
+	if (aabc != NULL && orig_should_mitigate_harmony != NULL) {
+		result = ((BOOL (*)(id, SEL, id)) orig_should_mitigate_harmony)(self, selector, argument);
+	}
+	if (calls++ < 20) {
+		say("hakios: als diag: shouldMitigateHarmony n=%u self=%p aabc=%p arg=%p -> %d\n", calls, self, aabc,
+		    argument, (int) result);
+	}
+	return result;
 }
 
 static void
@@ -742,6 +756,7 @@ harmony_fixes(void)
 	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("shouldMitigateHarmony:")) : NULL;
 
 	if (method != NULL) {
+		orig_should_mitigate_harmony = method_getImplementation(method);
 		method_setImplementation(method, (IMP)mitigate_harmony);
 	}
 }
@@ -752,6 +767,210 @@ harmony_fixes(void)
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+
+extern Boolean IOHIDServiceClientConformsTo(IOHIDServiceClientRef service, uint64_t usagePage, uint64_t usage);
+extern CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service);
+extern uint32_t IOHIDEventGetType(IOHIDEventRef event);
+extern double IOHIDEventGetFloatValue(IOHIDEventRef event, uint32_t field);
+
+/* temporary gl982 diagnostics: where the ALS event goes inside CoreBrightness and what AABC was given */
+static uint64_t als_diag_entry_id;
+static IMP orig_ab_handle, orig_alsevent_init, orig_als_service_init, orig_als_service_set_event, orig_als_service_update;
+
+static void
+als_diag_event(const char *what, unsigned n, id self, IOHIDEventRef event, IOHIDServiceClientRef service)
+{
+	uint32_t type = event != NULL ? IOHIDEventGetType(event) : 0;
+	double lux = (event != NULL && type == 12) ? IOHIDEventGetFloatValue(event, 0xc000b) : 0.0;
+
+	say("hakios: als diag: %s n=%u self=%p ev=%p svc=%p type=%u lux=%.2f\n", what, n, self, event, service, type,
+	    lux);
+}
+
+static BOOL
+diag_ab_handle(id self, SEL selector, IOHIDEventRef event, IOHIDServiceClientRef service)
+{
+	static unsigned calls, logs;
+	uint32_t type = event != NULL ? IOHIDEventGetType(event) : 0;
+
+	if ((type == 12 || calls < 8) && logs < 40) {
+		logs++;
+		als_diag_event("AB handle", logs, self, event, service);
+	}
+	calls++;
+	return orig_ab_handle != NULL ?
+	    ((BOOL (*)(id, SEL, IOHIDEventRef, IOHIDServiceClientRef)) orig_ab_handle)(self, selector, event, service) : NO;
+}
+
+static id
+diag_alsevent_init(id self, SEL selector, IOHIDEventRef event, IOHIDServiceClientRef service)
+{
+	static unsigned calls, logs;
+	id result = orig_alsevent_init != NULL ?
+	    ((id (*)(id, SEL, IOHIDEventRef, IOHIDServiceClientRef)) orig_alsevent_init)(self, selector, event, service) : nil;
+	uint32_t type = event != NULL ? IOHIDEventGetType(event) : 0;
+
+	if ((type == 12 || calls < 8) && logs < 40) {
+		logs++;
+		say("hakios: als diag: CBALSEvent init n=%u self=%p ev=%p svc=%p type=%u lux=%.2f -> %p\n", calls, self, event,
+		    service, type, (event != NULL && type == 12) ? IOHIDEventGetFloatValue(event, 0xc000b) : 0.0, result);
+	}
+	calls++;
+	return result;
+}
+
+static id
+diag_als_service_init(id self, SEL selector, IOHIDServiceClientRef service)
+{
+	static unsigned calls;
+
+	if (calls++ < 8) {
+		say("hakios: als diag: CBALSService init n=%u self=%p svc=%p\n", calls, self, service);
+	}
+	return orig_als_service_init != NULL ?
+	    ((id (*)(id, SEL, IOHIDServiceClientRef)) orig_als_service_init)(self, selector, service) : nil;
+}
+
+static void
+diag_als_service_set_event(id self, SEL selector, IOHIDEventRef event)
+{
+	static unsigned calls;
+
+	if (calls++ < 40) {
+		als_diag_event("CBALSService setEvent", calls, self, event, NULL);
+	}
+	if (orig_als_service_set_event != NULL) {
+		((void (*)(id, SEL, IOHIDEventRef)) orig_als_service_set_event)(self, selector, event);
+	}
+}
+
+static BOOL
+diag_als_service_update(id self, SEL selector)
+{
+	static unsigned calls;
+	BOOL result = orig_als_service_update != NULL ? ((BOOL (*)(id, SEL)) orig_als_service_update)(self, selector) : NO;
+
+	if (calls++ < 40) {
+		say("hakios: als diag: CBALSService update n=%u self=%p -> %d\n", calls, self, (int) result);
+	}
+	return result;
+}
+
+static void
+als_diag_hook(const char *clsname, const char *selname, IMP replacement, IMP *original)
+{
+	Class cls = objc_getClass(clsname);
+	Method method = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(selname)) : NULL;
+
+	if (method == NULL) {
+		say("hakios: als diag: no method %s %s\n", clsname, selname);
+		return;
+	}
+	*original = method_getImplementation(method);
+	method_setImplementation(method, replacement);
+}
+
+static void
+als_diag_hooks(void)
+{
+	als_diag_hook("CBABModuleiOS", "handleHIDEvent:from:", (IMP)diag_ab_handle, &orig_ab_handle);
+	als_diag_hook("CBALSEvent", "initWithHIDEvent:andService:", (IMP)diag_alsevent_init, &orig_alsevent_init);
+	als_diag_hook("CBALSService", "initWithHIDALSServiceClient:", (IMP)diag_als_service_init, &orig_als_service_init);
+	als_diag_hook("CBALSService", "setEvent:", (IMP)diag_als_service_set_event, &orig_als_service_set_event);
+	als_diag_hook("CBALSService", "updateEventData", (IMP)diag_als_service_update, &orig_als_service_update);
+}
+
+/*
+ * -[CBABModuleiOS addHIDServiceClient:] finds the IOService behind a HID service through
+ * IOHIDServiceClientGetRegistryID() -> IORegistryEntryIDMatching() -> IOServiceGetMatchingService(),
+ * and only when that succeeds creates the module's _AABC object (without it CoreBrightness' auto
+ * brightness never starts). A virtual HID service has a synthetic registry ID that matches no
+ * IOService, so make the virtual ALS service (usage 0xff00/4) report the registry ID of the
+ * kernel's "als" IOService: CoreBrightness then creates _AABC bound to the real ALS service.
+ */
+static IMP orig_ab_addhid;
+static CFNumberRef als_registry_id;
+
+static CFNumberRef
+make_als_registry_id(void)
+{
+	io_service_t service;
+	uint64_t entry_id = 0;
+	CFNumberRef number;
+
+	if (als_registry_id != NULL) {
+		return als_registry_id;
+	}
+	service = IOServiceGetMatchingService(0, IOServiceNameMatching("als"));
+	if (service == MACH_PORT_NULL) {
+		say("hakios: als diag: no kernel als service\n");
+		return NULL;
+	}
+	number = NULL;
+	if (IORegistryEntryGetRegistryEntryID(service, &entry_id) == KERN_SUCCESS) {
+		number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &entry_id);
+		if (number != NULL) {
+			CFRetain(number);       /* the IOHIDServiceClient registry ID holds its own reference */
+		}
+	}
+	IOObjectRelease(service);
+	als_registry_id = number;
+	als_diag_entry_id = entry_id;
+	say("hakios: als diag: kernel als entry=%llu number=%p\n", (unsigned long long) entry_id, number);
+	return als_registry_id;
+}
+
+static BOOL
+ab_add_hid(id self, SEL selector, IOHIDServiceClientRef service)
+{
+	static unsigned logs;
+	CFNumberRef number;
+	void *before = self != NULL ? *(void **) ((char *) self + 0x20) : NULL;
+	BOOL result;
+
+	if (orig_ab_addhid == NULL) {
+		return NO;
+	}
+	if (service == NULL || !IOHIDServiceClientConformsTo(service, 0xff00, 4)) {
+		return ((BOOL (*)(id, SEL, IOHIDServiceClientRef)) orig_ab_addhid)(self, selector, service);
+	}
+	number = make_als_registry_id();
+	if (number != NULL) {
+		/* -[IOHIDServiceClientGetRegistryID] returns the object stored at offset 0x10. */
+		*(CFTypeRef *) ((char *) service + 0x10) = (CFTypeRef) number;
+	}
+	result = ((BOOL (*)(id, SEL, IOHIDServiceClientRef)) orig_ab_addhid)(self, selector, service);
+	if (logs++ < 6) {
+		void *aabc = self != NULL ? *(void **) ((char *) self + 0x20) : NULL;
+
+		say("hakios: als diag: AB add svc=%p entry=%llu before=%p after=%p ret=%d\n", (void *) service,
+		    (unsigned long long) als_diag_entry_id, before, aabc, (int) result);
+		if (aabc != NULL) {
+			unsigned char *p = (unsigned char *) aabc;
+
+			say("hakios: als diag: AABC+26c=%u +150=%u +274=%.4f +278=%.4f +27c=%.4f +498=%u\n",
+			    (unsigned) p[0x26c], (unsigned) p[0x150], *(float *) (p + 0x274), *(float *) (p + 0x278),
+			    *(float *) (p + 0x27c), (unsigned) p[0x498]);
+			say("hakios: als diag: AABC+d5c=%.4f +d60=%.4f +d64=%.4f +d68=%.4f +d6c=%.4f +d70=%.4f\n",
+			    *(float *) (p + 0xd5c), *(float *) (p + 0xd60), *(float *) (p + 0xd64), *(float *) (p + 0xd68),
+			    *(float *) (p + 0xd6c), *(float *) (p + 0xd70));
+		}
+	}
+	return result;
+}
+
+static void
+als_fixes(void)
+{
+	Class cls = objc_getClass("CBABModuleiOS");
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("addHIDServiceClient:")) : NULL;
+
+	if (method != NULL) {
+		orig_ab_addhid = method_getImplementation(method);
+		method_setImplementation(method, (IMP)ab_add_hid);
+	}
+	als_diag_hooks();
+}
 
 /* IOHIDVirtualServiceClientCallbacksV2 */
 struct virtual_service_callbacks {
@@ -837,6 +1056,10 @@ struct service {
 
 static void sensor_rates_changed(void);
 
+/* temporary gl982 diagnostics: the light service's properties, copyEvent and events as CoreBrightness sees them */
+static struct service *als_diag_service;
+static CFMutableSetRef als_diag_asked;
+
 /* touch_fault=1: the touch screen first made answers no "PrimaryUsagePage" (tests the remake) */
 static bool touch_fault;
 
@@ -847,6 +1070,18 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
 	static CFMutableSetRef asked;
 	CFTypeRef value = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
 
+	if ((struct service *)refcon == als_diag_service && key != NULL) {
+		if (als_diag_asked == NULL) {
+			als_diag_asked = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
+		}
+		if (!CFSetContainsValue(als_diag_asked, key) && CFSetGetCount(als_diag_asked) < 20) {
+			char kname[48] = "?";
+
+			CFSetAddValue(als_diag_asked, key);
+			CFStringGetCString(key, kname, sizeof(kname), kCFStringEncodingUTF8);
+			say("hakios: als diag: light query %s -> %s\n", kname, value != NULL ? "value" : "NULL");
+		}
+	}
 	if (touch_fault && ((struct service *)refcon)->judged == false && CFEqual(key, CFSTR("PrimaryUsagePage")) &&
 	    CFDictionaryContainsKey(((struct service *)refcon)->properties, CFSTR("DisplayIntegrated"))) {
 		return NULL;
@@ -884,6 +1119,23 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	char name[96] = "?", text[160] = "?";
 	CFStringRef description;
 
+	if ((struct service *)refcon == als_diag_service && key != NULL && value != NULL) {
+		char kname[48] = "?";
+
+		CFStringGetCString(key, kname, sizeof(kname), kCFStringEncodingUTF8);
+		if (strcmp(kname, "ReportInterval") == 0 || strcmp(kname, "BatchInterval") == 0) {
+			static unsigned als_set_logs;
+
+			if (als_set_logs++ < 12) {
+				int64_t number = -1;
+
+				if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+					CFNumberGetValue((CFNumberRef) value, kCFNumberSInt64Type, &number);
+				}
+				say("hakios: als diag: light set %s = %lld\n", kname, (long long) number);
+			}
+		}
+	}
 	/* the last thing the event server does when it opens a service; see make_service() */
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
@@ -1226,8 +1478,8 @@ static volatile int proximity_near;     /* sensors_thread()'s: the proximity sen
 static IOHIDEventSystemClientRef hid_client;    /* input_thread()'s, once the touch screen is made */
 
 static struct {
-	IOHIDServiceClientRef accel, proximity, gyro, compass;
-	struct service *accel_made, *gyro_made, *compass_made;
+	IOHIDServiceClientRef accel, light, proximity, gyro, compass;
+	struct service *light_made, *accel_made, *gyro_made, *compass_made;
 } sensor;
 
 /* the orientation, worked out here and handed to backboardd through CMDeviceOrientationManager */
@@ -1246,6 +1498,14 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 	pthread_mutex_lock(&orientation_lock);
 	if (made != NULL && made->last != NULL && made->last_type == type) {
 		event = (IOHIDEventRef)CFRetain(made->last);
+	}
+	if (made != NULL && made == als_diag_service) {
+		static unsigned copy_logs;
+
+		if (copy_logs++ < 16) {
+			say("hakios: als diag: light copyEvent type=%u last_type=%u -> %s\n", type, made->last_type,
+			    event != NULL ? "event" : "none");
+		}
 	}
 	pthread_mutex_unlock(&orientation_lock);
 	return event;
@@ -1534,8 +1794,39 @@ sensor_due(struct service *made, uint64_t now_us)
 	return true;
 }
 
-/* the other sensor services, on the touch screen's client. (No ambient-light HID service: CoreBrightness must
- * not create its AABC auto-brightness module; the light curve runs in the kernel panel driver instead.) */
+/* The ambient light service: CoreBrightness starts its ALS sync a little more than three seconds into backboardd's
+ * start, before input_thread's three-second sleep has let the touch screen's client make this service. Make it on a
+ * client of its own as soon as the HID system is up, so CoreBrightness finds it when it starts. The other sensors
+ * stay on the touch screen's client. */
+static bool
+make_light_service(IOHIDEventSystemClientRef client)
+{
+	CFMutableDictionaryRef light;
+	CFNumberRef one;
+
+	if (client == NULL || sensor.light != NULL) {
+		return sensor.light != NULL;
+	}
+	light = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	one = number(1);
+	CFDictionarySetValue(light, CFSTR("ALSSensorType"), one);
+	CFDictionarySetValue(light, CFSTR("Orientation"), one);
+	CFDictionarySetValue(light, CFSTR("Placement"), one);
+	CFDictionarySetValue(light, CFSTR("crgb"), kCFBooleanFalse);
+	CFDictionarySetValue(light, CFSTR("ColorSupport"), kCFBooleanFalse);
+	sensor.light = make_service_with(client, "HakiOS ambient light sensor", HID_PAGE_APPLE_VENDOR,
+	    HID_USAGE_AMBIENT_LIGHT, false, light, &sensor.light_made);
+	als_diag_service = sensor.light_made;
+	if (sensor.light != NULL) {
+		say("hakios: als diag: light service=%p made=%p client=%p\n", (void *) sensor.light, (void *) sensor.light_made,
+		    (void *) client);
+	}
+	CFRelease(one);
+	CFRelease(light);
+	return sensor.light != NULL;
+}
+
+/* the other sensor services, on the touch screen's client (ambient light: see make_light_service()) */
 static void
 make_sensor_services(void)
 {
@@ -1544,6 +1835,9 @@ make_sensor_services(void)
 	CFNumberRef one = number(1);
 
 	CFDictionarySetValue(proximity, CFSTR("Placement"), one);
+	if (sensor.light == NULL) {
+		make_light_service(hid_client);
+	}
 	sensor.accel = make_service_with(hid_client, "HakiOS accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER,
 	    false, NULL, &sensor.accel_made);
 	sensor.proximity = make_service_with(hid_client, "HakiOS proximity sensor", HID_PAGE_APPLE_VENDOR,
@@ -1552,8 +1846,8 @@ make_sensor_services(void)
 	    &sensor.gyro_made);
 	sensor.compass = make_service_with(hid_client, "HakiOS magnetometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_COMPASS, false,
 	    NULL, &sensor.compass_made);
-	say("hakios: sensors: services: accelerometer %p, proximity %p, gyroscope %p, magnetometer %p\n",
-	    (void *)sensor.accel, (void *)sensor.proximity, (void *)sensor.gyro, (void *)sensor.compass);
+	say("hakios: sensors: services: light %p, accelerometer %p, proximity %p, gyroscope %p, magnetometer %p\n",
+	    (void *)sensor.light, (void *)sensor.accel, (void *)sensor.proximity, (void *)sensor.gyro, (void *)sensor.compass);
 	CFRelease(one);
 	CFRelease(proximity);
 	sensor_rates_changed();
@@ -1562,18 +1856,36 @@ make_sensor_services(void)
 static void *
 sensors_thread(void *arg)
 {
+	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
+	IOHIDEventSystemClientRef client = NULL;
 	int device = (int)(intptr_t)arg;
 	struct hakios_sensor_sample s;
 	uint64_t count[8] = { 0 };
 	int near = -1;
+	uint32_t lux_sent = UINT32_MAX;
+	uint64_t lux_at = 0;
 
 	pthread_setname_np("redwood sensors");
+	/* (the HID system is up well within a second of backboardd's start; ALS sync waits until about three) */
+	sleep(1);
+	for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]) && sensor.light == NULL; i++) {
+		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+		if (client == NULL) {
+			continue;
+		}
+		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.sensors", NULL));
+		if (!make_light_service(client)) {
+			CFRelease(client);
+			client = NULL;
+		}
+	}
 	while (hid_client == NULL) {
 		usleep(100000);
 	}
 	make_sensor_services();
 	while (read(device, &s, sizeof(s)) == (ssize_t)sizeof(s)) {
 		uint64_t now_us = micros(s.time);
+		IOHIDEventRef event;
 
 		if (s.type < 8 && count[s.type]++ == 0) {
 			say("hakios: sensors: the first sample of type %u: %d %d %d %d (scale %d)\n", s.type, s.v[0], s.v[1], s.v[2],
@@ -1605,9 +1917,31 @@ sensors_thread(void *arg)
 				    s.v[1] * MAG_UT_PER_COUNT, s.v[2] * MAG_UT_PER_COUNT, 0), 21);
 			}
 			break;
-		case HAKIOS_SENSOR_LIGHT:
-			/* light samples drive the kernel panel curve (hakios_s6e3ha9_als_update), not a HID service */
+		case HAKIOS_SENSOR_LIGHT: {
+			static unsigned light_logs;
+			static uint32_t light_logged;
+			uint32_t lux = (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]);
+			uint32_t diff = lux > lux_sent ? lux - lux_sent : lux_sent - lux;
+			bool send = sensor.light != NULL && (lux_sent == UINT32_MAX || diff * 20 > lux_sent || diff > 2 ||
+			    now_us - lux_at > 1000000);
+
+			if (light_logs < 40 && (light_logs < 10 ||
+			    (lux > light_logged ? lux - light_logged : light_logged - lux) * 10 > light_logged + 5)) {
+				say("hakios: als diag: light sample n=%u lux=%u cct=%d send=%d last_sent=%u\n", light_logs + 1, lux,
+				    s.v[1], (int) send, lux_sent == UINT32_MAX ? 0xffffffffu : lux_sent);
+				light_logs++;
+				light_logged = lux;
+			}
+			/* on a change of more than 5 % (or 2 lux), and once a second anyway */
+			if (send) {
+				event = IOHIDEventCreateAmbientLightSensorEvent(NULL, s.time, lux, 0);
+				IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, (double)lux);
+				sensor_send(sensor.light, sensor.light_made, event, HID_EVENT_ALS);
+				lux_sent = lux;
+				lux_at = now_us;
+			}
 			break;
+		}
 		case HAKIOS_SENSOR_PROXIMITY:
 			if (sensor.proximity != NULL && (s.v[0] != 0) != near) {
 				near = s.v[0] != 0;
@@ -2014,6 +2348,7 @@ hakios_init(void)
 		opengl_es();
 		window_server_fixes();
 		harmony_fixes();
+		als_fixes();
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the

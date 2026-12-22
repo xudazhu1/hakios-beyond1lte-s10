@@ -800,7 +800,7 @@ hakios_s6e3ha9_als_update(uint32_t lux)
 static int
 panel_set(int level)
 {
-	bool kick = false, auto_sync;
+	bool kick = false;
 
 	if (dsim == 0 || level < 0 || level > 255) {
 		return EINVAL;
@@ -819,35 +819,6 @@ panel_set(int level)
 	}
 	if (!panel_smooth || ramp_call == NULL) {
 		lck_mtx_lock(panel_lock);
-		auto_sync = auto_brightness && auto_target >= 0 && level >= auto_target - 2 && level <= auto_target + 2;
-		if (auto_sync) {
-			ramp_is_auto = true;
-		} else {
-			ramp_is_auto = false;
-			manual_hold_until = deadline_us(5000000ULL);
-			if (als_have_sample) {
-				uint32_t filt = (als_filt_x16 + 8u) >> 4;
-				int b = level - ha9_auto_curve(filt);
-
-				if (b < -100) {
-					b = -100;
-				}
-				if (b > 100) {
-					b = 100;
-				}
-				auto_bias = b;
-				als_anchor_lux = filt;
-				als_have_anchor = true;
-			}
-		}
-		lck_mtx_unlock(panel_lock);
-		return panel_set_now(level, false);
-	}
-	lck_mtx_lock(panel_lock);
-	auto_sync = auto_brightness && auto_target >= 0 && level >= auto_target - 2 && level <= auto_target + 2;
-	if (auto_sync) {
-		ramp_is_auto = true;
-	} else {
 		ramp_is_auto = false;
 		manual_hold_until = deadline_us(5000000ULL);
 		if (als_have_sample) {
@@ -864,6 +835,25 @@ panel_set(int level)
 			als_anchor_lux = filt;
 			als_have_anchor = true;
 		}
+		lck_mtx_unlock(panel_lock);
+		return panel_set_now(level, false);
+	}
+	lck_mtx_lock(panel_lock);
+	ramp_is_auto = false;
+	manual_hold_until = deadline_us(5000000ULL);
+	if (als_have_sample) {
+		uint32_t filt = (als_filt_x16 + 8u) >> 4;
+		int b = level - ha9_auto_curve(filt);
+
+		if (b < -100) {
+			b = -100;
+		}
+		if (b > 100) {
+			b = 100;
+		}
+		auto_bias = b;
+		als_anchor_lux = filt;
+		als_have_anchor = true;
 	}
 	if (cur_fine < 0) {
 		/* First set with unknown initial panel brightness: apply immediately as baseline. */
@@ -891,22 +881,6 @@ panel_set(int level)
 
 static const char *const brightness_programs[] = { "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
 	                                           "/usr/libexec/backboardd", NULL };
-
-static int
-panel_sysctl_auto(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-{
-	int value = auto_brightness, error;
-
-	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
-	if (error != 0 || req->newptr == 0) {
-		return error;
-	}
-	if ((error = hakios_dev_open_check("kern.hakios.auto_brightness", brightness_programs)) != 0) {
-		return error;
-	}
-	auto_brightness = value != 0;
-	return 0;
-}
 
 static int
 panel_sysctl_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -946,9 +920,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_write, CTLTYPE_INT | CTLFLAG_RW | CTLF
     NULL, 0, panel_sysctl_write, "I", "allow S6E3HA9 brightness packets (defaults on; set 0 for read-only diagnostics)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, panel_smooth, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &panel_smooth, 0,
     "S6E3HA9 60 Hz smooth brightness ramp with sub-level AOR interpolation (1 on, 0 immediate)");
-SYSCTL_PROC(_kern_hakios, OID_AUTO, auto_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY |
-    CTLFLAG_KERN, NULL, 0, panel_sysctl_auto, "I",
-    "S6E3HA9 automatic brightness from BCM4775 ALS (1 on, 0 off); SpringBoard/backboardd may write it");
+SYSCTL_INT(_kern_hakios, OID_AUTO, auto_brightness, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_brightness, 0,
+    "S6E3HA9 automatic brightness from BCM4775 ALS (1 on, 0 off)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, auto_target, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_target, 0,
     "S6E3HA9 latest auto-brightness target 0-255 (-1 none yet), for SpringBoard slider sync");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, auto_seq, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &auto_seq, 0,

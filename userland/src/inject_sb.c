@@ -4111,55 +4111,21 @@ brightness_image_added(const struct mach_header *header, intptr_t image_slide)
 	}
 }
 
-static unsigned char (*accessibility_auto_enabled)(void);
-static int brightness_auto_pref = -1;
-static bool brightness_auto_pref_said;
-
-static void
-brightness_auto_pref_tick(void)
-{
-	unsigned char on;
-	int value;
-
-	if (accessibility_auto_enabled == NULL) {
-		return;
-	}
-	on = accessibility_auto_enabled();
-	if (on > 1) {
-		return;
-	}
-	value = on != 0;
-	if (value == brightness_auto_pref) {
-		return;
-	}
-	if (sysctlbyname("kern.hakios.auto_brightness", NULL, NULL, &value, sizeof(value)) != 0) {
-		if (!brightness_auto_pref_said) {
-			brightness_auto_pref_said = true;
-			say("hakios: brightness: kern.hakios.auto_brightness write failed (%s)\n", strerror(errno));
-		}
-		return;
-	}
-	brightness_auto_pref = value;
-	say("hakios: brightness: Settings Auto-Brightness %s -> kern.hakios.auto_brightness=%d\n",
-	    value ? "on" : "off", value);
-}
-
 static void
 brightness_bridge(const char *arguments)
 {
 	const char *arg = scion_boot_arg_in(arguments, "brightness_bridge", NULL);
 	const char *native = scion_boot_arg_in(arguments, "backlight", NULL);
-	int mode = arg != NULL ? atoi(arg) : 0;
+	int mode;
 	void *library;
 	dispatch_source_t timer;
 	IMP original;
 
-	if (mode <= 0 && native != NULL && atoi(native) >= 2) {
-		/* AppleARMBacklight stays published for CoreBrightness/Settings, but the panel is driven here and the
-		 * kernel's own ALS curve (kern.hakios.auto_brightness) */
-		mode = 2;
+	if (arg == NULL || (mode = atoi(arg)) <= 0) {
+		return;
 	}
-	if (mode <= 0) {
+	/* CoreBrightness drives the panel natively through AppleARMBacklight (backlight=2); no SpringBoard bridge */
+	if (native != NULL && atoi(native) >= 2) {
 		return;
 	}
 	library = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
@@ -4180,28 +4146,11 @@ brightness_bridge(const char *arguments)
 		brightness_blanked_token = NOTIFY_TOKEN_INVALID;
 	}
 	brightness_queue = dispatch_queue_create("com.hakios.brightness", DISPATCH_QUEUE_SERIAL);
-	{
-		void *accessibility = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
-
-		accessibility_auto_enabled = accessibility != NULL ?
-		    (unsigned char (*)(void))dlsym(accessibility, "_AXSAutoBrightnessEnabled") : NULL;
-	}
 	say("hakios: brightness: brightness_bridge=%d: the level set in SpringBoard, and %s asked four times a second, "
 	    "to kern.hakios.brightness (now %d), floor %d%s\n", mode, bks_brightness_get ? "BKSDisplayBrightnessGetCurrent" :
 	    brightness_client ? "BrightnessSystemClient" : "nothing (neither BKSDisplayBrightnessGetCurrent nor "
 	    "BrightnessSystemClient is here)", sysctl_int("kern.hakios.brightness"), BRIGHTNESS_FLOOR,
 	    brightness_blanked_token != NOTIFY_TOKEN_INVALID ? ", 0 while the screen is blanked" : "");
-	if (accessibility_auto_enabled != NULL) {
-		dispatch_source_t pref_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, brightness_queue);
-
-		dispatch_source_set_timer(pref_timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
-		dispatch_source_set_event_handler(pref_timer, ^{
-			brightness_auto_pref_tick();
-		});
-		dispatch_resume(pref_timer);
-	} else {
-		say("hakios: brightness: _AXSAutoBrightnessEnabled not found; Settings Auto-Brightness is not bridged\n");
-	}
 
 	/* the hooks: SpringBoard's own, CoreBrightness's, then Control Center's module whenever it is loaded */
 	if ((original = brightness_hook("SBBrightnessController", "setBrightnessLevel:", "vf", (IMP)sb_set_level))) {
