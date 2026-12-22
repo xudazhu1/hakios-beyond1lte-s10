@@ -862,6 +862,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	mkdir -p root/dev root/private/var
 	mkdir -p root/lib
 	cp obj/libhakios.dylib obj/libhakios.sb.dylib root/lib/
+	[ -f obj/libhi.dylib ] && cp obj/libhi.dylib root/lib/
 	[ -f obj/libhc.dylib ] && cp obj/libhc.dylib root/lib/
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
