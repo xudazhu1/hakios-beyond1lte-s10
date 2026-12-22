@@ -790,12 +790,24 @@ als_diag_event(const char *what, unsigned n, id self, IOHIDEventRef event, IOHID
 static BOOL
 diag_ab_handle(id self, SEL selector, IOHIDEventRef event, IOHIDServiceClientRef service)
 {
-	static unsigned calls, logs;
+	static unsigned calls, logs, state_logs;
 	uint32_t type = event != NULL ? IOHIDEventGetType(event) : 0;
 
 	if ((type == 12 || calls < 8) && logs < 40) {
 		logs++;
 		als_diag_event("AB handle", logs, self, event, service);
+	}
+	if (type == 12 && state_logs < 30) {
+		void *aabc = self != NULL ? *(void **) ((char *) self + 0x20) : NULL;
+
+		if (aabc != NULL) {
+			unsigned char *p = (unsigned char *) aabc;
+
+			say("hakios: als diag: AB state n=%u a00=%u 130=%u 1db=%u 1dc=%u 1c8=%p 1e0=%u 2d8=%.3f\n",
+			    state_logs + 1, *(uint32_t *) (p + 0xa00), *(uint32_t *) (p + 0x130), (unsigned) p[0x1db],
+			    (unsigned) p[0x1dc], *(void **) (p + 0x1c8), *(uint32_t *) (p + 0x1e0), *(float *) (p + 0x2d8));
+		}
+		state_logs++;
 	}
 	calls++;
 	return orig_ab_handle != NULL ?
@@ -954,6 +966,14 @@ ab_add_hid(id self, SEL selector, IOHIDServiceClientRef service)
 			say("hakios: als diag: AABC+d5c=%.4f +d60=%.4f +d64=%.4f +d68=%.4f +d6c=%.4f +d70=%.4f\n",
 			    *(float *) (p + 0xd5c), *(float *) (p + 0xd60), *(float *) (p + 0xd64), *(float *) (p + 0xd68),
 			    *(float *) (p + 0xd6c), *(float *) (p + 0xd70));
+			say("hakios: als diag: AABC+a00=%u +130=%u +1c8=%p +1e0=%u +2d8=%.4f\n",
+			    *(uint32_t *) (p + 0xa00), *(uint32_t *) (p + 0x130), *(void **) (p + 0x1c8), *(uint32_t *) (p + 0x1e0),
+			    *(float *) (p + 0x2d8));
+			if (*(uint32_t *) (p + 0xa00) == 0) {
+				/* AABC's ALS event handler (0x1aef9337c) returns early unless +0xa00 is 1, 2 or 3 */
+				*(uint32_t *) (p + 0xa00) = 1;
+				say("hakios: als diag: AABC+a00 set 0 -> 1\n");
+			}
 		}
 	}
 	return result;
