@@ -39,6 +39,7 @@
 #include <sys/systm.h>
 
 #include "hakios.cs35l40_fw.h"
+#include "hakios.cs35l40_otp.h"
 
 #define GPH1                    0x100
 
@@ -99,7 +100,17 @@
 #define CS35L40_RECEIVER_VOL_CALL  0xBF20u      /* vendor Digital PCM Volume 789 (-3.5 dB) + HPF */
 #define CS35L40_MEDIA_GAIN      17u             /* vendor gain-media-dual-speaker Analog PCM Volume: 17 (17.5 dB) */
 #define CS35L40_MEDIA_VOL       0x8000u         /* vendor Digital PCM Volume 817 (0 dB) + HPF */
-#define CS35L40_OTP_TRIM_30     0x00007418
+#define CS35L40_OTP_TRIM_30     0x00007418u
+#define CS35L40_OTP_TRIM_31     0x0000741Cu
+#define CS35L40_OTPID           0x00000010u
+#define CS35L40_OTP_MEM0        0x00000400u
+#define CS35L40_ASP_CONTROL4    0x00004854u
+#define CS35L40_MIXER_NGATE_CH1_CFG 0x00012004u
+#define CS35L40_MIXER_NGATE_CH2_CFG 0x00012008u
+#define CS35L40_CAL_RDC_DEFAULT     8580u
+#define CS35L40_CAL_AMBIENT_DEFAULT 23u
+#define CS35L40_CAL_STATUS_DEFAULT  1u
+#define CS35L40_CAL_CHECKSUM_DEFAULT (CS35L40_CAL_RDC_DEFAULT + CS35L40_CAL_STATUS_DEFAULT)
 
 /* HALO DSP1 (cs35l41.h / cs_dsp.c): firmware windows, MPU, rates, mailbox */
 #define CS35L40_DSP1_XMEM_PACK_0      0x02000000u
@@ -132,6 +143,12 @@
 #define CS35L40_DSP_VIRT1_MBOX_1      0x00013020u
 #define  CSPL_MBOX_CMD_RESUME         2u
 #define  CSPL_MBOX_STS_PAUSED         1u
+#define CS35L40_IRQ1_STATUS2          0x00010014u
+#define CS35L40_IRQ2_STATUS2          0x00010814u
+#define CS35L40_IRQ2_MASK2            0x00010914u
+#define  CSPL_MBOX_DRV_BIT            (1u << 20)    /* VIRT1 mailbox -> IRQ2_STATUS2 */
+#define  CSPL_MBOX_FW_BIT             (1u << 21)    /* firmware ack -> IRQ1_STATUS2 */
+#define CS35L40_HALO_STATE            0x02800050u
 #define CS35L40_VIMON_SPKMON_RESYNC   0x00004100u
 #define CS35L40_VPVBST_FS_SEL         0x00004400u
 #define CS35L40_ASP_TX3_SRC           0x00004C28u
@@ -159,6 +176,7 @@ static uint32_t steps;
 static vm_offset_t gpio;
 static bool amps_ready;                 /* both amplifiers set up: the output route can be switched */
 static bool dsp_bot_ok, dsp_rcv_ok;     /* vendor speaker-protection firmware running on 0x40 / 0x41 */
+static uint32_t trim30_amp[2], trim31_amp[2];    /* [0] bottom 0x40, [1] receiver 0x41: OTP trims for DSP path */
 static uint32_t output_wanted = HAKIOS_OUTPUT_MEDIA;
 static LCK_GRP_DECLARE(cs35l40_lck_grp, "hakios-cs35l40");
 static LCK_MTX_DECLARE(cs35l40_lock, &cs35l40_lck_grp);
@@ -234,6 +252,103 @@ amp_volume(uint8_t addr, uint32_t pcm_gain, uint16_t digital)
 	}
 	return cs35l40_update(addr, CS35L40_AMP_GAIN_CTRL, CS35L40_AMP_GAIN_PCM_MASK, pcm_gain << CS35L40_AMP_GAIN_PCM_SHIFT) == 0 &&
 	    cs35l40_update(addr, CS35L40_AMP_DIG_VOL_CTRL, CS35L40_AMP_DIG_VOL_MASK, digital) == 0;
+}
+
+static uint32_t
+otp_mask(unsigned int high, unsigned int low)
+{
+	unsigned int bits = high - low + 1u;
+
+	if (bits >= 32u) {
+		return 0xffffffffu;
+	}
+	return ((1u << bits) - 1u) << low;
+}
+
+/* Stock cs35l41_otp_unpack(): the test key opens OTP/trim registers; unpack the packed OTP words into trims. */
+static bool
+otp_unpack(uint8_t addr, const char *name, uint32_t *trim30, uint32_t *trim31)
+{
+	const struct cs35l40_otp_ele *map;
+	uint32_t otp[32], otp_id = 0, i, n;
+	int bit_offset = 16, array_offset = 2;
+
+	if (cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00005555) != 0 ||
+	    cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000AAAA) != 0 ||
+	    cs35l40_read(addr, CS35L40_OTPID, &otp_id) != 0) {
+		say("cs35l40: %s: OTP unlock/ID read failed\n", name);
+		return false;
+	}
+	for (i = 0; i < 32; i++) {
+		if (cs35l40_read(addr, CS35L40_OTP_MEM0 + i * 4u, &otp[i]) != 0) {
+			say("cs35l40: %s: OTP word %u read failed\n", name, i);
+			goto out_lock;
+		}
+	}
+	if ((otp[1] & 0xfffffffeu) != 0x00001500u || (otp[2] & 0x0000ffffu) != 0x00000300u) {
+		say("cs35l40: %s: OTP header unexpected %08x %08x (id %u)\n", name, otp[1], otp[2], otp_id);
+		goto out_lock;
+	}
+	if (otp_id == 0x01u) {
+		map = otp_map_1;
+		n = 99;
+	} else if (otp_id == 0x02u || otp_id == 0x03u) {
+		map = otp_map_2;
+		n = 99;
+	} else {
+		say("cs35l40: %s: OTP ID %u has no packing map\n", name, otp_id);
+		goto out_lock;
+	}
+	for (i = 0; i < n; i++) {
+		uint32_t otp_val, mask;
+
+		if (bit_offset + (int)map[i].size - 1 >= 32) {
+			otp_val = (otp[array_offset] & otp_mask(31, (unsigned int)bit_offset)) >> bit_offset;
+			otp_val |= (otp[++array_offset] & otp_mask((unsigned int)(bit_offset + (int)map[i].size - 33), 0)) <<
+			    (32u - (unsigned int)bit_offset);
+			bit_offset += (int)map[i].size - 32;
+		} else {
+			otp_val = (otp[array_offset] & otp_mask((unsigned int)(bit_offset + (int)map[i].size - 1),
+			    (unsigned int)bit_offset)) >> bit_offset;
+			bit_offset += (int)map[i].size;
+		}
+		if (bit_offset == 32) {
+			bit_offset = 0;
+			array_offset++;
+		}
+		if (map[i].reg != 0) {
+			mask = otp_mask((unsigned int)map[i].shift + (unsigned int)map[i].size - 1u, (unsigned int)map[i].shift);
+			if (cs35l40_update(addr, map[i].reg, mask, otp_val << map[i].shift) != 0) {
+				say("cs35l40: %s: OTP trim write %08x failed\n", name, map[i].reg);
+				goto out_lock;
+			}
+		}
+	}
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000CCCC);
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00003333);
+	(void)cs35l40_read(addr, CS35L40_OTP_TRIM_30, trim30);
+	(void)cs35l40_read(addr, CS35L40_OTP_TRIM_31, trim31);
+	say("cs35l40: %s: OTP id %u unpacked, TRIM_30 %08x TRIM_31 %08x\n", name, otp_id, *trim30, *trim31);
+	return true;
+
+out_lock:
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000CCCC);
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00003333);
+	return false;
+}
+
+/* Stock cs35l41_cap_trim(false): restoring the OTP Class-D trims when PCM comes from the DSP. */
+static void
+cap_trim_dsp(uint8_t addr, bool right)
+{
+	unsigned int idx = right ? 0u : 1u;
+
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00005555);
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000AAAA);
+	(void)cs35l40_write(addr, CS35L40_OTP_TRIM_30, trim30_amp[idx]);
+	(void)cs35l40_write(addr, CS35L40_OTP_TRIM_31, trim31_amp[idx]);
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000CCCC);
+	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00003333);
 }
 
 static uint16_t
@@ -458,20 +573,54 @@ dsp_load_bin(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t a
 	return true;
 }
 
-/* The vendor driver applies these calibration controls to CSPL before every core start (CAL_R 8392, status 1). */
+static void
+dsp_verify_bin(uint8_t addr, bool right, const char *name, uint32_t alg_ym_base)
+{
+	uint32_t word = (((alg_ym_base * 3u) & ~3u) + 12u) / 3u;      /* packed YM block starts at register +0x24 = word 12 */
+	uint32_t p = CS35L40_DSP1_YMEM_UNPACK24_0 + word * 4u;
+	uint32_t u8 = 0, k0 = 0, k100 = 0, k130 = 0, klast = 0, t0 = 0, t1 = 0, t2 = 0;
+	uint32_t e130 = right ? 0x00000074u : 0x00ffff52u;
+	bool ok;
+
+	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 8u, &u8);
+	(void)cs35l40_read(addr, p, &k0);
+	(void)cs35l40_read(addr, p + 100u * 4u, &k100);
+	(void)cs35l40_read(addr, p + 130u * 4u, &k130);
+	(void)cs35l40_read(addr, p + 1355u * 4u, &klast);
+	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x153cu, &t0);
+	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x1540u, &t1);
+	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x1544u, &t2);
+	ok = (u8 & 0xffffffu) == 0x54fu && (k0 & 0xffffffu) == 0x4u && (k100 & 0xffffffu) == 0x8u &&
+	    (k130 & 0xffffffu) == e130 && (klast & 0xffffffu) == 0xau && (t0 & 0xffffffu) == 0x6u &&
+	    (t1 & 0xffffffu) == 0xffffffu && (t2 & 0xffffffu) == 0u;
+	say("cs35l40: %s: YM check %s: word11 %x(%x) k0 %x k100 %x k130 %x(%x) k1355 %x tail %x/%x/%x\n",
+	    name, ok ? "OK" : "MISMATCH", u8 & 0xffffffu, 0x54fu, k0 & 0xffffffu, k100 & 0xffffffu,
+	    k130 & 0xffffffu, e130, klast & 0xffffffu, t0 & 0xffffffu, t1 & 0xffffffu, t2 & 0xffffffu);
+}
+
+/* Stock cirrus_cal_apply_*(): after the core starts, write CAL_RDC 8580, CAL_AMBIENT 23, CAL_STATUS 1, CAL_CHECKSUM 8581. */
 static bool
-dsp_write_cal(uint8_t addr, uint32_t alg_xm_base, const char *name, uint32_t *cal_status, uint32_t *cal_checksum)
+dsp_write_cal(uint8_t addr, uint32_t alg_xm_base, const char *name, uint32_t *cal)
 {
 	uint32_t base = CS35L40_DSP1_XMEM_UNPACK24_0 + alg_xm_base * 4u;
+	uint32_t r = 0, a = 0, s = 0, c = 0;
 
-	if (cs35l40_write(addr, base + 6u * 4u, 8392u) != 0 ||
-	    cs35l40_write(addr, base + 8u * 4u, 1u) != 0 ||
-	    cs35l40_write(addr, base + 9u * 4u, 8393u) != 0) {
+	if (cs35l40_write(addr, base + 6u * 4u, CS35L40_CAL_RDC_DEFAULT) != 0 ||
+	    cs35l40_write(addr, base + 7u * 4u, CS35L40_CAL_AMBIENT_DEFAULT) != 0 ||
+	    cs35l40_write(addr, base + 8u * 4u, CS35L40_CAL_STATUS_DEFAULT) != 0 ||
+	    cs35l40_write(addr, base + 9u * 4u, CS35L40_CAL_CHECKSUM_DEFAULT) != 0) {
 		say("cs35l40: %s: DSP calibration control write failed\n", name);
 		return false;
 	}
-	(void)cs35l40_read(addr, base + 8u * 4u, cal_status);
-	(void)cs35l40_read(addr, base + 9u * 4u, cal_checksum);
+	(void)cs35l40_read(addr, base + 6u * 4u, &r);
+	(void)cs35l40_read(addr, base + 7u * 4u, &a);
+	(void)cs35l40_read(addr, base + 8u * 4u, &s);
+	(void)cs35l40_read(addr, base + 9u * 4u, &c);
+	cal[0] = r;
+	cal[1] = a;
+	cal[2] = s;
+	cal[3] = c;
+	say("cs35l40: %s: CAL RDC %u ambient %u status %u checksum %u\n", name, r, a, s, c);
 	return true;
 }
 
@@ -497,60 +646,68 @@ dsp_lock_memory(uint8_t addr, const char *name)
 	return true;
 }
 
-/* Set 48 kHz on all DSP RX/TX rate slots, enable the HALO core and resume the CSPL mailbox. */
+/* Stock wm_halo_event: 48 kHz on all DSP RX/TX rate slots, MPU configuration, then HALO core enable. */
 static bool
-dsp_start(uint8_t addr, const char *name, uint32_t *mbox_status, uint32_t *core_ctrl)
+dsp_enable_core(uint8_t addr, const char *name, uint32_t *core_ctrl)
 {
-	uint32_t i, sts = 0xffffffffu, v = 0;
+	uint32_t i, v = 0;
 
 	for (i = 0; i < 8; i++) {
-		(void)cs35l40_update(addr, CS35L40_DSP1_RX1_RATE + i * 8u, DSP_RATE_MASK, 1u);
-		(void)cs35l40_update(addr, CS35L40_DSP1_TX1_RATE + i * 8u, DSP_RATE_MASK, 1u);
+		if (cs35l40_update(addr, CS35L40_DSP1_RX1_RATE + i * 8u, DSP_RATE_MASK, 1u) != 0 ||
+		    cs35l40_update(addr, CS35L40_DSP1_TX1_RATE + i * 8u, DSP_RATE_MASK, 1u) != 0) {
+			say("cs35l40: %s: DSP rate setup failed\n", name);
+			return false;
+		}
+	}
+	if (!dsp_lock_memory(addr, name)) {
+		return false;
 	}
 	if (cs35l40_update(addr, CS35L40_DSP1_CCM_CORE_CTRL, HALO_CORE_EN, HALO_CORE_EN) != 0) {
 		say("cs35l40: %s: DSP core enable failed\n", name);
 		return false;
 	}
-	for (i = 0; i < 100; i++) {
-		if (cs35l40_read(addr, CS35L40_DSP_MBOX_2, &sts) == 0 && (sts == 0 || sts == CSPL_MBOX_STS_PAUSED)) {
-			break;
-		}
-		sts = 0xffffffffu;
-		delay(1000);
-	}
-	if (sts != 0 && sts != CSPL_MBOX_STS_PAUSED) {
-		(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &v);
-		say("cs35l40: %s: DSP firmware mailbox bad status %08x (core %08x)\n", name, sts, v);
-		*mbox_status = sts;
-		*core_ctrl = v;
-		return false;
-	}
+	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &v);
+	*core_ctrl = v;
+	return true;
+}
+
+/* Stock cs35l41_main_amp_event(): send CSPL RESUME after GLOBAL_EN, wait for the FW ack, then check MBOX status. */
+static bool
+cspl_resume(uint8_t addr, const char *name)
+{
+	uint32_t i, ack = 0, sts = 0xffffffffu;
+	bool got_ack = false;
+
+	(void)cs35l40_write(addr, CS35L40_IRQ2_STATUS2, CSPL_MBOX_DRV_BIT);
+	(void)cs35l40_write(addr, CS35L40_IRQ1_STATUS2, CSPL_MBOX_FW_BIT);
+	(void)cs35l40_update(addr, CS35L40_IRQ2_MASK2, CSPL_MBOX_DRV_BIT, 0);
 	if (cs35l40_write(addr, CS35L40_DSP_VIRT1_MBOX_1, CSPL_MBOX_CMD_RESUME) != 0) {
-		say("cs35l40: %s: DSP RESUME command write failed\n", name);
+		say("cs35l40: %s: CSPL RESUME write failed\n", name);
 		return false;
 	}
 	for (i = 0; i < 5; i++) {
 		delay(1000);
-		if (cs35l40_read(addr, CS35L40_DSP_MBOX_2, &sts) == 0 && sts == 0) {
+		if (cs35l40_read(addr, CS35L40_IRQ1_STATUS2, &ack) == 0 && (ack & CSPL_MBOX_FW_BIT)) {
+			got_ack = true;
+			(void)cs35l40_write(addr, CS35L40_IRQ1_STATUS2, CSPL_MBOX_FW_BIT);
 			break;
 		}
 	}
-	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &v);
-	*mbox_status = sts;
-	*core_ctrl = v;
-	if (sts != 0) {
-		say("cs35l40: %s: DSP RESUME not acknowledged (mbox %08x core %08x)\n", name, sts, v);
-		return false;
-	}
-	return true;
+	(void)cs35l40_update(addr, CS35L40_IRQ2_MASK2, CSPL_MBOX_DRV_BIT, CSPL_MBOX_DRV_BIT);
+	(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &sts);
+	say("cs35l40: %s: CSPL RESUME ack %s (IRQ1_STATUS2 %08x), MBOX status %08x\n", name,
+	    got_ack ? "yes" : "NO", ack, sts);
+	return got_ack && sts == 0;
 }
 
-/* Bring up the vendor spk-prot firmware on one amplifier; on success route PCM from the DSP. */
+/* Load the vendor spk-prot firmware, start the core, apply stock CAL/trims and route PCM from the DSP. */
 static bool
 dsp_boot(uint8_t addr, bool right, const char *name)
 {
 	const struct dsp_fw *fw = right ? &dsp_fw_bot : &dsp_fw_rcv;
-	uint32_t clk = 0, sysid = 0, alg_xm_base = 0, alg_ym_base = 0, cal_sts = 0, cal_ck = 0, mbox = 0, ccm = 0;
+	uint32_t clk = 0, sysid = 0, alg_xm_base = 0, alg_ym_base = 0, ccm = 0;
+	uint32_t cal[4] = { 0, 0, 0, 0 };
+	uint32_t enable = 0, state = 0, halo = 0, mbox = 0;
 
 	if (cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0) != 0) {
 		say("cs35l40: %s: DSP core disable write failed\n", name);
@@ -567,24 +724,36 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 	(void)cs35l40_read(addr, CS35L40_DSP_CLK_CTRL, &clk);
 	(void)cs35l40_read(addr, CS35L40_DSP1_SYS_ID, &sysid);
 	if (!dsp_load_wmfw(addr, fw, name, &alg_xm_base, &alg_ym_base) ||
-	    !dsp_load_bin(addr, fw, name, alg_ym_base) ||
-	    !dsp_write_cal(addr, alg_xm_base, name, &cal_sts, &cal_ck) ||
-	    !dsp_lock_memory(addr, name) ||
-	    !dsp_start(addr, name, &mbox, &ccm)) {
-		(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
-		(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_ASP);
-		say("cs35l40: %s: DSP protection NOT running (clk %08x sysid %08x)\n", name, clk, sysid);
-		return false;
+	    !dsp_load_bin(addr, fw, name, alg_ym_base)) {
+		goto fail;
 	}
+	dsp_verify_bin(addr, right, name, alg_ym_base);
+	if (!dsp_enable_core(addr, name, &ccm)) {
+		goto fail;
+	}
+	if (!dsp_write_cal(addr, alg_xm_base, name, cal)) {
+		goto fail;
+	}
+	cap_trim_dsp(addr, right);
 	if (cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP) != 0) {
-		(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
-		(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_ASP);
 		say("cs35l40: %s: DSP PCM source switch failed\n", name);
-		return false;
+		goto fail;
 	}
-	say("cs35l40: %s: DSP protection running: alg %x/%08x/%08x cal %08x/%08x mbox %08x ccm %08x clk %08x sysid %08x\n",
-	    name, 0xcd, alg_xm_base, alg_ym_base, cal_sts, cal_ck, mbox, ccm, clk, sysid);
+	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + alg_xm_base * 4u, &enable);
+	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + (alg_xm_base + 2u) * 4u, &state);
+	(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
+	(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
+	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &ccm);
+	say("cs35l40: %s: DSP prepared: alg %x/%x/%x cal %u/%u/%u/%u ccm %08x clk %08x sysid %08x "
+	    "CSPL_ENABLE %08x STATE %08x HALO_STATE %08x MBOX %08x\n",
+	    name, 0xcd, alg_xm_base, alg_ym_base, cal[0], cal[1], cal[2], cal[3], ccm, clk, sysid,
+	    enable & 0xffffffu, state & 0xffffffu, halo & 0xffffffu, mbox);
 	return true;
+fail:
+	(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
+	(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_ASP);
+	say("cs35l40: %s: DSP protection NOT running (clk %08x sysid %08x)\n", name, clk, sysid);
+	return false;
 }
 
 static bool
@@ -610,14 +779,14 @@ probe_one(uint8_t addr, const char *name)
 
 /* the A0 errata patch, in Cirrus's order (cs35l41_reva0_errata_patch; the test key opens and closes it) */
 static const uint32_t errata_a0[][2] = {
-	{ CS35L40_TEST_KEY_CTL, 0x00005555 }, { CS35L40_TEST_KEY_CTL, 0x0000AAAA }, { 0x00003854, 0x05180240 },
-	{ CS35L40_OTP_TRIM_30, 0x9091A1C8 }, { 0x00003014, 0x0200EE0E }, { CS35L40_BSTCVRT_DCM_CTRL, 0x00000051 },
-	{ 0x00000054, 0x00000004 }, { 0x00010318, 0x00000000 }, { 0x00010B18, 0x00000000 },
-	{ CS35L40_VIMON_SPKMON_RESYNC, 0x00000000 }, { 0x00004310, 0x00000000 },
-	{ CS35L40_VPVBST_FS_SEL, 0x00000000 }, { CS35L40_DSP1_XM_ACCEL_PL0_PRI, 0x00000000 },
-	{ CS35L40_DSP1_YM_ACCEL_PL0_PRI, 0x00000000 }, { CS35L40_PWR_CTRL2, 0x00000000 },
-	{ CS35L40_AMP_GAIN_CTRL, 0x00000000 }, { CS35L40_ASP_TX3_SRC, 0x00000000 },
-	{ CS35L40_ASP_TX4_SRC, 0x00000000 },
+	{ CS35L40_TEST_KEY_CTL, 0x00005555 }, { CS35L40_TEST_KEY_CTL, 0x0000AAAA },
+	{ 0x00003854, 0x05180240 }, { CS35L40_VIMON_SPKMON_RESYNC, 0x00000000 },
+	{ 0x00004310, 0x00000000 }, { CS35L40_VPVBST_FS_SEL, 0x00000000 },
+	{ CS35L40_OTP_TRIM_30, 0x9091A1C8 }, { 0x00003014, 0x0200EE0E },
+	{ CS35L40_BSTCVRT_DCM_CTRL, 0x00000051 }, { 0x00000054, 0x00000004 },
+	{ 0x00010318, 0x00000000 }, { 0x00010B18, 0x00000000 },
+	{ CS35L40_DSP1_XM_ACCEL_PL0_PRI, 0x00000000 }, { CS35L40_DSP1_YM_ACCEL_PL0_PRI, 0x00000000 },
+	{ CS35L40_ASP_CONTROL4, 0x01010000 },
 	{ CS35L40_TEST_KEY_CTL, 0x0000CCCC }, { CS35L40_TEST_KEY_CTL, 0x00003333 },
 };
 
@@ -627,6 +796,7 @@ setup_one(uint8_t addr, bool right, const char *name)
 	uint32_t v = 0;
 	int i;
 	bool dsp_ok;
+	unsigned int idx = right ? 0u : 1u;
 
 	/* 1. OTP boot done: IRQ1_STATUS4 bit 1, 100 ms at most (cs35l41_probe) */
 	for (i = 0; i < 100; i++) {
@@ -644,6 +814,13 @@ setup_one(uint8_t addr, bool right, const char *name)
 			say("cs35l40: %s: the A0 errata write %08x failed\n", name, errata_a0[i][0]);
 			return false;
 		}
+	}
+
+	/* 2b. stock cs35l41_otp_unpack(): unpack the chip OTP trims; TRIM_30/31 are restored on the DSP path */
+	if (!otp_unpack(addr, name, &trim30_amp[idx], &trim31_amp[idx])) {
+		(void)cs35l40_read(addr, CS35L40_OTP_TRIM_30, &trim30_amp[idx]);
+		(void)cs35l40_read(addr, CS35L40_OTP_TRIM_31, &trim31_amp[idx]);
+		say("cs35l40: %s: OTP unpack failed; trims stay %08x/%08x\n", name, trim30_amp[idx], trim31_amp[idx]);
 	}
 
 	/* 3. the ASP: DSP_A, codec slave, SCLK inverted, 16-bit words, 48 kHz (cs35l41_set_dai_fmt / _pcm_hw_params) */
@@ -673,7 +850,9 @@ setup_one(uint8_t addr, bool right, const char *name)
 
 	/* 5. the ClassH/boost settings from the device tree (cs35l41_codec_probe), and PCM from ASPRX1 */
 	(void)cs35l40_write(addr, CS35L40_BSTCVRT_PEAK_CUR, 0x42);               /* 4100 mA: (4100-1600)/50 + 0x10 */
-	(void)cs35l40_write(addr, CS35L40_NG_CFG, 0x3F66);                      /* hw ng sel 0x3f, delay 2, threshold 6 */
+	(void)cs35l40_write(addr, CS35L40_NG_CFG, 0x3F26);                      /* hw ng: sel 0x3f, delay 2, threshold 6 */
+	(void)cs35l40_write(addr, CS35L40_MIXER_NGATE_CH1_CFG, 0x00010206);     /* DSP ng: enable, delay 2, threshold 6 */
+	(void)cs35l40_write(addr, CS35L40_MIXER_NGATE_CH2_CFG, 0x00010206);
 	(void)cs35l40_write(addr, CS35L40_CLASSH_CFG, 0x0B0405);                /* headroom 0xb, release 4, mem 5 */
 	(void)cs35l40_write(addr, CS35L40_WKFET_CFG, 0x0110);                   /* wk-fet delay 4, threshold 1 */
 	(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, SRC_ASPRX1);
@@ -700,6 +879,10 @@ setup_one(uint8_t addr, bool right, const char *name)
 		}
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL1, GLOBAL_EN, GLOBAL_EN);
 		delay(1000);
+		if (dsp_ok) {
+			/* stock order: mains amp GLOBAL_EN first, then mailbox RESUME with firmware ACK */
+			(void)cspl_resume(addr, name);
+		}
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
 		(void)cs35l40_update(addr, CS35L40_AMP_OUT_MUTE, CS35L40_AMP_MUTE, 0);   /* unmute (bit4) */
