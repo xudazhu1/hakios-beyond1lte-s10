@@ -25,6 +25,8 @@
 #include <string.h>
 #include <sys/errno.h>
 
+extern "C" int hakios_say(const char *format, ...);
+
 extern "C" {
 int hakios_panel_register(const char * name, int (*set)(int level));
 int hakios_panel_brightness(int level);
@@ -39,6 +41,7 @@ static const char * gPanelName;
 static int (*gPanelSet)(int level);
 static int gPanelLevel = -1;
 static uint32_t gBacklightStep;                 /* backlight=: 0 none, 1 said only, 2 taken */
+static unsigned gDiagProps, gDiagTakes;         /* temporary gl982 diagnostics */
 
 /* a 0-65536 brightness fraction to the panel driver's 0-255 level: 0 stays dark, else floor + square curve */
 static int
@@ -163,6 +166,10 @@ AppleARMBacklight::take(const char * key, OSObject * value)
 		return;
 	}
 	error = hakios_panel_brightness(level);
+	if (gDiagTakes < 150) {
+		gDiagTakes++;
+		hakios_say("als diag: backlight take %s raw=%llu level=%d err=%d\n", key, (unsigned long long) raw, level, error);
+	}
 	if (error == 0) {
 		publishParameters((uint32_t) raw);
 	}
@@ -188,6 +195,19 @@ AppleARMBacklight::setProperties(OSObject * properties)
 
 		if (key == NULL) {
 			continue;
+		}
+		if (gDiagProps < 40) {
+			OSObject * value = dict->getObject(key);
+			OSNumber * number = value != NULL ? OSDynamicCast(OSNumber, value) : NULL;
+			OSDictionary * d = value != NULL ? OSDynamicCast(OSDictionary, value) : NULL;
+
+			gDiagProps++;
+			if (number != NULL) {
+				hakios_say("als diag: backlight prop %s num=%llu\n", key->getCStringNoCopy(),
+				    number->unsigned64BitValue());
+			} else {
+				hakios_say("als diag: backlight prop %s %s\n", key->getCStringNoCopy(), d != NULL ? "dict" : "other");
+			}
 		}
 		take(key->getCStringNoCopy(), dict->getObject(key));
 		/* (IODisplayParameters set whole: its brightness taken as well) */
@@ -220,6 +240,7 @@ hakios_als_publish(IOService * platform)
 	als->setProperty("PrimaryUsage", (unsigned long long) 4, 32);
 	als->setProperty("Built-In", kOSBooleanTrue);
 	als->registerService();
+	hakios_say("als diag: als service published\n");
 	als->release();
 }
 
