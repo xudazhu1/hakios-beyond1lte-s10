@@ -54,6 +54,10 @@
 #define CS35L40_PWR_CTRL2       0x00002018
 #define  AMP_EN                 0x00000001
 #define CS35L40_PWR_CTRL3       0x0000201C
+#define  VPBR_EN                0x00001000u     /* bit12: vendor mixer_paths VPBR Enable */
+#define CS35L40_VPBR_CFG        0x00006404u
+#define CS35L40_VPBR_STATUS     0x0000640Cu
+#define  VPBR_CFG_VENDOR        0x00005206u     /* release 5ms, wait 10ms, attack 2.5us, attack vol 1dB, max atten 2, thld1 2.687 */
 #define CS35L40_AMP_OUT_MUTE    0x00002024
 #define CS35L40_AMP_MUTE        0x00000010u     /* bit4: AMP_OUT_MUTE (Cirrus CS35L41_AMP_MUTE_MASK) */
 #define CS35L40_PLL_CLK_CTRL    0x00002C04
@@ -87,6 +91,8 @@
 #define CS35L40_SP_RX_WL        0x00004840
 #define CS35L40_DAC_PCM1_SRC    0x00004C00
 #define CS35L40_AMP_DIG_VOL_CTRL 0x00006000
+#define  PCM_SOFT_RAMP_MASK      0x00000007u
+#define  PCM_SOFT_RAMP_05MS      0x00000001u     /* vendor mixer_paths PCM Soft Ramp = .5ms */
 #define CS35L40_CLASSH_CFG      0x00006800
 #define CS35L40_WKFET_CFG       0x00006804
 #define CS35L40_NG_CFG          0x00006808
@@ -126,6 +132,7 @@
 #define CS35L40_DSP1_RX1_RATE         0x02B80080u
 #define CS35L40_DSP1_TX1_RATE         0x02B80280u
 #define  DSP_RATE_MASK                0x0000001Fu
+#define CS35L40_DSP1_RX1_SRC          0x00004C40u
 #define CS35L40_DSP1_RX2_SRC          0x00004C44u
 #define CS35L40_DSP1_RX5_SRC          0x00004C50u
 #define CS35L40_DSP1_RX6_SRC          0x00004C54u
@@ -251,7 +258,8 @@ amp_volume(uint8_t addr, uint32_t pcm_gain, uint16_t digital)
 		return false;
 	}
 	return cs35l40_update(addr, CS35L40_AMP_GAIN_CTRL, CS35L40_AMP_GAIN_PCM_MASK, pcm_gain << CS35L40_AMP_GAIN_PCM_SHIFT) == 0 &&
-	    cs35l40_update(addr, CS35L40_AMP_DIG_VOL_CTRL, CS35L40_AMP_DIG_VOL_MASK, digital) == 0;
+	    cs35l40_update(addr, CS35L40_AMP_DIG_VOL_CTRL, CS35L40_AMP_DIG_VOL_MASK, digital) == 0 &&
+	    cs35l40_update(addr, CS35L40_AMP_DIG_VOL_CTRL, PCM_SOFT_RAMP_MASK, PCM_SOFT_RAMP_05MS) == 0;
 }
 
 static uint32_t
@@ -857,6 +865,9 @@ setup_one(uint8_t addr, bool right, const char *name)
 	(void)cs35l40_write(addr, CS35L40_MIXER_NGATE_CH2_CFG, 0x00010206);
 	(void)cs35l40_write(addr, CS35L40_CLASSH_CFG, 0x0B0405);                /* headroom 0xb, release 4, mem 5 */
 	(void)cs35l40_write(addr, CS35L40_WKFET_CFG, 0x0110);                   /* wk-fet delay 4, threshold 1 */
+	/* vendor mixer_paths defaults: hardware VPBR limiter and 0.5ms PCM soft ramp */
+	(void)cs35l40_update(addr, CS35L40_PWR_CTRL3, VPBR_EN, VPBR_EN);
+	(void)cs35l40_write(addr, CS35L40_VPBR_CFG, VPBR_CFG_VENDOR);
 	(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, SRC_ASPRX1);
 
 	/* 6. the vendor speaker-protection firmware (cs35l40-rcv/bot-dsp1-spk-prot): load it into the HALO
@@ -887,6 +898,10 @@ setup_one(uint8_t addr, bool right, const char *name)
 			(void)cspl_resume(addr, name);
 			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
 			say("cs35l40: %s: after RESUME PCM1_SRC %08x\n", name, route);
+			/* cap_trim_dsp clears PCM1_SRC, so restore DSP routing before enabling the amp */
+			(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP);
+			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
+			say("cs35l40: %s: restored route before amp on: PCM1_SRC %08x\n", name, route);
 		}
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
@@ -894,23 +909,25 @@ setup_one(uint8_t addr, bool right, const char *name)
 		if (dsp_ok) {
 			/* vendor gain-media-dual-speaker: Analog PCM Gain 17, Digital PCM Volume 817 (0 dB + HPF) */
 			(void)amp_volume(addr, CS35L40_MEDIA_GAIN, CS35L40_MEDIA_VOL);
-			/* the route must be DSP after the mailbox handshake */
-			(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP);
-			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
-			say("cs35l40: %s: rewrote route after amp on: PCM1_SRC %08x\n", name, route);
 		} else if (!right) {
 			/* no protection DSP: conservative receiver volume (vendor handset media) */
 			(void)amp_volume(addr, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_MEDIA);
 		}
 		{
-			uint32_t p1 = 0, p2 = 0, vol = 0, src = 0;
+			uint32_t p1 = 0, p2 = 0, p3 = 0, vol = 0, src = 0, vcfg = 0, vsts = 0, rx1 = 0, rx2 = 0;
 
 			(void)cs35l40_read(addr, CS35L40_PWR_CTRL1, &p1);
 			(void)cs35l40_read(addr, CS35L40_PWR_CTRL2, &p2);
+			(void)cs35l40_read(addr, CS35L40_PWR_CTRL3, &p3);
 			(void)cs35l40_read(addr, CS35L40_AMP_DIG_VOL_CTRL, &vol);
 			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &src);
-			say("cs35l40: %s: on: PWR_CTRL1 %08x (GLOBAL_EN), PWR_CTRL2 %08x (BST_EN, AMP_EN), DIG_VOL %08x, "
-			    "PCM1_SRC %08x\n", name, p1, p2, vol, src);
+			(void)cs35l40_read(addr, CS35L40_VPBR_CFG, &vcfg);
+			(void)cs35l40_read(addr, CS35L40_VPBR_STATUS, &vsts);
+			(void)cs35l40_read(addr, CS35L40_DSP1_RX1_SRC, &rx1);
+			(void)cs35l40_read(addr, CS35L40_DSP1_RX2_SRC, &rx2);
+			say("cs35l40: %s: on: PWR_CTRL1 %08x (GLOBAL_EN), PWR_CTRL2 %08x (BST_EN, AMP_EN), "
+			    "PWR_CTRL3 %08x (VPBR_EN), DIG_VOL %08x, PCM1_SRC %08x, VPBR_CFG %08x, VPBR_STS %08x, "
+			    "DSP RX1/RX2 %08x/%08x\n", name, p1, p2, p3, vol, src, vcfg, vsts, rx1, rx2);
 		}
 	}
 
