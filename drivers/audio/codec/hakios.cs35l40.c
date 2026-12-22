@@ -189,7 +189,6 @@ static vm_offset_t gpio;
 static bool amps_ready;                 /* both amplifiers set up: the output route can be switched */
 static bool dsp_bot_ok, dsp_rcv_ok;     /* vendor speaker-protection firmware running on 0x40 / 0x41 */
 static uint32_t trim30_amp[2], trim31_amp[2];    /* [0] bottom 0x40, [1] receiver 0x41: OTP trims for DSP path */
-static uint32_t dsp_xm_base[2];                  /* [0] bottom 0x40, [1] receiver 0x41: CSPL algorithm XM base */
 static uint32_t output_wanted = HAKIOS_OUTPUT_MEDIA;
 static LCK_GRP_DECLARE(cs35l40_lck_grp, "hakios-cs35l40");
 static LCK_MTX_DECLARE(cs35l40_lock, &cs35l40_lck_grp);
@@ -287,20 +286,19 @@ otp_unpack(uint8_t addr, const char *name, uint32_t *trim30, uint32_t *trim31)
 	uint32_t otp[32], otp_id = 0, i, n;
 	int bit_offset = 16, array_offset = 2;
 
+	(void)name;
+
 	if (cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00005555) != 0 ||
 	    cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x0000AAAA) != 0 ||
 	    cs35l40_read(addr, CS35L40_OTPID, &otp_id) != 0) {
-		say("cs35l40: %s: OTP unlock/ID read failed\n", name);
 		return false;
 	}
 	for (i = 0; i < 32; i++) {
 		if (cs35l40_read(addr, CS35L40_OTP_MEM0 + i * 4u, &otp[i]) != 0) {
-			say("cs35l40: %s: OTP word %u read failed\n", name, i);
 			goto out_lock;
 		}
 	}
 	if ((otp[1] & 0xfffffffeu) != 0x00001500u || (otp[2] & 0x0000ffffu) != 0x00000300u) {
-		say("cs35l40: %s: OTP header unexpected %08x %08x (id %u)\n", name, otp[1], otp[2], otp_id);
 		goto out_lock;
 	}
 	if (otp_id == 0x01u) {
@@ -310,7 +308,6 @@ otp_unpack(uint8_t addr, const char *name, uint32_t *trim30, uint32_t *trim31)
 		map = otp_map_2;
 		n = 99;
 	} else {
-		say("cs35l40: %s: OTP ID %u has no packing map\n", name, otp_id);
 		goto out_lock;
 	}
 	for (i = 0; i < n; i++) {
@@ -333,7 +330,6 @@ otp_unpack(uint8_t addr, const char *name, uint32_t *trim30, uint32_t *trim31)
 		if (map[i].reg != 0) {
 			mask = otp_mask((unsigned int)map[i].shift + (unsigned int)map[i].size - 1u, (unsigned int)map[i].shift);
 			if (cs35l40_update(addr, map[i].reg, mask, otp_val << map[i].shift) != 0) {
-				say("cs35l40: %s: OTP trim write %08x failed\n", name, map[i].reg);
 				goto out_lock;
 			}
 		}
@@ -342,7 +338,6 @@ otp_unpack(uint8_t addr, const char *name, uint32_t *trim30, uint32_t *trim31)
 	(void)cs35l40_write(addr, CS35L40_TEST_KEY_CTL, 0x00003333);
 	(void)cs35l40_read(addr, CS35L40_OTP_TRIM_30, trim30);
 	(void)cs35l40_read(addr, CS35L40_OTP_TRIM_31, trim31);
-	say("cs35l40: %s: OTP id %u unpacked, TRIM_30 %08x TRIM_31 %08x\n", name, otp_id, *trim30, *trim31);
 	return true;
 
 out_lock:
@@ -434,9 +429,9 @@ dsp_load_wmfw(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t 
 	uint32_t xm_words, ym_words, pm_words;
 	uint32_t w[16];
 
+	(void)name;
 	if (len < 40 || memcmp(p, "WMFW", 4) != 0 || le32(p + 4) != 40 || p[8] != 0 || p[9] != 3 ||
 	    p[10] != 4 || p[11] != 3) {
-		say("cs35l40: %s: DSP wmfw is not HALO format 3\n", name);
 		return false;
 	}
 	xm_words = le32(p + 12);
@@ -444,14 +439,12 @@ dsp_load_wmfw(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t 
 	pm_words = le32(p + 20);
 	if (xm_words == 0 || xm_words > 4096 || ym_words == 0 || ym_words > 2048 || pm_words == 0 || pm_words > 5115 ||
 	    le32(p + 24) != 0) {
-		say("cs35l40: %s: DSP wmfw bad sizes %u/%u/%u/%u\n", name, xm_words, ym_words, pm_words, le32(p + 24));
 		return false;
 	}
 	while (pos < len) {
 		uint32_t off, type, words, rlen, reg;
 
 		if (len - pos < 8) {
-			say("cs35l40: %s: DSP wmfw truncated at %u\n", name, pos);
 			return false;
 		}
 		off = le32(p + pos);
@@ -459,28 +452,24 @@ dsp_load_wmfw(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t 
 		words = off & 0xffffffu;
 		rlen = le32(p + pos + 4);
 		if (rlen > len - pos - 8) {
-			say("cs35l40: %s: DSP wmfw region overflow at %u\n", name, pos);
 			return false;
 		}
 		switch (type) {
 		case 0x11: /* WMFW_HALO_XM_PACKED */
 			reg = CS35L40_DSP1_XMEM_PACK_0 + ((words * 3u) & ~3u);
 			if (!write_block(addr, reg, p + pos + 8, rlen)) {
-				say("cs35l40: %s: DSP XM write failed at %08x (%u)\n", name, reg, rlen);
 				return false;
 			}
 			break;
 		case 0x12: /* WMFW_HALO_YM_PACKED */
 			reg = CS35L40_DSP1_YMEM_PACK_0 + ((words * 3u) & ~3u);
 			if (!write_block(addr, reg, p + pos + 8, rlen)) {
-				say("cs35l40: %s: DSP YM write failed at %08x (%u)\n", name, reg, rlen);
 				return false;
 			}
 			break;
 		case 0x10: /* WMFW_HALO_PM_PACKED */
 			reg = CS35L40_DSP1_PMEM_0 + words * 5u;
 			if (!write_block(addr, reg, p + pos + 8, rlen)) {
-				say("cs35l40: %s: DSP PM write failed at %08x (%u)\n", name, reg, rlen);
 				return false;
 			}
 			break;
@@ -490,32 +479,25 @@ dsp_load_wmfw(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t 
 		case 0xfc:
 			break;
 		default:
-			say("cs35l40: %s: DSP wmfw unknown region %02x at %u\n", name, type, pos);
 			return false;
 		}
 		pos += 8 + rlen;
 	}
 	if (pos != len) {
-		say("cs35l40: %s: DSP wmfw length mismatch %u/%u\n", name, pos, len);
 		return false;
 	}
 
 	/* The HALO core reads its XM header back from the unpacked-24 window: 10-word id + one 6-word alg. */
 	for (i = 0; i < 16; i++) {
 		if (cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + i * 4u, &w[i]) != 0) {
-			say("cs35l40: %s: DSP XM identity read failed at word %u\n", name, i);
 			return false;
 		}
 	}
 	if (w[0] != 0x00040000u || w[1] != 0x00030000u || w[2] != 2u || w[3] != 0x000400a4u || w[4] != 1u ||
 	    w[9] != 1u || w[10] != 0x000000cdu || w[11] != 0x00120000u) {
-		say("cs35l40: %s: DSP halo header unexpected: %08x %08x %08x %08x %08x / %u alg %08x %08x\n",
-		    name, w[0], w[1], w[2], w[3], w[4], w[9], w[10], w[11]);
 		return false;
 	}
 	if (w[12] + w[13] > xm_words || w[14] + w[15] > ym_words) {
-		say("cs35l40: %s: DSP alg bounds wrong: xm %u+%u/%u ym %u+%u/%u\n",
-		    name, w[12], w[13], xm_words, w[14], w[15], ym_words);
 		return false;
 	}
 	*alg_xm_base = w[12];
@@ -530,8 +512,8 @@ dsp_load_bin(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t a
 	const unsigned char *p = fw->bin;
 	uint32_t len = fw->bin_len, pos;
 
+	(void)name;
 	if (len < 16 || memcmp(p, "WMDR", 4) != 0 || le32(p + 4) < 16 || le32(p + 4) > len || p[11] != 1) {
-		say("cs35l40: %s: DSP WMDR header invalid\n", name);
 		return false;
 	}
 	pos = le32(p + 4);
@@ -540,7 +522,6 @@ dsp_load_bin(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t a
 		uint32_t id, ver, blen, reg = 0;
 
 		if (len - pos < 20) {
-			say("cs35l40: %s: DSP WMDR truncated at %u\n", name, pos);
 			return false;
 		}
 		offset = le16(p + pos);
@@ -549,15 +530,12 @@ dsp_load_bin(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t a
 		ver = le32(p + pos + 8);
 		blen = le32(p + pos + 16);
 		if (blen > len - pos - 20) {
-			say("cs35l40: %s: DSP WMDR block overflow at %u\n", name, pos);
 			return false;
 		}
 		switch (type) {
 		case 0x0006: /* WMFW_ADSP2_YM, unpacked-24 window */
 		case 0x0012: /* WMFW_HALO_YM_PACKED */
 			if (id != 0x000000cdu || (ver >> 8) != 0x00120000u || le32(p + pos + 12) != 0) {
-				say("cs35l40: %s: DSP WMDR unexpected alg %08x ver %08x rate %u\n",
-				    name, id, ver, le32(p + pos + 12));
 				return false;
 			}
 			if (type == 0x0006) {
@@ -571,75 +549,33 @@ dsp_load_bin(uint8_t addr, const struct dsp_fw *fw, const char *name, uint32_t a
 		case 0xfc00: /* metadata */
 			break;
 		default:
-			say("cs35l40: %s: DSP WMDR unknown block type %04x at %u\n", name, type, pos);
 			return false;
 		}
 		if (reg != 0 && !write_block(addr, reg, p + pos + 20, blen)) {
-			say("cs35l40: %s: DSP YM coefficient write failed at %08x (%u)\n", name, reg, blen);
 			return false;
 		}
 		pos += 20u + ((blen + 3u) & ~3u);
 	}
 	if (pos != len) {
-		say("cs35l40: %s: DSP WMDR length mismatch %u/%u\n", name, pos, len);
 		return false;
 	}
 	return true;
-}
-
-static void
-dsp_verify_bin(uint8_t addr, bool right, const char *name, uint32_t alg_ym_base)
-{
-	uint32_t word = (((alg_ym_base * 3u) & ~3u) + 12u) / 3u;      /* packed YM block starts at register +0x24 = word 12 */
-	uint32_t p = CS35L40_DSP1_YMEM_UNPACK24_0 + word * 4u;
-	uint32_t u8 = 0, k0 = 0, k100 = 0, k130 = 0, klast = 0, t0 = 0, t1 = 0, t2 = 0;
-	uint32_t e130 = right ? 0x00000074u : 0x00ffff52u;
-	bool ok;
-
-	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 8u, &u8);
-	(void)cs35l40_read(addr, p, &k0);
-	(void)cs35l40_read(addr, p + 100u * 4u, &k100);
-	(void)cs35l40_read(addr, p + 130u * 4u, &k130);
-	(void)cs35l40_read(addr, p + 1355u * 4u, &klast);
-	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x153cu, &t0);
-	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x1540u, &t1);
-	(void)cs35l40_read(addr, CS35L40_DSP1_YMEM_UNPACK24_0 + alg_ym_base * 4u + 0x1544u, &t2);
-	ok = (u8 & 0xffffffu) == 0x54fu && (k0 & 0xffffffu) == 0x4u && (k100 & 0xffffffu) == 0x8u &&
-	    (k130 & 0xffffffu) == e130 && (klast & 0xffffffu) == 0xau && (t0 & 0xffffffu) == 0x6u &&
-	    (t1 & 0xffffffu) == 0xffffffu && (t2 & 0xffffffu) == 0u;
-	say("cs35l40: %s: YM check %s: word11 %x(%x) k0 %x k100 %x k130 %x(%x) k1355 %x tail %x/%x/%x\n",
-	    name, ok ? "OK" : "MISMATCH", u8 & 0xffffffu, 0x54fu, k0 & 0xffffffu, k100 & 0xffffffu,
-	    k130 & 0xffffffu, e130, klast & 0xffffffu, t0 & 0xffffffu, t1 & 0xffffffu, t2 & 0xffffffu);
 }
 
 /* Stock cirrus_cal_apply_*(): after the core starts, write CAL_RDC 8580, CAL_AMBIENT 23, CAL_STATUS 1, CAL_CHECKSUM 8581. */
 static bool
-dsp_write_cal(uint8_t addr, uint32_t alg_xm_base, const char *name, uint32_t *cal)
+dsp_write_cal(uint8_t addr, uint32_t alg_xm_base)
 {
 	uint32_t base = CS35L40_DSP1_XMEM_UNPACK24_0 + alg_xm_base * 4u;
-	uint32_t r = 0, a = 0, s = 0, c = 0;
 
-	if (cs35l40_write(addr, base + 6u * 4u, CS35L40_CAL_RDC_DEFAULT) != 0 ||
-	    cs35l40_write(addr, base + 7u * 4u, CS35L40_CAL_AMBIENT_DEFAULT) != 0 ||
-	    cs35l40_write(addr, base + 8u * 4u, CS35L40_CAL_STATUS_DEFAULT) != 0 ||
-	    cs35l40_write(addr, base + 9u * 4u, CS35L40_CAL_CHECKSUM_DEFAULT) != 0) {
-		say("cs35l40: %s: DSP calibration control write failed\n", name);
-		return false;
-	}
-	(void)cs35l40_read(addr, base + 6u * 4u, &r);
-	(void)cs35l40_read(addr, base + 7u * 4u, &a);
-	(void)cs35l40_read(addr, base + 8u * 4u, &s);
-	(void)cs35l40_read(addr, base + 9u * 4u, &c);
-	cal[0] = r;
-	cal[1] = a;
-	cal[2] = s;
-	cal[3] = c;
-	say("cs35l40: %s: CAL RDC %u ambient %u status %u checksum %u\n", name, r, a, s, c);
-	return true;
+	return cs35l40_write(addr, base + 6u * 4u, CS35L40_CAL_RDC_DEFAULT) == 0 &&
+	    cs35l40_write(addr, base + 7u * 4u, CS35L40_CAL_AMBIENT_DEFAULT) == 0 &&
+	    cs35l40_write(addr, base + 8u * 4u, CS35L40_CAL_STATUS_DEFAULT) == 0 &&
+	    cs35l40_write(addr, base + 9u * 4u, CS35L40_CAL_CHECKSUM_DEFAULT) == 0;
 }
 
 static bool
-dsp_lock_memory(uint8_t addr, const char *name)
+dsp_lock_memory(uint8_t addr)
 {
 	static const uint32_t mpu[][2] = {
 		{ 0x43140, 0x00005555 }, { 0x43140, 0x0000AAAA },
@@ -653,7 +589,6 @@ dsp_lock_memory(uint8_t addr, const char *name)
 
 	for (i = 0; i < sizeof(mpu) / sizeof(mpu[0]); i++) {
 		if (cs35l40_write(addr, CS35L40_DSP1_CTRL_BASE + mpu[i][0], mpu[i][1]) != 0) {
-			say("cs35l40: %s: DSP MPU write failed at %08x\n", name, CS35L40_DSP1_CTRL_BASE + mpu[i][0]);
 			return false;
 		}
 	}
@@ -662,26 +597,22 @@ dsp_lock_memory(uint8_t addr, const char *name)
 
 /* Stock wm_halo_event: 48 kHz on all DSP RX/TX rate slots, MPU configuration, then HALO core enable. */
 static bool
-dsp_enable_core(uint8_t addr, const char *name, uint32_t *core_ctrl)
+dsp_enable_core(uint8_t addr)
 {
-	uint32_t i, v = 0;
+	uint32_t i;
 
 	for (i = 0; i < 8; i++) {
 		if (cs35l40_update(addr, CS35L40_DSP1_RX1_RATE + i * 8u, DSP_RATE_MASK, 1u) != 0 ||
 		    cs35l40_update(addr, CS35L40_DSP1_TX1_RATE + i * 8u, DSP_RATE_MASK, 1u) != 0) {
-			say("cs35l40: %s: DSP rate setup failed\n", name);
 			return false;
 		}
 	}
-	if (!dsp_lock_memory(addr, name)) {
+	if (!dsp_lock_memory(addr)) {
 		return false;
 	}
 	if (cs35l40_update(addr, CS35L40_DSP1_CCM_CORE_CTRL, HALO_CORE_EN, HALO_CORE_EN) != 0) {
-		say("cs35l40: %s: DSP core enable failed\n", name);
 		return false;
 	}
-	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &v);
-	*core_ctrl = v;
 	return true;
 }
 
@@ -692,11 +623,11 @@ cspl_resume(uint8_t addr, const char *name)
 	uint32_t i, ack = 0, sts = 0xffffffffu;
 	bool got_ack = false;
 
+	(void)name;
 	(void)cs35l40_write(addr, CS35L40_IRQ2_STATUS2, CSPL_MBOX_DRV_BIT);
 	(void)cs35l40_write(addr, CS35L40_IRQ1_STATUS2, CSPL_MBOX_FW_BIT);
 	(void)cs35l40_update(addr, CS35L40_IRQ2_MASK2, CSPL_MBOX_DRV_BIT, 0);
 	if (cs35l40_write(addr, CS35L40_DSP_VIRT1_MBOX_1, CSPL_MBOX_CMD_RESUME) != 0) {
-		say("cs35l40: %s: CSPL RESUME write failed\n", name);
 		return false;
 	}
 	for (i = 0; i < 5; i++) {
@@ -709,8 +640,6 @@ cspl_resume(uint8_t addr, const char *name)
 	}
 	(void)cs35l40_update(addr, CS35L40_IRQ2_MASK2, CSPL_MBOX_DRV_BIT, CSPL_MBOX_DRV_BIT);
 	(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &sts);
-	say("cs35l40: %s: CSPL RESUME ack %s (IRQ1_STATUS2 %08x), MBOX status %08x\n", name,
-	    got_ack ? "yes" : "NO", ack, sts);
 	return got_ack && sts == 0;
 }
 
@@ -719,12 +648,9 @@ static bool
 dsp_boot(uint8_t addr, bool right, const char *name)
 {
 	const struct dsp_fw *fw = right ? &dsp_fw_bot : &dsp_fw_rcv;
-	uint32_t clk = 0, sysid = 0, alg_xm_base = 0, alg_ym_base = 0, ccm = 0;
-	uint32_t cal[4] = { 0, 0, 0, 0 };
-	uint32_t enable = 0, state = 0, halo = 0, mbox = 0, pcm_set = 0, pcm_cap = 0;
+	uint32_t alg_xm_base = 0, alg_ym_base = 0;
 
 	if (cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0) != 0) {
-		say("cs35l40: %s: DSP core disable write failed\n", name);
 		return false;
 	}
 	if (cs35l40_write(addr, CS35L40_DSP1_RX1_SRC, INPUT_SRC_ASPRX1) != 0 ||
@@ -735,44 +661,26 @@ dsp_boot(uint8_t addr, bool right, const char *name)
 	    cs35l40_write(addr, CS35L40_DSP1_RX6_SRC, INPUT_SRC_CLASSH) != 0 ||
 	    cs35l40_write(addr, CS35L40_DSP1_RX7_SRC, INPUT_SRC_TEMPMON) != 0 ||
 	    cs35l40_write(addr, CS35L40_DSP1_RX8_SRC, INPUT_SRC_RSVD) != 0) {
-		say("cs35l40: %s: DSP RX source setup failed\n", name);
 		return false;
 	}
-	(void)cs35l40_read(addr, CS35L40_DSP_CLK_CTRL, &clk);
-	(void)cs35l40_read(addr, CS35L40_DSP1_SYS_ID, &sysid);
 	if (!dsp_load_wmfw(addr, fw, name, &alg_xm_base, &alg_ym_base) ||
 	    !dsp_load_bin(addr, fw, name, alg_ym_base)) {
 		goto fail;
 	}
-	dsp_verify_bin(addr, right, name, alg_ym_base);
-	if (!dsp_enable_core(addr, name, &ccm)) {
+	if (!dsp_enable_core(addr)) {
 		goto fail;
 	}
-	if (!dsp_write_cal(addr, alg_xm_base, name, cal)) {
+	if (!dsp_write_cal(addr, alg_xm_base)) {
 		goto fail;
 	}
 	if (cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP) != 0) {
-		say("cs35l40: %s: DSP PCM source switch failed\n", name);
 		goto fail;
 	}
-	(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &pcm_set);
 	cap_trim_dsp(addr, right);
-	(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &pcm_cap);
-	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + alg_xm_base * 4u, &enable);
-	(void)cs35l40_read(addr, CS35L40_DSP1_XMEM_UNPACK24_0 + (alg_xm_base + 2u) * 4u, &state);
-	(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
-	(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
-	(void)cs35l40_read(addr, CS35L40_DSP1_CCM_CORE_CTRL, &ccm);
-	say("cs35l40: %s: DSP prepared: alg %x/%x/%x cal %u/%u/%u/%u ccm %08x clk %08x sysid %08x "
-	    "CSPL_ENABLE %08x STATE %08x HALO_STATE %08x MBOX %08x PCM1_SRC set %08x cap %08x\n",
-	    name, 0xcd, alg_xm_base, alg_ym_base, cal[0], cal[1], cal[2], cal[3], ccm, clk, sysid,
-	    enable & 0xffffffu, state & 0xffffffu, halo & 0xffffffu, mbox, pcm_set, pcm_cap);
-	dsp_xm_base[right ? 0 : 1] = alg_xm_base;
 	return true;
 fail:
 	(void)cs35l40_write(addr, CS35L40_DSP1_CCM_CORE_CTRL, 0);
 	(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_ASP);
-	say("cs35l40: %s: DSP protection NOT running (clk %08x sysid %08x)\n", name, clk, sysid);
 	return false;
 }
 
@@ -789,11 +697,10 @@ probe_one(uint8_t addr, const char *name)
 		delay(10000);
 	}
 	if (i == 5) {
-		say("cs35l40: %s at 0x%02x: nobody answered in 5 tries (not powered, or not there)\n", name, addr);
 		return false;
 	}
 	(void)cs35l40_read(addr, CS35L40_REVID, &rev);
-	say("cs35l40: %s at 0x%02x: DEVID %08x (0x35a40 is the CS35L40), REVID %08x\n", name, addr, id, rev);
+	(void)name;
 	return id == 0x35a40;
 }
 
@@ -825,13 +732,10 @@ setup_one(uint8_t addr, bool right, const char *name)
 		}
 		delay(1000);
 	}
-	say("cs35l40: %s: OTP_BOOT_DONE %s (IRQ1_STATUS4 %08x, %d ms)\n", name, (v & OTP_BOOT_DONE) ? "yes" : "NOT set",
-	    v, i);
 
 	/* 2. the A0 errata patch (REVID A0; the ID above said 0xa0) */
 	for (i = 0; i < (int)(sizeof(errata_a0) / sizeof(errata_a0[0])); i++) {
 		if (cs35l40_write(addr, errata_a0[i][0], errata_a0[i][1]) != 0) {
-			say("cs35l40: %s: the A0 errata write %08x failed\n", name, errata_a0[i][0]);
 			return false;
 		}
 	}
@@ -840,7 +744,6 @@ setup_one(uint8_t addr, bool right, const char *name)
 	if (!otp_unpack(addr, name, &trim30_amp[idx], &trim31_amp[idx])) {
 		(void)cs35l40_read(addr, CS35L40_OTP_TRIM_30, &trim30_amp[idx]);
 		(void)cs35l40_read(addr, CS35L40_OTP_TRIM_31, &trim31_amp[idx]);
-		say("cs35l40: %s: OTP unpack failed; trims stay %08x/%08x\n", name, trim30_amp[idx], trim31_amp[idx]);
 	}
 
 	/* 3. the ASP: DSP_A, codec slave, SCLK inverted, 16-bit words, 48 kHz (cs35l41_set_dai_fmt / _pcm_hw_params) */
@@ -853,7 +756,6 @@ setup_one(uint8_t addr, bool right, const char *name)
 	        (right ? 1u : 0u) | ((right ? 0u : 1u) << RX_SLOT2_SHIFT)) != 0 ||
 	    cs35l40_write(addr, CS35L40_SP_ENABLES, 0x00030000) != 0 ||          /* ASPRX1 and ASPRX2 */
 	    cs35l40_write(addr, CS35L40_SP_HIZ_CTRL, 0x03) != 0) {               /* the device tree's asp-sdout-hiz */
-		say("cs35l40: %s: the ASP could not be set\n", name);
 		return false;
 	}
 
@@ -864,7 +766,6 @@ setup_one(uint8_t addr, bool right, const char *name)
 	    cs35l40_update(addr, CS35L40_PLL_CLK_CTRL, PLL_SEL_MASK, 0) != 0 ||
 	    cs35l40_update(addr, CS35L40_PLL_CLK_CTRL, PLL_OPENLOOP, 0) != 0 ||
 	    cs35l40_update(addr, CS35L40_PLL_CLK_CTRL, PLL_EN, PLL_EN) != 0) {
-		say("cs35l40: %s: the PLL could not be set\n", name);
 		return false;
 	}
 
@@ -898,7 +799,6 @@ setup_one(uint8_t addr, bool right, const char *name)
 			{ 0x00000040, 0x00000055 }, { 0x00000040, 0x000000AA }, { 0x00002084, 0x002F1AA0 },
 			{ 0x00000040, 0x000000CC }, { 0x00000040, 0x00000033 },
 		};
-		uint32_t route = 0;
 
 		for (i = 0; i < (int)(sizeof(pup) / sizeof(pup[0])); i++) {
 			(void)cs35l40_write(addr, pup[i][0], pup[i][1]);
@@ -908,12 +808,8 @@ setup_one(uint8_t addr, bool right, const char *name)
 		if (dsp_ok) {
 			/* stock order: mains amp GLOBAL_EN first, then mailbox RESUME with firmware ACK */
 			(void)cspl_resume(addr, name);
-			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
-			say("cs35l40: %s: after RESUME PCM1_SRC %08x\n", name, route);
 			/* cap_trim_dsp clears PCM1_SRC, so restore DSP routing before enabling the amp */
 			(void)cs35l40_write(addr, CS35L40_DAC_PCM1_SRC, PCM_SRC_DSP);
-			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &route);
-			say("cs35l40: %s: restored route before amp on: PCM1_SRC %08x\n", name, route);
 		}
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, 0x30u, 0x20u);      /* BST_EN = 2 */
 		(void)cs35l40_update(addr, CS35L40_PWR_CTRL2, AMP_EN, AMP_EN);
@@ -926,45 +822,6 @@ setup_one(uint8_t addr, bool right, const char *name)
 			/* no protection DSP: conservative receiver volume (vendor handset media) */
 			(void)amp_volume(addr, CS35L40_RECEIVER_GAIN, CS35L40_RECEIVER_VOL_MEDIA);
 		}
-		{
-			uint32_t p1 = 0, p2 = 0, p3 = 0, vol = 0, src = 0, vcfg = 0, vsts = 0, rx1 = 0, rx2 = 0;
-
-			(void)cs35l40_read(addr, CS35L40_PWR_CTRL1, &p1);
-			(void)cs35l40_read(addr, CS35L40_PWR_CTRL2, &p2);
-			(void)cs35l40_read(addr, CS35L40_PWR_CTRL3, &p3);
-			(void)cs35l40_read(addr, CS35L40_AMP_DIG_VOL_CTRL, &vol);
-			(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &src);
-			(void)cs35l40_read(addr, CS35L40_VPBR_CFG, &vcfg);
-			(void)cs35l40_read(addr, CS35L40_VPBR_STATUS, &vsts);
-			(void)cs35l40_read(addr, CS35L40_DSP1_RX1_SRC, &rx1);
-			(void)cs35l40_read(addr, CS35L40_DSP1_RX2_SRC, &rx2);
-			say("cs35l40: %s: on: PWR_CTRL1 %08x (GLOBAL_EN), PWR_CTRL2 %08x (BST_EN, AMP_EN), "
-			    "PWR_CTRL3 %08x (VPBR_EN), DIG_VOL %08x, PCM1_SRC %08x, VPBR_CFG %08x, VPBR_STS %08x, "
-			    "DSP RX1/RX2 %08x/%08x\n", name, p1, p2, p3, vol, src, vcfg, vsts, rx1, rx2);
-			{
-				uint32_t rx3 = 0, rx4 = 0, rx5 = 0, rx6 = 0, rx7 = 0, rx8 = 0;
-
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX3_SRC, &rx3);
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX4_SRC, &rx4);
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX5_SRC, &rx5);
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX6_SRC, &rx6);
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX7_SRC, &rx7);
-				(void)cs35l40_read(addr, CS35L40_DSP1_RX8_SRC, &rx8);
-				say("cs35l40: %s: RXSRC %06x/%06x/%06x/%06x/%06x/%06x/%06x/%06x, PWR_CTRL2 now %08x\n",
-				    name, rx1, rx2, rx3, rx4, rx5, rx6, rx7, rx8, p2);
-			}
-		}
-	}
-
-	/* 6. read back what matters */
-	if (cs35l40_read(addr, CS35L40_SP_FORMAT, &v) == 0) {
-		uint32_t pcm = 0, pll = 0, slot = 0;
-
-		(void)cs35l40_read(addr, CS35L40_DAC_PCM1_SRC, &pcm);
-		(void)cs35l40_read(addr, CS35L40_PLL_CLK_CTRL, &pll);
-		(void)cs35l40_read(addr, CS35L40_SP_FRAME_RX_SLOT, &slot);
-		say("cs35l40: %s: SP_FORMAT %08x (DSP_A, slave, sclk inverted, 16-bit), RX_SLOT %08x (%s on slot %u), "
-		    "PCM1_SRC %08x, PLL_CLK_CTRL %08x\n", name, v, slot, right ? "right" : "left", right ? 1 : 0, pcm, pll);
 	}
 	return true;
 }
@@ -1034,60 +891,16 @@ hakios_cs35l40_dual_media(void)
 	return output_wanted == HAKIOS_OUTPUT_MEDIA;
 }
 
-/* Read the running CSPL algorithm's internal XM state from both amplifiers (diagnostic). */
-void
-hakios_cs35l40_dump_cspl(const char *when)
-{
-	static const uint32_t offs[] = {
-		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x0a,
-		0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92,
-	};
-	uint32_t v[sizeof(offs) / sizeof(offs[0])];
-	uint32_t halo = 0, mbox = 0, vsts = 0, misc = 0;
-	int idx, i;
-
-	lck_mtx_lock(&cs35l40_lock);
-	for (idx = 0; idx < 2; idx++) {
-		uint8_t addr = idx == 0 ? 0x40 : 0x41;
-		const char *name = idx == 0 ? "bottom" : "receiver";
-		bool ready = idx == 0 ? dsp_bot_ok : dsp_rcv_ok;
-		uint32_t base;
-
-		if (!ready) {
-			continue;
-		}
-		base = CS35L40_DSP1_XMEM_UNPACK24_0 + dsp_xm_base[idx] * 4u;
-		for (i = 0; i < (int)(sizeof(offs) / sizeof(offs[0])); i++) {
-			v[i] = 0;
-			(void)cs35l40_read(addr, base + offs[i] * 4u, &v[i]);
-			v[i] &= 0xffffffu;
-		}
-		(void)cs35l40_read(addr, CS35L40_HALO_STATE, &halo);
-		(void)cs35l40_read(addr, CS35L40_DSP_MBOX_2, &mbox);
-		(void)cs35l40_read(addr, CS35L40_VPBR_STATUS, &vsts);
-		(void)cs35l40_read(addr, CS35L40_PWR_CTRL2, &misc);
-		say("cs35l40: %s: CSPL %s: en %x cmd %x st %x model %x temp %x gain %x cal %x/%x/%x "
-		    "bd %x/%x/%x/%x/%x red %x pwr %x i %x v %x halo %x mbox %x vpbr %x ctl2 %x\n",
-		    name, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
-		    v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17],
-		    halo & 0xffffffu, mbox & 0xffffffu, vsts & 0xffffffu, misc);
-	}
-	lck_mtx_unlock(&cs35l40_lock);
-}
-
 static void
 run(void)
 {
 	bool bot, rcv, bot_ok = false, rcv_ok = false;
 
-	say("cs35l40: the speaker amplifiers, %u step%s\n", steps, steps == 1 ? "" : "s");
 	gpio = ml_io_map(EXYNOS_GPIO_PERIC1_PA, 0x1000);
 	if (!gpio) {
-		say("cs35l40: PERIC1's GPIO could not be mapped\n");
 		return;
 	}
 	if (!hakios_hsi2c_map(&bus, say)) {
-		say("cs35l40: the bus could not be mapped\n");
 		return;
 	}
 	if (bus.cmu) {
@@ -1101,8 +914,6 @@ run(void)
 	delay(1000);
 	bot = probe_one(0x40, "the bottom speaker (right)");
 	rcv = probe_one(0x41, "the receiver (left)");
-	say("cs35l40: the amplifiers: the bottom %s, the receiver %s\n", bot ? "answers" : "does NOT answer",
-	    rcv ? "answers" : "does NOT answer");
 	if (steps < 2) {
 		return;
 	}
