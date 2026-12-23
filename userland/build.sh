@@ -96,6 +96,9 @@
 #                                   it into the window server.
 #                                   GL=test: only the library and bin/gl_test (a triangle, src/gl_test.c;
 #                                   RC_JOBS=rc.jobs.gltest runs it); the window server stays as it is.
+#                      METAL=native (M1) NativeMetal's ObjC++ frontend (native-metal/) over the fake bring-up FFI stub
+#                                   (no GPU submission yet); iOS 16.5 compat shims and gate patch are under
+#                                   native-metal/port/; native-metal/UPSTREAM.md.
 #                      METAL=vk     the Metal plug-in (lib/HakiosMetal.bundle) is Metal on Vulkan instead of src/HakiosMetal.m:
 #                                   AdrenoMetal's frontend (src/metalvk/) over lib/libmetal2vulkan.dylib, metal2vulkan's runtime
 #                                   (tools/metal/mk-metal2vulkan.sh ios builds it; 18 MB), on the Vulkan driver at
@@ -594,7 +597,33 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			METAL_SHOWN=
 			echo "build.sh: HakiosMetal from $HM/plugin"
 		fi
-		if [ "$METAL" = vk ]; then
+		if [ "$METAL" = native ]; then
+			# METAL=native (M1): NativeMetal's complete Metal frontend (native-metal/, upstream commit in
+			# native-metal/UPSTREAM.md) compiled for the iPhoneOS 16.5 SDK with its iOS 16.5 compat shims and the
+			# fake bring-up FFI stub under native-metal/port/. No AIR compiler and no GPU backend yet; device and
+			# object creation only. The shown gate (metal=N) stays HakiOS's: patched in via HAKIOS_NATIVE_METAL_PORT.
+			NMN=../native-metal
+			NMCXX="xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=c++20 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++"
+			NMCC="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=gnu11 -Wno-unused-parameter"
+			$NMCXX -Wno-deprecated-declarations -Wno-missing-field-initializers \
+				-DNM_V2_NO_AIR_COMPILER=1 -DNativeAdrenoMetalDevice=HakiosMetalDevice -DHAKIOS_NATIVE_METAL_PORT=1 \
+				-include $NMN/port/NativeMetalIOS165Compat.h \
+				-I $NMN/schema/include -I $NMN/cpp/pm4-a740/include -I $NMN/objc/NativeAdrenoMetalV2 -I src \
+				-c $NMN/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o obj/NativeMetalFrontend.o
+			$NMCXX -Wno-deprecated-declarations -include $NMN/port/NativeMetalIOS165Compat.h \
+				-c $NMN/port/NativeMetalIOS165Compat.mm -o obj/NativeMetalIOS165Compat.o
+			$NMCC -I $NMN/objc/NativeAdrenoMetalV2 \
+				-c $NMN/port/nm_v2_bringup_stub.c -o obj/NativeMetalBringupStub.o
+			$NMCC -I $NMN/schema/include -I $NMN/cpp/pm4-a740/include \
+				-c $NMN/port/nm_a740_bringup_stub.c -o obj/NativeMetalA740Stub.o
+			$DYN -c -o obj/native_metal_shown.o src/hakios_metal_shown.c
+			$NMCXX -bundle -fuse-cxa-atexit -stdlib=libc++ \
+				-framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
+				-framework IOSurface -framework QuartzCore -framework CoreGraphics -lobjc \
+				-o obj/HakiosMetal obj/NativeMetalFrontend.o obj/NativeMetalIOS165Compat.o \
+				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o
+			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/)"
+		elif [ "$METAL" = vk ]; then
 			# METAL=vk: Metal on Vulkan instead (src/metalvk/HakiosMetalVK.mm says how its device is made). The library is built
 			# again when it is missing or tools/metal/ has changed since (its pins, the bridge, the shaders: the same hash
 			# tools/metal/mk-metal2vulkan.sh writes beside it). ARC and C++17 for AdrenoMetal's frontend; -fuse-cxa-atexit

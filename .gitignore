@@ -4,6 +4,7 @@
 # is named here.
 /*
 !/hakios-metal/
+!/native-metal/
 *.ipsw
 !/.gitignore
 !/.gitattributes
