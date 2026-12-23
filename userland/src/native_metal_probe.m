@@ -2582,7 +2582,7 @@ render_cleanup:
                     int r_ok = pbl[0] > pbl[1] + 40 && pbl[0] > pbl[2] + 40 && pbl[0] > 60;
                     int g_ok = pbr[1] > pbr[0] + 40 && pbr[1] > pbr[2] + 40 && pbr[1] > 60;
                     int b_ok = ptl[2] > ptl[0] + 40 && ptl[2] > ptl[1] + 40 && ptl[2] > 60;
-                    int w_ok = ptr[0] > 170 && ptr[1] > 170 && ptr[2] > 170 && ptr[3] > 200;
+                    int w_ok = ptr[0] > 140 && ptr[1] > 185 && ptr[2] > 185 && ptr[3] > 200;
                     int st_ok = r_ok && g_ok && b_ok && w_ok;
                     [self nm_append:[NSString stringWithFormat:
                         @"strip bl=%02x%02x%02x%02x br=%02x%02x%02x%02x tl=%02x%02x%02x%02x tr=%02x%02x%02x%02x (r %d g %d b %d w %d) -> %@\n",

@@ -1681,6 +1681,21 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nm_mali_error(di, "draw without an active colour render pass");
         return NM_V2_ERR_INVALID_ARG;
     }
+    /* M3b gl1040: the frontend carries -setViewport:/setScissorRect: in the draw bundle
+     * (NM_V2_DRAW_BUNDLE_VIEWPORTS), not through the batch-level setter, so the scissor
+     * only takes effect if the bundle's viewports[0] is read here. Keep it sticky like
+     * encoder state: a later bundle without the flag keeps the last viewport/scissor. */
+    if ((bundle->flags & NM_V2_DRAW_BUNDLE_VIEWPORTS) && bundle->viewports &&
+        bundle->viewport_count) {
+        const NmV2ViewportScissorEntry *vp = &bundle->viewports[0];
+        b->has_viewport = 1;
+        b->vp_x = vp->origin_x; b->vp_y = vp->origin_y;
+        b->vp_w = vp->width; b->vp_h = vp->height;
+        b->vp_zn = vp->znear; b->vp_zf = vp->zfar;
+        b->has_scissor = 1;
+        b->sc_x = vp->scissor_x; b->sc_y = vp->scissor_y;
+        b->sc_w = vp->scissor_w; b->sc_h = vp->scissor_h;
+    }
     const int is_indexed = (bundle->flags & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0u;
     if ((!(bundle->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) && !is_indexed) || !bundle->draw_count) {
         nm_mali_error(di, "only direct and indexed draws are implemented on the Mali render backend (flags=0x%x count=%u)",
@@ -2035,6 +2050,12 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         scissor[0] = (int32_t)b->sc_x; scissor[1] = (int32_t)b->sc_y;
         scissor[2] = (int32_t)b->sc_w; scissor[3] = (int32_t)b->sc_h;
         d.scissor = scissor;
+    }
+    float viewport_depth_range[2];
+    if (b->has_viewport) {
+        viewport_depth_range[0] = b->vp_zn;
+        viewport_depth_range[1] = b->vp_zf;
+        d.depth_range = viewport_depth_range;
     }
     if (nvstreams) {
         d.vertex_streams = vstreams;
