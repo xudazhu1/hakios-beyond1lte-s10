@@ -1,13 +1,14 @@
 /*
- * native_metal_probe.m — M1 UI probe for NativeMetal on HakiOS S10.
+ * native_metal_probe.m — M2a UI probe for NativeMetal on HakiOS S10.
  *
  * This is a test-only dylib, injected into Preferences (the Settings app) by
  * /etc/inject.conf. On load it claims process name "metal_test" so the NativeMetal
  * plugin's hakios_metal_shown() gate (boot-arg metal=1) lets it create the device,
  * then presents a simple full-screen test controller with buttons.
  *
- * M1 fake backend: device + buffer/blit paths are simulated; library requires AIR (M2).
- * Remove this test dylib and its inject.conf line once M1 bring-up is over.
+ * "复制日志" copies the current result text to the pasteboard for upload through
+ * archive/metal-native/log_server.py (http://<PC>:8765/).
+ * Remove this test dylib and its inject.conf line once Metal bring-up is over.
  */
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
@@ -37,7 +38,7 @@ static UIWindow *gProbeWindow = nil;
     self.logText = [NSMutableString string];
 
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.text = @"NativeMetal M1 测试（假后端 / metal=1）";
+    self.titleLabel.text = @"NativeMetal 测试（M2a AIR 解析 / metal=1）";
     self.titleLabel.font = [UIFont boldSystemFontOfSize:17.0];
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -47,8 +48,9 @@ static UIWindow *gProbeWindow = nil;
         @"1. 设备信息",
         @"2. Buffer 读写",
         @"3. Blit 拷贝/填充",
-        @"4. Library（M1 预期失败）",
+        @"4. Library（AIR 解析）",
         @"5. 全部运行",
+        @"复制日志",
         @"清空日志",
     ];
     NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:titles.count];
@@ -78,7 +80,8 @@ static UIWindow *gProbeWindow = nil;
     [self.view addSubview:self.logView];
 
     [self nm_append:@"点下面的按钮开始；全部运行 = 1~4。\n"];
-    [self nm_append:@"M1 只验证设备和对象建立；Buffer 写入假内存，Blit 用假后端 CPU 拷贝/填充；Library 需要 AIR，M2 再接。\n"];
+    [self nm_append:@"复制日志后可到电脑网页 http://192.168.0.26:8765/ 粘贴上传（或传文件/截图）。\n"];
+    [self nm_append:@"设备/Buffer/Blit 仍走假后端；Library 用 NativeMetal AIR 解析器列出函数。\n"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -261,7 +264,14 @@ static UIWindow *gProbeWindow = nil;
             [self nm_testLibrary];
             [self nm_append:@"======== 完成 ========\n"];
             break;
-        case 5:
+        case 5: {
+            NSString *text = [self.logText copy];
+            [UIPasteboard generalPasteboard].string = text;
+            [self nm_append:[NSString stringWithFormat:@"\n[已复制日志 %lu 字符到剪贴板，可到电脑网页粘贴上传]\n",
+                (unsigned long)text.length]];
+            break;
+        }
+        case 6:
             self.logText = [NSMutableString string];
             self.logView.text = @"";
             break;
