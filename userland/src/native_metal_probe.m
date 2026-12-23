@@ -3250,9 +3250,11 @@ render_cleanup:
         }
     }
 
-    // gl1043c: IOSurface-backed texture — newTextureWithDescriptor:iosurface:plane: must
+    // gl1043c/gl1044a: IOSurface-backed texture — newTextureWithDescriptor:iosurface:plane: must
     // import the existing surface memory (NM_RES_EXTERNAL_IOSURFACE) and GPU writes must be
-    // visible in the IOSurface's CPU view without a copy.
+    // visible in the IOSurface's CPU view without a copy. The frontend only takes its direct
+    // fast path when bpr and plane offset are 64-byte aligned (nm_v2_plane_needs_shadow), so
+    // this 8x8 BGRA surface uses a 64-byte row stride and is read with that same stride.
     {
         IOSurfaceRef surf = NULL;
         id<MTLTexture> isoTex = nil;
@@ -3260,8 +3262,8 @@ render_cleanup:
             (__bridge NSString *)kIOSurfaceWidth: @8,
             (__bridge NSString *)kIOSurfaceHeight: @8,
             (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
-            (__bridge NSString *)kIOSurfaceBytesPerRow: @32,
-            (__bridge NSString *)kIOSurfaceAllocSize: @256,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @64,
+            (__bridge NSString *)kIOSurfaceAllocSize: @512,
             (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
         };
         surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
@@ -3316,17 +3318,18 @@ render_cleanup:
                         IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
                         [self nm_append:@"iosurface base address = NULL -> METAL IOSURFACE RENDER FAILED\n"];
                     } else {
-                        const uint8_t *ir = base + (6 * 8 + 1) * 4;
-                        const uint8_t *ig = base + (6 * 8 + 6) * 4;
-                        const uint8_t *ib = base + (1 * 8 + 4) * 4;
+                        const uint8_t *ir = base + 6 * 64 + 1 * 4;
+                        const uint8_t *ig = base + 6 * 64 + 6 * 4;
+                        const uint8_t *ib = base + 1 * 64 + 4 * 4;
                         int r_ok = ir[2] > ir[0] + 40 && ir[2] > ir[1] + 40 && ir[2] > 60 && ir[3] > 200;
                         int g_ok = ig[1] > ig[0] + 40 && ig[1] > ig[2] + 40 && ig[1] > 60 && ig[3] > 200;
                         int b_ok = ib[0] > ib[2] + 40 && ib[0] > ib[1] + 40 && ib[0] > 60 && ib[3] > 200;
                         int ios_ok = r_ok && g_ok && b_ok;
+                        int has_ios = (isoTex.iosurface != NULL);
                         [self nm_append:[NSString stringWithFormat:
-                            @"iosurface px61=%02x%02x%02x%02x px66=%02x%02x%02x%02x px41=%02x%02x%02x%02x (b %d g %d r %d bgra) -> %@\n",
+                            @"iosurface px61=%02x%02x%02x%02x px66=%02x%02x%02x%02x px41=%02x%02x%02x%02x (b %d g %d r %d bgra, iosurf %d) -> %@\n",
                             ir[0], ir[1], ir[2], ir[3], ig[0], ig[1], ig[2], ig[3],
-                            ib[0], ib[1], ib[2], ib[3], b_ok, g_ok, r_ok,
+                            ib[0], ib[1], ib[2], ib[3], b_ok, g_ok, r_ok, has_ios,
                             ios_ok ? @"METAL IOSURFACE RENDER WORK" : @"METAL IOSURFACE RENDER FAILED"]];
                         IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
                     }
