@@ -125,6 +125,11 @@ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint
 int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32_t mip_levels);
 int32_t nm_v2_resource_set_texture_type(NmV2Device *dev, uint64_t token_id, uint32_t texture_type,
                                         uint32_t depth, uint32_t array_layers);
+/* HakiOS Mali port (gl1054): bind the owning IOSurfaceRef to an external IOSurface resource so the
+ * backend can IOSurfaceLock/Unlock around CPU upload/write-back (seed + cache coherence), matching
+ * the GLES path in userland/src/eagl.c target_to_surface(). 0 means detach. */
+int32_t nm_v2_resource_set_iosurface_ref(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
+                                         uint16_t token_kind, uint16_t token_flags, uint64_t iosurface_ref);
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id,
                                          uint64_t pixel_va, uint64_t flag_va,
                                          uint32_t flag_pitch, uint32_t flag_layer_size);

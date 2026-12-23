@@ -7589,6 +7589,15 @@ nmv2_ios_root_unlocked:
         return nil;
     }
 
+    // gl1054: hand the owning IOSurfaceRef to the Mali backend so draw write-back is wrapped in
+    // IOSurfaceLock/Unlock (the GLES path in eagl.c does the same). The ObjC frontend already keeps
+    // the surface retained on `pending`; the backend never releases it.
+    if (rootInfo.token_id != 0 && iosurface) {
+        (void)nm_v2_resource_set_iosurface_ref(_dev, rootInfo.token_id, rootInfo.token_generation,
+                                               rootInfo.token_kind, rootInfo.token_flags,
+                                               (uint64_t)(uintptr_t)iosurface);
+    }
+
     // #510 P5-4: Newly imported non-coherent IOSurface roots start `CpuDirty` before publication
     // so any concurrent CPU write via a host alias that occurred before publication never skips clean!
     uint32_t initSyncedSeed = 0u;

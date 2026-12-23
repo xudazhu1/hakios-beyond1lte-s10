@@ -162,6 +162,55 @@ static void nm_rwa_release(void) {
     pthread_mutex_unlock(&g_nm_rwa_lock);
 }
 
+/* gl1054: IOSurface framework entry points resolved lazily (ObjC frontend already links them). */
+typedef int (*nm_iosurf_lock_fn)(void *, uint32_t, uint32_t *);
+typedef int (*nm_iosurf_unlock_fn)(void *, uint32_t, uint32_t *);
+typedef void *(*nm_iosurf_base_fn)(void *);
+typedef size_t (*nm_iosurf_alloc_fn)(void *);
+typedef uint32_t (*nm_iosurf_seed_fn)(void *);
+static struct {
+    int tried, ok;
+    nm_iosurf_lock_fn lock;
+    nm_iosurf_unlock_fn unlock;
+    nm_iosurf_base_fn base;
+    nm_iosurf_alloc_fn alloc;
+    nm_iosurf_seed_fn seed;
+} g_nm_iosurf;
+static pthread_mutex_t g_nm_iosurf_lock = PTHREAD_MUTEX_INITIALIZER;
+#define NM_IOSURF_LOCK_READONLY 1u
+#define NM_IOSURF_LOCK_WRITE    0u
+static void nm_iosurf_load(void) {
+    pthread_mutex_lock(&g_nm_iosurf_lock);
+    if (!g_nm_iosurf.tried) {
+        g_nm_iosurf.tried = 1;
+        g_nm_iosurf.lock = (nm_iosurf_lock_fn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+        g_nm_iosurf.unlock = (nm_iosurf_unlock_fn)dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+        if (!g_nm_iosurf.lock || !g_nm_iosurf.unlock) {
+            void *h = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface",
+                             RTLD_LAZY | RTLD_LOCAL);
+            if (!h) h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
+                               RTLD_LAZY | RTLD_LOCAL);
+            if (h) {
+                if (!g_nm_iosurf.lock)
+                    g_nm_iosurf.lock = (nm_iosurf_lock_fn)dlsym(h, "IOSurfaceLock");
+                if (!g_nm_iosurf.unlock)
+                    g_nm_iosurf.unlock = (nm_iosurf_unlock_fn)dlsym(h, "IOSurfaceUnlock");
+                g_nm_iosurf.base = (nm_iosurf_base_fn)dlsym(h, "IOSurfaceGetBaseAddress");
+                g_nm_iosurf.alloc = (nm_iosurf_alloc_fn)dlsym(h, "IOSurfaceGetAllocSize");
+                g_nm_iosurf.seed = (nm_iosurf_seed_fn)dlsym(h, "IOSurfaceGetSeed");
+            }
+        }
+        if (!g_nm_iosurf.base)
+            g_nm_iosurf.base = (nm_iosurf_base_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+        if (!g_nm_iosurf.alloc)
+            g_nm_iosurf.alloc = (nm_iosurf_alloc_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
+        if (!g_nm_iosurf.seed)
+            g_nm_iosurf.seed = (nm_iosurf_seed_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+        g_nm_iosurf.ok = (g_nm_iosurf.lock != NULL && g_nm_iosurf.unlock != NULL);
+    }
+    pthread_mutex_unlock(&g_nm_iosurf_lock);
+}
+
 /* Real Mali resource table: CPU pointer is the mapped rwa_buffer for buffers and a CPU
  * shadow (getBytes/replaceRegion read and write it) for rwa_texture resources. */
 struct NmM1ResEntry {
@@ -178,6 +227,8 @@ struct NmM1ResEntry {
     uint32_t depth;         /* MTLTextureType3D depth, otherwise 1 */
     uint32_t array_layers;  /* arrayLength for arrays/cube arrays, otherwise 1 */
     int owns_ptr;           /* 1 when ptr is our malloc (free it), 0 for rwa_buffer/IOSurface memory */
+    uint64_t iosurf_ref;    /* gl1054: owning IOSurfaceRef (not retained), 0 for plain resources */
+    uint32_t iosurf_id;     /* gl1054: IOSurfaceGetID snapshot for diagnostics */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -224,6 +275,23 @@ typedef struct NmM1Batch {
     NmV2VertexBindingDesc vbs[16];
     NmV2RenderAttachmentDesc resolve_colors[8];
     uint32_t resolve_mask;
+    /* gl1054: sticky encoder state from the direct FFI setters + deferred UBO patches. */
+    uint32_t vb_attr_count;
+    NmV2VertexAttrDesc vb_attrs[16];
+    float blend_color[4];
+    uint32_t has_blend_color;
+    float depth_bias, depth_slope_scale, depth_bias_clamp;
+    uint32_t depth_bias_flags, depth_clip_clamp;
+    NmV2ShaderUboBinding sticky_ubos[16];
+    uint32_t sticky_ubo_count;
+    NmV2ShaderUboPatch patches[16];
+    uint32_t patch_count;
+    uint32_t graphics_consts_seen;
+    uint32_t bindless_slot_mask;
+    uint64_t present_token;
+    uint32_t present_gen;
+    uint16_t present_kind, present_flags;
+    int has_present;
 } NmM1Batch;
 #define NM_M1_BATCH_MAGIC 0x4e4d4231ull
 #define NM_M1_OP_COPY 1
@@ -437,7 +505,7 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
     (void)dev; if (out_snap) memset(out_snap, 0, sizeof(*out_snap)); return NM_V2_OK;
 }
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev) { (void)dev; return NM_V2_OK; }
-int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns) { (void)dev; (void)timeout_ns; return NM_V2_OK; }
+int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns) { (void)timeout_ns; struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev; if (di && di->rwa) return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND; return NM_V2_OK; }
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background) { (void)dev; (void)foreground; (void)background; return NM_V2_OK; }
 int32_t nm_v2_device_purge_pools(NmV2Device *dev) { (void)dev; return NM_V2_OK; }
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms) { (void)dev; (void)max_idle_ms; if (out_next_retry_ms) *out_next_retry_ms = 0; return NM_V2_OK; }
@@ -445,9 +513,10 @@ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint6
 uint32_t nm_v2_device_status_flags(NmV2Device *dev) { (void)dev; return 0u; }
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure) { (void)dev; if (out_under_pressure) *out_under_pressure = 0; return NM_V2_OK; }
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev) { (void)dev; return 0; }
-int32_t nm_v2_resource_wait_idle(NmV2Device *dev, uint64_t timeout_ns, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint64_t token_id) { (void)dev; (void)timeout_ns; (void)token_gen; (void)token_kind; (void)token_flags; (void)token_id; return NM_V2_OK; }
+int32_t nm_v2_resource_wait_idle(NmV2Device *dev, uint64_t timeout_ns, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint64_t token_id) { (void)dev; (void)timeout_ns; (void)token_gen; (void)token_kind; (void)token_flags; (void)token_id; return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND; }
 
 static int nm_m1_find_entry(uint64_t token, struct NmM1ResEntry *out);
+static void nm_m1_attach_iosurf(uint64_t token, uint64_t ref, uint32_t id);
 
 int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                                 uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
@@ -471,13 +540,19 @@ int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t
                                    uint64_t view_size_bytes, uint16_t pixel_format, uint32_t width,
                                    uint32_t height, uint32_t stride_bytes, NmV2ResourceInfo *out_res) {
     (void)parent_gen; (void)parent_kind; (void)parent_flags;
-    uint64_t host = 0;
+    uint64_t host = 0, parent_surf = 0;
+    uint32_t parent_sid = 0;
     if (view_kind == NM_RES_EXTERNAL_IOSURFACE) {
         struct NmM1ResEntry pe;
         if (!nm_m1_find_entry(parent_id, &pe) || !pe.ptr) return NM_V2_ERR_INVALID_ARG;
         host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
+        parent_surf = pe.iosurf_ref;
+        parent_sid = pe.iosurf_id;
     }
-    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u, width, height, stride_bytes, 0u, host, out_res);
+    int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u, width, height, stride_bytes, 0u, host, out_res);
+    if (rv == NM_V2_OK && parent_surf && out_res && out_res->token_id)
+        nm_m1_attach_iosurf(out_res->token_id, parent_surf, parent_sid);
+    return rv;
 }
 int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev, uint64_t parent_id, uint32_t parent_gen,
                                                uint16_t parent_kind, uint16_t parent_flags, uint16_t view_kind,
@@ -485,13 +560,19 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev, uint64_t parent_
                                                uint16_t pixel_format, uint32_t width, uint32_t height,
                                                uint32_t stride_bytes, NmV2ResourceInfo *out_res) {
     (void)parent_gen; (void)parent_kind; (void)parent_flags;
-    uint64_t host = 0;
+    uint64_t host = 0, parent_surf = 0;
+    uint32_t parent_sid = 0;
     if (view_kind == NM_RES_EXTERNAL_IOSURFACE) {
         struct NmM1ResEntry pe;
         if (!nm_m1_find_entry(parent_id, &pe) || !pe.ptr) return NM_V2_ERR_INVALID_ARG;
         host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
+        parent_surf = pe.iosurf_ref;
+        parent_sid = pe.iosurf_id;
     }
-    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout, width, height, stride_bytes, 0u, host, out_res);
+    int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout, width, height, stride_bytes, 0u, host, out_res);
+    if (rv == NM_V2_OK && parent_surf && out_res && out_res->token_id)
+        nm_m1_attach_iosurf(out_res->token_id, parent_surf, parent_sid);
+    return rv;
 }
 int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev, uint64_t heap_id, uint32_t heap_gen, uint16_t heap_kind,
                                      uint16_t heap_flags, uint16_t res_kind, uint64_t byte_offset,
@@ -787,6 +868,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint64_t f = g_nm_m1_fence++;
     if (out_fence_value) *out_fence_value = f;
     (void)done;
+    if (b && b->magic == NM_M1_BATCH_MAGIC && nm_m1_flush_gpu() != 0)
+        return NM_V2_ERR_BACKEND;
     return NM_V2_OK;
 }
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, const NmV2ImportSeed *import_seeds,
@@ -1147,16 +1230,66 @@ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint
     pthread_mutex_unlock(&g_nm_m1_lock);
     return rc;
 }
+static void nm_m1_attach_iosurf(uint64_t token, uint64_t ref, uint32_t id) {
+    pthread_mutex_lock(&g_nm_m1_lock);
+    struct NmM1ResEntry *ent = nm_m1_find_entry_locked(token);
+    if (ent) { ent->iosurf_ref = ref; ent->iosurf_id = id; }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+}
+int32_t nm_v2_resource_set_iosurface_ref(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
+                                         uint16_t token_kind, uint16_t token_flags, uint64_t iosurface_ref) {
+    (void)dev; (void)token_generation; (void)token_kind; (void)token_flags;
+    uint32_t sid = 0;
+    void *surf_base = NULL;
+    if (iosurface_ref) {
+        nm_iosurf_load();
+        /* IOSurfaceGetID is only available from the loaded framework; use dlsym lazily. */
+        typedef uint32_t (*nm_iosurf_id_fn)(void *);
+        static nm_iosurf_id_fn getid;
+        if (!getid) getid = (nm_iosurf_id_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+        if (getid) sid = getid((void *)(uintptr_t)iosurface_ref);
+        if (g_nm_iosurf.base) surf_base = g_nm_iosurf.base((void *)(uintptr_t)iosurface_ref);
+    }
+    pthread_mutex_lock(&g_nm_m1_lock);
+    struct NmM1ResEntry *ent = nm_m1_find_entry_locked(token_id);
+    int ok = ent != NULL;
+    if (ent) {
+        /* The frontend passes the page-aligned pageAlignedBase as host_import_addr; the real
+         * IOSurface base can sit at a non-zero offset within that page. Point the CPU shadow at
+         * the true base so write-back lands in the surface the display reads. */
+        if (iosurface_ref && surf_base && ent->ptr && ent->ptr != surf_base) {
+            static unsigned told;
+            if (told++ < 8u)
+                fprintf(stderr, "nm-g1054: iosurf tok=%llu ptr=%p -> base=%p id=%u\n",
+                        (unsigned long long)token_id, ent->ptr, surf_base, sid);
+            ent->ptr = surf_base;
+        }
+        ent->iosurf_ref = iosurface_ref;
+        ent->iosurf_id = sid;
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+    return ok ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id, uint64_t pixel_va, uint64_t flag_va, uint32_t flag_pitch, uint32_t flag_layer_size) { return 0; }
 int32_t nm_v2_resource_make_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation, uint16_t token_kind, uint16_t token_flags) { return 0; }
-int32_t nm_v2_resource_is_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation, uint16_t token_kind, uint16_t token_flags, uint32_t *out_aliasable) { return 0; }
-int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address, uint64_t comp_id, uint32_t comp_gen, uint16_t comp_kind, uint16_t comp_flags, uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch, uint32_t total_bytes) { return 0; }
-int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev, uint64_t ios_id, uint32_t ios_gen, uint16_t ios_kind, uint16_t ios_flags, uint64_t comp_id, uint32_t comp_gen, uint16_t comp_kind, uint16_t comp_flags, uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch, uint32_t total_bytes) { return 0; }
+int32_t nm_v2_resource_is_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation, uint16_t token_kind, uint16_t token_flags, uint32_t *out_aliasable) { (void)dev; (void)token_id; (void)token_generation; (void)token_kind; (void)token_flags; if (out_aliasable) *out_aliasable = 0u; return NM_V2_OK; }
+int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address, uint64_t comp_id, uint32_t comp_gen, uint16_t comp_kind, uint16_t comp_flags, uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch, uint32_t total_bytes) {
+    (void)dev; (void)address; (void)comp_id; (void)comp_gen; (void)comp_kind; (void)comp_flags;
+    (void)pixel_offset; (void)pixel_pitch; (void)flag_pitch; (void)total_bytes;
+    /* HakiOS S10 scans out through MiniIOMobileFramebuffer (linear CPU copy), not an Adreno DPU
+     * scanout link. Accept the contract call; present is completed in nm_v2_batch_present_drawable. */
+    return NM_V2_OK;
+}
+int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev, uint64_t ios_id, uint32_t ios_gen, uint16_t ios_kind, uint16_t ios_flags, uint64_t comp_id, uint32_t comp_gen, uint16_t comp_kind, uint16_t comp_flags, uint32_t pixel_offset, uint32_t pixel_pitch, uint32_t flag_pitch, uint32_t total_bytes) {
+    (void)dev; (void)ios_id; (void)ios_gen; (void)ios_kind; (void)ios_flags; (void)comp_id; (void)comp_gen;
+    (void)comp_kind; (void)comp_flags; (void)pixel_offset; (void)pixel_pitch; (void)flag_pitch; (void)total_bytes;
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_has_write_to(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t token_id) { return 0; }
 int32_t nm_v2_batch_has_write_to_any_exact(NmV2Device *dev, NmV2CommandBatch *batch, const uint64_t *token_ids, uint32_t count) { return 0; }
 int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id) { return 0; }
 int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids, uint32_t count) { return 0; }
-int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_bloom8) { return 0; }
+int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_bloom8) { (void)dev; (void)batch; if (out_bloom8) memset(out_bloom8, 0, 8u * sizeof(uint64_t)); return NM_V2_OK; }
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) { return 0; }
 static void nm_m1_upload_attachment(struct NmM1ResEntry *e);
 
@@ -1222,7 +1355,7 @@ int32_t nm_v2_batch_dispatch_compute(NmV2CommandBatch *batch, uint32_t gx, uint3
 int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t lx, uint32_t ly, uint32_t lz, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, const uint8_t *bound_is_write, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes) { return 0; }
 int32_t nm_v2_batch_dispatch_compute_unaligned_ex(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t lx, uint32_t ly, uint32_t lz, uint32_t last_lx, uint32_t last_ly, uint32_t last_lz, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, const uint8_t *bound_is_write, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes) { return 0; }
 /* ---- M3b: Metal render encoder -> rwa_render (Mali / Panfrost) ---- */
-static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
+static void nm_m1_upload_attachment_raw(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_write) return;
     /* Depth/stencil textures are filled by the render pass; rwa_texture_write refuses
      * them by name and a CPU shadow upload would only print a failure on every sample. */
@@ -1310,7 +1443,19 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
         fprintf(stderr, "nm-m1: rwa_texture_write: %s\n", why);
 }
 
-static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
+static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
+    if (!e || !e->tex || !e->ptr) return;
+    void *surf = (void *)(uintptr_t)e->iosurf_ref;
+    int locked = 0;
+    if (surf) {
+        nm_iosurf_load();
+        if (g_nm_iosurf.ok && g_nm_iosurf.lock(surf, NM_IOSURF_LOCK_READONLY, NULL) == 0) locked = 1;
+    }
+    nm_m1_upload_attachment_raw(e);
+    if (locked) g_nm_iosurf.unlock(surf, NM_IOSURF_LOCK_READONLY, NULL);
+}
+
+static void nm_m1_readback_attachment_raw(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_read) return;
     if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
     {
@@ -1402,6 +1547,92 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
             break;
         }
     }
+}
+
+/* gl1054: diagnostics for the external IOSurface write-back. Samples the CPU pixels the
+ * display path will read, so a black screen can be attributed to the render result vs.
+ * the scan-out side immediately. */
+static void nm_m1_report_surface(const struct NmM1ResEntry *e, const void *surf_base, size_t alloc,
+                                 uint32_t seed_before, uint32_t seed_after, int lock_rc, int locked) {
+    static unsigned told;
+    if (told >= 12u) return;
+    if (!e || !e->ptr || e->width < 512u || e->height < 512u) return;
+    const uint32_t bpp = nm_m1_fmt_bpp(e->pixel_format);
+    if (bpp != 4u) return;
+    told++;
+    const uint32_t w = e->width, h = e->height;
+    const size_t tight = (size_t)w * 4u;
+    size_t pitch = e->stride ? (size_t)e->stride : tight;
+    if (pitch < tight) pitch = tight;
+    uint32_t safe_h = h;
+    if (e->size && (uint64_t)pitch * (uint64_t)(h - 1u) + (uint64_t)tight > e->size) {
+        if ((uint64_t)tight > e->size) return;
+        safe_h = (uint32_t)(((uint64_t)e->size - (uint64_t)tight) / (uint64_t)pitch + 1u);
+        if (safe_h == 0u) return;
+    }
+    const uint8_t *p = (const uint8_t *)e->ptr;
+    unsigned long long sum[4] = {0, 0, 0, 0};
+    unsigned long long n = 0, maxa = 0, nz_a = 0, nz_rgb = 0;
+    const unsigned step = (w >= 1024u) ? 8u : 4u;
+    for (uint32_t y = 0; y < safe_h; y += step) {
+        const uint8_t *row = p + (size_t)y * pitch;
+        for (uint32_t x = 0; x < w; x += step) {
+            const uint8_t *q = row + (size_t)x * 4u;
+            sum[0] += q[0]; sum[1] += q[1]; sum[2] += q[2]; sum[3] += q[3];
+            if (q[3] > maxa) maxa = q[3];
+            if (q[3] != 0u) nz_a++;
+            if (q[0] | q[1] | q[2]) nz_rgb++;
+            n++;
+        }
+    }
+    const uint32_t cy = safe_h / 2u, cx = w / 2u;
+    const uint32_t y1 = safe_h > 13u ? safe_h - 7u : cy;
+    const uint32_t x1 = w > 13u ? w - 7u : cx;
+    const uint8_t *c = p + (size_t)cy * pitch + (size_t)cx * 4u;
+    const uint32_t x0 = w > 6u ? 6u : 0u;
+    const uint32_t y0 = safe_h > 6u ? 6u : 0u;
+    const uint8_t *c00 = p + (size_t)y0 * pitch + (size_t)x0 * 4u;
+    const uint8_t *c10 = p + (size_t)y0 * pitch + (size_t)x1 * 4u;
+    const uint8_t *c01 = p + (size_t)y1 * pitch + (size_t)x0 * 4u;
+    const uint8_t *c11 = p + (size_t)y1 * pitch + (size_t)x1 * 4u;
+    fprintf(stderr, "nm-g1054-rb tok=%llu kind=%u fmt=%u %ux%u stride=%zu size=%llu ptr=%p surf=%p(%zu) eq=%d "
+            "lock=%d seed=%u->%u samples=%llu mean_byte=%llu,%llu,%llu,%llu maxA=%llu nzA=%llu nzRGB=%llu "
+            "centre=%u,%u,%u,%u corners=%u,%u,%u,%u|%u,%u,%u,%u|%u,%u,%u,%u|%u,%u,%u,%u\n",
+            (unsigned long long)e->token, (unsigned)e->kind, (unsigned)e->pixel_format, w, h, pitch,
+            (unsigned long long)e->size, e->ptr, surf_base, alloc,
+            (surf_base && surf_base == e->ptr) ? 1 : 0, lock_rc >= 0 ? locked : -1,
+            seed_before, seed_after, n,
+            n ? sum[0] / n : 0ull, n ? sum[1] / n : 0ull, n ? sum[2] / n : 0ull, n ? sum[3] / n : 0ull,
+            maxa, nz_a, nz_rgb,
+            c[0], c[1], c[2], c[3],
+            c00[0], c00[1], c00[2], c00[3], c10[0], c10[1], c10[2], c10[3],
+            c01[0], c01[1], c01[2], c01[3], c11[0], c11[1], c11[2], c11[3]);
+}
+
+static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
+    if (!e || !e->tex || !e->ptr) return;
+    void *surf = (void *)(uintptr_t)e->iosurf_ref;
+    uint32_t seed_before = 0u, seed_after = 0u;
+    int lock_rc = -1, locked = 0;
+    const void *surf_base = NULL;
+    size_t surf_alloc = 0;
+    if (surf) {
+        nm_iosurf_load();
+        if (g_nm_iosurf.ok) {
+            if (g_nm_iosurf.seed) seed_before = g_nm_iosurf.seed(surf);
+            lock_rc = g_nm_iosurf.lock(surf, NM_IOSURF_LOCK_WRITE, &seed_before);
+            locked = (lock_rc == 0);
+            if (g_nm_iosurf.base) surf_base = g_nm_iosurf.base(surf);
+            if (g_nm_iosurf.alloc) surf_alloc = g_nm_iosurf.alloc(surf);
+        }
+    }
+    nm_m1_readback_attachment_raw(e);
+    if (locked) {
+        if (g_nm_iosurf.unlock(surf, NM_IOSURF_LOCK_WRITE, &seed_after) != 0)
+            seed_after = 0u;
+    }
+    if (e->iosurf_ref || e->width >= 512u)
+        nm_m1_report_surface(e, surf_base, surf_alloc, seed_before, seed_after, lock_rc, locked);
 }
 
 static void nm_m1_destroy_samplers(struct rwa_sampler **arr, uint32_t count) {
@@ -1502,6 +1733,11 @@ static int32_t nm_m1_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2Ren
     b->rp_drawn = 0;
     b->has_pipe = 0;
     b->vb_count = 0;
+    b->vb_attr_count = 0;
+    b->sticky_ubo_count = 0;
+    b->has_blend_color = 0;
+    b->graphics_consts_seen = 0;
+    b->bindless_slot_mask = 0;
     b->depth_test_enable = 0u;
     b->depth_write_enable = 0u;
     b->depth_compare_func = 7u; /* MTLCompareFunctionAlways */
@@ -1701,7 +1937,18 @@ int32_t nm_v2_batch_set_viewports_scissors(NmV2CommandBatch *batch, const NmV2Vi
     }
     return NM_V2_OK;
 }
-int32_t nm_v2_batch_present_drawable(NmV2CommandBatch *batch, uint64_t target_id, uint32_t target_gen, uint16_t target_kind, uint16_t target_flags) { (void)batch; (void)target_id; (void)target_gen; (void)target_kind; (void)target_flags; return 0; }
+int32_t nm_v2_batch_present_drawable(NmV2CommandBatch *batch, uint64_t target_id, uint32_t target_gen, uint16_t target_kind, uint16_t target_flags) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->present_token = target_id;
+    b->present_gen = target_gen;
+    b->present_kind = target_kind;
+    b->present_flags = target_flags;
+    b->has_present = 1;
+    /* gl1054: all external IOSurface write-back happens synchronously in end_render_pass; finish
+     * the shared Mali device so the scan-out consumer observes the completed frame. */
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
 static int32_t nm_m1_set_vertex_buffers(NmV2CommandBatch *batch, const NmV2VertexBindingDesc *bindings, uint32_t binding_count) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
@@ -1714,21 +1961,113 @@ static int32_t nm_m1_set_vertex_buffers(NmV2CommandBatch *batch, const NmV2Verte
     return NM_V2_OK;
 }
 int32_t nm_v2_batch_set_vertex_buffers(NmV2CommandBatch *batch, const NmV2VertexBindingDesc *bindings, uint32_t binding_count, const NmV2VertexAttrDesc *attrs, uint32_t attr_count) {
-    (void)attrs; (void)attr_count; return nm_m1_set_vertex_buffers(batch, bindings, binding_count);
+    int32_t rc = nm_m1_set_vertex_buffers(batch, bindings, binding_count);
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (b && b->magic == NM_M1_BATCH_MAGIC) {
+        b->vb_attr_count = 0;
+        if (attrs && attr_count) {
+            if (attr_count > 16u) attr_count = 16u;
+            memcpy(b->vb_attrs, attrs, (size_t)attr_count * sizeof(attrs[0]));
+            b->vb_attr_count = attr_count;
+        }
+    }
+    return rc;
 }
 int32_t nm_v2_batch_set_vertex_buffers_ex(NmV2CommandBatch *batch, const NmV2VertexBindingDesc *bindings, const uint64_t *binding_sizes, uint32_t binding_count, const NmV2VertexAttrDesc *attrs, uint32_t attr_count) {
-    (void)binding_sizes; (void)attrs; (void)attr_count; return nm_m1_set_vertex_buffers(batch, bindings, binding_count);
+    (void)binding_sizes; return nm_v2_batch_set_vertex_buffers(batch, bindings, binding_count, attrs, attr_count);
 }
-int32_t nm_v2_batch_set_depth_stencil(NmV2CommandBatch *batch, uint32_t depth_test_enable, uint32_t depth_write_enable, uint32_t depth_compare_func, uint32_t stencil_enable, uint8_t stencil_read_mask, uint8_t stencil_write_mask, uint8_t stencil_ref) { return 0; }
-int32_t nm_v2_batch_set_depth_stencil_ex(NmV2CommandBatch *batch, uint32_t depth_test_enable, uint32_t depth_write_enable, uint32_t depth_compare_func, uint32_t stencil_enable, uint32_t stencil_front_word, uint32_t stencil_back_word, uint8_t front_read_mask, uint8_t back_read_mask, uint8_t front_write_mask, uint8_t back_write_mask, uint8_t front_ref, uint8_t back_ref) { return 0; }
-int32_t nm_v2_batch_set_blend_color(NmV2CommandBatch *batch, float r, float g, float b, float a) { return 0; }
-int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t stage, uint32_t dst_off_vec4s, const uint8_t *data, uint32_t byte_len) { return 0; }
-int32_t nm_v2_batch_set_graphics_constants_indirect(NmV2CommandBatch *batch, uint32_t stage, uint32_t dst_off_vec4s, uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind, uint16_t buf_flags, uint64_t offset, uint32_t num_vec4s) { return 0; }
-int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags) { return 0; }
-int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) { return 0; }
-int32_t nm_v2_batch_set_graphics_bindless_at(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, uint64_t pool_offset, uint64_t pool_slice_bytes, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) { return 0; }
-int32_t nm_v2_batch_set_shader_ubo(NmV2CommandBatch *batch, uint32_t stage, uint32_t ubo_idx, uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind, uint16_t buf_flags, uint64_t offset, uint64_t size_bytes) { return 0; }
-int32_t nm_v2_batch_set_fs_prefetch(NmV2CommandBatch *batch, const NmV2FsPrefetchDesc *desc) { return 0; }
+int32_t nm_v2_batch_set_depth_stencil(NmV2CommandBatch *batch, uint32_t depth_test_enable, uint32_t depth_write_enable, uint32_t depth_compare_func, uint32_t stencil_enable, uint8_t stencil_read_mask, uint8_t stencil_write_mask, uint8_t stencil_ref) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->depth_test_enable = depth_test_enable;
+    b->depth_write_enable = depth_write_enable;
+    b->depth_compare_func = depth_compare_func;
+    b->stencil_enable = stencil_enable;
+    b->stencil_front_read_mask = stencil_read_mask;
+    b->stencil_back_read_mask = stencil_read_mask;
+    b->stencil_front_write_mask = stencil_write_mask;
+    b->stencil_back_write_mask = stencil_write_mask;
+    b->stencil_front_ref = stencil_ref;
+    b->stencil_back_ref = stencil_ref;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_depth_stencil_ex(NmV2CommandBatch *batch, uint32_t depth_test_enable, uint32_t depth_write_enable, uint32_t depth_compare_func, uint32_t stencil_enable, uint32_t stencil_front_word, uint32_t stencil_back_word, uint8_t front_read_mask, uint8_t back_read_mask, uint8_t front_write_mask, uint8_t back_write_mask, uint8_t front_ref, uint8_t back_ref) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->depth_test_enable = depth_test_enable;
+    b->depth_write_enable = depth_write_enable;
+    b->depth_compare_func = depth_compare_func;
+    b->stencil_enable = stencil_enable;
+    b->stencil_front_word = stencil_front_word;
+    b->stencil_back_word = stencil_back_word;
+    b->stencil_front_read_mask = front_read_mask;
+    b->stencil_back_read_mask = back_read_mask;
+    b->stencil_front_write_mask = front_write_mask;
+    b->stencil_back_write_mask = back_write_mask;
+    b->stencil_front_ref = front_ref;
+    b->stencil_back_ref = back_ref;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_blend_color(NmV2CommandBatch *batch, float r, float g, float b, float a) {
+    NmM1Batch *bb = (NmM1Batch *)batch;
+    if (!bb || bb->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    bb->blend_color[0] = r; bb->blend_color[1] = g; bb->blend_color[2] = b; bb->blend_color[3] = a;
+    bb->has_blend_color = 1;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_graphics_constants(NmV2CommandBatch *batch, uint32_t stage, uint32_t dst_off_vec4s, const uint8_t *data, uint32_t byte_len) {
+    (void)dst_off_vec4s; (void)data; (void)byte_len;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    /* rwa_draw has no constant RAM; record the stage so a missing upload is visible without spam. */
+    b->graphics_consts_seen |= (stage < 16u) ? (1u << stage) : 0x80000000u;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_graphics_constants_indirect(NmV2CommandBatch *batch, uint32_t stage, uint32_t dst_off_vec4s, uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind, uint16_t buf_flags, uint64_t offset, uint32_t num_vec4s) {
+    (void)dst_off_vec4s; (void)buf_id; (void)buf_gen; (void)buf_kind; (void)buf_flags; (void)offset; (void)num_vec4s;
+    return nm_v2_batch_set_graphics_constants(batch, stage, 0u, NULL, 0u);
+}
+int32_t nm_v2_batch_set_graphics_bindless(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags) {
+    (void)pool_id; (void)pool_gen; (void)pool_kind; (void)pool_flags;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    if (slot < 32u) b->bindless_slot_mask |= (1u << slot);
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) {
+    (void)ref_ids; (void)ref_gens; (void)ref_kinds; (void)ref_flags; (void)ref_is_write; (void)ref_count;
+    return nm_v2_batch_set_graphics_bindless(batch, slot, pool_id, pool_gen, pool_kind, pool_flags);
+}
+int32_t nm_v2_batch_set_graphics_bindless_at(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, uint64_t pool_offset, uint64_t pool_slice_bytes, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) {
+    (void)pool_offset; (void)pool_slice_bytes;
+    return nm_v2_batch_set_graphics_bindless_ex(batch, slot, pool_id, pool_gen, pool_kind, pool_flags, ref_ids, ref_gens, ref_kinds, ref_flags, ref_is_write, ref_count);
+}
+int32_t nm_v2_batch_set_shader_ubo(NmV2CommandBatch *batch, uint32_t stage, uint32_t ubo_idx, uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind, uint16_t buf_flags, uint64_t offset, uint64_t size_bytes) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    NmV2ShaderUboBinding *dst = NULL;
+    for (uint32_t i = 0; i < b->sticky_ubo_count; i++) {
+        if (b->sticky_ubos[i].stage == stage && b->sticky_ubos[i].ubo_idx == ubo_idx) {
+            dst = &b->sticky_ubos[i];
+            break;
+        }
+    }
+    if (!dst) {
+        if (b->sticky_ubo_count >= 16u) return NM_V2_ERR_BACKEND;
+        dst = &b->sticky_ubos[b->sticky_ubo_count++];
+        memset(dst, 0, sizeof(*dst));
+        dst->stage = stage;
+        dst->ubo_idx = ubo_idx;
+    }
+    dst->buf_id = buf_id;
+    dst->buf_gen = buf_gen;
+    dst->buf_kind = buf_kind;
+    dst->buf_flags = buf_flags;
+    dst->offset = offset;
+    dst->size_bytes = size_bytes;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_fs_prefetch(NmV2CommandBatch *batch, const NmV2FsPrefetchDesc *desc) { (void)batch; (void)desc; return NM_V2_OK; }
 /* gl1026: self-contained SHA-256 for the pipeline cache key. The stub used to answer these
  * two calls with a bare `return 0` and leave out_digest zeroed, which collapsed every
  * pipeline to the key "gr:00000000000000000000000000000000": the first PSO cached won
@@ -1875,8 +2214,12 @@ int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint
     (void)out_layout;
     return NM_V2_ERR_UNSUPPORTED;
 }
-int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen, uint16_t res_kind, uint16_t res_flags, uint32_t is_write) { return 0; }
-int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent) { return 0; }
+int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen, uint16_t res_kind, uint16_t res_flags, uint32_t is_write) {
+    (void)res_id; (void)res_gen; (void)res_kind; (void)res_flags; (void)is_write;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    return (b && b->magic == NM_M1_BATCH_MAGIC) ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent) { (void)concurrent; NmM1Batch *b = (NmM1Batch *)batch; return (b && b->magic == NM_M1_BATCH_MAGIC) ? NM_V2_OK : NM_V2_ERR_INVALID_ARG; }
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t lx, uint32_t ly, uint32_t lz, uint32_t num_wg_constid, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes) { return 0; }
 int32_t nm_v2_batch_draw_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t draw_count, uint32_t stride) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t draw_count, uint32_t stride) { return 0; }
@@ -1957,7 +2300,18 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
     pthread_mutex_unlock(&g_nm_m1_event_lock);
     return NM_V2_OK;
 }
-int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset) { return 0; }
+int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset) {
+    (void)dst_gen; (void)dst_kind; (void)dst_flags;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    struct NmM1ResEntry e;
+    if (nm_m1_find_entry(dst_id, &e) && e.ptr && dst_offset + 8u <= e.size) {
+        const uint64_t ts = g_nm_m1_fence;
+        memcpy((uint8_t *)e.ptr + dst_offset, &ts, 8u);
+        return NM_V2_OK;
+    }
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value, uint32_t gpu_poll) {
     (void)ev_id; (void)ev_gen; (void)ev_kind; (void)ev_flags; (void)ev_offset; (void)value; (void)gpu_poll;
     NmM1Batch *b = (NmM1Batch *)batch;
@@ -1996,7 +2350,11 @@ int32_t nm_v2_batch_begin_render_pass_mrt_full(NmV2CommandBatch *batch, const Nm
     (void)separate_stencil; (void)render_array_length; (void)visibility;
     return nm_m1_begin_render_pass_ex(batch, desc, resolves_8, resolve_mask);
 }
-int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset) { return 0; }
+int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset) {
+    (void)mode; (void)offset;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    return (b && b->magic == NM_M1_BATCH_MAGIC) ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint64_t vs_pvt_id, uint32_t vs_pvt_gen, uint16_t vs_pvt_kind, uint16_t vs_pvt_flags, uint64_t fs_pvt_id, uint32_t fs_pvt_gen, uint16_t fs_pvt_kind, uint16_t fs_pvt_flags, uint32_t fill_mode) {
     (void)linkage_ext; (void)ext2; (void)vs_pvt_id; (void)vs_pvt_gen; (void)vs_pvt_kind; (void)vs_pvt_flags;
     (void)fs_pvt_id; (void)fs_pvt_gen; (void)fs_pvt_kind; (void)fs_pvt_flags; (void)fill_mode;
@@ -2009,14 +2367,68 @@ int32_t nm_v2_batch_bind_render_pipeline_full_ext2_sds(NmV2CommandBatch *batch, 
     return nm_m1_bind_render_pipeline(batch, desc, mrt_ext);
 }
 int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev, uint64_t token_id, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint32_t width, uint32_t height, uint16_t pixel_format, uint32_t sample_count, uint32_t stride_bytes) { return 0; }
-NmV2CachedRenderPipeline * nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd) { return NULL; }
-void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso) { (void)0; }
-int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch, const NmV2ShaderUboPatch *patches, uint32_t patch_count) { return 0; }
-int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev, uint64_t token_id, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint32_t *out_reusable) { return 0; }
-int32_t nm_v2_resource_redescribe_for_reuse(NmV2Device *dev, uint64_t token_id, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint64_t min_size_bytes, uint16_t layout, uint16_t pixel_format, uint32_t width, uint32_t height, uint32_t stride_bytes, uint32_t sample_count) { return 0; }
-int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev, const uint64_t *token_ids, const uint32_t *token_gens, const uint16_t *token_kinds, const uint16_t *token_flags, uint32_t count, uint32_t *out_reusable) { return 0; }
-int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) { return 0; }
-int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) { return 0; }
+struct NmV2CachedRenderPipeline {
+    NmV2RenderPipelineDesc desc;
+    NmV2RenderPipelineMrtExt mrt;
+    int has_mrt;
+    uint32_t fill_mode;
+    uint32_t cull_mode;
+    uint32_t front_facing_cw;
+};
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd) {
+    if (!template_bnd || !template_bnd->pipe_desc) return NULL;
+    NmV2CachedRenderPipeline *p = (NmV2CachedRenderPipeline *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->desc = *template_bnd->pipe_desc;
+    if (template_bnd->mrt_ext) {
+        p->mrt = *template_bnd->mrt_ext;
+        p->has_mrt = 1;
+    }
+    p->fill_mode = template_bnd->fill_mode;
+    p->cull_mode = template_bnd->pipe_desc->cull_mode;
+    p->front_facing_cw = template_bnd->pipe_desc->front_facing_cw;
+    return p;
+}
+void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso) { free(pso); }
+int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch, const NmV2ShaderUboPatch *patches, uint32_t patch_count) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC || (!patches && patch_count)) return NM_V2_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < patch_count && i < 16u; i++) {
+        uint32_t slot = b->patch_count;
+        for (uint32_t j = 0; j < b->patch_count; j++) {
+            if (b->patches[j].patch_id == patches[i].patch_id) { slot = j; break; }
+        }
+        if (slot >= 16u) break;
+        b->patches[slot] = patches[i];
+        if (slot == b->patch_count) b->patch_count++;
+    }
+    return NM_V2_OK;
+}
+int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev, uint64_t token_id, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint32_t *out_reusable) {
+    (void)dev; (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    if (out_reusable) *out_reusable = 0u;
+    return NM_V2_OK;
+}
+int32_t nm_v2_resource_redescribe_for_reuse(NmV2Device *dev, uint64_t token_id, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint64_t min_size_bytes, uint16_t layout, uint16_t pixel_format, uint32_t width, uint32_t height, uint32_t stride_bytes, uint32_t sample_count) {
+    (void)dev; (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    (void)min_size_bytes; (void)layout; (void)pixel_format; (void)width; (void)height; (void)stride_bytes; (void)sample_count;
+    return NM_V2_ERR_UNSUPPORTED;
+}
+int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev, const uint64_t *token_ids, const uint32_t *token_gens, const uint16_t *token_kinds, const uint16_t *token_flags, uint32_t count, uint32_t *out_reusable) {
+    (void)dev; (void)token_ids; (void)token_gens; (void)token_kinds; (void)token_flags;
+    if (out_reusable && count) memset(out_reusable, 0, (size_t)count * sizeof(uint32_t));
+    return NM_V2_OK;
+}
+int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) {
+    (void)dev; (void)desc; (void)mrt_ext; (void)linkage_ext; (void)ext2; (void)out_dwords; (void)max_dwords;
+    if (out_written_dwords) *out_written_dwords = 0u;
+    return NM_V2_ERR_UNSUPPORTED;
+}
+int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) {
+    (void)dev; (void)desc; (void)mrt_ext; (void)linkage_ext; (void)ext2; (void)out_dwords; (void)max_dwords;
+    if (out_written_dwords) *out_written_dwords = 0u;
+    return NM_V2_ERR_UNSUPPORTED;
+}
 int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2ComputeBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
@@ -2176,13 +2588,27 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_UNSUPPORTED;
         }
     }
-    const NmV2RenderPipelineDesc *pd = bundle->pipe_desc;
+    const NmV2CachedRenderPipeline *cps = bundle->cached_pso;
+    const NmV2RenderPipelineDesc *pd = bundle->pipe_desc
+        ? bundle->pipe_desc : (cps ? &cps->desc : NULL);
     if (pd) {
         b->pipe_vs_token = pd->vs_token_id;
         b->pipe_fs_token = pd->fs_token_id;
         b->has_pipe = 1;
     }
     if (bundle->mrt_ext) b->pipe_mrt = *bundle->mrt_ext;
+    else if (cps && cps->has_mrt) b->pipe_mrt = cps->mrt;
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_BLEND_COLOR) {
+        for (unsigned k = 0; k < 4u; k++) b->blend_color[k] = bundle->blend_color[k];
+        b->has_blend_color = 1;
+    }
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_DEPTH_BIAS) {
+        b->depth_bias = bundle->depth_bias;
+        b->depth_slope_scale = bundle->depth_slope_scale;
+        b->depth_bias_clamp = bundle->depth_bias_clamp;
+        b->depth_bias_flags = bundle->depth_bias_flags;
+        b->depth_clip_clamp = bundle->depth_clip_clamp;
+    }
     if (bundle->flags & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) {
         b->depth_test_enable = bundle->depth_test_enable;
         b->depth_write_enable = bundle->depth_write_enable;
@@ -2336,11 +2762,28 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             shape.stencil_format = nm_m1_fmt_has_stencil(de.pixel_format) ? shape.depth_format : 0u;
         }
     }
-    if (bundle->vertex_binding_count && bundle->vertex_bindings &&
-        bundle->vertex_attr_count && bundle->vertex_attrs) {
-        uint32_t nb = bundle->vertex_binding_count > 16u ? 16u : bundle->vertex_binding_count;
+    {
+        const NmV2VertexBindingDesc *vb_src = NULL;
+        const NmV2VertexAttrDesc *va_src = NULL;
+        uint32_t vb_n = 0u, va_n = 0u;
+        if (bundle->vertex_binding_count && bundle->vertex_bindings) {
+            vb_src = bundle->vertex_bindings;
+            vb_n = bundle->vertex_binding_count;
+        } else if (b->vb_count && b->vbs[0].token_id) {
+            vb_src = b->vbs;
+            vb_n = b->vb_count;
+        }
+        if (bundle->vertex_attr_count && bundle->vertex_attrs) {
+            va_src = bundle->vertex_attrs;
+            va_n = bundle->vertex_attr_count;
+        } else if (b->vb_attr_count) {
+            va_src = b->vb_attrs;
+            va_n = b->vb_attr_count;
+        }
+        if (vb_src && va_src) {
+        uint32_t nb = vb_n > 16u ? 16u : vb_n;
         for (uint32_t i = 0; i < nb; i++) {
-            const NmV2VertexBindingDesc *vb = &bundle->vertex_bindings[i];
+            const NmV2VertexBindingDesc *vb = &vb_src[i];
             uint64_t rsz = 0;
             struct rwa_buffer *rb = NULL;
             (void)nm_m1_find_res_info(vb->token_id, &rsz, &rb);
@@ -2358,9 +2801,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         uint32_t locs[16];
         uint32_t nloc = 16u;
         int have_locs = nm_air_m2b_vertex_locations(vse.ptr, (size_t)vse.size, locs, &nloc);
-        uint32_t na = bundle->vertex_attr_count > 16u ? 16u : bundle->vertex_attr_count;
+        uint32_t na = va_n > 16u ? 16u : va_n;
         for (uint32_t i = 0; i < na; i++) {
-            const NmV2VertexAttrDesc *at = &bundle->vertex_attrs[i];
+            const NmV2VertexAttrDesc *at = &va_src[i];
             /* gl1048: AIR lists vertex inputs in declaration order (fixed_vert_lph_spc:
              * 0, 4, 1, 2, 3), not Metal index order; the frontend carries the Metal
              * [[attribute(n)]] index so each attribute lands at its own slot. */
@@ -2375,6 +2818,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 at->buffer_index < 16u ? at->buffer_index : 0u;
         }
         nvstreams = nb;
+        }
     }
     /* M3b (gl1049): bind every Metal [[buffer(n)]] the encoder has bound (constant
      * UBO, device/SSBO and argument-buffer roots) into rwa_draw's buffers[] and buffer
@@ -2409,39 +2853,85 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             if (bd->index + 1u > vu_count) vu_count = bd->index + 1u;
         }
     }
+    /* gl1054: legacy bindless ref lists may mix buffers and textures.  Textures were
+     * filled into fstex above; map non-texture (buffer) refs into free FS/VS buffer
+     * slots per descriptor-set slot (slot 0 -> fragment, slot 1 -> vertex). */
+    if (!has_fs_tex && !has_vs_tex &&
+        (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1))) {
+        for (uint32_t bi = 0; bi < 2u; bi++) {
+            if (bi == 0u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
+            if (bi == 1u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
+            const NmV2BindlessBundleSlot *bs = &bundle->bindless[bi];
+            if (!bs->ref_ids || !bs->ref_count) continue;
+            struct rwa_buffer **dstb = (bi == 0u) ? fubufs : vubufs;
+            struct rwa_buffer_bind *dstt = (bi == 0u) ? futab : vutab;
+            uint32_t *cnt = (bi == 0u) ? &fu_count : &vu_count;
+            for (uint32_t ri = 0; ri < bs->ref_count; ri++) {
+                struct NmM1ResEntry te;
+                if (!nm_m1_find_entry(bs->ref_ids[ri], &te)) continue;
+                if (te.tex) {
+                    /* Texture refs in an explicit-buffer bundle: place into a free fstex slot. */
+                    if (bi == 0u && nfstex < 16u) {
+                        int dup = 0;
+                        for (uint32_t q = 0; q < 16u; q++) if (fstex[q] == te.tex) { dup = 1; break; }
+                        if (!dup) {
+                            nm_m1_upload_attachment(&te);
+                            while (nfstex < 16u && fstex[nfstex]) nfstex++;
+                            if (nfstex < 16u) { fstex[nfstex] = te.tex; nfstex++; }
+                        }
+                    }
+                    continue;
+                }
+                if (!te.rwa) continue;
+                uint32_t free_slot = 32u;
+                for (uint32_t q = 0; q < 32u; q++) if (!dstb[q]) { free_slot = q; break; }
+                if (free_slot >= 32u) break;
+                dstb[free_slot] = te.rwa;
+                dstt[free_slot].buffer = te.rwa;
+                dstt[free_slot].offset = 0;
+                if (free_slot + 1u > *cnt) *cnt = free_slot + 1u;
+            }
+        }
+    }
     if (bundle->extra_ubo_count && bundle->extra_ubos) {
         for (uint32_t i = 0; i < bundle->extra_ubo_count; i++) {
             const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[i];
+            uint64_t ub_buf_id = ub->buf_id;
+            uint64_t ub_offset = ub->offset;
             if (ub->patch_id) {
-                nm_mali_error(di, "deferred UBO patch %u is not supported on the Mali backend",
-                              ub->patch_id);
-                return NM_V2_ERR_UNSUPPORTED;
+                for (uint32_t pi = 0; pi < b->patch_count && pi < 16u; pi++) {
+                    if (b->patches[pi].patch_id == ub->patch_id) {
+                        ub_buf_id = b->patches[pi].buf_id;
+                        ub_offset = b->patches[pi].offset;
+                        break;
+                    }
+                }
             }
             const uint32_t idx = ub->ubo_idx;
             if (idx >= 16u) {
                 nm_mali_error(di, "UBO at buffer index %u is past 16", idx);
                 return NM_V2_ERR_INVALID_ARG;
             }
-            if (!ub->buf_id) continue;
+            if (!ub_buf_id) continue;
             struct rwa_buffer *rb = NULL;
-            (void)nm_m1_find_res_info(ub->buf_id, NULL, &rb);
+            (void)nm_m1_find_res_info(ub_buf_id, NULL, &rb);
             if (!rb) {
                 nm_mali_error(di, "UBO buffer %u (token %llu) is not a Mali buffer",
-                              idx, (unsigned long long)ub->buf_id);
+                              idx, (unsigned long long)ub_buf_id);
                 return NM_V2_ERR_INVALID_ARG;
             }
             if (ub->stage == 0u) {
                 if (!vubufs[idx]) {
                     vubufs[idx] = rb;
                     vutab[idx].buffer = rb;
-                    vutab[idx].offset = (size_t)ub->offset;
+                    vutab[idx].offset = (size_t)ub_offset;
                 }
                 if (idx + 1u > vu_count) vu_count = idx + 1u;
             } else if (ub->stage == 4u) {
                 if (!fubufs[idx]) {
                     fubufs[idx] = rb;
                     futab[idx].buffer = rb;
-                    futab[idx].offset = (size_t)ub->offset;
+                    futab[idx].offset = (size_t)ub_offset;
                 }
                 if (idx + 1u > fu_count) fu_count = idx + 1u;
             } else {
@@ -2449,6 +2939,31 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                               ub->stage);
                 return NM_V2_ERR_INVALID_ARG;
             }
+        }
+    }
+    /* gl1054: apply direct encoder UBO state set via nm_v2_batch_set_shader_ubo() only to
+     * slots the draw bundle left empty (explicit bundle bindings win). */
+    for (uint32_t i = 0; i < b->sticky_ubo_count && i < 16u; i++) {
+        const NmV2ShaderUboBinding *ub = &b->sticky_ubos[i];
+        const uint32_t idx = ub->ubo_idx;
+        if (idx >= 16u || !ub->buf_id) continue;
+        struct rwa_buffer *rb = NULL;
+        (void)nm_m1_find_res_info(ub->buf_id, NULL, &rb);
+        if (!rb) continue;
+        if (ub->stage == 0u) {
+            if (!vubufs[idx]) {
+                vubufs[idx] = rb;
+                vutab[idx].buffer = rb;
+                vutab[idx].offset = (size_t)ub->offset;
+            }
+            if (idx + 1u > vu_count) vu_count = idx + 1u;
+        } else if (ub->stage == 4u) {
+            if (!fubufs[idx]) {
+                fubufs[idx] = rb;
+                futab[idx].buffer = rb;
+                futab[idx].offset = (size_t)ub->offset;
+            }
+            if (idx + 1u > fu_count) fu_count = idx + 1u;
         }
     }
     if (bundle->flags & NM_V2_DRAW_BUNDLE_VS_UBO) {
@@ -2610,6 +3125,35 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
+    {
+        static unsigned dbg_n;
+        if (dbg_n < 8u) {
+            dbg_n++;
+            float cv[4] = {0, 0, 0, 0};
+            if (!b->rp_drawn && b->rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR)
+                for (unsigned k = 0; k < 4u; k++)
+                    memcpy(&cv[k], &b->rp.colors[0].clear_value[k], sizeof(float));
+            const struct rwa_color_blend *cb0 = shape.color_blend_count > 0
+                ? &shape.color_blend[0] : NULL;
+            fprintf(stderr, "nm-g1054: draw#%u fs=%s vs=%s flags=0x%x rp=%ux%u mrt=%u load=%u store=%u "
+                    "clear=%g,%g,%g,%g blend=%d src=%u dst=%u op=%u mask=0x%x draw=%u prim=%u idx=%d "
+                    "vp=%g,%g,%gx%g sc=%d,%d,%dx%d tex=%u/%u samp=%u/%u fu=%u vu=%u ds=%d cached=%d "
+                    "patch=%u sticky_ubo=%u\n",
+                    dbg_n, fs_entry ? fs_entry : "?", vs_entry ? vs_entry : "?", bundle->flags,
+                    b->rp.render_width, b->rp.render_height, ncol, b->rp.colors[0].load_action,
+                    b->rp.colors[0].store_action,
+                    cv[0], cv[1], cv[2], cv[3],
+                    cb0 ? (int)cb0->blending_enabled : -1, cb0 ? cb0->source_rgb_blend_factor : 0u,
+                    cb0 ? cb0->destination_rgb_blend_factor : 0u, cb0 ? cb0->rgb_blend_operation : 0u,
+                    cb0 ? cb0->write_mask : 0u,
+                    bundle->draw_count, bundle->draw_prim_type, is_indexed,
+                    b->vp_x, b->vp_y, b->vp_w, b->vp_h,
+                    b->has_scissor ? (int)b->sc_x : -1, b->has_scissor ? (int)b->sc_y : -1,
+                    b->has_scissor ? (int)b->sc_w : -1, b->has_scissor ? (int)b->sc_h : -1,
+                    nfstex, nvstex, nsamp, nvsamp, fu_count, vu_count,
+                    b->depth_test_enable, cps ? 1 : 0, b->patch_count, b->sticky_ubo_count);
+        }
+    }
     d.depth_stencil = dsobj;
     d.color = (struct rwa_texture *const *)ctex;
     d.color_count = ncol;
@@ -2754,7 +3298,16 @@ int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache
     if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
     return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
 }
-int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale, float clamp, uint32_t depth_clip_clamp, uint32_t flags) { return 0; }
+int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale, float clamp, uint32_t depth_clip_clamp, uint32_t flags) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->depth_bias = depth_bias;
+    b->depth_slope_scale = slope_scale;
+    b->depth_bias_clamp = clamp;
+    b->depth_clip_clamp = depth_clip_clamp;
+    b->depth_bias_flags = flags;
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_offset, uint32_t src_bpr, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_tex_byte_offset, uint32_t dst_tex_w, uint32_t dst_tex_h, uint32_t dst_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h) {
     (void)src_gen; (void)src_kind; (void)src_flags; (void)dst_gen; (void)dst_kind; (void)dst_flags;
     (void)dst_tex_w; (void)dst_tex_h;
