@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -49,6 +50,22 @@ static struct {
 static pthread_mutex_t g_nm_rwa_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rwa_device *g_nm_rwa_device;
 static int g_nm_rwa_refs;
+static char g_nm_mali_last_error[256];
+
+static void nm_mali_error(struct NmV2DeviceInternal *di, const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    buf[255] = 0;
+    if (di) snprintf(di->last_error, sizeof(di->last_error), "%s", buf);
+    snprintf(g_nm_mali_last_error, sizeof(g_nm_mali_last_error), "%s", buf);
+}
+
+const char *nm_v2_mali_last_error(void) {
+    return g_nm_mali_last_error;
+}
 
 static void nm_rwa_load(void) {
     pthread_mutex_lock(&g_nm_rwa_lock);
@@ -537,8 +554,10 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
+    g_nm_mali_last_error[0] = 0;
+    if (di) di->last_error[0] = 0;
     if (!di || !di->rwa || !g_nm_rwa.ok) {
-        if (di) snprintf(di->last_error, sizeof(di->last_error), "Mali device unavailable");
+        nm_mali_error(di, "Mali device unavailable");
         return NM_V2_ERR_BACKEND;
     }
     uint64_t shader_tok = b->shader_token;
@@ -550,8 +569,8 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
     size_t bc_len = 0;
     const char *entry = NULL;
     if (!shader_ptr || !nm_air_m2b_lookup_binary(shader_ptr, (size_t)shader_size, &bc, &bc_len, &entry)) {
-        snprintf(di->last_error, sizeof(di->last_error),
-                 "no AIR bitcode registered for shader token=%llu", (unsigned long long)shader_tok);
+        nm_mali_error(di, "no AIR bitcode registered for shader token=%llu ptr=%p size=%llu",
+                      (unsigned long long)shader_tok, shader_ptr, (unsigned long long)shader_size);
         return NM_V2_ERR_UNSUPPORTED;
     }
     struct nm_rwa_compute_info cinfo;
@@ -560,7 +579,7 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
     struct rwa_compute *comp = g_nm_rwa.compute_create(di->rwa, bc, bc_len, entry && entry[0] ? entry : NULL,
                                                        &cinfo, why, sizeof(why));
     if (!comp) {
-        snprintf(di->last_error, sizeof(di->last_error), "rwa_compute_create: %s", why[0] ? why : "failed");
+        nm_mali_error(di, "rwa_compute_create: %s", why[0] ? why : "failed");
         return NM_V2_ERR_BACKEND;
     }
     uint32_t max_slot = cinfo.buffers;
@@ -577,7 +596,7 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
     if (!bufs || !table) {
         free(bufs); free(table);
         g_nm_rwa.compute_destroy(comp);
-        snprintf(di->last_error, sizeof(di->last_error), "out of memory binding compute buffers");
+        nm_mali_error(di, "out of memory binding compute buffers");
         return NM_V2_ERR_BACKEND;
     }
     for (uint32_t i = 0; i < bundle->bound_count && bundle->bound_ids; i++) {
@@ -592,6 +611,25 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
         table[slot].buffer = rb;
         table[slot].offset = bundle->bound_offsets ? (size_t)bundle->bound_offsets[i] : 0;
     }
+    /* First dispatch / bindless path: the frontend packs direct buffer refs into
+     * bundle.bl_ref_ids instead of bound_ids (dispBoundCount becomes 0 while
+     * needCsBindless).  Buffer refs are pushed in active-slot order, so assign
+     * the referenced rwa_buffers to slots 0.. in order; textures/samplers have
+     * no rwa_buffer and are skipped. */
+    if (bundle->bound_count == 0 && (bundle->flags & NM_V2_COMPUTE_BUNDLE_BINDLESS) &&
+        bundle->bl_ref_ids && bundle->bl_ref_count) {
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < bundle->bl_ref_count && next < max_slot; i++) {
+            uint64_t rsize = 0;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(bundle->bl_ref_ids[i], &rsize, &rb);
+            if (!rb) continue;
+            bufs[next] = rb;
+            table[next].buffer = rb;
+            table[next].offset = 0;
+            next++;
+        }
+    }
     struct nm_rwa_bindings bindings;
     memset(&bindings, 0, sizeof(bindings));
     bindings.buffers = bufs;
@@ -601,13 +639,16 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
     if (!gsize[0] || !gsize[1] || !gsize[2]) {
         gsize[0] = 1; gsize[1] = 1; gsize[2] = 1;
     }
+    struct rwa_buffer *bound0 = (max_slot && bufs) ? bufs[0] : NULL;
     int rc = g_nm_rwa.dispatch_buffers(comp, &bindings, table, max_slot, groups, gsize, why, sizeof(why));
     if (rc == 0) rc = g_nm_rwa.finish(di->rwa, why, sizeof(why));
     g_nm_rwa.compute_destroy(comp);
     free(bufs);
     free(table);
     if (rc != 0) {
-        snprintf(di->last_error, sizeof(di->last_error), "Mali compute dispatch: %s", why[0] ? why : "failed");
+        nm_mali_error(di, "Mali compute dispatch (groups=%u,%u,%u local=%u,%u,%u bind0=%p): %s",
+                      groups[0], groups[1], groups[2], gsize[0], gsize[1], gsize[2],
+                      (void *)bound0, why[0] ? why : "failed");
         return NM_V2_ERR_BACKEND;
     }
     b->shader_token = 0;

@@ -44,6 +44,16 @@ static struct {
     int (*finish)(struct rwa_device *, char *, size_t);
 } gMaliApi;
 
+static NSString *nm_mali_backend_last_error(void) {
+    void *h = dlopen("/redwood/lib/HakiosMetal.bundle/HakiosMetal", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return @"(bundle reopen failed)";
+    typedef const char *(*fn_t)(void);
+    fn_t fn = (fn_t)dlsym(h, "nm_v2_mali_last_error");
+    if (!fn) return @"(nm_v2_mali_last_error symbol missing)";
+    const char *s = fn();
+    return (s && s[0]) ? [NSString stringWithUTF8String:s] : @"(no detail)";
+}
+
 static int nm_mali_load(void) {
     if (gMaliApi.handle) return gMaliApi.ok;
     gMaliApi.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
@@ -499,10 +509,11 @@ static UIWindow *gProbeWindow = nil;
               w[3] == 0x80000000u && w[4] == 0x80000000u && w[5] == 0x80000000u &&
               w[6] == 0xcac3bcb5u);
     NSError *cberr = cb.error;
+    NSString *detail = ok ? @"" : [NSString stringWithFormat:@" (mali backend: %@)", nm_mali_backend_last_error()];
     [self nm_append:[NSString stringWithFormat:
-        @"status %lu, handler %@, error %@\nwords: %08x %08x %08x %08x %08x %08x | word6=%08x -> %@ (%.1f ms)\n",
+        @"status %lu, handler %@, error %@%@\nwords: %08x %08x %08x %08x %08x %08x | word6=%08x -> %@ (%.1f ms)\n",
         (unsigned long)cb.status, handled == 1 ? @"ran" : (handled ? @"error" : @"DID NOT RUN"),
-        cberr ? [cberr localizedDescription] : @"none",
+        cberr ? [cberr localizedDescription] : @"none", detail,
         w[0], w[1], w[2], w[3], w[4], w[5], w[6],
         ok ? @"METAL COMPUTE WORK" : @"METAL COMPUTE FAILED", ms]];
 }
