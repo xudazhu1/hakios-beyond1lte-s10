@@ -172,6 +172,10 @@ struct NmM1ResEntry {
     uint16_t kind, pixel_format, layout;
     uint32_t width, height, stride, sample_count;
     uint32_t mip_levels;
+    uint32_t mtl_type;      /* MTLTextureType from the frontend descriptor */
+    uint32_t rwa_type;      /* rwa_texture_shape.type (RWA_TYPE_* numbering) */
+    uint32_t depth;         /* MTLTextureType3D depth, otherwise 1 */
+    uint32_t array_layers;  /* arrayLength for arrays/cube arrays, otherwise 1 */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -206,6 +210,10 @@ typedef struct NmM1Batch {
     uint64_t pipe_vs_token, pipe_fs_token;
     NmV2RenderPipelineMrtExt pipe_mrt;
     uint32_t depth_test_enable, depth_write_enable, depth_compare_func;
+    uint32_t stencil_enable, stencil_front_word, stencil_back_word;
+    uint8_t stencil_front_read_mask, stencil_back_read_mask;
+    uint8_t stencil_front_write_mask, stencil_back_write_mask;
+    uint8_t stencil_front_ref, stencil_back_ref;
     int has_viewport;
     float vp_x, vp_y, vp_w, vp_h, vp_zn, vp_zf;
     int has_scissor;
@@ -302,6 +310,10 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         ent->stride = stride_bytes;
         ent->sample_count = 1u;
         ent->mip_levels = 1u;
+        ent->mtl_type = 2u; /* MTLTextureType2D */
+        ent->rwa_type = 2u;
+        ent->depth = 1u;
+        ent->array_layers = 1u;
     }
     uint64_t va = g_nm_m1_va;
     uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
@@ -753,6 +765,103 @@ static int32_t nm_m1_compute_linear_mip_layout(uint32_t width0, uint32_t height0
     return NM_V2_OK;
 }
 
+static uint32_t nm_m1_mtl_to_rwa_type(uint32_t mtl_type) {
+    switch (mtl_type) {
+    case 0u: return 0u; /* 1D */
+    case 1u: return 1u; /* 1DArray */
+    case 2u: return 2u; /* 2D */
+    case 3u: return 3u; /* 2DArray */
+    case 4u: return 4u; /* 2DMultisample */
+    case 5u: return 8u; /* 2DMultisampleArray -> RWA 2D_MULTISAMPLE_ARRAY */
+    case 6u: return 5u; /* Cube */
+    case 7u: return 6u; /* CubeArray */
+    case 8u: return 7u; /* 3D */
+    case 9u: return 9u; /* TextureBuffer */
+    default: return 2u;
+    }
+}
+static uint32_t nm_m1_eff_layers(const struct NmM1ResEntry *e) {
+    switch (e->mtl_type) {
+    case 3u: case 5u: return e->array_layers ? e->array_layers : 1u;
+    case 6u: return 6u; /* Cube: six faces, array_length stays 1 */
+    case 7u: return 6u * (e->array_layers ? e->array_layers : 1u);
+    case 8u: return e->depth ? e->depth : 1u;
+    default: return 1u;
+    }
+}
+static int nm_m1_fmt_is_depth_stencil(uint16_t fmt) {
+    switch (fmt) {
+    case 250u: case 252u: case 253u: case 260u: case 261u: case 262u: return 1;
+    default: return 0;
+    }
+}
+static int nm_m1_fmt_has_stencil(uint16_t fmt) {
+    return fmt == 253u || fmt == 260u || fmt == 261u || fmt == 262u;
+}
+static void nm_m1_decode_stencil_word(uint32_t word, uint8_t read_mask, uint8_t write_mask,
+                                      struct rwa_stencil_face *f) {
+    memset(f, 0, sizeof(*f));
+    if (!word) { /* front/backFaceStencil == nil: compare Always, every op Keep */
+        f->compare_function = 7u;
+        f->read_mask = 0xFFu;
+        f->write_mask = 0u;
+        return;
+    }
+    f->compare_function = word & 0x7u;
+    f->stencil_fail_operation = (word >> 4) & 0x7u;
+    f->depth_stencil_pass_operation = (word >> 8) & 0x7u;
+    f->depth_fail_operation = (word >> 12) & 0x7u;
+    f->read_mask = read_mask;
+    f->write_mask = write_mask;
+}
+static struct NmM1ResEntry *nm_m1_find_entry_locked(uint64_t token_id) {
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token_id) return &g_nm_m1_res[i];
+    }
+    return NULL;
+}
+static int32_t nm_m1_rebuild_texture_locked(struct NmV2DeviceInternal *di, struct NmM1ResEntry *ent) {
+    if (!ent || !ent->tex) return NM_V2_ERR_UNSUPPORTED;
+    struct rwa_texture_shape ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.pixel_format = ent->pixel_format;
+    uint32_t rwa_type = ent->rwa_type ? ent->rwa_type : nm_m1_mtl_to_rwa_type(ent->mtl_type);
+    ts.sample_count = ent->sample_count ? ent->sample_count : 1u;
+    if (ts.sample_count > 1u && (rwa_type == 2u || rwa_type == 3u)) {
+        rwa_type = (rwa_type == 2u) ? 4u : 8u;
+    }
+    ts.type = rwa_type;
+    ts.width = ent->width ? ent->width : 1u;
+    ts.height = ent->height ? ent->height : 1u;
+    ts.mip_levels = ent->mip_levels ? ent->mip_levels : 1u;
+    switch (ent->mtl_type) {
+    case 8u: /* 3D */
+        ts.depth = ent->depth ? ent->depth : 1u;
+        ts.array_length = 1u;
+        break;
+    case 3u: case 5u: case 7u:
+        ts.depth = 1u;
+        ts.array_length = ent->array_layers ? ent->array_layers : 1u;
+        break;
+    default: /* 2D, 2DMultisample, and Cube (rwa derives the six faces from type) */
+        ts.depth = 1u;
+        ts.array_length = 1u;
+        break;
+    }
+    ts.usage = 1u | 4u; /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+    char why[200] = {};
+    struct rwa_texture *nt = g_nm_rwa.texture_create(di->rwa, &ts, why, sizeof(why));
+    if (!nt) {
+        nm_mali_error(di, "rwa_texture_create(type %u depth %u layers %u mip %u sample %u): %s",
+                      ts.type, ts.depth, ts.array_length, ts.mip_levels, ts.sample_count,
+                      why[0] ? why : "failed");
+        return NM_V2_ERR_BACKEND;
+    }
+    g_nm_rwa.texture_destroy(ent->tex);
+    ent->tex = nt;
+    return NM_V2_OK;
+}
+
 int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32_t mip_levels) {
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
     if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create ||
@@ -760,13 +869,7 @@ int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32
         return NM_V2_ERR_INVALID_ARG;
     int32_t rc = NM_V2_OK;
     pthread_mutex_lock(&g_nm_m1_lock);
-    struct NmM1ResEntry *ent = NULL;
-    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
-        if (g_nm_m1_res[i].token == token_id) {
-            ent = &g_nm_m1_res[i];
-            break;
-        }
-    }
+    struct NmM1ResEntry *ent = nm_m1_find_entry_locked(token_id);
     if (!ent) {
         rc = NM_V2_ERR_INVALID_ARG;
     } else if (!ent->tex) {
@@ -775,32 +878,15 @@ int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32
         NmV2LinearMipLayout lay;
         const uint32_t w = ent->width ? ent->width : 1u;
         const uint32_t h = ent->height ? ent->height : 1u;
-        if (nm_m1_compute_linear_mip_layout(w, h, ent->pixel_format, mip_levels, 1u, &lay) != NM_V2_OK ||
+        const uint32_t layers = nm_m1_eff_layers(ent);
+        if (nm_m1_compute_linear_mip_layout(w, h, ent->pixel_format, mip_levels, layers, &lay) != NM_V2_OK ||
             lay.total_bo_bytes > ent->size) {
             rc = NM_V2_ERR_INVALID_ARG;
         } else {
-            struct rwa_texture_shape ts;
-            memset(&ts, 0, sizeof(ts));
-            ts.pixel_format = ent->pixel_format;
-            ts.type = 2u; /* MTLTextureType2D */
-            ts.width = w;
-            ts.height = h;
-            ts.depth = 1u;
-            ts.array_length = 1u;
-            ts.mip_levels = mip_levels;
-            ts.sample_count = 1u;
-            ts.usage = 1u | 4u; /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
-            char why[200] = {};
-            struct rwa_texture *nt = g_nm_rwa.texture_create(di->rwa, &ts, why, sizeof(why));
-            if (!nt) {
-                nm_mali_error(di, "rwa_texture_create(mip_levels %u): %s", mip_levels,
-                              why[0] ? why : "failed");
-                rc = NM_V2_ERR_BACKEND;
-            } else {
-                g_nm_rwa.texture_destroy(ent->tex);
-                ent->tex = nt;
-                ent->mip_levels = mip_levels;
-            }
+            const uint32_t old_mips = ent->mip_levels;
+            ent->mip_levels = mip_levels;
+            rc = nm_m1_rebuild_texture_locked(di, ent);
+            if (rc != NM_V2_OK) ent->mip_levels = old_mips;
         }
     }
     pthread_mutex_unlock(&g_nm_m1_lock);
@@ -808,6 +894,62 @@ int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32
 }
 
 uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t) { return 0; }
+
+int32_t nm_v2_resource_set_texture_type(NmV2Device *dev, uint64_t token_id, uint32_t texture_type,
+                                        uint32_t depth, uint32_t array_layers) {
+    struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
+    if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create ||
+        !g_nm_rwa.texture_destroy)
+        return NM_V2_ERR_INVALID_ARG;
+    int32_t rc = NM_V2_OK;
+    pthread_mutex_lock(&g_nm_m1_lock);
+    struct NmM1ResEntry *ent = nm_m1_find_entry_locked(token_id);
+    if (!ent) {
+        rc = NM_V2_ERR_INVALID_ARG;
+    } else if (!ent->tex) {
+        rc = NM_V2_ERR_UNSUPPORTED;
+    } else {
+        const uint32_t dep = depth ? depth : 1u;
+        const uint32_t layers = array_layers ? array_layers : 1u;
+        const uint32_t w = ent->width ? ent->width : 1u;
+        const uint32_t h = ent->height ? ent->height : 1u;
+        struct NmM1ResEntry tmp = *ent;
+        tmp.mtl_type = texture_type;
+        tmp.rwa_type = nm_m1_mtl_to_rwa_type(texture_type);
+        tmp.depth = dep;
+        tmp.array_layers = layers;
+        if (texture_type == 8u) { /* 3D */
+            if ((uint64_t)w * (uint64_t)h * (uint64_t)dep * (uint64_t)nm_m1_fmt_bpp(ent->pixel_format) >
+                ent->size) {
+                rc = NM_V2_ERR_INVALID_ARG;
+            }
+        } else {
+            NmV2LinearMipLayout lay;
+            const uint32_t mips = ent->mip_levels ? ent->mip_levels : 1u;
+            if (nm_m1_compute_linear_mip_layout(w, h, ent->pixel_format, mips,
+                                                nm_m1_eff_layers(&tmp), &lay) != NM_V2_OK ||
+                lay.total_bo_bytes > ent->size) {
+                rc = NM_V2_ERR_INVALID_ARG;
+            }
+        }
+        if (rc == NM_V2_OK) {
+            const uint32_t old_type = ent->mtl_type, old_rwa = ent->rwa_type;
+            const uint32_t old_depth = ent->depth, old_layers = ent->array_layers;
+            ent->mtl_type = texture_type;
+            ent->rwa_type = tmp.rwa_type;
+            ent->depth = dep;
+            ent->array_layers = layers;
+            rc = nm_m1_rebuild_texture_locked(di, ent);
+            if (rc != NM_V2_OK) {
+                ent->mtl_type = old_type; ent->rwa_type = old_rwa;
+                ent->depth = old_depth; ent->array_layers = old_layers;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+    return rc;
+}
+
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count) {
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
     if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create ||
@@ -815,40 +957,16 @@ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint
         return NM_V2_ERR_INVALID_ARG;
     int32_t rc = NM_V2_OK;
     pthread_mutex_lock(&g_nm_m1_lock);
-    struct NmM1ResEntry *ent = NULL;
-    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
-        if (g_nm_m1_res[i].token == token_id) {
-            ent = &g_nm_m1_res[i];
-            break;
-        }
-    }
+    struct NmM1ResEntry *ent = nm_m1_find_entry_locked(token_id);
     if (!ent) {
         rc = NM_V2_ERR_INVALID_ARG;
     } else if (!ent->tex) {
         rc = NM_V2_ERR_UNSUPPORTED;
     } else {
-        struct rwa_texture_shape ts;
-        memset(&ts, 0, sizeof(ts));
-        ts.pixel_format = ent->pixel_format;
-        ts.type = sample_count > 1u ? 4u : 2u; /* MTLTextureType2DMultisample / 2D */
-        ts.width = ent->width ? ent->width : 1u;
-        ts.height = ent->height ? ent->height : 1u;
-        ts.depth = 1u;
-        ts.array_length = 1u;
-        ts.mip_levels = ent->mip_levels ? ent->mip_levels : 1u;
-        ts.sample_count = sample_count;
-        ts.usage = 1u | 4u; /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
-        char why[200] = {};
-        struct rwa_texture *nt = g_nm_rwa.texture_create(di->rwa, &ts, why, sizeof(why));
-        if (!nt) {
-            nm_mali_error(di, "rwa_texture_create(sample_count %u): %s", sample_count,
-                          why[0] ? why : "failed");
-            rc = NM_V2_ERR_BACKEND;
-        } else {
-            g_nm_rwa.texture_destroy(ent->tex);
-            ent->tex = nt;
-            ent->sample_count = sample_count;
-        }
+        const uint32_t old_samples = ent->sample_count;
+        ent->sample_count = sample_count;
+        rc = nm_m1_rebuild_texture_locked(di, ent);
+        if (rc != NM_V2_OK) ent->sample_count = old_samples;
     }
     pthread_mutex_unlock(&g_nm_m1_lock);
     return rc;
@@ -930,30 +1048,56 @@ int32_t nm_v2_batch_dispatch_compute_unaligned_ex(NmV2CommandBatch *batch, uint3
 /* ---- M3b: Metal render encoder -> rwa_render (Mali / Panfrost) ---- */
 static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_write) return;
+    /* Depth/stencil textures are filled by the render pass; rwa_texture_write refuses
+     * them by name and a CPU shadow upload would only print a failure on every sample. */
+    if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
     char why[160] = {};
-    if (e->mip_levels > 1u) {
-        NmV2LinearMipLayout lay;
-        const uint32_t w0 = e->width ? e->width : 1u;
-        const uint32_t h0 = e->height ? e->height : 1u;
-        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, e->mip_levels, 1u,
-                                            &lay) != NM_V2_OK)
-            return;
-        for (uint32_t l = 0; l < lay.mip_levels; l++) {
-            const uint32_t w = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
-            const uint32_t h = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
-            const unsigned origin[3] = {0u, 0u, 0u};
-            const unsigned extent[3] = {w, h, 1u};
-            const uint8_t *src = (const uint8_t *)e->ptr + lay.level_offset[l];
-            if (g_nm_rwa.texture_write(e->tex, l, 0u, origin, extent, src,
-                                       (size_t)lay.level_pitch[l], why, sizeof(why)) != 0) {
-                fprintf(stderr, "nm-m1: rwa_texture_write(mip %u): %s\n", l, why);
+    const uint32_t w0 = e->width ? e->width : 1u;
+    const uint32_t h0 = e->height ? e->height : 1u;
+    if (e->mtl_type == 8u) { /* 3D: one rwa_texture_write per z slice, layer stays 0 */
+        const uint32_t depth = e->depth ? e->depth : 1u;
+        const size_t pitch = e->stride ? (size_t)e->stride
+                                        : (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
+        const size_t slice = (size_t)(e->size / depth);
+        for (uint32_t z = 0; z < depth; z++) {
+            const unsigned origin[3] = {0u, 0u, z};
+            const unsigned extent[3] = {w0, h0, 1u};
+            const uint8_t *src = (const uint8_t *)e->ptr + (size_t)z * slice;
+            if (g_nm_rwa.texture_write(e->tex, 0u, 0u, origin, extent, src, pitch,
+                                       why, sizeof(why)) != 0) {
+                fprintf(stderr, "nm-m1: rwa_texture_write(3d slice %u): %s\n", z, why);
                 break;
             }
         }
         return;
     }
-    const unsigned w = e->width ? e->width : 1u;
-    const unsigned h = e->height ? e->height : 1u;
+    const uint32_t layers = (e->mtl_type == 3u || e->mtl_type == 5u || e->mtl_type == 6u ||
+                             e->mtl_type == 7u) ? nm_m1_eff_layers(e) : 1u;
+    const uint32_t mips = e->mip_levels ? e->mip_levels : 1u;
+    if (mips > 1u || layers > 1u) {
+        NmV2LinearMipLayout lay;
+        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, mips, layers, &lay) != NM_V2_OK)
+            return;
+        for (uint32_t l = 0; l < lay.mip_levels; l++) {
+            const uint32_t w = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
+            const uint32_t h = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
+            for (uint32_t layer = 0; layer < layers; layer++) {
+                const unsigned origin[3] = {0u, 0u, 0u};
+                const unsigned extent[3] = {w, h, 1u};
+                const uint8_t *src = (const uint8_t *)e->ptr + lay.level_offset[l] +
+                                     (size_t)layer * lay.layer_size_bytes;
+                if (g_nm_rwa.texture_write(e->tex, l, layer, origin, extent, src,
+                                           (size_t)lay.level_pitch[l], why, sizeof(why)) != 0) {
+                    fprintf(stderr, "nm-m1: rwa_texture_write(mip %u layer %u): %s\n",
+                            l, layer, why);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    const unsigned w = w0;
+    const unsigned h = h0;
     const unsigned origin[3] = {0u, 0u, 0u};
     const unsigned extent[3] = {w, h, 1u};
     const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
@@ -964,26 +1108,52 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
 
 static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_read) return;
+    if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
     char why[160] = {};
     const uint32_t w0 = e->width ? e->width : 1u;
     const uint32_t h0 = e->height ? e->height : 1u;
-    if (e->mip_levels > 1u) {
+    if (e->mtl_type == 8u) { /* 3D */
+        const uint32_t depth = e->depth ? e->depth : 1u;
+        const size_t pitch = e->stride ? (size_t)e->stride
+                                        : (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
+        const size_t slice = (size_t)(e->size / depth);
+        for (uint32_t z = 0; z < depth; z++) {
+            for (uint32_t y = 0; y < h0; y++) {
+                const unsigned origin[3] = {0u, y, z};
+                const unsigned extent[3] = {w0, 1u, 1u};
+                uint8_t *dst = (uint8_t *)e->ptr + (size_t)z * slice + (size_t)y * pitch;
+                if (g_nm_rwa.texture_read(e->tex, 0u, 0u, origin, extent, dst, 0u,
+                                          why, sizeof(why)) != 0) {
+                    fprintf(stderr, "nm-m1: rwa_texture_read(3d slice %u): %s\n", z, why);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    const uint32_t layers = (e->mtl_type == 3u || e->mtl_type == 5u || e->mtl_type == 6u ||
+                             e->mtl_type == 7u) ? nm_m1_eff_layers(e) : 1u;
+    const uint32_t mips = e->mip_levels ? e->mip_levels : 1u;
+    if (mips > 1u || layers > 1u) {
         NmV2LinearMipLayout lay;
-        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, e->mip_levels, 1u,
-                                            &lay) != NM_V2_OK)
+        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, mips, layers, &lay) != NM_V2_OK)
             return;
         for (uint32_t l = 0; l < lay.mip_levels; l++) {
             const uint32_t w = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
             const uint32_t h = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
             const size_t pitch = (size_t)lay.level_pitch[l];
-            for (uint32_t y = 0; y < h; y++) {
-                const unsigned origin[3] = {0u, y, 0u};
-                const unsigned extent[3] = {w, 1u, 1u};
-                uint8_t *dst = (uint8_t *)e->ptr + lay.level_offset[l] + (size_t)y * pitch;
-                if (g_nm_rwa.texture_read(e->tex, l, 0u, origin, extent, dst, 0u,
-                                          why, sizeof(why)) != 0) {
-                    fprintf(stderr, "nm-m1: rwa_texture_read(mip %u): %s\n", l, why);
-                    return;
+            for (uint32_t layer = 0; layer < layers; layer++) {
+                for (uint32_t y = 0; y < h; y++) {
+                    const unsigned origin[3] = {0u, y, 0u};
+                    const unsigned extent[3] = {w, 1u, 1u};
+                    uint8_t *dst = (uint8_t *)e->ptr + lay.level_offset[l] +
+                                   (size_t)layer * lay.layer_size_bytes + (size_t)y * pitch;
+                    if (g_nm_rwa.texture_read(e->tex, l, layer, origin, extent, dst, 0u,
+                                              why, sizeof(why)) != 0) {
+                        fprintf(stderr, "nm-m1: rwa_texture_read(mip %u layer %u): %s\n",
+                                l, layer, why);
+                        return;
+                    }
                 }
             }
         }
@@ -1072,6 +1242,15 @@ static int32_t nm_m1_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2Ren
     b->depth_test_enable = 0u;
     b->depth_write_enable = 0u;
     b->depth_compare_func = 7u; /* MTLCompareFunctionAlways */
+    b->stencil_enable = 0u;
+    b->stencil_front_word = 0u;
+    b->stencil_back_word = 0u;
+    b->stencil_front_read_mask = 0xFFu;
+    b->stencil_back_read_mask = 0xFFu;
+    b->stencil_front_write_mask = 0u;
+    b->stencil_back_write_mask = 0u;
+    b->stencil_front_ref = 0u;
+    b->stencil_back_ref = 0u;
     for (uint32_t i = 0; i < desc->color_count && i < 8u; i++) {
         if (desc->colors[i].load_action == NM_LOAD_ACTION_LOAD) {
             struct NmM1ResEntry e;
@@ -1730,6 +1909,15 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         b->depth_test_enable = bundle->depth_test_enable;
         b->depth_write_enable = bundle->depth_write_enable;
         b->depth_compare_func = bundle->depth_compare_func;
+        b->stencil_enable = bundle->stencil_enable;
+        b->stencil_front_word = bundle->stencil_front_word;
+        b->stencil_back_word = bundle->stencil_back_word;
+        b->stencil_front_read_mask = bundle->stencil_front_read_mask;
+        b->stencil_back_read_mask = bundle->stencil_back_read_mask;
+        b->stencil_front_write_mask = bundle->stencil_front_write_mask;
+        b->stencil_back_write_mask = bundle->stencil_back_write_mask;
+        b->stencil_front_ref = bundle->stencil_front_ref;
+        b->stencil_back_ref = bundle->stencil_back_ref;
     }
     const uint64_t vs_tok = pd ? pd->vs_token_id : (b->has_pipe ? b->pipe_vs_token : 0ull);
     const uint64_t fs_tok = pd ? pd->fs_token_id : (b->has_pipe ? b->pipe_fs_token : 0ull);
@@ -1852,6 +2040,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
     }
     struct rwa_texture *depth_tex = NULL;
+    uint16_t depth_fmt = 0u;
     if (b->rp.has_depth_stencil && b->rp.depth_stencil.token_id) {
         struct NmM1ResEntry de;
         if (!nm_m1_find_entry(b->rp.depth_stencil.token_id, &de) || !de.tex) {
@@ -1860,7 +2049,14 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_INVALID_ARG;
         }
         depth_tex = de.tex;
-        shape.depth_format = de.pixel_format ? de.pixel_format : 252u;
+        depth_fmt = de.pixel_format;
+        if (de.pixel_format == 253u) { /* Stencil8: stencil aspect only */
+            shape.depth_format = 0u;
+            shape.stencil_format = de.pixel_format;
+        } else {
+            shape.depth_format = de.pixel_format ? de.pixel_format : 252u;
+            shape.stencil_format = nm_m1_fmt_has_stencil(de.pixel_format) ? shape.depth_format : 0u;
+        }
     }
     if (bundle->vertex_binding_count && bundle->vertex_bindings &&
         bundle->vertex_attr_count && bundle->vertex_attrs) {
@@ -1979,17 +2175,15 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         return NM_V2_ERR_BACKEND;
     }
     struct rwa_depth_stencil *dsobj = NULL;
-    if (depth_tex && (b->depth_test_enable || b->depth_write_enable)) {
+    if (depth_tex && (b->depth_test_enable || b->depth_write_enable || b->stencil_enable)) {
         struct rwa_depth_stencil_state ds;
         memset(&ds, 0, sizeof(ds));
         ds.depth_compare_function = b->depth_compare_func;
         ds.depth_write_enabled = b->depth_write_enable ? 1u : 0u;
-        ds.front.compare_function = 7u; /* MTLCompareFunctionAlways */
-        ds.front.read_mask = 0xFFu;
-        ds.front.write_mask = 0xFFu;
-        ds.back.compare_function = 7u;
-        ds.back.read_mask = 0xFFu;
-        ds.back.write_mask = 0xFFu;
+        nm_m1_decode_stencil_word(b->stencil_front_word, b->stencil_front_read_mask,
+                                  b->stencil_front_write_mask, &ds.front);
+        nm_m1_decode_stencil_word(b->stencil_back_word, b->stencil_back_read_mask,
+                                  b->stencil_back_write_mask, &ds.back);
         dsobj = g_nm_rwa.depth_stencil_create(di->rwa, &ds, why, sizeof(why));
         if (!dsobj) {
             nm_mali_error(di, "rwa_depth_stencil_create: %s", why[0] ? why : "failed");
@@ -2038,21 +2232,37 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.base_vertex = bundle->draw_vertex_offset;
     }
     float clear_depth = 0.0f;
+    unsigned clear_stencil = b->rp.stencil_clear_value & 0xFFu;
     if (depth_tex) {
         d.depth = depth_tex;
         if (!b->rp_drawn && b->rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
             memcpy(&clear_depth, &b->rp.depth_stencil.clear_value[0], sizeof(clear_depth));
             d.clear_depth = &clear_depth;
         }
+        if (!b->rp_drawn && nm_m1_fmt_has_stencil(depth_fmt)) {
+            const uint32_t sf = b->rp.stencil_flags;
+            const uint32_t sload = (sf & NM_V2_STENCIL_FLAG_HAS_ACTIONS)
+                ? ((sf >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK)
+                : NM_LOAD_ACTION_DONT_CARE;
+            if (sload == NM_LOAD_ACTION_CLEAR) d.clear_stencil = &clear_stencil;
+        }
     }
+    d.stencil_reference[0] = b->stencil_front_ref;
+    d.stencil_reference[1] = b->stencil_back_ref;
     int32_t scissor[4];
     if (b->has_scissor) {
         scissor[0] = (int32_t)b->sc_x; scissor[1] = (int32_t)b->sc_y;
         scissor[2] = (int32_t)b->sc_w; scissor[3] = (int32_t)b->sc_h;
         d.scissor = scissor;
     }
+    float viewport_rect[4];
     float viewport_depth_range[2];
     if (b->has_viewport) {
+        viewport_rect[0] = b->vp_x;
+        viewport_rect[1] = b->vp_y;
+        viewport_rect[2] = b->vp_w;
+        viewport_rect[3] = b->vp_h;
+        d.viewport = viewport_rect;
         viewport_depth_range[0] = b->vp_zn;
         viewport_depth_range[1] = b->vp_zf;
         d.depth_range = viewport_depth_range;

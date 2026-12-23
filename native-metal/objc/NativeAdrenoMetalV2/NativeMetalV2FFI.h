@@ -123,6 +123,8 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
                                 NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
 int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32_t mip_levels);
+int32_t nm_v2_resource_set_texture_type(NmV2Device *dev, uint64_t token_id, uint32_t texture_type,
+                                        uint32_t depth, uint32_t array_layers);
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id,
                                          uint64_t pixel_va, uint64_t flag_va,
                                          uint32_t flag_pitch, uint32_t flag_layer_size);

@@ -18447,6 +18447,17 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         }
         return nil;
     }
+    if (desc.textureType == MTLTextureType2DArray || desc.textureType == MTLTextureTypeCube ||
+        desc.textureType == MTLTextureTypeCubeArray || desc.textureType == MTLTextureType3D) {
+        if (nm_v2_resource_set_texture_type(dev, info.token_id, (uint32_t)desc.textureType,
+                                            (uint32_t)(desc.depth ? desc.depth : 1u),
+                                            (uint32_t)(desc.arrayLength ? desc.arrayLength : 1u)) != NM_V2_OK) {
+            nm_v2_resource_destroy(dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            [self _reclaimAliasableRangeOffset:off size:totalBytes];
+            return nil;
+        }
+    }
     if (isDepthStencil && sampleCount > 1) {
         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
     }

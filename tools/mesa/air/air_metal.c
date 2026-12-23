@@ -8293,6 +8293,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  draw->vertex_count, draw->color_count);
       }
    }
+   /* (hakios, metal 1041) THE VIEWPORT: MTLViewport as -setViewport: gave it, in
+    * pixels, or NULL for the whole attachment. panfrost does the transform in the
+    * vertex shader and computes the rasterizer's rectangle as translate +/- |scale|,
+    * intersecting it with the scissor -- so this one state both scales a draw into
+    * the viewport and clips fragments outside it.
+    */
+   float vp_x = 0.0f, vp_y = 0.0f, vp_w = (float)w, vp_h = (float)h;
+   if (draw->viewport != NULL) {
+      vp_x = draw->viewport[0];
+      vp_y = draw->viewport[1];
+      vp_w = draw->viewport[2];
+      vp_h = draw->viewport[3];
+   }
    pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
        * here. Metal's render-target origin is the top left and its NDC y points up, so clip
@@ -8313,9 +8326,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * landing between samples, a half-pixel phase moves them, and if they do not move
        * at all the gap is in the texture the triangles sample.
        */
-      .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
-      .translate = { w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
-                     h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+      .scale = { vp_w / 2.0f, -(vp_h / 2.0f), zfar - znear },
+      .translate = { vp_x + vp_w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+                     vp_y + vp_h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
                      znear } });
    /* (hakios, air drill) and the scissor. Metal's default is the whole attachment, and the encoder names a
     * rectangle with -setScissorRect: -- which CoreAnimation uses for every damage rectangle it redraws. Ignoring

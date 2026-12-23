@@ -640,12 +640,18 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			${LLVM_AS:-llvm-as} -o obj/hk_multi_frag.bc src/airtest/hk_multi_frag.ll
 			${LLVM_AS:-llvm-as} -o obj/hk_texlod_frag.bc src/airtest/hk_texlod_frag.ll
 			${LLVM_AS:-llvm-as} -o obj/hk_mrt_frag.bc src/airtest/hk_mrt_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_tex2da_frag.bc src/airtest/hk_tex2da_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_cube_frag.bc src/airtest/hk_cube_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_tex3d_frag.bc src/airtest/hk_tex3d_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_depth_frag.bc src/airtest/hk_depth_frag.ll
 			python3 ../tools/metal/mkmetallib.py obj/hk_attr.metallib \
 				hk_attr_vert:vertex:obj/hk_attr_vert.bc hk_attr_frag:fragment:obj/hk_attr_frag.bc \
 				hk_ubo_frag:fragment:obj/hk_ubo_frag.bc hk_ubo_only_frag:fragment:obj/hk_ubo_only_frag.bc \
 				hk_tex_frag:fragment:obj/hk_tex_frag.bc hk_texsample_frag:fragment:obj/hk_texsample_frag.bc \
 				hk_multi_frag:fragment:obj/hk_multi_frag.bc hk_texlod_frag:fragment:obj/hk_texlod_frag.bc \
-				hk_mrt_frag:fragment:obj/hk_mrt_frag.bc
+				hk_mrt_frag:fragment:obj/hk_mrt_frag.bc hk_tex2da_frag:fragment:obj/hk_tex2da_frag.bc \
+				hk_cube_frag:fragment:obj/hk_cube_frag.bc hk_tex3d_frag:fragment:obj/hk_tex3d_frag.bc \
+				hk_depth_frag:fragment:obj/hk_depth_frag.bc
 			python3 ../tools/metal/mk-air-blob.py obj/hk_attr.metallib obj/hk_attr_metallib.inc kHkAttrMetallib
 			xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++ \
 				-I obj -I ../tools/mesa/air -I $NMN/cpp/air-to-nir/include \

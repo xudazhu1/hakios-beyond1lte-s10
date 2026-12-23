@@ -1347,6 +1347,14 @@ struct rwa_draw {
 	 * field of this struct is, so a driver built against the older shape keeps its offsets.
 	 */
 	const int32_t *scissor;
+
+	/* (hakios, metal 1041) THE VIEWPORT: MTLViewport as -setViewport: gave it --
+	 * { originX, originY, width, height } in fragments -- or NULL for the whole
+	 * attachment. Appended for the same reason as the scissor: panfrost does the
+	 * viewport transform in the vertex shader and intersects this rectangle with
+	 * the scissor, so a smaller viewport both scales into it and clips to it.
+	 */
+	const float *viewport;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
