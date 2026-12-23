@@ -606,9 +606,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			NMCXX="xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=c++20 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++"
 			NMCC="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=gnu11 -Wno-unused-parameter"
 			$NMCXX -Wno-deprecated-declarations -Wno-missing-field-initializers \
-				-DNM_V2_NO_AIR_COMPILER=1 -DNativeAdrenoMetalDevice=HakiosMetalDevice -DHAKIOS_NATIVE_METAL_PORT=1 \
+				-DNativeAdrenoMetalDevice=HakiosMetalDevice -DHAKIOS_NATIVE_METAL_PORT=1 \
 				-include $NMN/port/NativeMetalIOS165Compat.h \
-				-I $NMN/schema/include -I $NMN/cpp/pm4-a740/include -I $NMN/objc/NativeAdrenoMetalV2 -I src \
+				-I $NMN/schema/include -I $NMN/cpp/pm4-a740/include -I $NMN/cpp/air-to-nir/include -I $NMN/objc/NativeAdrenoMetalV2 -I src \
 				-c $NMN/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o obj/NativeMetalFrontend.o
 			$NMCXX -Wno-deprecated-declarations -include $NMN/port/NativeMetalIOS165Compat.h \
 				-c $NMN/port/NativeMetalIOS165Compat.mm -o obj/NativeMetalIOS165Compat.o
@@ -617,11 +617,17 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			$NMCC -I $NMN/schema/include -I $NMN/cpp/pm4-a740/include \
 				-c $NMN/port/nm_a740_bringup_stub.c -o obj/NativeMetalA740Stub.o
 			$DYN -c -o obj/native_metal_shown.o src/hakios_metal_shown.c
+			NMCXXPLAIN="xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=c++20 -fuse-cxa-atexit -stdlib=libc++"
+			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
+				-c $NMN/cpp/air-to-nir/src/mtlb_parser.cpp -o obj/NativeMetalAirMtlb.o
+			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
+				-c $NMN/port/nm_air_m2_bridge.cpp -o obj/NativeMetalAirBridge.o
 			$NMCXX -bundle -fuse-cxa-atexit -stdlib=libc++ \
 				-framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
 				-framework IOSurface -framework QuartzCore -framework CoreGraphics -lobjc \
 				-o obj/HakiosMetal obj/NativeMetalFrontend.o obj/NativeMetalIOS165Compat.o \
-				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o
+				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o \
+				obj/NativeMetalAirMtlb.o obj/NativeMetalAirBridge.o
 			$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.metalprobe.dylib \
 				-framework Foundation -framework UIKit -framework QuartzCore -framework Metal -lobjc \
 				-o obj/libhakios.metalprobe.dylib src/native_metal_probe.m

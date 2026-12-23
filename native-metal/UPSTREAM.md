@@ -15,6 +15,8 @@
 | `objc/NativeAdrenoMetalV2/RustPacBoundary.c` | Upstream PAC trampoline source (kept for reference; not compiled in M1) |
 | `schema/include/native_metal/*.h` | C ABI structs/enums used by the frontend and PM4 headers |
 | `cpp/pm4-a740/include/pm4_a740/*.h,*.hpp` | Adreno PM4/UBWC/descriptor declarations (headers only; `third_party/mesa-registers/generated` is not imported and is not needed by the M1 frontend compile) |
+| `cpp/air-to-nir/include/air_to_nir/{air_to_nir_cabi.h,air_cache_cabi.h,mtlb_parser.hpp}` + `cpp/air-to-nir/src/mtlb_parser.cpp` | Upstream AIR C ABI header, cache ABI header, and self-contained MTLB/FAT32 + LLVM bitcode parser (real `nm_air_metallib_list_functions` in M2a); BSD-2-Clause-Patent |
+| `port/nm_air_m2_bridge.cpp` | HakiOS M2a bridge: real `nm_air_metallib_list_functions`/free using `mtlb_parser.cpp`; stubs for function constants/reflection/argument buffer/compile/link/cache returning backend unavailable or cache miss (M2b replaces with Bifrost compiler) |
 
 ## Local patches to `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`
 
@@ -31,7 +33,8 @@ Full diff: `port/upstream.patch`. All changes are gated or minimal:
 
 The frontend is compiled for `arm64` with the iPhoneOS 16.5 SDK and `-fobjc-arc`:
 
-- `-DNM_V2_NO_AIR_COMPILER=1` — M1 has no AIR→NIR compiler linkage yet (M2).
+- `-DNM_V2_NO_AIR_COMPILER=1` — M1 only (removed in M2a; the AIR headers are now present so `NM_V2_HAS_AIR_COMPILER=1` / `NM_V2_HAS_AIR_CACHE=1`).
+- M2a links `cpp/air-to-nir/src/mtlb_parser.cpp` + `port/nm_air_m2_bridge.cpp` (compiled as plain C++20) into `HakiosMetal`; `native-metal/port/NativeMetalIOS165Compat.h` adds `MTLDataTypeBFloat*` (121..124) and `MTLLanguageVersion3_1/3_2/4_0`.
 - `-DNativeAdrenoMetalDevice=HakiosMetalDevice` — keeps the existing `HakiosMetal.plist` (`NSPrincipalClass = HakiosMetalDevice`) and the kernel's `MetalPluginClassName = HakiosMetalDevice` unchanged.
 - `-include native-metal/port/NativeMetalIOS165Compat.h` — Metal 3.1+ type/protocol shims missing from the 16.5 SDK (`MTLResidencySet`, `MTLAllocation`, `MTLBindingAccess`, `MTLFunctionReflection`, sparse tiers, `MTLShaderValidation`, `MTLAttributeStrideStatic`, `MTLResidencySetDescriptor`). `port/NativeMetalIOS165Compat.mm` defines the two missing runtime classes.
 - `port/nm_v2_bringup_stub.c` — generated fake FFI backend (device/resource/batch minimal success, `[nm-m1]` logs on device/alloc/commit). **M1 bring-up only**; replace with the real Rust+C++ Mali backend later.

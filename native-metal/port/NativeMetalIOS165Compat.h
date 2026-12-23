@@ -59,4 +59,21 @@ typedef NS_ENUM(NSInteger, MTLShaderValidation) {
 #define MTLBufferLayoutStrideDynamic ((NSUInteger)0)
 #endif
 
+/* Metal 3.1 / 3.2 data types and language versions absent from the iOS 16.5 SDK. */
+#ifndef MTLDataTypeBFloat
+#define MTLDataTypeBFloat ((MTLDataType)121)
+#define MTLDataTypeBFloat2 ((MTLDataType)122)
+#define MTLDataTypeBFloat3 ((MTLDataType)123)
+#define MTLDataTypeBFloat4 ((MTLDataType)124)
+#endif
+#ifndef MTLLanguageVersion3_1
+#define MTLLanguageVersion3_1 ((MTLLanguageVersion)196609)
+#endif
+#ifndef MTLLanguageVersion3_2
+#define MTLLanguageVersion3_2 ((MTLLanguageVersion)196610)
+#endif
+#ifndef MTLLanguageVersion4_0
+#define MTLLanguageVersion4_0 ((MTLLanguageVersion)262144)
+#endif
+
 #endif /* HAKIOS_NATIVE_METAL_IOS165_COMPAT_H */
