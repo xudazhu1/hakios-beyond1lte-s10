@@ -622,7 +622,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-framework IOSurface -framework QuartzCore -framework CoreGraphics -lobjc \
 				-o obj/HakiosMetal obj/NativeMetalFrontend.o obj/NativeMetalIOS165Compat.o \
 				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o
-			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/)"
+			$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.metalprobe.dylib \
+				-framework Foundation -framework UIKit -framework QuartzCore -framework Metal -lobjc \
+				-o obj/libhakios.metalprobe.dylib src/native_metal_probe.m
+			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/); UI probe in obj/libhakios.metalprobe.dylib"
 		elif [ "$METAL" = vk ]; then
 			# METAL=vk: Metal on Vulkan instead (src/metalvk/HakiosMetalVK.mm says how its device is made). The library is built
 			# again when it is missing or tools/metal/ has changed since (its pins, the bridge, the shaders: the same hash

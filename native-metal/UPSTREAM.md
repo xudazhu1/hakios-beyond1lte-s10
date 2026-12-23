@@ -37,6 +37,7 @@ The frontend is compiled for `arm64` with the iPhoneOS 16.5 SDK and `-fobjc-arc`
 - `port/nm_v2_bringup_stub.c` — generated fake FFI backend (device/resource/batch minimal success, `[nm-m1]` logs on device/alloc/commit). **M1 bring-up only**; replace with the real Rust+C++ Mali backend later.
 - `port/nm_a740_bringup_stub.c` — minimal definitions for the 13 `nm_a740_*`/`nm_pm4_a740_*` symbols referenced by the frontend (descriptor/layout/statistics stubs; no textures in M1).
 - `src/hakios_metal_shown.c` — existing visibility rules (`metal=N`, `HakiosMetal.clients`, `camtl=0` for window server).
+- `userland/src/native_metal_probe.m` — M1 test-only UIKit dylib (`obj/libhakios.metalprobe.dylib`), injected into `Preferences` via `/etc/inject.conf` in the gl1013 test image. On load it calls `setprogname("metal_test")`, waits for an active `UIWindowScene`, and presents buttons for device / buffer / blit / library tests. Not part of the final product; remove with the fake backend once M1 bring-up is over.
 
 ## Regenerate the fake FFI stub
 
