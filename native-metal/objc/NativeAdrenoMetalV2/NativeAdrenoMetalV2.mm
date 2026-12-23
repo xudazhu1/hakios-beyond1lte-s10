@@ -18450,6 +18450,14 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     if (isDepthStencil && sampleCount > 1) {
         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
     }
+    if (hasMip && mips > 1) {
+        if (nm_v2_resource_set_mip_levels(dev, info.token_id, (uint32_t)mips) != NM_V2_OK) {
+            nm_v2_resource_destroy(dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            [self _reclaimAliasableRangeOffset:off size:totalBytes];
+            return nil;
+        }
+    }
     // v417: Multi-slice and multi-mip UBWC_4 heap sub-allocations leave
     // `needs_ubwc_flag_init = true` in metal-plan so their UBWC flag planes are
     // initialized strictly on the GPU timeline (never racing in-flight heap aliases via CPU memset).
@@ -41376,6 +41384,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_layerSizeBytes = mipLayout.layer_size_bytes;
         tex->_mipLayout = mipLayout;
         tex->_hasMipLayout = YES;
+        if (chosenLayout == NM_LAYOUT_LINEAR && mips > 1) {
+            if (nm_v2_resource_set_mip_levels(st->_dev, info.token_id, (uint32_t)mips) != NM_V2_OK) {
+                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                       info.token_kind, info.token_flags);
+                return nil;
+            }
+        }
         tex->_bufferOffset = 0;
         tex->_nmPixelFormat = fmt;
         tex->_layout = chosenLayout;

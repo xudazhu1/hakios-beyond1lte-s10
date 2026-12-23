@@ -1827,6 +1827,143 @@ render_cleanup:
             b2t_ok, t2t_ok, t2b_ok,
             (b2t_ok && t2t_ok && t2b_ok) ? @"METAL BLIT RENDER WORK" : @"METAL BLIT RENDER FAILED"]];
     }
+
+    // gl1036: mipmap resource layer + generateMipmaps + explicit LOD sampling
+    {
+        MTLTextureDescriptor *tdMip = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:4 height:4 mipmapped:YES];
+        tdMip.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        tdMip.storageMode = MTLStorageModeShared;
+        id<MTLTexture> mipTex = [dev newTextureWithDescriptor:tdMip];
+        if (!mipTex) {
+            [self nm_append:[NSString stringWithFormat:@"mip texture = nil (mali backend: %@) -> METAL MIP RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        uint8_t cpx[4 * 4 * 4];
+        for (unsigned y = 0; y < 4; y++) {
+            for (unsigned x = 0; x < 4; x++) {
+                uint8_t *p = cpx + (y * 4 + x) * 4;
+                if (((x + y) & 1u) == 0u) { p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255; }
+                else { p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255; }
+            }
+        }
+        [mipTex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:cpx bytesPerRow:16];
+        id<MTLCommandBuffer> cbMip = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bm = [cbMip blitCommandEncoder];
+        if (!bm) {
+            [self nm_append:@"mip blit encoder = nil -> METAL MIP RENDER FAILED\n"];
+            return;
+        }
+        [bm generateMipmapsForTexture:mipTex];
+        [bm endEncoding];
+        [cbMip commit];
+        [cbMip waitUntilCompleted];
+        error = cbMip.error;
+        if (cbMip.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"mip status %lu, error %@ (mali backend: %s) -> METAL MIP RENDER FAILED\n",
+                (unsigned long)cbMip.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t l1[2 * 2 * 4], l2[1 * 1 * 4];
+        memset(l1, 0, sizeof(l1));
+        memset(l2, 0, sizeof(l2));
+        [mipTex getBytes:l1 bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:1];
+        [mipTex getBytes:l2 bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:2];
+        int l1_ok = 1;
+        for (unsigned k = 0; k < 4; k++) {
+            const uint8_t *p = l1 + k * 4;
+            if (!(p[0] >= 112 && p[0] <= 144 && p[1] < 12 && p[2] >= 112 && p[2] <= 144 && p[3] > 230))
+                l1_ok = 0;
+        }
+        int l2_ok = l2[0] >= 112 && l2[0] <= 144 && l2[1] < 12 && l2[2] >= 112 && l2[2] <= 144 && l2[3] > 230;
+        fe = nil;
+        id<MTLFunction> fsL = [lib newFunctionWithName:@"hk_texlod_frag" constantValues:cv error:&fe];
+        if (!fsL) {
+            [self nm_append:[NSString stringWithFormat:@"hk_texlod_frag -> nil (%@) -> METAL MIP RENDER FAILED\n",
+                fe ? [fe localizedDescription] : @"no error"]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdl = [[MTLRenderPipelineDescriptor alloc] init];
+        pdl.vertexFunction = vs;
+        pdl.fragmentFunction = fsL;
+        pdl.vertexDescriptor = vd;
+        pdl.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoL = [dev newRenderPipelineStateWithDescriptor:pdl error:&error];
+        if (!psoL) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(mip) = nil (%@; mali backend: %@) -> METAL MIP RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLSamplerDescriptor *sdm = [[MTLSamplerDescriptor alloc] init];
+        sdm.minFilter = MTLSamplerMinMagFilterLinear;
+        sdm.magFilter = MTLSamplerMinMagFilterLinear;
+        sdm.mipFilter = MTLSamplerMipFilterNearest;
+        sdm.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdm.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdm.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdm.normalizedCoordinates = YES;
+        id<MTLSamplerState> sampM = [dev newSamplerStateWithDescriptor:sdm];
+        if (!sampM) {
+            [self nm_append:@"mip newSamplerStateWithDescriptor = nil -> METAL MIP RENDER FAILED\n"];
+            return;
+        }
+        id<MTLTexture> mipDst = [dev newTextureWithDescriptor:td];
+        if (!mipDst) {
+            [self nm_append:[NSString stringWithFormat:@"mip dst = nil (mali backend: %@) -> METAL MIP RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdmp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdmp.colorAttachments[0].texture = mipDst;
+        rpdmp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdmp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdmp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cbmp = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encmp = [cbmp renderCommandEncoderWithDescriptor:rpdmp];
+        if (!encmp) {
+            [self nm_append:@"mip renderCommandEncoder = nil -> METAL MIP RENDER FAILED\n"];
+            return;
+        }
+        [encmp setRenderPipelineState:psoL];
+        [encmp setVertexBuffer:vb offset:0 atIndex:0];
+        [encmp setFragmentTexture:mipTex atIndex:0];
+        [encmp setFragmentSamplerState:sampM atIndex:0];
+        [encmp drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encmp endEncoding];
+        [cbmp commit];
+        [cbmp waitUntilCompleted];
+        error = cbmp.error;
+        if (cbmp.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"mip render status %lu, error %@ (mali backend: %s) -> METAL MIP RENDER FAILED\n",
+                (unsigned long)cbmp.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qmp[8 * 8 * 4];
+        memset(qmp, 0, sizeof(qmp));
+        [mipDst getBytes:qmp bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *mp_bg = &qmp[(0 * 8 + 0) * 4];
+        const uint8_t *mp_d = &qmp[(6 * 8 + 6) * 4];
+        const uint8_t *mp_a = &qmp[(6 * 8 + 1) * 4];
+        int mp_bg_ok = mp_bg[0] < 24 && mp_bg[1] < 24 && mp_bg[2] < 24 && mp_bg[3] > 200;
+        int mp_in = 1;
+        const uint8_t *mppts[2] = { mp_d, mp_a };
+        for (int i = 0; i < 2; i++) {
+            const uint8_t *p = mppts[i];
+            if (!(p[0] >= 112 && p[0] <= 144 && p[1] < 12 && p[2] >= 112 && p[2] <= 144 && p[3] > 230))
+                mp_in = 0;
+        }
+        int mip_ok = l1_ok && l2_ok && mp_bg_ok && mp_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"mip lvl1=%02x%02x%02x%02x lvl2=%02x%02x%02x%02x lod1=%02x%02x%02x%02x (l1 %d l2 %d lod %d) -> %@\n",
+            l1[0], l1[1], l1[2], l1[3], l2[0], l2[1], l2[2], l2[3],
+            mp_d[0], mp_d[1], mp_d[2], mp_d[3],
+            l1_ok, l2_ok, (mp_bg_ok && mp_in),
+            mip_ok ? @"METAL MIP RENDER WORK" : @"METAL MIP RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

@@ -169,6 +169,7 @@ struct NmM1ResEntry {
     struct rwa_texture *tex;
     uint16_t kind, pixel_format, layout;
     uint32_t width, height, stride, sample_count;
+    uint32_t mip_levels;
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -283,6 +284,7 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         ent->height = height;
         ent->stride = stride_bytes;
         ent->sample_count = 1u;
+        ent->mip_levels = 1u;
     }
     uint64_t va = g_nm_m1_va;
     uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
@@ -695,6 +697,98 @@ uint32_t nm_v2_block_width(uint16_t pixel_format) { (void)pixel_format; return 1
 uint32_t nm_v2_block_height(uint16_t pixel_format) { (void)pixel_format; return 1u; }
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt) { return (uint16_t)mtl_fmt; }
 
+static int32_t nm_m1_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
+                                               uint16_t pixel_format, uint32_t mip_levels,
+                                               uint32_t array_layers,
+                                               NmV2LinearMipLayout *out) {
+    if (!out || width0 == 0 || height0 == 0 || mip_levels == 0 || array_layers == 0 ||
+        mip_levels > 15u)
+        return NM_V2_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    out->width0 = width0;
+    out->height0 = height0;
+    out->mip_levels = mip_levels;
+    out->array_layers = array_layers;
+    out->cpp = nm_m1_fmt_bpp(pixel_format);
+    out->pitchalign_shift = 0u;
+    uint64_t off = 0;
+    for (uint32_t l = 0; l < mip_levels; l++) {
+        uint32_t w = (l < 31u) ? (width0 >> l) : 0u;
+        uint32_t h = (l < 31u) ? (height0 >> l) : 0u;
+        if (!w) w = 1u;
+        if (!h) h = 1u;
+        const uint32_t pitch = nm_v2_required_linear_bytes_per_row(pixel_format, w);
+        const uint64_t sz = (uint64_t)pitch * (uint64_t)h;
+        if (sz > 0xFFFFFFFFull) return NM_V2_ERR_UNSUPPORTED;
+        off = (off + 255ull) & ~255ull;
+        if (off > 0xFFFFFFFFull) return NM_V2_ERR_UNSUPPORTED;
+        out->level_offset[l] = (uint32_t)off;
+        out->level_pitch[l] = pitch;
+        out->level_size[l] = (uint32_t)sz;
+        off += sz;
+    }
+    off = (off + 255ull) & ~255ull;
+    if (off > 0xFFFFFFFFull) return NM_V2_ERR_UNSUPPORTED;
+    out->layer_size_bytes = (uint32_t)off;
+    if ((uint64_t)off > UINT64_MAX / (uint64_t)array_layers) return NM_V2_ERR_UNSUPPORTED;
+    out->total_bo_bytes = off * (uint64_t)array_layers;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32_t mip_levels) {
+    struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
+    if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create ||
+        !g_nm_rwa.texture_destroy || mip_levels == 0u)
+        return NM_V2_ERR_INVALID_ARG;
+    int32_t rc = NM_V2_OK;
+    pthread_mutex_lock(&g_nm_m1_lock);
+    struct NmM1ResEntry *ent = NULL;
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token_id) {
+            ent = &g_nm_m1_res[i];
+            break;
+        }
+    }
+    if (!ent) {
+        rc = NM_V2_ERR_INVALID_ARG;
+    } else if (!ent->tex) {
+        rc = NM_V2_ERR_UNSUPPORTED;
+    } else {
+        NmV2LinearMipLayout lay;
+        const uint32_t w = ent->width ? ent->width : 1u;
+        const uint32_t h = ent->height ? ent->height : 1u;
+        if (nm_m1_compute_linear_mip_layout(w, h, ent->pixel_format, mip_levels, 1u, &lay) != NM_V2_OK ||
+            lay.total_bo_bytes > ent->size) {
+            rc = NM_V2_ERR_INVALID_ARG;
+        } else {
+            struct rwa_texture_shape ts;
+            memset(&ts, 0, sizeof(ts));
+            ts.pixel_format = ent->pixel_format;
+            ts.type = 2u; /* MTLTextureType2D */
+            ts.width = w;
+            ts.height = h;
+            ts.depth = 1u;
+            ts.array_length = 1u;
+            ts.mip_levels = mip_levels;
+            ts.sample_count = 1u;
+            ts.usage = 1u | 4u; /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+            char why[200] = {};
+            struct rwa_texture *nt = g_nm_rwa.texture_create(di->rwa, &ts, why, sizeof(why));
+            if (!nt) {
+                nm_mali_error(di, "rwa_texture_create(mip_levels %u): %s", mip_levels,
+                              why[0] ? why : "failed");
+                rc = NM_V2_ERR_BACKEND;
+            } else {
+                g_nm_rwa.texture_destroy(ent->tex);
+                ent->tex = nt;
+                ent->mip_levels = mip_levels;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+    return rc;
+}
+
 uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t) { return 0; }
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count) { return 0; }
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id, uint64_t pixel_va, uint64_t flag_va, uint32_t flag_pitch, uint32_t flag_layer_size) { return 0; }
@@ -774,12 +868,33 @@ int32_t nm_v2_batch_dispatch_compute_unaligned_ex(NmV2CommandBatch *batch, uint3
 /* ---- M3b: Metal render encoder -> rwa_render (Mali / Panfrost) ---- */
 static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_write) return;
+    char why[160] = {};
+    if (e->mip_levels > 1u) {
+        NmV2LinearMipLayout lay;
+        const uint32_t w0 = e->width ? e->width : 1u;
+        const uint32_t h0 = e->height ? e->height : 1u;
+        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, e->mip_levels, 1u,
+                                            &lay) != NM_V2_OK)
+            return;
+        for (uint32_t l = 0; l < lay.mip_levels; l++) {
+            const uint32_t w = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
+            const uint32_t h = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
+            const unsigned origin[3] = {0u, 0u, 0u};
+            const unsigned extent[3] = {w, h, 1u};
+            const uint8_t *src = (const uint8_t *)e->ptr + lay.level_offset[l];
+            if (g_nm_rwa.texture_write(e->tex, l, 0u, origin, extent, src,
+                                       (size_t)lay.level_pitch[l], why, sizeof(why)) != 0) {
+                fprintf(stderr, "nm-m1: rwa_texture_write(mip %u): %s\n", l, why);
+                break;
+            }
+        }
+        return;
+    }
     const unsigned w = e->width ? e->width : 1u;
     const unsigned h = e->height ? e->height : 1u;
     const unsigned origin[3] = {0u, 0u, 0u};
     const unsigned extent[3] = {w, h, 1u};
     const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
-    char why[160] = {};
     if (g_nm_rwa.texture_write(e->tex, 0u, 0u, origin, extent, e->ptr,
                                pitch, why, sizeof(why)) != 0)
         fprintf(stderr, "nm-m1: rwa_texture_write: %s\n", why);
@@ -787,14 +902,36 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
 
 static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_read) return;
-    const unsigned w = e->width ? e->width : 1u;
-    const unsigned h = e->height ? e->height : 1u;
-    const size_t tight = (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
-    const size_t pitch = e->stride ? (size_t)e->stride : tight;
     char why[160] = {};
-    for (unsigned y = 0; y < h; y++) {
+    const uint32_t w0 = e->width ? e->width : 1u;
+    const uint32_t h0 = e->height ? e->height : 1u;
+    if (e->mip_levels > 1u) {
+        NmV2LinearMipLayout lay;
+        if (nm_m1_compute_linear_mip_layout(w0, h0, e->pixel_format, e->mip_levels, 1u,
+                                            &lay) != NM_V2_OK)
+            return;
+        for (uint32_t l = 0; l < lay.mip_levels; l++) {
+            const uint32_t w = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
+            const uint32_t h = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
+            const size_t pitch = (size_t)lay.level_pitch[l];
+            for (uint32_t y = 0; y < h; y++) {
+                const unsigned origin[3] = {0u, y, 0u};
+                const unsigned extent[3] = {w, 1u, 1u};
+                uint8_t *dst = (uint8_t *)e->ptr + lay.level_offset[l] + (size_t)y * pitch;
+                if (g_nm_rwa.texture_read(e->tex, l, 0u, origin, extent, dst, 0u,
+                                          why, sizeof(why)) != 0) {
+                    fprintf(stderr, "nm-m1: rwa_texture_read(mip %u): %s\n", l, why);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    const size_t tight = (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
+    const size_t pitch = e->stride ? (size_t)e->stride : tight;
+    for (uint32_t y = 0; y < h0; y++) {
         const unsigned origin[3] = {0u, y, 0u};
-        const unsigned extent[3] = {w, 1u, 1u};
+        const unsigned extent[3] = {w0, 1u, 1u};
         uint8_t *dst = (uint8_t *)e->ptr + (size_t)y * pitch;
         if (g_nm_rwa.texture_read(e->tex, 0u, 0u, origin, extent, dst, 0u, why, sizeof(why)) != 0) {
             fprintf(stderr, "nm-m1: rwa_texture_read: %s\n", why);
@@ -1104,15 +1241,76 @@ int32_t nm_v2_pipeline_cache_key_digest(const char *compiler_rev, uint32_t shade
 int32_t nm_v2_batch_draw_primitives(NmV2CommandBatch *batch, uint32_t prim_type, uint32_t vertex_start, uint32_t vertex_count, uint32_t instance_count, uint32_t base_instance) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint32_t index_count, uint32_t instance_count, int32_t vertex_offset, uint32_t base_instance) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives_ex(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint32_t index_count, uint32_t instance_count, int32_t vertex_offset, uint32_t base_instance, uint32_t prim_restart_flags, uint32_t prim_restart_index) { return 0; }
-int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format, uint32_t mip_levels, uint32_t array_layers, NmV2LinearMipLayout *out_layout) { return 0; }
-int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format, uint32_t mip_levels, uint32_t array_layers, NmV2LinearMipLayout *out_layout) { return 0; }
+int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format, uint32_t mip_levels, uint32_t array_layers, NmV2LinearMipLayout *out_layout) {
+    return nm_m1_compute_linear_mip_layout(width0, height0, pixel_format, mip_levels,
+                                           array_layers, out_layout);
+}
+int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format, uint32_t mip_levels, uint32_t array_layers, NmV2LinearMipLayout *out_layout) {
+    (void)width0; (void)height0; (void)pixel_format; (void)mip_levels; (void)array_layers;
+    (void)out_layout;
+    return NM_V2_ERR_UNSUPPORTED;
+}
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen, uint16_t res_kind, uint16_t res_flags, uint32_t is_write) { return 0; }
 int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent) { return 0; }
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t lx, uint32_t ly, uint32_t lz, uint32_t num_wg_constid, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes) { return 0; }
 int32_t nm_v2_batch_draw_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t draw_count, uint32_t stride) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives_indirect(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t draw_count, uint32_t stride) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives_indirect_ex(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t draw_count, uint32_t stride, uint32_t prim_restart_flags, uint32_t prim_restart_index) { return 0; }
-int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_id, uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags, uint32_t mip_levels, uint32_t array_layers) { return 0; }
+int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_id, uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags, uint32_t mip_levels, uint32_t array_layers) {
+    (void)tex_gen; (void)tex_kind; (void)tex_flags; (void)mip_levels; (void)array_layers;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    struct NmV2DeviceInternal *di = b ? (struct NmV2DeviceInternal *)b->dev : NULL;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    struct NmM1ResEntry e;
+    if (!nm_m1_find_entry(tex_id, &e) || !e.tex || !e.ptr) {
+        nm_mali_error(di, "generate_mipmaps: texture token %llu is not a Mali texture",
+                      (unsigned long long)tex_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (e.mip_levels <= 1u) return NM_V2_OK;
+    const uint32_t w0 = e.width ? e.width : 1u;
+    const uint32_t h0 = e.height ? e.height : 1u;
+    NmV2LinearMipLayout lay;
+    if (nm_m1_compute_linear_mip_layout(w0, h0, e.pixel_format, e.mip_levels, 1u,
+                                        &lay) != NM_V2_OK)
+        return NM_V2_ERR_UNSUPPORTED;
+    const uint32_t bpp = nm_m1_fmt_bpp(e.pixel_format);
+    if (bpp != 1u && bpp != 2u && bpp != 4u) {
+        nm_mali_error(di, "generate_mipmaps: pixel format %u (%u bytes) is not a byte-unorm format",
+                      e.pixel_format, bpp);
+        return NM_V2_ERR_UNSUPPORTED;
+    }
+    uint8_t *base = (uint8_t *)e.ptr;
+    for (uint32_t l = 1u; l < lay.mip_levels; l++) {
+        const uint32_t sw = (l - 1u < 31u && (w0 >> (l - 1u))) ? (w0 >> (l - 1u)) : 1u;
+        const uint32_t sh = (l - 1u < 31u && (h0 >> (l - 1u))) ? (h0 >> (l - 1u)) : 1u;
+        const uint32_t dw = (l < 31u && (w0 >> l)) ? (w0 >> l) : 1u;
+        const uint32_t dh = (l < 31u && (h0 >> l)) ? (h0 >> l) : 1u;
+        const uint8_t *src = base + lay.level_offset[l - 1u];
+        uint8_t *dst = base + lay.level_offset[l];
+        const uint32_t spitch = lay.level_pitch[l - 1u];
+        const uint32_t dpitch = lay.level_pitch[l];
+        for (uint32_t y = 0; y < dh; y++) {
+            for (uint32_t x = 0; x < dw; x++) {
+                uint32_t acc[8] = {0};
+                for (uint32_t dy = 0; dy < 2u; dy++) {
+                    uint32_t sy = y * 2u + dy;
+                    if (sy >= sh) sy = sh - 1u;
+                    for (uint32_t dx = 0; dx < 2u; dx++) {
+                        uint32_t sx = x * 2u + dx;
+                        if (sx >= sw) sx = sw - 1u;
+                        const uint8_t *ip = src + (size_t)sy * spitch + (size_t)sx * bpp;
+                        for (uint32_t c = 0; c < bpp; c++) acc[c] += ip[c];
+                    }
+                }
+                uint8_t *op = dst + (size_t)y * dpitch + (size_t)x * bpp;
+                for (uint32_t c = 0; c < bpp; c++) op[c] = (uint8_t)((acc[c] + 2u) >> 2);
+            }
+        }
+    }
+    nm_m1_upload_attachment(&e);
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value) { return 0; }
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset) { return 0; }
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value, uint32_t gpu_poll) { return 0; }
