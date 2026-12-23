@@ -36702,6 +36702,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     uint32_t fsTexDescCount = 0u;
     NmV2TextureBindingDesc vsTexDescs[16];
     uint32_t vsTexDescCount = 0u;
+    NmV2BufferBindingDesc fsBufDescs[kNMV2MaxComputeBufferSlots];
+    uint32_t fsBufDescCount = 0u;
+    NmV2BufferBindingDesc vsBufDescs[kNMV2MaxComputeBufferSlots];
+    uint32_t vsBufDescCount = 0u;
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
@@ -37983,6 +37987,52 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         bnd.flags |= NM_V2_DRAW_BUNDLE_VS_TEXTURES;
         bnd.vs_textures = vsTexDescs;
         bnd.vs_texture_count = vsTexDescCount;
+    }
+
+    /* M3b (gl1049): hand every bound Metal buffer (constant UBO, device/SSBO and
+     * argument-buffer roots alike) to the backend at its own [[buffer(n)]] slot. The
+     * Mali AIR/Gallium path indexes rwa_bindings.buffers[] and its buffer table by
+     * Metal's buffer index; the Adreno direct-UBO list (extra_ubos) only covers
+     * constant buffers and cannot stand in for the rest. */
+    for (uint32_t bIdx = 0u; bIdx < kNMV2MaxComputeBufferSlots; ++bIdx) {
+        __unsafe_unretained NMV2Buffer *buf = _slots->fragmentBuffers[bIdx];
+        __unsafe_unretained NMV2TransientBO *tbo = _slots->fragmentTransientBuffers[bIdx];
+        const NmV2ResourceInfo *res = buf ? &buf->_res : (tbo ? &tbo->_res : nullptr);
+        if (!res || res->token_id == 0) continue;
+        NmV2BufferBindingDesc &bd = fsBufDescs[fsBufDescCount++];
+        memset(&bd, 0, sizeof(bd));
+        bd.index = bIdx;
+        bd.offset = _slots->fragmentOffsets[bIdx];
+        bd.size_bytes = _slots->fragmentSizes[bIdx];
+        bd.token_id = res->token_id;
+        bd.token_generation = res->token_generation;
+        bd.token_kind = res->token_kind;
+        bd.token_flags = res->token_flags;
+    }
+    if (fsBufDescCount > 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_FS_BUFFERS;
+        bnd.fs_buffers = fsBufDescs;
+        bnd.fs_buffer_count = fsBufDescCount;
+    }
+    for (uint32_t bIdx = 0u; bIdx < kNMV2MaxComputeBufferSlots; ++bIdx) {
+        __unsafe_unretained NMV2Buffer *buf = _slots->vertexBuffers[bIdx];
+        __unsafe_unretained NMV2TransientBO *tbo = _slots->vertexTransientBuffers[bIdx];
+        const NmV2ResourceInfo *res = buf ? &buf->_res : (tbo ? &tbo->_res : nullptr);
+        if (!res || res->token_id == 0) continue;
+        NmV2BufferBindingDesc &bd = vsBufDescs[vsBufDescCount++];
+        memset(&bd, 0, sizeof(bd));
+        bd.index = bIdx;
+        bd.offset = _slots->vertexOffsets[bIdx];
+        bd.size_bytes = _slots->vertexSizes[bIdx];
+        bd.token_id = res->token_id;
+        bd.token_generation = res->token_generation;
+        bd.token_kind = res->token_kind;
+        bd.token_flags = res->token_flags;
+    }
+    if (vsBufDescCount > 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_VS_BUFFERS;
+        bnd.vs_buffers = vsBufDescs;
+        bnd.vs_buffer_count = vsBufDescCount;
     }
 
     if (bnd.flags != 0u || bnd.extra_ubo_count > 0u) {

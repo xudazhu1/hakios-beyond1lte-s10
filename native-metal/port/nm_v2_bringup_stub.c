@@ -2122,8 +2122,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_vertex_stream vstreams[16];
     memset(vstreams, 0, sizeof(vstreams));
     uint32_t nvstreams = 0u;
-    struct rwa_buffer *vubufs[16], *fubufs[16];
-    struct rwa_buffer_bind vutab[16], futab[16];
+    struct rwa_buffer *vubufs[32], *fubufs[32];
+    struct rwa_buffer_bind vutab[32], futab[32];
     memset(vubufs, 0, sizeof(vubufs));
     memset(fubufs, 0, sizeof(fubufs));
     memset(vutab, 0, sizeof(vutab));
@@ -2228,6 +2228,39 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
         nvstreams = nb;
     }
+    /* M3b (gl1049): bind every Metal [[buffer(n)]] the encoder has bound (constant
+     * UBO, device/SSBO and argument-buffer roots) into rwa_draw's buffers[] and buffer
+     * table, indexed by Metal's buffer index. The Adreno direct-UBO list below only
+     * carries constant buffers, so it cannot serve a fragment shader that reads a
+     * device buffer at slot 0 (fixed_frag_lph_cph's "reads buffer 0"). */
+    if ((bundle->flags & NM_V2_DRAW_BUNDLE_FS_BUFFERS) && bundle->fs_buffers) {
+        const uint32_t nb = bundle->fs_buffer_count > 32u ? 32u : bundle->fs_buffer_count;
+        for (uint32_t i = 0; i < nb; i++) {
+            const NmV2BufferBindingDesc *bd = &bundle->fs_buffers[i];
+            if (bd->index >= 32u || !bd->token_id) continue;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(bd->token_id, NULL, &rb);
+            if (!rb) continue;
+            fubufs[bd->index] = rb;
+            futab[bd->index].buffer = rb;
+            futab[bd->index].offset = (size_t)bd->offset;
+            if (bd->index + 1u > fu_count) fu_count = bd->index + 1u;
+        }
+    }
+    if ((bundle->flags & NM_V2_DRAW_BUNDLE_VS_BUFFERS) && bundle->vs_buffers) {
+        const uint32_t nb = bundle->vs_buffer_count > 32u ? 32u : bundle->vs_buffer_count;
+        for (uint32_t i = 0; i < nb; i++) {
+            const NmV2BufferBindingDesc *bd = &bundle->vs_buffers[i];
+            if (bd->index >= 32u || !bd->token_id) continue;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(bd->token_id, NULL, &rb);
+            if (!rb) continue;
+            vubufs[bd->index] = rb;
+            vutab[bd->index].buffer = rb;
+            vutab[bd->index].offset = (size_t)bd->offset;
+            if (bd->index + 1u > vu_count) vu_count = bd->index + 1u;
+        }
+    }
     if (bundle->extra_ubo_count && bundle->extra_ubos) {
         for (uint32_t i = 0; i < bundle->extra_ubo_count; i++) {
             const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[i];
@@ -2250,14 +2283,18 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 return NM_V2_ERR_INVALID_ARG;
             }
             if (ub->stage == 0u) {
-                vubufs[idx] = rb;
-                vutab[idx].buffer = rb;
-                vutab[idx].offset = (size_t)ub->offset;
+                if (!vubufs[idx]) {
+                    vubufs[idx] = rb;
+                    vutab[idx].buffer = rb;
+                    vutab[idx].offset = (size_t)ub->offset;
+                }
                 if (idx + 1u > vu_count) vu_count = idx + 1u;
             } else if (ub->stage == 4u) {
-                fubufs[idx] = rb;
-                futab[idx].buffer = rb;
-                futab[idx].offset = (size_t)ub->offset;
+                if (!fubufs[idx]) {
+                    fubufs[idx] = rb;
+                    futab[idx].buffer = rb;
+                    futab[idx].offset = (size_t)ub->offset;
+                }
                 if (idx + 1u > fu_count) fu_count = idx + 1u;
             } else {
                 nm_mali_error(di, "UBO stage %u is neither vertex (0) nor fragment (4)",
@@ -2272,12 +2309,12 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             uint64_t rsz = 0;
             struct rwa_buffer *rb = NULL;
             (void)nm_m1_find_res_info(bundle->vs_ubo_id, &rsz, &rb);
-            if (rb) {
+            if (rb && !vubufs[idx]) {
                 vubufs[idx] = rb;
                 vutab[idx].buffer = rb;
                 vutab[idx].offset = (size_t)bundle->vs_ubo_offset;
-                if (idx + 1u > vu_count) vu_count = idx + 1u;
             }
+            if (rb && idx + 1u > vu_count) vu_count = idx + 1u;
         }
     }
     if (bundle->flags & NM_V2_DRAW_BUNDLE_FS_UBO) {
@@ -2286,12 +2323,12 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             uint64_t rsz = 0;
             struct rwa_buffer *rb = NULL;
             (void)nm_m1_find_res_info(bundle->fs_ubo_id, &rsz, &rb);
-            if (rb) {
+            if (rb && !fubufs[idx]) {
                 fubufs[idx] = rb;
                 futab[idx].buffer = rb;
                 futab[idx].offset = (size_t)bundle->fs_ubo_offset;
-                if (idx + 1u > fu_count) fu_count = idx + 1u;
             }
+            if (rb && idx + 1u > fu_count) fu_count = idx + 1u;
         }
     }
     char why[256] = {};
