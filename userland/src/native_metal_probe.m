@@ -1620,6 +1620,140 @@ render_cleanup:
             m_bg[0], m_bg[1], m_bg[2], m_bg[3], m_d[0], m_d[1], m_d[2], m_d[3],
             m_bg_ok, m_in, m_ok ? @"METAL MULTI RENDER WORK" : @"METAL MULTI RENDER FAILED"]];
     }
+
+    // gl1034: texture formats BGRA8Unorm + RGBA16Float sampled into RGBA8Unorm target
+    {
+        fe = nil;
+        id<MTLFunction> fsF = [lib newFunctionWithName:@"hk_texsample_frag" constantValues:cv error:&fe];
+        if (!fsF) {
+            [self nm_append:[NSString stringWithFormat:@"fmt hk_texsample_frag -> nil (%@) -> METAL FORMAT RENDER FAILED\n",
+                fe ? [fe localizedDescription] : @"no error"]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdf = [[MTLRenderPipelineDescriptor alloc] init];
+        pdf.vertexFunction = vs;
+        pdf.fragmentFunction = fsF;
+        pdf.vertexDescriptor = vd;
+        pdf.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoF = [dev newRenderPipelineStateWithDescriptor:pdf error:&error];
+        if (!psoF) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(fmt) = nil (%@; mali backend: %@) -> METAL FORMAT RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLSamplerDescriptor *sdf = [[MTLSamplerDescriptor alloc] init];
+        sdf.minFilter = MTLSamplerMinMagFilterLinear;
+        sdf.magFilter = MTLSamplerMinMagFilterLinear;
+        sdf.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sdf.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdf.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdf.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdf.normalizedCoordinates = YES;
+        id<MTLSamplerState> sampF = [dev newSamplerStateWithDescriptor:sdf];
+        if (!sampF) {
+            [self nm_append:@"fmt newSamplerStateWithDescriptor = nil -> METAL FORMAT RENDER FAILED\n"];
+            return;
+        }
+        uint8_t qB[8 * 8 * 4];
+        uint8_t qF[8 * 8 * 4];
+        memset(qB, 0, sizeof(qB));
+        memset(qF, 0, sizeof(qF));
+        int rB = 0, rF = 0;
+        // BGRA8Unorm: memory bytes B=16, G=32, R=48, A=255 -> sampling yields (48,32,16,255)
+        {
+            MTLTextureDescriptor *tdB = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:2 height:2 mipmapped:NO];
+            tdB.usage = MTLTextureUsageShaderRead;
+            tdB.storageMode = MTLStorageModeShared;
+            id<MTLTexture> src = [dev newTextureWithDescriptor:tdB];
+            if (src) {
+                uint8_t bpx[2 * 2 * 4] = {
+                    16, 32, 48, 255,   16, 32, 48, 255,
+                    16, 32, 48, 255,   16, 32, 48, 255,
+                };
+                [src replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:bpx bytesPerRow:8];
+                id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+                if (dst) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = dst;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                    if (enc) {
+                        [enc setRenderPipelineState:psoF];
+                        [enc setVertexBuffer:vb offset:0 atIndex:0];
+                        [enc setFragmentTexture:src atIndex:0];
+                        [enc setFragmentSamplerState:sampF atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) {
+                            [dst getBytes:qB bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            rB = 1;
+                        }
+                    }
+                }
+            }
+        }
+        // RGBA16Float: half floats (0.5,0.25,0.75,1.0) -> sampling yields (128,64,191,255)
+        {
+            MTLTextureDescriptor *tdF = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                           width:2 height:2 mipmapped:NO];
+            tdF.usage = MTLTextureUsageShaderRead;
+            tdF.storageMode = MTLStorageModeShared;
+            id<MTLTexture> src = [dev newTextureWithDescriptor:tdF];
+            if (src) {
+                uint16_t fpx[2 * 2 * 4] = {
+                    0x3800, 0x3400, 0x3A00, 0x3C00,   0x3800, 0x3400, 0x3A00, 0x3C00,
+                    0x3800, 0x3400, 0x3A00, 0x3C00,   0x3800, 0x3400, 0x3A00, 0x3C00,
+                };
+                [src replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:fpx bytesPerRow:16];
+                id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+                if (dst) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = dst;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                    if (enc) {
+                        [enc setRenderPipelineState:psoF];
+                        [enc setVertexBuffer:vb offset:0 atIndex:0];
+                        [enc setFragmentTexture:src atIndex:0];
+                        [enc setFragmentSamplerState:sampF atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) {
+                            [dst getBytes:qF bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            rF = 1;
+                        }
+                    }
+                }
+            }
+        }
+        const uint8_t *fb_bg = &qF[(0 * 8 + 0) * 4];
+        const uint8_t *fb_d = &qF[(6 * 8 + 6) * 4];
+        const uint8_t *bb_bg = &qB[(0 * 8 + 0) * 4];
+        const uint8_t *bb_d = &qB[(6 * 8 + 6) * 4];
+        int b_bg = rB && bb_bg[0] < 24 && bb_bg[1] < 24 && bb_bg[2] < 24 && bb_bg[3] > 200;
+        int f_bg = rF && fb_bg[0] < 24 && fb_bg[1] < 24 && fb_bg[2] < 24 && fb_bg[3] > 200;
+        int b_ok = b_bg && bb_d[0] >= 40 && bb_d[0] <= 56 && bb_d[1] >= 24 && bb_d[1] <= 40 &&
+                   bb_d[2] >= 8 && bb_d[2] <= 24 && bb_d[3] > 230;
+        int f_ok = f_bg && fb_d[0] >= 120 && fb_d[0] <= 136 && fb_d[1] >= 56 && fb_d[1] <= 72 &&
+                   fb_d[2] >= 183 && fb_d[2] <= 199 && fb_d[3] > 230;
+        [self nm_append:[NSString stringWithFormat:
+            @"fmt bgra8=%02x%02x%02x%02x f16=%02x%02x%02x%02x (bg %d bgra %d f16 %d) -> %@\n",
+            bb_d[0], bb_d[1], bb_d[2], bb_d[3], fb_d[0], fb_d[1], fb_d[2], fb_d[3],
+            (bb_bg[0] < 24 && bb_bg[1] < 24 && bb_bg[2] < 24 && fb_bg[0] < 24 && fb_bg[1] < 24 && fb_bg[2] < 24),
+            b_ok, f_ok, (b_ok && f_ok) ? @"METAL FORMAT RENDER WORK" : @"METAL FORMAT RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

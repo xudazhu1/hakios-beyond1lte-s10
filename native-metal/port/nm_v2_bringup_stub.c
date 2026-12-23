@@ -647,18 +647,50 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, 
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns) {
     (void)dev; (void)fence_value; (void)timeout_ns; return NM_V2_OK;
 }
+static uint32_t nm_m1_fmt_bpp(uint16_t fmt) {
+    switch (fmt) {
+    case 1u: case 10u: case 11u: case 12u: case 13u: case 14u: case 253u:
+        return 1u; /* A8 / R8 / Stencil8 */
+    case 20u: case 22u: case 23u: case 24u: case 25u:         /* R16* */
+    case 30u: case 31u: case 32u: case 33u: case 34u:         /* RG8* */
+    case 40u: case 41u: case 42u: case 43u:                   /* packed 16-bit */
+    case 60u: case 62u: case 63u: case 64u: case 65u:         /* RG16* */
+    case 250u:                                                /* Depth16Unorm */
+        return 2u;
+    case 53u: case 54u: case 55u:                             /* R32* */
+    case 70u: case 71u: case 72u: case 73u: case 74u:         /* RGBA8* */
+    case 80u: case 81u:                                       /* BGRA8* */
+    case 103u: case 104u: case 105u:                          /* RG32* */
+    case 252u:                                                /* Depth32Float */
+    case 500u: case 501u: case 550u: case 551u: case 552u: case 553u: case 554u: case 555u:
+        return 4u;
+    case 110u: case 112u: case 113u: case 114u: case 115u:    /* RGBA16* */
+    case 123u: case 124u: case 125u:                          /* RGBA32* */
+    case 260u:                                                /* Depth32Float_Stencil8 */
+        return 8u;
+    default:
+        return 4u;
+    }
+}
 uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width) {
-    (void)pixel_format; return ((width * 4u) + 255u) & ~255u;
+    const uint64_t row = (uint64_t)width * (uint64_t)nm_m1_fmt_bpp(pixel_format);
+    uint64_t aligned = (row + 255ull) & ~255ull;
+    if (aligned > 0xFFFFFFFFull) aligned = 0xFFFFFFFFull;
+    return (uint32_t)aligned;
 }
 uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width, uint32_t sample_count) {
-    (void)pixel_format; (void)sample_count; return ((width * 4u) + 255u) & ~255u;
+    (void)sample_count;
+    return nm_v2_required_linear_bytes_per_row(pixel_format, width);
 }
-uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format) { (void)pixel_format; return 4u; }
+uint32_t nm_v2_bytes_per_pixel(uint16_t pixel_format) { return nm_m1_fmt_bpp(pixel_format); }
 uint32_t nm_v2_format_block_info(uint16_t pixel_format, uint32_t *out_block_w, uint32_t *out_block_h, uint32_t *out_bytes_per_block) {
-    (void)pixel_format; if (out_block_w) *out_block_w = 1u; if (out_block_h) *out_block_h = 1u; if (out_bytes_per_block) *out_bytes_per_block = 4u; return 1u;
+    if (out_block_w) *out_block_w = 1u;
+    if (out_block_h) *out_block_h = 1u;
+    if (out_bytes_per_block) *out_bytes_per_block = nm_m1_fmt_bpp(pixel_format);
+    return 1u;
 }
 uint32_t nm_v2_is_bc_format(uint16_t pixel_format) { (void)pixel_format; return 0u; }
-uint32_t nm_v2_block_size_bytes(uint16_t pixel_format) { (void)pixel_format; return 4u; }
+uint32_t nm_v2_block_size_bytes(uint16_t pixel_format) { return nm_m1_fmt_bpp(pixel_format); }
 uint32_t nm_v2_block_width(uint16_t pixel_format) { (void)pixel_format; return 1u; }
 uint32_t nm_v2_block_height(uint16_t pixel_format) { (void)pixel_format; return 1u; }
 uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt) { return (uint16_t)mtl_fmt; }
@@ -700,7 +732,7 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     const unsigned h = e->height ? e->height : 1u;
     const unsigned origin[3] = {0u, 0u, 0u};
     const unsigned extent[3] = {w, h, 1u};
-    const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * 4u;
+    const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
     char why[160] = {};
     if (g_nm_rwa.texture_write(e->tex, 0u, 0u, origin, extent, e->ptr,
                                pitch, why, sizeof(why)) != 0)
@@ -711,7 +743,7 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_read) return;
     const unsigned w = e->width ? e->width : 1u;
     const unsigned h = e->height ? e->height : 1u;
-    const size_t tight = (size_t)w * 4u;
+    const size_t tight = (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
     const size_t pitch = e->stride ? (size_t)e->stride : tight;
     char why[160] = {};
     for (unsigned y = 0; y < h; y++) {
