@@ -1754,6 +1754,79 @@ render_cleanup:
             (bb_bg[0] < 24 && bb_bg[1] < 24 && bb_bg[2] < 24 && fb_bg[0] < 24 && fb_bg[1] < 24 && fb_bg[2] < 24),
             b_ok, f_ok, (b_ok && f_ok) ? @"METAL FORMAT RENDER WORK" : @"METAL FORMAT RENDER FAILED"]];
     }
+
+    // gl1035: real Mali blits buffer->texture, texture->texture, texture->buffer
+    {
+        MTLTextureDescriptor *td4b = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:4 height:4 mipmapped:NO];
+        td4b.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td4b.storageMode = MTLStorageModeShared;
+        id<MTLTexture> blitA = [dev newTextureWithDescriptor:td4b];
+        id<MTLTexture> blitB = [dev newTextureWithDescriptor:td4b];
+        id<MTLBuffer> blitSrc = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> blitDst = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        if (!blitA || !blitB || !blitSrc || !blitDst) {
+            [self nm_append:[NSString stringWithFormat:@"blit objects = nil (mali backend: %@) -> METAL BLIT RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        uint8_t *bsp = (uint8_t *)blitSrc.contents;
+        uint8_t *bdp = (uint8_t *)blitDst.contents;
+        memset(bsp, 0, 256);
+        memset(bdp, 0, 256);
+        for (unsigned y = 0; y < 4; y++) {
+            for (unsigned x = 0; x < 4; x++) {
+                uint8_t *p = bsp + y * 64 + x * 4;
+                p[0] = (uint8_t)(32 + x * 16);
+                p[1] = (uint8_t)(64 + y * 16);
+                p[2] = 200;
+                p[3] = 255;
+            }
+        }
+        id<MTLCommandBuffer> cbBl = [q commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cbBl blitCommandEncoder];
+        if (!be) {
+            [self nm_append:@"blit command encoder = nil -> METAL BLIT RENDER FAILED\n"];
+            return;
+        }
+        [be copyFromBuffer:blitSrc sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:256
+                sourceSize:MTLSizeMake(4, 4, 1) toTexture:blitA destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [be copyFromTexture:blitA sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(4, 4, 1) toTexture:blitB destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [be copyFromTexture:blitB sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(4, 4, 1) toBuffer:blitDst destinationOffset:0
+     destinationBytesPerRow:64 destinationBytesPerImage:256];
+        [be endEncoding];
+        [cbBl commit];
+        [cbBl waitUntilCompleted];
+        error = cbBl.error;
+        if (cbBl.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"blit status %lu, error %@ (mali backend: %s) -> METAL BLIT RENDER FAILED\n",
+                (unsigned long)cbBl.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t apx[4 * 4 * 4], bpx[4 * 4 * 4];
+        memset(apx, 0, sizeof(apx));
+        memset(bpx, 0, sizeof(bpx));
+        [blitA getBytes:apx bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+        [blitB getBytes:bpx bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+        const uint8_t *ap = apx + (2 * 4 + 1) * 4;
+        const uint8_t *bp = bpx + (2 * 4 + 1) * 4;
+        const uint8_t *dp = bdp + 2 * 64 + 1 * 4;
+        const uint8_t *d30 = bdp + 0 * 64 + 3 * 4;
+        int b2t_ok = ap[0] == 48 && ap[1] == 96 && ap[2] == 200 && ap[3] == 255;
+        int t2t_ok = bp[0] == 48 && bp[1] == 96 && bp[2] == 200 && bp[3] == 255;
+        int t2b_ok = dp[0] == 48 && dp[1] == 96 && dp[2] == 200 && dp[3] == 255 &&
+                     d30[0] == 80 && d30[1] == 64 && d30[2] == 200 && d30[3] == 255;
+        [self nm_append:[NSString stringWithFormat:
+            @"blit b2t=%02x%02x%02x%02x t2t=%02x%02x%02x%02x t2b=%02x%02x%02x%02x (b2t %d t2t %d t2b %d) -> %@\n",
+            ap[0], ap[1], ap[2], ap[3], bp[0], bp[1], bp[2], bp[3], dp[0], dp[1], dp[2], dp[3],
+            b2t_ok, t2t_ok, t2b_ok,
+            (b2t_ok && t2t_ok && t2b_ok) ? @"METAL BLIT RENDER WORK" : @"METAL BLIT RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

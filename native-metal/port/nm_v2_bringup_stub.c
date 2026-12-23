@@ -708,8 +708,54 @@ int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id) { retu
 int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids, uint32_t count) { return 0; }
 int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_bloom8) { return 0; }
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) { return 0; }
-int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint32_t width, uint32_t height) { return 0; }
-int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint32_t width, uint32_t height, uint32_t rot_mode) { return 0; }
+static void nm_m1_upload_attachment(struct NmM1ResEntry *e);
+
+int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen,
+                                      uint16_t src_kind, uint16_t src_flags, uint64_t dst_id,
+                                      uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags,
+                                      uint32_t width, uint32_t height) {
+    (void)src_gen; (void)src_kind; (void)src_flags; (void)dst_gen; (void)dst_kind; (void)dst_flags;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    struct NmV2DeviceInternal *di = b ? (struct NmV2DeviceInternal *)b->dev : NULL;
+    struct NmM1ResEntry se, de;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    if (!nm_m1_find_entry(src_id, &se) || !se.ptr || !se.tex) {
+        nm_mali_error(di, "blit texture: source (token %llu) is not a Mali texture", (unsigned long long)src_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (!nm_m1_find_entry(dst_id, &de) || !de.ptr || !de.tex) {
+        nm_mali_error(di, "blit texture: destination (token %llu) is not a Mali texture", (unsigned long long)dst_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint32_t w = width ? width : (se.width < de.width ? se.width : de.width);
+    const uint32_t h = height ? height : (se.height < de.height ? se.height : de.height);
+    if (!w || !h || w > se.width || h > se.height || w > de.width || h > de.height) {
+        nm_mali_error(di, "blit texture: %ux%u out of bounds (src %ux%u dst %ux%u)", w, h,
+                      se.width, se.height, de.width, de.height);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint32_t sbpp = nm_m1_fmt_bpp(se.pixel_format);
+    const uint32_t dbpp = nm_m1_fmt_bpp(de.pixel_format);
+    if (sbpp != dbpp) {
+        nm_mali_error(di, "blit texture: differing bpp %u -> %u", sbpp, dbpp);
+        return NM_V2_ERR_UNSUPPORTED;
+    }
+    const size_t spitch = se.stride ? (size_t)se.stride : (size_t)se.width * sbpp;
+    const size_t dpitch = de.stride ? (size_t)de.stride : (size_t)de.width * dbpp;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *sp = (const uint8_t *)se.ptr + (size_t)y * spitch;
+        uint8_t *dp = (uint8_t *)de.ptr + (size_t)y * dpitch;
+        memcpy(dp, sp, (size_t)w * sbpp);
+    }
+    nm_m1_upload_attachment(&de);
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint32_t width, uint32_t height, uint32_t rot_mode) {
+    (void)batch; (void)src_id; (void)src_gen; (void)src_kind; (void)src_flags;
+    (void)dst_id; (void)dst_gen; (void)dst_kind; (void)dst_flags;
+    (void)width; (void)height; (void)rot_mode;
+    return NM_V2_ERR_UNSUPPORTED;
+}
 static int32_t nm_m1_record_shader(NmV2CommandBatch *batch, uint64_t shader_id) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
@@ -1640,5 +1686,135 @@ int32_t nm_v2_batch_dispatch_compute_indirect_ex2(NmV2CommandBatch *batch, uint6
 int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache) { return 0; }
 int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache, uint32_t src_stages, uint32_t dst_stages, uint32_t res_hints) { return 0; }
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale, float clamp, uint32_t depth_clip_clamp, uint32_t flags) { return 0; }
-int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_offset, uint32_t src_bpr, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_tex_byte_offset, uint32_t dst_tex_w, uint32_t dst_tex_h, uint32_t dst_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h) { return 0; }
-int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_tex_byte_offset, uint32_t src_tex_w, uint32_t src_tex_h, uint32_t src_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset, uint32_t dst_bpr) { return 0; }
+int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_offset, uint32_t src_bpr, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_tex_byte_offset, uint32_t dst_tex_w, uint32_t dst_tex_h, uint32_t dst_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h) {
+    (void)src_gen; (void)src_kind; (void)src_flags; (void)dst_gen; (void)dst_kind; (void)dst_flags;
+    (void)dst_tex_w; (void)dst_tex_h;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    struct NmV2DeviceInternal *di = b ? (struct NmV2DeviceInternal *)b->dev : NULL;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    if (!copy_w || !copy_h) return NM_V2_OK;
+    struct NmM1ResEntry se, de;
+    if (!nm_m1_find_entry(src_id, &se) || !se.ptr) {
+        nm_mali_error(di, "blit buffer->texture: source (token %llu) has no host bytes",
+                      (unsigned long long)src_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (!nm_m1_find_entry(dst_id, &de) || !de.tex || !de.ptr) {
+        nm_mali_error(di, "blit buffer->texture: destination (token %llu) is not a Mali texture",
+                      (unsigned long long)dst_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint32_t bpp = nm_m1_fmt_bpp(de.pixel_format);
+    const uint64_t row_bytes = (uint64_t)copy_w * bpp;
+    const uint64_t src_pitch = (uint64_t)src_bpr;
+    const uint64_t dst_pitch = dst_tex_stride ? (uint64_t)dst_tex_stride
+                                              : (uint64_t)(de.width ? de.width : copy_w) * bpp;
+    if (src_pitch < row_bytes || dst_pitch < (uint64_t)origin_x * bpp + row_bytes) {
+        nm_mali_error(di, "blit buffer->texture: bad pitch src=%llu dst=%llu row=%llu",
+                      (unsigned long long)src_pitch, (unsigned long long)dst_pitch,
+                      (unsigned long long)row_bytes);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)origin_x + copy_w > (uint64_t)de.width ||
+        (uint64_t)origin_y + copy_h > (uint64_t)de.height ||
+        (uint64_t)origin_x + copy_w > (uint64_t)(de.stride ? de.stride / bpp : de.width)) {
+        nm_mali_error(di, "blit buffer->texture: region %u,%u %ux%u out of %ux%u bounds",
+                      origin_x, origin_y, copy_w, copy_h, de.width, de.height);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint64_t src_span = (uint64_t)(copy_h - 1u) * src_pitch + row_bytes;
+    if ((uint64_t)src_offset > se.size || src_span > se.size - (uint64_t)src_offset) {
+        nm_mali_error(di, "blit buffer->texture: source span %llu at %llu past %llu",
+                      (unsigned long long)src_span, (unsigned long long)src_offset,
+                      (unsigned long long)se.size);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint64_t dst_last = dst_tex_byte_offset +
+                              (uint64_t)(origin_y + copy_h - 1u) * dst_pitch +
+                              (uint64_t)origin_x * bpp + row_bytes;
+    if (dst_last > de.size) {
+        nm_mali_error(di, "blit buffer->texture: destination end %llu past %llu",
+                      (unsigned long long)dst_last, (unsigned long long)de.size);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (dst_tex_byte_offset == 0 && g_nm_rwa.ok && g_nm_rwa.texture_write) {
+        char why[200] = {};
+        const unsigned origin[3] = {origin_x, origin_y, 0u};
+        const unsigned size[3] = {copy_w, copy_h, 1u};
+        if (g_nm_rwa.texture_write(de.tex, 0u, 0u, origin, size,
+                                   (const uint8_t *)se.ptr + src_offset,
+                                   (size_t)src_pitch, why, sizeof(why)) != 0) {
+            nm_mali_error(di, "rwa_texture_write(blit buffer->texture): %s", why[0] ? why : "failed");
+            return NM_V2_ERR_BACKEND;
+        }
+    }
+    for (uint32_t y = 0; y < copy_h; y++) {
+        const uint8_t *sp = (const uint8_t *)se.ptr + src_offset + (uint64_t)y * src_pitch;
+        uint8_t *dp = (uint8_t *)de.ptr + dst_tex_byte_offset +
+                      (uint64_t)(origin_y + y) * dst_pitch + (uint64_t)origin_x * bpp;
+        memcpy(dp, sp, (size_t)row_bytes);
+    }
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_tex_byte_offset, uint32_t src_tex_w, uint32_t src_tex_h, uint32_t src_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset, uint32_t dst_bpr) {
+    (void)src_gen; (void)src_kind; (void)src_flags; (void)dst_gen; (void)dst_kind; (void)dst_flags;
+    (void)src_tex_w; (void)src_tex_h;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    struct NmV2DeviceInternal *di = b ? (struct NmV2DeviceInternal *)b->dev : NULL;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    if (!copy_w || !copy_h) return NM_V2_OK;
+    struct NmM1ResEntry se, de;
+    if (!nm_m1_find_entry(src_id, &se) || !se.tex || !se.ptr) {
+        nm_mali_error(di, "blit texture->buffer: source (token %llu) is not a Mali texture",
+                      (unsigned long long)src_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (!nm_m1_find_entry(dst_id, &de) || !de.ptr) {
+        nm_mali_error(di, "blit texture->buffer: destination (token %llu) has no host bytes",
+                      (unsigned long long)dst_id);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint32_t bpp = nm_m1_fmt_bpp(se.pixel_format);
+    const uint64_t row_bytes = (uint64_t)copy_w * bpp;
+    const uint64_t src_pitch = src_tex_stride ? (uint64_t)src_tex_stride
+                                              : (uint64_t)(se.width ? se.width : copy_w) * bpp;
+    const uint64_t dst_pitch = dst_bpr ? (uint64_t)dst_bpr : row_bytes;
+    if (dst_pitch < row_bytes) {
+        nm_mali_error(di, "blit texture->buffer: destination pitch %llu < row %llu",
+                      (unsigned long long)dst_pitch, (unsigned long long)row_bytes);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)origin_x + copy_w > (uint64_t)se.width ||
+        (uint64_t)origin_y + copy_h > (uint64_t)se.height) {
+        nm_mali_error(di, "blit texture->buffer: source region %u,%u %ux%u out of %ux%u bounds",
+                      origin_x, origin_y, copy_w, copy_h, se.width, se.height);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    const uint64_t dst_span = (uint64_t)(copy_h - 1u) * dst_pitch + row_bytes;
+    if ((uint64_t)dst_offset > de.size || dst_span > de.size - (uint64_t)dst_offset) {
+        nm_mali_error(di, "blit texture->buffer: destination span %llu at %llu past %llu",
+                      (unsigned long long)dst_span, (unsigned long long)dst_offset,
+                      (unsigned long long)de.size);
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    if (src_tex_byte_offset == 0 && g_nm_rwa.ok && g_nm_rwa.texture_read) {
+        nm_m1_upload_attachment(&se);
+        char why[200] = {};
+        const unsigned origin[3] = {origin_x, origin_y, 0u};
+        const unsigned size[3] = {copy_w, copy_h, 1u};
+        if (g_nm_rwa.texture_read(se.tex, 0u, 0u, origin, size,
+                                  (uint8_t *)de.ptr + dst_offset, (size_t)dst_pitch,
+                                  why, sizeof(why)) != 0) {
+            nm_mali_error(di, "rwa_texture_read(blit texture->buffer): %s", why[0] ? why : "failed");
+            return NM_V2_ERR_BACKEND;
+        }
+        return NM_V2_OK;
+    }
+    for (uint32_t y = 0; y < copy_h; y++) {
+        const uint8_t *sp = (const uint8_t *)se.ptr + src_tex_byte_offset +
+                            (uint64_t)(origin_y + y) * src_pitch + (uint64_t)origin_x * bpp;
+        uint8_t *dp = (uint8_t *)de.ptr + dst_offset + (uint64_t)y * dst_pitch;
+        memcpy(dp, sp, (size_t)row_bytes);
+    }
+    return NM_V2_OK;
+}
