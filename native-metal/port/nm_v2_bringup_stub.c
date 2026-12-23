@@ -657,6 +657,8 @@ typedef struct NmAirM2bTextureSlot {
 extern int nm_air_m2b_texture_slots(const void *bin, size_t len,
                                     NmAirM2bTextureSlot *out_slots,
                                     uint32_t *inout_count);
+extern int nm_air_m2b_sampler_slots(const void *bin, size_t len,
+                                    uint32_t *out_slots, uint32_t *inout_count);
 
 /* NativeMetal's NmVertexFormat -> Metal's MTLVertexFormat (the two enums number
  * the same formats differently; rwa_vertex_attribute.format takes Metal's). */
@@ -1445,6 +1447,37 @@ static int32_t nm_m1_make_samplers(struct NmV2DeviceInternal *di,
         if (slot + 1u > *out_count) *out_count = slot + 1u;
     }
     return NM_V2_OK;
+}
+
+/* gl1053: fill any declared-but-unbound API sampler slot with a per-draw default
+ * sampler (ClampToEdge, Nearest, no mip, no compare). Each default is a real
+ * rwa_sampler owned by the encoder arrays above and destroyed with them. */
+static void nm_m1_add_default_samplers(struct NmV2DeviceInternal *di,
+                                       const uint32_t *slots, uint32_t nslots,
+                                       struct rwa_sampler **out, uint32_t *out_count,
+                                       char *why, size_t why_size) {
+    if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.sampler_create) return;
+    for (uint32_t i = 0; i < nslots && i < 16u; i++) {
+        const uint32_t slot = slots[i];
+        if (slot >= 16u || out[slot]) continue;
+        struct rwa_sampler_state ss;
+        memset(&ss, 0, sizeof(ss));
+        ss.address[0] = 0u;  /* MTL ClampToEdge */
+        ss.address[1] = 0u;
+        ss.address[2] = 0u;
+        ss.min_filter = 0u;  /* Nearest */
+        ss.mag_filter = 0u;
+        ss.mip_filter = 0u;  /* NotMipmapped */
+        ss.compare_function = 0u;
+        ss.max_anisotropy = 1u;
+        ss.normalized_coordinates = 1u;
+        ss.lod_min = 0.0f;
+        ss.lod_max = 0.0f;
+        struct rwa_sampler *sp = g_nm_rwa.sampler_create(di->rwa, &ss, why, why_size);
+        if (!sp) continue;
+        out[slot] = sp;
+        if (slot + 1u > *out_count) *out_count = slot + 1u;
+    }
 }
 
 static int32_t nm_m1_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
@@ -2562,6 +2595,18 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nm_m1_destroy_samplers(ssamp, nsamp);
         nm_m1_destroy_samplers(vsamp, nvsamp);
         return samp_rc;
+    }
+    /* gl1053: CA binds only the samplers its shaders read, while air_metal.c's
+     * check_bindings() requires every declared API sampler slot non-null. Fill the
+     * unbound declared slots with a default sampler; real bindings stay untouched. */
+    {
+        uint32_t sslots[16];
+        uint32_t nss = 16u;
+        if (nm_air_m2b_sampler_slots(fse.ptr, (size_t)fse.size, sslots, &nss))
+            nm_m1_add_default_samplers(di, sslots, nss, ssamp, &nsamp, why, sizeof(why));
+        nss = 16u;
+        if (nm_air_m2b_sampler_slots(vse.ptr, (size_t)vse.size, sslots, &nss))
+            nm_m1_add_default_samplers(di, sslots, nss, vsamp, &nvsamp, why, sizeof(why));
     }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
