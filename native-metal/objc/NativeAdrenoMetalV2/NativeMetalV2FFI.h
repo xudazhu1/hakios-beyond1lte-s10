@@ -883,6 +883,14 @@ typedef struct NmV2BindlessBundleSlot {
     const uint16_t *ref_kinds;
     const uint16_t *ref_flags;
     const uint8_t *ref_is_write;
+    /* gl1056: Metal slot masks of the resources packed into this bindless slice, in
+     * ascending slot order (the ref_ids list pushes buffers first, then textures in
+     * activeTexMaskLo/Hi order). State-binding backends need them to restore the
+     * texture slot a bindless reference belonged to instead of packing densely. */
+    uint64_t tex_slot_mask_lo;
+    uint64_t tex_slot_mask_hi;
+    uint32_t samp_slot_mask;
+    uint32_t _pad_slot_mask;
 } NmV2BindlessBundleSlot;
 
 typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;

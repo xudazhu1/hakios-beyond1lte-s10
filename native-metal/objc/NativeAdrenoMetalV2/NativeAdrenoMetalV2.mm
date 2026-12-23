@@ -36580,6 +36580,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     NM_CPUPROF_SCOPE(kNmProfSetTex);
+    {
+        static uint32_t sDbgSetFragTex;
+        if (sDbgSetFragTex < 80u) {
+            sDbgSetFragTex++;
+            __unsafe_unretained NMV2Texture *dbgT = texture ? nm_v2_as_texture(texture) : nil;
+            const BOOL dbgSame = (BOOL)(!_ended && _slots && index < kNMV2MaxTextureSlots && texture &&
+                                  _slots->fragmentTextures[index] == dbgT);
+            fprintf(stderr, "nm-g1056: setFragTex#%u idx=%lu nil=%d tok=%llu %ux%u same=%d ended=%d slots=%d\n",
+                    sDbgSetFragTex - 1u, (unsigned long)index, texture ? 0 : 1,
+                    dbgT ? (unsigned long long)dbgT->_res.token_id : 0ULL,
+                    dbgT ? (unsigned)dbgT->_desc.width : 0u, dbgT ? (unsigned)dbgT->_desc.height : 0u,
+                    (int)dbgSame, (int)_ended, _slots ? 1 : 0);
+        }
+    }
     if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
     if (!texture) {
         if (!_slots->fragmentTextures[index]) return;
@@ -36607,6 +36621,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     NM_CPUPROF_SCOPE(kNmProfSetState);
+    {
+        static uint32_t sDbgSetFragSamp;
+        if (sDbgSetFragSamp < 48u) {
+            sDbgSetFragSamp++;
+            __unsafe_unretained NMV2SamplerState *dbgS = sampler ? nm_v2_as_sampler(sampler) : nil;
+            fprintf(stderr, "nm-g1056: setFragSamp#%u idx=%lu nil=%d cls=%s same=%d ended=%d\n",
+                    sDbgSetFragSamp - 1u, (unsigned long)index, sampler ? 0 : 1,
+                    sampler ? object_getClassName(sampler) : "-",
+                    (int)(!_ended && _slots && sampler && dbgS &&
+                          index < kNMV2MaxSamplerSlots && _slots->fragmentSamplers[index] == dbgS),
+                    (int)_ended);
+        }
+    }
     if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
     if (!sampler) {
@@ -37455,6 +37482,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bs.ref_kinds = finalRefCount ? (rs.heapIds.empty() ? rs.stackKinds : rs.heapKinds.data()) : nullptr;
             bs.ref_flags = finalRefCount ? (rs.heapIds.empty() ? rs.stackFlags : rs.heapFlags.data()) : nullptr;
             bs.ref_is_write = finalRefCount ? (rs.heapIds.empty() ? rs.stackWrites : rs.heapWrites.data()) : nullptr;
+            bs.tex_slot_mask_lo = activeTexMaskLo;
+            bs.tex_slot_mask_hi = activeTexMaskHi;
+            bs.samp_slot_mask = (uint32_t)activeSampMask;
+            bs._pad_slot_mask = 0u;
             bnd.flags |= (blCount == 0u) ? NM_V2_DRAW_BUNDLE_BINDLESS_0 : NM_V2_DRAW_BUNDLE_BINDLESS_1;
             blCount += 1u;
             return YES;
@@ -38047,6 +38078,49 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         bnd.vs_buffer_count = vsBufDescCount;
     }
 
+    {
+        static uint32_t sDbgFrontDraws;
+        if (sDbgFrontDraws < 12u) {
+            sDbgFrontDraws++;
+            char texlist[320] = "";
+            size_t tp = 0;
+            for (uint32_t ti = 0u; ti < fsTexDescCount && ti < 16u && tp + 48u < sizeof(texlist); ti++) {
+                __unsafe_unretained NMV2Texture *dt = (fsTexDescs[ti].index < kNMV2MaxTextureSlots) ? _slots->fragmentTextures[fsTexDescs[ti].index] : nil;
+                tp += (size_t)snprintf(texlist + tp, sizeof(texlist) - tp, "%s%u:%llu/%ux%u",
+                                       ti ? "," : "", (unsigned)fsTexDescs[ti].index,
+                                       (unsigned long long)fsTexDescs[ti].token_id,
+                                       dt ? (unsigned)dt->_desc.width : 0u, dt ? (unsigned)dt->_desc.height : 0u);
+            }
+            char samplist[128] = "";
+            size_t sp = 0;
+            for (uint32_t si = 0u; si < fsSamplerDescCount && si < 16u && sp + 8u < sizeof(samplist); si++)
+                sp += (size_t)snprintf(samplist + sp, sizeof(samplist) - sp, "%s%u", si ? "," : "", (unsigned)fsSamplerDescs[si].index);
+            char blbuf[240] = "";
+            size_t bp = 0;
+            if (bnd.flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1)) {
+                for (uint32_t bi = 0u; bi < 2u; bi++) {
+                    if (bi == 0u && !(bnd.flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
+                    if (bi == 1u && !(bnd.flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
+                    bp += (size_t)snprintf(blbuf + bp, sizeof(blbuf) - bp, "%s[%u slot=%u refs=%u mask=%llx/%llx pool=%llu]",
+                                           bp ? " " : "", bi, (unsigned)bnd.bindless[bi].slot,
+                                           (unsigned)bnd.bindless[bi].ref_count,
+                                           (unsigned long long)bnd.bindless[bi].tex_slot_mask_lo,
+                                           (unsigned long long)bnd.bindless[bi].tex_slot_mask_hi,
+                                           (unsigned long long)bnd.bindless[bi].pool_id);
+                }
+            }
+            fprintf(stderr, "nm-g1056: frontdraw#%u flags=0x%x fsTexMask=%llx/%llx fsSampMask=0x%x vsTexMask=%llx/%llx fsBufMask=0x%x bndTex=%u[%s] bndSamp=%u[%s] bl=%s extraUbo=%u fsBuf=%u vsBuf=%u vb=%u pipe(descset1=%d reflTexLo=%llx usedTexLo=%llx du=%u maxBl=%u)\n",
+                    sDbgFrontDraws - 1u, bnd.flags,
+                    (unsigned long long)_fsTexMaskLo, (unsigned long long)_fsTexMaskHi,
+                    (unsigned)_fsSampMask, (unsigned long long)_vsTexMaskLo, (unsigned long long)_vsTexMaskHi,
+                    (unsigned)_fsBufMask, fsTexDescCount, texlist, fsSamplerDescCount, samplist, blbuf,
+                    extraUboCount, (unsigned)fsBufDescCount, (unsigned)vsBufDescCount,
+                    (bnd.flags & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) ? (unsigned)bnd.vertex_binding_count : 0u,
+                    (int)_pipeline->_fsUsesDescSet1, (unsigned long long)_pipeline->_fsReflectedSlotMask[0],
+                    (unsigned long long)_pipeline->_fsUsedTexSlotMaskLo, (unsigned)_pipeline->_fsDirectUboCount,
+                    (unsigned)_pipeline->_fsMaxBindlessSlot);
+        }
+    }
     if (bnd.flags != 0u || bnd.extra_ubo_count > 0u) {
         const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
         if (rc != NM_V2_OK) {
@@ -39010,6 +39084,13 @@ regularIndexed:
 
 - (void)_resetSubEncoderState {
     if (_ended) return;
+    {
+        static uint32_t sDbgResetSub;
+        if (sDbgResetSub < 12u) {
+            sDbgResetSub++;
+            fprintf(stderr, "nm-g1056: resetSubEncoderState#%u enc=%p\n", sDbgResetSub - 1u, self);
+        }
+    }
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }
@@ -39218,6 +39299,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 }
 - (void)_replayInto:(NMV2RenderCommandEncoder *)enc {
     if (!enc) return;
+    {
+        static uint32_t sDbgReplay;
+        if (sDbgReplay < 12u) {
+            sDbgReplay++;
+            fprintf(stderr, "nm-g1056: replay#%u ops=%lu enc=%p\n", sDbgReplay - 1u, (unsigned long)_ops.count, enc);
+        }
+    }
     for (void (^op)(NMV2RenderCommandEncoder *) in _ops) {
         op(enc);
     }
@@ -39462,6 +39550,17 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     }];
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    {
+        static uint32_t sDbgDefTex;
+        if (sDbgDefTex < 32u) {
+            sDbgDefTex++;
+            __unsafe_unretained NMV2Texture *dbgT = texture ? nm_v2_as_texture(texture) : nil;
+            fprintf(stderr, "nm-g1056: defFragTex#%u idx=%lu nil=%d tok=%llu %ux%u\n",
+                    sDbgDefTex - 1u, (unsigned long)index, texture ? 0 : 1,
+                    dbgT ? (unsigned long long)dbgT->_res.token_id : 0ULL,
+                    dbgT ? (unsigned)dbgT->_desc.width : 0u, dbgT ? (unsigned)dbgT->_desc.height : 0u);
+        }
+    }
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentTexture:texture atIndex:index]; }];
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex {

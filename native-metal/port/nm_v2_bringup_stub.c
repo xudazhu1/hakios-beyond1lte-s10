@@ -1538,13 +1538,15 @@ static void nm_m1_readback_attachment_raw(struct NmM1ResEntry *e) {
             if (hh == 0u) return;
         }
     }
-    for (uint32_t y = 0; y < hh; y++) {
-        const unsigned origin[3] = {0u, y, 0u};
-        const unsigned extent[3] = {w0, 1u, 1u};
-        uint8_t *dst = (uint8_t *)e->ptr + (size_t)y * pitch;
-        if (g_nm_rwa.texture_read(e->tex, 0u, 0u, origin, extent, dst, 0u, why, sizeof(why)) != 0) {
+    /* gl1056: read the whole rectangle in ONE rwa_texture_read call (single blit) instead
+     * of one call per row. The row loop issued 2436 finish + 1125x1 GPU blits per frame,
+     * both extremely slow and unlike the successful probe readback path. */
+    {
+        const unsigned origin[3] = {0u, 0u, 0u};
+        const unsigned extent[3] = {w0, hh, 1u};
+        if (g_nm_rwa.texture_read(e->tex, 0u, 0u, origin, extent, e->ptr, pitch,
+                                  why, sizeof(why)) != 0) {
             fprintf(stderr, "nm-m1: rwa_texture_read: %s\n", why);
-            break;
         }
     }
 }
@@ -2536,6 +2538,72 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2Com
 }
 int32_t nm_v2_batch_draw_indexed_multi(NmV2CommandBatch *batch, const NmV2DrawIndexedItem *items, uint32_t count) { return 0; }
 int32_t nm_v2_batch_draw_indexed_multi_ubo(NmV2CommandBatch *batch, const NmV2DrawIndexedItem *items, uint32_t count, const NmV2ShaderUboBinding *vertex_buffer, const uint64_t *offsets) { return 0; }
+/* gl1056 debug: compact content stats for a texture's CPU shadow (texture summary) */
+static void nm_dbg_tex_text(uint64_t tok, char *out, size_t n) {
+    if (!out || !n) return;
+    if (!tok) { snprintf(out, n, "tok0"); return; }
+    struct NmM1ResEntry e;
+    if (!nm_m1_find_entry(tok, &e)) { snprintf(out, n, "tok%llu(miss)", (unsigned long long)tok); return; }
+    if (!e.tex || !e.ptr || e.width == 0u || e.height == 0u) {
+        snprintf(out, n, "tok%llu(k%u f%u %ux%u b%llu)", (unsigned long long)tok, (unsigned)e.kind,
+                 (unsigned)e.pixel_format, (unsigned)e.width, (unsigned)e.height,
+                 (unsigned long long)e.size);
+        return;
+    }
+    const uint32_t bpp = nm_m1_fmt_bpp(e.pixel_format);
+    if (bpp != 4u) {
+        snprintf(out, n, "tok%llu %ux%u f%u bpp%u", (unsigned long long)tok, (unsigned)e.width,
+                 (unsigned)e.height, (unsigned)e.pixel_format, (unsigned)bpp);
+        return;
+    }
+    const uint32_t w = e.width, h = e.height;
+    const size_t tight = (size_t)w * 4u;
+    size_t pitch = e.stride ? (size_t)e.stride : tight;
+    if (pitch < tight) pitch = tight;
+    uint32_t safe_h = h;
+    if (e.size && (uint64_t)pitch * (uint64_t)(h - 1u) + (uint64_t)tight > e.size) {
+        if ((uint64_t)tight > e.size) { snprintf(out, n, "tok%llu(small)", (unsigned long long)tok); return; }
+        safe_h = (uint32_t)(((uint64_t)e.size - (uint64_t)tight) / (uint64_t)pitch + 1u);
+        if (safe_h == 0u) safe_h = 1u;
+    }
+    const unsigned step = (w * safe_h > 20000u) ? (unsigned)(w * safe_h / 20000u + 1u) : 1u;
+    unsigned long long s[4] = {0, 0, 0, 0}, nn = 0, ma = 0, nz = 0;
+    for (uint32_t y = 0; y < safe_h; y += step) {
+        const uint8_t *row = (const uint8_t *)e.ptr + (size_t)y * pitch;
+        for (uint32_t x = 0; x < w; x += step) {
+            const uint8_t *q = row + (size_t)x * 4u;
+            s[0] += q[0]; s[1] += q[1]; s[2] += q[2]; s[3] += q[3]; nn++;
+            if (q[3] > ma) ma = q[3];
+            if (q[0] | q[1] | q[2] | q[3]) nz++;
+        }
+    }
+    snprintf(out, n, "tok%llu %ux%u f%u m=%llu,%llu,%llu,%llu maxA=%llu nz=%llu/%llu%s",
+             (unsigned long long)tok, (unsigned)w, (unsigned)h, (unsigned)e.pixel_format,
+             nn ? s[0] / nn : 0ull, nn ? s[1] / nn : 0ull, nn ? s[2] / nn : 0ull, nn ? s[3] / nn : 0ull,
+             ma, nz, nn, nz ? "" : " ALLZERO");
+}
+
+/* gl1056 debug: token + first floats of a bound buffer slot (Z for zero placeholder) */
+static void nm_dbg_buf_text(uint64_t tok, size_t off, int is_zero, char *out, size_t n) {
+    if (!out || !n) return;
+    if (is_zero || !tok) { snprintf(out, n, "Z"); return; }
+    struct NmM1ResEntry e;
+    if (!nm_m1_find_entry(tok, &e)) { snprintf(out, n, "tok%llu?", (unsigned long long)tok); return; }
+    if (!e.ptr || off > e.size) {
+        snprintf(out, n, "tok%llu(oob)", (unsigned long long)tok);
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)e.ptr + off;
+    const size_t avail = (size_t)(e.size - off);
+    if (avail >= 16u) {
+        float f[4];
+        memcpy(f, p, 16u);
+        snprintf(out, n, "tok%llu[%g,%g,%g,%g]", (unsigned long long)tok, f[0], f[1], f[2], f[3]);
+    } else {
+        snprintf(out, n, "tok%llu(sz%llu)", (unsigned long long)tok, (unsigned long long)e.size);
+    }
+}
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
@@ -2655,6 +2723,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_texture *fstex[16], *vstex[16];
     memset(fstex, 0, sizeof(fstex));
     memset(vstex, 0, sizeof(vstex));
+    /* gl1056 diagnostics: remember which slots came from the encoder (real) and their tokens */
+    uint64_t fstex_tok[16] = {0}, vstex_tok[16] = {0};
+    uint8_t fstex_real[16] = {0}, vstex_real[16] = {0};
     uint32_t nfstex = 0u, nvstex = 0u;
     const int has_fs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_FS_TEXTURES) != 0;
     const int has_vs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_VS_TEXTURES) != 0;
@@ -2681,22 +2752,44 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             }
             nm_m1_upload_attachment(&te);
             dst[slot] = te.tex;
+            if (stage == 0) { fstex_tok[slot] = te.token; fstex_real[slot] = 1; }
+            else { vstex_tok[slot] = te.token; vstex_real[slot] = 1; }
             if (slot + 1u > *ndst) *ndst = slot + 1u;
         }
     }
     if (!has_fs_tex && !has_vs_tex &&
         (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1))) {
-        /* Legacy fallback when the frontend only carries bindless ref lists. */
-        for (uint32_t bi = 0; bi < 2u && nfstex < 16u; bi++) {
+        /* Legacy fallback when the frontend only carries bindless ref lists. gl1056: the
+         * frontend's ref_ids push buffers first and then textures in ascending Metal slot
+         * order; use the new tex_slot_mask to restore each texture to its real Metal slot
+         * (sequential packing mismatched CA's use of slot 15 and left it on the 1x1 zero
+         * default). */
+        for (uint32_t bi = 0; bi < 2u; bi++) {
             if (bi == 0u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
             if (bi == 1u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
             const NmV2BindlessBundleSlot *bs = &bundle->bindless[bi];
             if (!bs->ref_ids || !bs->ref_count) continue;
-            for (uint32_t ri = 0; ri < bs->ref_count && nfstex < 16u; ri++) {
+            uint64_t tmask = bs->tex_slot_mask_lo;
+            uint32_t next_slot = 0u;
+            const int have_mask = (tmask != 0ULL || bs->tex_slot_mask_hi != 0ULL);
+            for (uint32_t ri = 0; ri < bs->ref_count; ri++) {
                 struct NmM1ResEntry te;
                 if (!nm_m1_find_entry(bs->ref_ids[ri], &te) || !te.tex) continue;
+                uint32_t slot;
+                if (have_mask) {
+                    while (next_slot < 16u && !(tmask & (1ULL << next_slot))) next_slot++;
+                    if (next_slot >= 16u) break;
+                    slot = next_slot++;
+                    tmask &= ~(1ULL << slot);
+                } else {
+                    if (nfstex >= 16u) break;
+                    slot = nfstex++;
+                }
                 nm_m1_upload_attachment(&te);
-                fstex[nfstex++] = te.tex;
+                fstex[slot] = te.tex;
+                fstex_tok[slot] = te.token;
+                fstex_real[slot] = 1;
+                if (slot + 1u > nfstex) nfstex = slot + 1u;
             }
         }
     }
@@ -2709,6 +2802,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     memset(fubufs, 0, sizeof(fubufs));
     memset(vutab, 0, sizeof(vutab));
     memset(futab, 0, sizeof(futab));
+    /* gl1056 diagnostics: token per bound buffer slot and whether it is the zero placeholder */
+    uint64_t vubuf_tok[32] = {0}, fubuf_tok[32] = {0};
+    uint8_t vubuf_zero[32] = {0}, fubuf_zero[32] = {0};
     uint32_t vu_count = 0u, fu_count = 0u;
     const uint32_t ncol = b->rp.color_count;
     shape.color_count = ncol;
@@ -2848,6 +2944,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             fubufs[bd->index] = rb;
             futab[bd->index].buffer = rb;
             futab[bd->index].offset = (size_t)bd->offset;
+            fubuf_tok[bd->index] = bd->token_id;
+            fubuf_zero[bd->index] = 0;
             if (bd->index + 1u > fu_count) fu_count = bd->index + 1u;
         }
     }
@@ -2862,6 +2960,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             vubufs[bd->index] = rb;
             vutab[bd->index].buffer = rb;
             vutab[bd->index].offset = (size_t)bd->offset;
+            vubuf_tok[bd->index] = bd->token_id;
+            vubuf_zero[bd->index] = 0;
             if (bd->index + 1u > vu_count) vu_count = bd->index + 1u;
         }
     }
@@ -2881,19 +2981,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             for (uint32_t ri = 0; ri < bs->ref_count; ri++) {
                 struct NmM1ResEntry te;
                 if (!nm_m1_find_entry(bs->ref_ids[ri], &te)) continue;
-                if (te.tex) {
-                    /* Texture refs in an explicit-buffer bundle: place into a free fstex slot. */
-                    if (bi == 0u && nfstex < 16u) {
-                        int dup = 0;
-                        for (uint32_t q = 0; q < 16u; q++) if (fstex[q] == te.tex) { dup = 1; break; }
-                        if (!dup) {
-                            nm_m1_upload_attachment(&te);
-                            while (nfstex < 16u && fstex[nfstex]) nfstex++;
-                            if (nfstex < 16u) { fstex[nfstex] = te.tex; nfstex++; }
-                        }
-                    }
-                    continue;
-                }
+                if (te.tex) continue; /* gl1056: textures mapped by slot mask in the earlier block */
                 if (!te.rwa) continue;
                 uint32_t free_slot = 32u;
                 for (uint32_t q = 0; q < 32u; q++) if (!dstb[q]) { free_slot = q; break; }
@@ -2901,6 +2989,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 dstb[free_slot] = te.rwa;
                 dstt[free_slot].buffer = te.rwa;
                 dstt[free_slot].offset = 0;
+                if (bi == 0u) { fubuf_tok[free_slot] = te.token; fubuf_zero[free_slot] = 0; }
+                else { vubuf_tok[free_slot] = te.token; vubuf_zero[free_slot] = 0; }
                 if (free_slot + 1u > *cnt) *cnt = free_slot + 1u;
             }
         }
@@ -2937,6 +3027,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                     vubufs[idx] = rb;
                     vutab[idx].buffer = rb;
                     vutab[idx].offset = (size_t)ub_offset;
+                    vubuf_tok[idx] = ub_buf_id;
+                    vubuf_zero[idx] = 0;
                 }
                 if (idx + 1u > vu_count) vu_count = idx + 1u;
             } else if (ub->stage == 4u) {
@@ -2944,6 +3036,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                     fubufs[idx] = rb;
                     futab[idx].buffer = rb;
                     futab[idx].offset = (size_t)ub_offset;
+                    fubuf_tok[idx] = ub_buf_id;
+                    fubuf_zero[idx] = 0;
                 }
                 if (idx + 1u > fu_count) fu_count = idx + 1u;
             } else {
@@ -2967,6 +3061,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vubufs[idx] = rb;
                 vutab[idx].buffer = rb;
                 vutab[idx].offset = (size_t)ub->offset;
+                vubuf_tok[idx] = ub->buf_id;
+                vubuf_zero[idx] = 0;
             }
             if (idx + 1u > vu_count) vu_count = idx + 1u;
         } else if (ub->stage == 4u) {
@@ -2974,6 +3070,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 fubufs[idx] = rb;
                 futab[idx].buffer = rb;
                 futab[idx].offset = (size_t)ub->offset;
+                fubuf_tok[idx] = ub->buf_id;
+                fubuf_zero[idx] = 0;
             }
             if (idx + 1u > fu_count) fu_count = idx + 1u;
         }
@@ -2988,6 +3086,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vubufs[idx] = rb;
                 vutab[idx].buffer = rb;
                 vutab[idx].offset = (size_t)bundle->vs_ubo_offset;
+                vubuf_tok[idx] = bundle->vs_ubo_id;
+                vubuf_zero[idx] = 0;
             }
             if (rb && idx + 1u > vu_count) vu_count = idx + 1u;
         }
@@ -3002,6 +3102,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 fubufs[idx] = rb;
                 futab[idx].buffer = rb;
                 futab[idx].offset = (size_t)bundle->fs_ubo_offset;
+                fubuf_tok[idx] = bundle->fs_ubo_id;
+                fubuf_zero[idx] = 0;
             }
             if (rb && idx + 1u > fu_count) fu_count = idx + 1u;
         }
@@ -3025,6 +3127,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vubufs[slot] = zb;
                 vutab[slot].buffer = zb;
                 vutab[slot].offset = 0;
+                vubuf_tok[slot] = 0; vubuf_zero[slot] = 1;
                 if (slot + 1u > vu_count) vu_count = slot + 1u;
             }
         }
@@ -3038,6 +3141,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 fubufs[slot] = zb;
                 futab[slot].buffer = zb;
                 futab[slot].offset = 0;
+                fubuf_tok[slot] = 0; fubuf_zero[slot] = 1;
                 if (slot + 1u > fu_count) fu_count = slot + 1u;
             }
         }
@@ -3123,6 +3227,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nm_m1_destroy_samplers(vsamp, nvsamp);
         return samp_rc;
     }
+    struct rwa_sampler *ssamp_pre[16], *vsamp_pre[16];
+    memcpy(ssamp_pre, ssamp, sizeof(ssamp));
+    memcpy(vsamp_pre, vsamp, sizeof(vsamp));
     /* gl1053: CA binds only the samplers its shaders read, while air_metal.c's
      * check_bindings() requires every declared API sampler slot non-null. Fill the
      * unbound declared slots with a default sampler; real bindings stay untouched. */
@@ -3134,6 +3241,142 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nss = 16u;
         if (nm_air_m2b_sampler_slots(vse.ptr, (size_t)vse.size, sslots, &nss))
             nm_m1_add_default_samplers(di, sslots, nss, vsamp, &nvsamp, why, sizeof(why));
+    }
+    {
+        static unsigned dbg6_n;
+        if (dbg6_n < 8u) {
+            dbg6_n++;
+            char line[1800];
+            size_t pos = 0;
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos,
+                "nm-g1056: draw#%u vs=%s fs=%s flags=0x%x vp_set=%d vp=(%g,%g,%gx%g) sc_set=%d sc=(%u,%u,%ux%u)",
+                dbg6_n, vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?", bundle->flags,
+                b->has_viewport, b->vp_x, b->vp_y, b->vp_w, b->vp_h,
+                b->has_scissor, b->sc_x, b->sc_y, b->sc_w, b->sc_h);
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            uint32_t fdef = 0u, vdef = 0u;
+            for (uint32_t i = 0; i < 16u; i++) { if (fstex[i] && !fstex_real[i]) fdef++; if (vstex[i] && !vstex_real[i]) vdef++; }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " fsReal=[");
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            for (uint32_t i = 0; i < 16u && pos + 230u < sizeof(line); i++) {
+                if (!fstex_real[i]) continue;
+                char tmp[180];
+                nm_dbg_tex_text(fstex_tok[i], tmp, sizeof(tmp));
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%u:%s", (pos && line[pos-1] != '[') ? " " : "", i, tmp);
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "] fsDef=%u vsReal=[", fdef);
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            for (uint32_t i = 0; i < 16u && pos + 230u < sizeof(line); i++) {
+                if (!vstex_real[i]) continue;
+                char tmp[180];
+                nm_dbg_tex_text(vstex_tok[i], tmp, sizeof(tmp));
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%u:%s", (line[pos-1] != '[') ? " " : "", i, tmp);
+            }
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            uint16_t ssreal = 0u, vsreal = 0u, ssdefm = 0u, vsdefm = 0u;
+            for (uint32_t i = 0; i < 16u; i++) {
+                if (ssamp[i]) { if (ssamp[i] != ssamp_pre[i]) ssdefm |= (uint16_t)(1u << i); else ssreal |= (uint16_t)(1u << i); }
+                if (vsamp[i]) { if (vsamp[i] != vsamp_pre[i]) vsdefm |= (uint16_t)(1u << i); else vsreal |= (uint16_t)(1u << i); }
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos,
+                "] vsDef=%u fsSampReal=0x%x fsSampDef=0x%x vsSampReal=0x%x fb=[", vdef,
+                (unsigned)ssreal, (unsigned)ssdefm, (unsigned)vsreal);
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            for (uint32_t i = 0; i < fu_count && i < 12u && pos + 160u < sizeof(line); i++) {
+                if (!fubufs[i]) continue;
+                char tmp[100];
+                nm_dbg_buf_text(fubuf_tok[i], futab[i].offset, fubuf_zero[i], tmp, sizeof(tmp));
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%u:%s", (line[pos-1] != '[') ? " " : "", i, tmp);
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "] vb=[");
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            for (uint32_t i = 0; i < vu_count && i < 12u && pos + 160u < sizeof(line); i++) {
+                if (!vubufs[i]) continue;
+                char tmp[100];
+                nm_dbg_buf_text(vubuf_tok[i], vutab[i].offset, vubuf_zero[i], tmp, sizeof(tmp));
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%u:%s", (line[pos-1] != '[') ? " " : "", i, tmp);
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "]");
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            if (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1)) {
+                for (uint32_t bi = 0; bi < 2u; bi++) {
+                    if (bi == 0u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
+                    if (bi == 1u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
+                    const NmV2BindlessBundleSlot *bs = &bundle->bindless[bi];
+                    pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " bl%u(slot=%u refs=%u mask=%llx/%llx:", bi,
+                                            (unsigned)bs->slot, (unsigned)bs->ref_count,
+                                            (unsigned long long)bs->tex_slot_mask_lo,
+                                            (unsigned long long)bs->tex_slot_mask_hi);
+                    if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+                    for (uint32_t ri = 0; bs->ref_ids && ri < bs->ref_count && ri < 6u && pos + 140u < sizeof(line); ri++) {
+                        struct NmM1ResEntry te;
+                        if (!nm_m1_find_entry(bs->ref_ids[ri], &te)) {
+                            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " r%u:tok%llu?", ri, (unsigned long long)bs->ref_ids[ri]);
+                        } else if (te.tex) {
+                            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " r%u:tok%llu T%ux%u", ri,
+                                                    (unsigned long long)te.token, (unsigned)te.width, (unsigned)te.height);
+                        } else {
+                            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " r%u:tok%llu B%llu", ri,
+                                                    (unsigned long long)te.token, (unsigned long long)te.size);
+                        }
+                    }
+                    pos += (size_t)snprintf(line + pos, sizeof(line) - pos, ")");
+                    if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+                }
+            }
+            /* geometry summary: first indices and position min/max */
+            uint32_t fidx[8] = {0};
+            uint32_t nidx = 0u, idx_type = bundle->draw_index_type;
+            if (is_indexed) {
+                struct NmM1ResEntry ie;
+                if (nm_m1_find_entry(bundle->draw_idx_id, &ie) && ie.ptr && bundle->draw_idx_offset <= ie.size) {
+                    const uint8_t *ib = (const uint8_t *)ie.ptr + (size_t)bundle->draw_idx_offset;
+                    const size_t avail = (size_t)(ie.size - bundle->draw_idx_offset);
+                    const size_t isz = (idx_type == 1u) ? 4u : 2u;
+                    const uint32_t maxn = bundle->draw_count > 8u ? 8u : bundle->draw_count;
+                    for (uint32_t k = 0; k < maxn && (size_t)(k + 1u) * isz <= avail; k++) {
+                        fidx[k] = (isz == 4u) ? ((const uint32_t *)ib)[k] : ((const uint16_t *)ib)[k];
+                        nidx++;
+                    }
+                }
+            }
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " geom(idx=%d type=%u off=%llu start=%u cnt=%u inst=%u basev=%d fidx=",
+                                    is_indexed, (unsigned)idx_type, (unsigned long long)bundle->draw_idx_offset,
+                                    (unsigned)bundle->draw_vertex_start, (unsigned)bundle->draw_count,
+                                    (unsigned)bundle->draw_instance_count, (int)bundle->draw_vertex_offset);
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            for (uint32_t k = 0; k < nidx; k++)
+                pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%u", k ? "," : "", (unsigned)fidx[k]);
+            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, ")");
+            if (pos > sizeof(line) - 1u) pos = sizeof(line) - 1u;
+            {
+                const uint8_t *vb_base = NULL;
+                const size_t vstride = shape.vertex_layout[0].stride;
+                const size_t poff = shape.vertex_attribute[0].offset;
+                if (vstreams[0].buffer && g_nm_rwa.buffer_map)
+                    vb_base = (const uint8_t *)g_nm_rwa.buffer_map(vstreams[0].buffer) + vstreams[0].offset;
+                if (vb_base && vstride >= 8u) {
+                    float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
+                    const uint32_t nv = is_indexed ? nidx : (bundle->draw_count > 8u ? 8u : bundle->draw_count);
+                    for (uint32_t k = 0; k < nv; k++) {
+                        const uint32_t idx = is_indexed ? fidx[k] : (bundle->draw_vertex_start + k);
+                        const float *pf = (const float *)(vb_base + (size_t)idx * vstride + poff);
+                        if (k < 3u && pos + 100u < sizeof(line))
+                            pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " v%u=(%g,%g,%g,%g)",
+                                                    (unsigned)idx, pf[0], pf[1], pf[2], pf[3]);
+                        if (pf[0] < mnx) mnx = pf[0]; if (pf[0] > mxx) mxx = pf[0];
+                        if (pf[1] < mny) mny = pf[1]; if (pf[1] > mxy) mxy = pf[1];
+                    }
+                    pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " posx=%g..%g posy=%g..%g pstride=%zu poff=%zu voff=%zu",
+                                            mnx, mxx, mny, mxy, vstride, poff, vstreams[0].offset);
+                } else {
+                    pos += (size_t)snprintf(line + pos, sizeof(line) - pos, " nomap/stride=%zu", vstride);
+                }
+            }
+            if (pos >= sizeof(line)) pos = sizeof(line) - 1u;
+            line[pos] = 0;
+            fprintf(stderr, "%s\n", line);
+        }
     }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
