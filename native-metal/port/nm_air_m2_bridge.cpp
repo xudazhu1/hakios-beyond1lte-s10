@@ -297,6 +297,14 @@ void fill_nm_reflection(const rwa_air_result &res, NmAirReflection &r,
                 } else if (rb.kind == RWA_AIR_RES_SAMPLER) {
                     b.desc_set = 0u;
                     b.desc_slot = 160u + (rb.index & 15u);
+                } else if ((res.stage == RWA_AIR_STAGE_VERTEX || res.stage == RWA_AIR_STAGE_FRAGMENT) &&
+                           rb.kind == RWA_AIR_RES_CONSTANT_BUFFER && rb.index < NM_AIR_MAX_DIRECT_UBOS) {
+                    /* gl1024: a direct constant buffer the hardware can reach through its
+                     * own UBO slots (0..13) is marked as a direct UBO, so the frontend hands
+                     * it over in the draw's extra_ubos list with the Metal buffer token and
+                     * offset instead of packing an Adreno bindless descriptor. */
+                    b.desc_set = NM_AIR_DIRECT_UBO_DESC_SET;
+                    b.desc_slot = rb.index;
                 } else {
                     b.desc_set = 0u;
                     b.desc_slot = rb.index < 32u ? rb.index : (rb.index & 31u);

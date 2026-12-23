@@ -1038,6 +1038,13 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_vertex_stream vstreams[16];
     memset(vstreams, 0, sizeof(vstreams));
     uint32_t nvstreams = 0u;
+    struct rwa_buffer *vubufs[16], *fubufs[16];
+    struct rwa_buffer_bind vutab[16], futab[16];
+    memset(vubufs, 0, sizeof(vubufs));
+    memset(fubufs, 0, sizeof(fubufs));
+    memset(vutab, 0, sizeof(vutab));
+    memset(futab, 0, sizeof(futab));
+    uint32_t vu_count = 0u, fu_count = 0u;
     const uint32_t ncol = b->rp.color_count;
     shape.color_count = ncol;
     shape.sample_count = b->rp.sample_count ? b->rp.sample_count : 1u;
@@ -1087,6 +1094,73 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
         nvstreams = nb;
     }
+    if (bundle->extra_ubo_count && bundle->extra_ubos) {
+        for (uint32_t i = 0; i < bundle->extra_ubo_count; i++) {
+            const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[i];
+            if (ub->patch_id) {
+                nm_mali_error(di, "deferred UBO patch %u is not supported on the Mali backend",
+                              ub->patch_id);
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            const uint32_t idx = ub->ubo_idx;
+            if (idx >= 16u) {
+                nm_mali_error(di, "UBO at buffer index %u is past 16", idx);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if (!ub->buf_id) continue;
+            uint64_t rsz = 0;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(ub->buf_id, &rsz, &rb);
+            if (!rb) {
+                nm_mali_error(di, "UBO buffer %u (token %llu) is not a Mali buffer",
+                              idx, (unsigned long long)ub->buf_id);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            if (ub->stage == 0u) {
+                vubufs[idx] = rb;
+                vutab[idx].buffer = rb;
+                vutab[idx].offset = (size_t)ub->offset;
+                if (idx + 1u > vu_count) vu_count = idx + 1u;
+            } else if (ub->stage == 4u) {
+                fubufs[idx] = rb;
+                futab[idx].buffer = rb;
+                futab[idx].offset = (size_t)ub->offset;
+                if (idx + 1u > fu_count) fu_count = idx + 1u;
+            } else {
+                nm_mali_error(di, "UBO stage %u is neither vertex (0) nor fragment (4)",
+                              ub->stage);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_VS_UBO) {
+        const uint32_t idx = bundle->vs_ubo_idx;
+        if (idx < 16u && bundle->vs_ubo_id) {
+            uint64_t rsz = 0;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(bundle->vs_ubo_id, &rsz, &rb);
+            if (rb) {
+                vubufs[idx] = rb;
+                vutab[idx].buffer = rb;
+                vutab[idx].offset = (size_t)bundle->vs_ubo_offset;
+                if (idx + 1u > vu_count) vu_count = idx + 1u;
+            }
+        }
+    }
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_FS_UBO) {
+        const uint32_t idx = bundle->fs_ubo_idx;
+        if (idx < 16u && bundle->fs_ubo_id) {
+            uint64_t rsz = 0;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(bundle->fs_ubo_id, &rsz, &rb);
+            if (rb) {
+                fubufs[idx] = rb;
+                futab[idx].buffer = rb;
+                futab[idx].offset = (size_t)bundle->fs_ubo_offset;
+                if (idx + 1u > fu_count) fu_count = idx + 1u;
+            }
+        }
+    }
     char why[256] = {};
     struct rwa_render_info rinfo;
     memset(&rinfo, 0, sizeof(rinfo));
@@ -1125,6 +1199,18 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     if (nvstreams) {
         d.vertex_streams = vstreams;
         d.vertex_stream_count = nvstreams;
+    }
+    if (vu_count) {
+        d.vertex.buffers = (struct rwa_buffer *const *)vubufs;
+        d.vertex.buffer_count = vu_count;
+        d.vertex_buffer_table = vutab;
+        d.vertex_buffer_table_count = vu_count;
+    }
+    if (fu_count) {
+        d.fragment.buffers = (struct rwa_buffer *const *)fubufs;
+        d.fragment.buffer_count = fu_count;
+        d.fragment_buffer_table = futab;
+        d.fragment_buffer_table_count = fu_count;
     }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);

@@ -630,11 +630,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				obj/NativeMetalAirMtlb.o obj/NativeMetalAirBridge.o
 			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
 				-c src/native_metal_probe_bitcode.cpp -o obj/native_metal_probe_bitcode.o
-			# gl1023: vertex-buffer test shaders (hand-written AIR) compiled to a metallib and embedded in the probe
+			# gl1023/gl1024: vertex-buffer + constant-buffer test shaders (hand-written AIR) compiled to a metallib and embedded in the probe
 			${LLVM_AS:-llvm-as} -o obj/hk_attr_vert.bc src/airtest/hk_attr_vert.ll
 			${LLVM_AS:-llvm-as} -o obj/hk_attr_frag.bc src/airtest/hk_attr_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_ubo_frag.bc src/airtest/hk_ubo_frag.ll
 			python3 ../tools/metal/mkmetallib.py obj/hk_attr.metallib \
-				hk_attr_vert:vertex:obj/hk_attr_vert.bc hk_attr_frag:fragment:obj/hk_attr_frag.bc
+				hk_attr_vert:vertex:obj/hk_attr_vert.bc hk_attr_frag:fragment:obj/hk_attr_frag.bc \
+				hk_ubo_frag:fragment:obj/hk_ubo_frag.bc
 			python3 ../tools/metal/mk-air-blob.py obj/hk_attr.metallib obj/hk_attr_metallib.inc kHkAttrMetallib
 			xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++ \
 				-I obj -I ../tools/mesa/air -I $NMN/cpp/air-to-nir/include \

@@ -907,6 +907,77 @@ render_cleanup:
         pgrn[0], pgrn[1], pgrn[2], pgrn[3], pblu[0], pblu[1], pblu[2], pblu[3], distinct,
         bg_ok, red_ok, grn_ok, blu_ok,
         ok ? @"METAL VBUF RENDER WORK" : @"METAL VBUF RENDER FAILED", ms]];
+
+    // gl1024: same triangle with hk_ubo_frag (interpolated color * [[buffer(0)]] tint)
+    fe = nil;
+    id<MTLFunction> fs2 = [lib newFunctionWithName:@"hk_ubo_frag" constantValues:cv error:&fe];
+    if (!fs2) {
+        [self nm_append:[NSString stringWithFormat:@"hk_ubo_frag -> nil (%@) -> METAL UBO RENDER FAILED\n",
+            fe ? [fe localizedDescription] : @"no error"]];
+        return;
+    }
+    MTLRenderPipelineDescriptor *pd2 = [[MTLRenderPipelineDescriptor alloc] init];
+    pd2.vertexFunction = vs;
+    pd2.fragmentFunction = fs2;
+    pd2.vertexDescriptor = vd;
+    pd2.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    error = nil;
+    id<MTLRenderPipelineState> pso2 = [dev newRenderPipelineStateWithDescriptor:pd2 error:&error];
+    if (!pso2) {
+        [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(ubo) = nil (%@; mali backend: %@) -> METAL UBO RENDER FAILED\n",
+            error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+        return;
+    }
+    const float tint[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+    id<MTLBuffer> tintBuf = [dev newBufferWithBytes:tint length:sizeof(tint) options:MTLResourceStorageModeShared];
+    id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td];
+    if (!tintBuf || !tex2) {
+        [self nm_append:@"UBO tint buffer or texture = nil -> METAL UBO RENDER FAILED\n"];
+        return;
+    }
+    MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd2.colorAttachments[0].texture = tex2;
+    rpd2.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpd2.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rpd2];
+    if (!enc2) {
+        [self nm_append:[NSString stringWithFormat:@"UBO renderCommandEncoder = nil (mali backend: %@) -> METAL UBO RENDER FAILED\n",
+            nm_mali_backend_last_error()]];
+        return;
+    }
+    [enc2 setRenderPipelineState:pso2];
+    [enc2 setVertexBuffer:vb offset:0 atIndex:0];
+    [enc2 setFragmentBuffer:tintBuf offset:0 atIndex:0];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc2 endEncoding];
+    [cb2 commit];
+    [cb2 waitUntilCompleted];
+    error = cb2.error;
+    if (cb2.status != MTLCommandBufferStatusCompleted || error) {
+        [self nm_append:[NSString stringWithFormat:@"ubo status %lu, error %@ (mali backend: %s) -> METAL UBO RENDER FAILED\n",
+            (unsigned long)cb2.status, error ? [error localizedDescription] : @"none",
+            nm_mali_backend_last_error().UTF8String]];
+        return;
+    }
+    uint8_t p2[8 * 8 * 4];
+    memset(p2, 0, sizeof(p2));
+    [tex2 getBytes:p2 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+    const uint8_t *ubg = &p2[(0 * 8 + 0) * 4];
+    const uint8_t *ured = &p2[(6 * 8 + 1) * 4];
+    const uint8_t *ugrn = &p2[(6 * 8 + 6) * 4];
+    const uint8_t *ublu = &p2[(1 * 8 + 4) * 4];
+    int ubg_ok = ubg[0] < 24 && ubg[1] < 24 && ubg[2] < 24;
+    int ured_ok = ured[0] >= 80 && ured[0] <= 106 && ured[0] > ured[1] + 30 && ured[0] > ured[2] + 20;
+    int ugrn_ok = ugrn[1] >= 80 && ugrn[1] <= 106 && ugrn[1] > ugrn[0] + 30 && ugrn[1] > ugrn[2] + 20;
+    int ublu_ok = ublu[2] >= 90 && ublu[2] <= 120 && ublu[2] > ublu[0] + 30 && ublu[2] > ublu[1] + 30;
+    int uok = ubg_ok && ured_ok && ugrn_ok && ublu_ok;
+    [self nm_append:[NSString stringWithFormat:
+        @"ubo tint=0.5 red=%02x%02x%02x%02x green=%02x%02x%02x%02x blue=%02x%02x%02x%02x (bg %d red %d green %d blue %d) -> %@\n",
+        ured[0], ured[1], ured[2], ured[3], ugrn[0], ugrn[1], ugrn[2], ugrn[3],
+        ublu[0], ublu[1], ublu[2], ublu[3], ubg_ok, ured_ok, ugrn_ok, ublu_ok,
+        uok ? @"METAL UBO RENDER WORK" : @"METAL UBO RENDER FAILED"]];
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {
