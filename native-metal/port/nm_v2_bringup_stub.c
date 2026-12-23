@@ -68,6 +68,10 @@ static struct {
                                         struct rwa_render_info *, char *, size_t);
     void (*render_destroy)(struct rwa_render *);
     int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+    struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
+                                                       const struct rwa_depth_stencil_state *,
+                                                       char *, size_t);
+    void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 } g_nm_rwa;
 static pthread_mutex_t g_nm_rwa_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rwa_device *g_nm_rwa_device;
@@ -113,12 +117,15 @@ static void nm_rwa_load(void) {
             *(void **)(&g_nm_rwa.render_create) = dlsym(g_nm_rwa.h, "rwa_render_create");
             *(void **)(&g_nm_rwa.render_destroy) = dlsym(g_nm_rwa.h, "rwa_render_destroy");
             *(void **)(&g_nm_rwa.render_draw) = dlsym(g_nm_rwa.h, "rwa_render_draw");
+            *(void **)(&g_nm_rwa.depth_stencil_create) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_create");
+            *(void **)(&g_nm_rwa.depth_stencil_destroy) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_destroy");
             g_nm_rwa.ok = g_nm_rwa.device_open && g_nm_rwa.device_close && g_nm_rwa.buffer_create &&
                           g_nm_rwa.buffer_map && g_nm_rwa.buffer_destroy && g_nm_rwa.compute_create &&
                           g_nm_rwa.compute_destroy && g_nm_rwa.dispatch_buffers && g_nm_rwa.finish &&
                           g_nm_rwa.texture_create && g_nm_rwa.texture_destroy &&
                           g_nm_rwa.render_create && g_nm_rwa.render_destroy &&
-                          g_nm_rwa.render_draw;
+                          g_nm_rwa.render_draw && g_nm_rwa.depth_stencil_create &&
+                          g_nm_rwa.depth_stencil_destroy;
         }
     }
     pthread_mutex_unlock(&g_nm_rwa_lock);
@@ -176,6 +183,7 @@ typedef struct NmM1Batch {
     int has_pipe;
     uint64_t pipe_vs_token, pipe_fs_token;
     NmV2RenderPipelineMrtExt pipe_mrt;
+    uint32_t depth_test_enable, depth_write_enable, depth_compare_func;
     int has_viewport;
     float vp_x, vp_y, vp_w, vp_h, vp_zn, vp_zf;
     int has_scissor;
@@ -721,6 +729,9 @@ static int32_t nm_m1_begin_render_pass(NmV2CommandBatch *batch, const NmV2Render
     b->rp_drawn = 0;
     b->has_pipe = 0;
     b->vb_count = 0;
+    b->depth_test_enable = 0u;
+    b->depth_write_enable = 0u;
+    b->depth_compare_func = 7u; /* MTLCompareFunctionAlways */
     for (uint32_t i = 0; i < desc->color_count && i < 8u; i++) {
         if (desc->colors[i].load_action == NM_LOAD_ACTION_LOAD) {
             struct NmM1ResEntry e;
@@ -1163,6 +1174,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
     }
     const NmV2RenderPipelineDesc *pd = bundle->pipe_desc;
+    if (pd) {
+        b->pipe_vs_token = pd->vs_token_id;
+        b->pipe_fs_token = pd->fs_token_id;
+        b->has_pipe = 1;
+    }
+    if (bundle->mrt_ext) b->pipe_mrt = *bundle->mrt_ext;
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) {
+        b->depth_test_enable = bundle->depth_test_enable;
+        b->depth_write_enable = bundle->depth_write_enable;
+        b->depth_compare_func = bundle->depth_compare_func;
+    }
     const uint64_t vs_tok = pd ? pd->vs_token_id : (b->has_pipe ? b->pipe_vs_token : 0ull);
     const uint64_t fs_tok = pd ? pd->fs_token_id : (b->has_pipe ? b->pipe_fs_token : 0ull);
     struct NmM1ResEntry vse, fse;
@@ -1234,6 +1256,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             }
             shape.color_blend_count = ncol;
         }
+    }
+    struct rwa_texture *depth_tex = NULL;
+    if (b->rp.has_depth_stencil && b->rp.depth_stencil.token_id) {
+        struct NmM1ResEntry de;
+        if (!nm_m1_find_entry(b->rp.depth_stencil.token_id, &de) || !de.tex) {
+            nm_mali_error(di, "depth attachment (token %llu) is not a Mali texture resource",
+                          (unsigned long long)b->rp.depth_stencil.token_id);
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        depth_tex = de.tex;
+        shape.depth_format = de.pixel_format ? de.pixel_format : 252u;
     }
     if (bundle->vertex_binding_count && bundle->vertex_bindings &&
         bundle->vertex_attr_count && bundle->vertex_attrs) {
@@ -1351,8 +1384,28 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                       why[0] ? why : "failed");
         return NM_V2_ERR_BACKEND;
     }
+    struct rwa_depth_stencil *dsobj = NULL;
+    if (depth_tex && (b->depth_test_enable || b->depth_write_enable)) {
+        struct rwa_depth_stencil_state ds;
+        memset(&ds, 0, sizeof(ds));
+        ds.depth_compare_function = b->depth_compare_func;
+        ds.depth_write_enabled = b->depth_write_enable ? 1u : 0u;
+        ds.front.compare_function = 7u; /* MTLCompareFunctionAlways */
+        ds.front.read_mask = 0xFFu;
+        ds.front.write_mask = 0xFFu;
+        ds.back.compare_function = 7u;
+        ds.back.read_mask = 0xFFu;
+        ds.back.write_mask = 0xFFu;
+        dsobj = g_nm_rwa.depth_stencil_create(di->rwa, &ds, why, sizeof(why));
+        if (!dsobj) {
+            nm_mali_error(di, "rwa_depth_stencil_create: %s", why[0] ? why : "failed");
+            g_nm_rwa.render_destroy(render);
+            return NM_V2_ERR_BACKEND;
+        }
+    }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
+    d.depth_stencil = dsobj;
     d.color = (struct rwa_texture *const *)ctex;
     d.color_count = ncol;
     float clear_color[4];
@@ -1371,6 +1424,14 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.index_type = bundle->draw_index_type;
         d.index_buffer_offset = (size_t)bundle->draw_idx_offset;
         d.base_vertex = bundle->draw_vertex_offset;
+    }
+    float clear_depth = 0.0f;
+    if (depth_tex) {
+        d.depth = depth_tex;
+        if (!b->rp_drawn && b->rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+            memcpy(&clear_depth, &b->rp.depth_stencil.clear_value[0], sizeof(clear_depth));
+            d.clear_depth = &clear_depth;
+        }
     }
     int32_t scissor[4];
     if (b->has_scissor) {
@@ -1396,6 +1457,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);
+    if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
     if (rc != 0) {
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");

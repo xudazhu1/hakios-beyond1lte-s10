@@ -1189,6 +1189,120 @@ render_cleanup:
             b_bg[0], b_bg[1], b_bg[2], b_bg[3], b_d[0], b_d[1], b_d[2], b_d[3],
             b_bg_ok, b_in, b_ok ? @"METAL BLEND RENDER WORK" : @"METAL BLEND RENDER FAILED"]];
     }
+
+    // gl1030: depth test: near (z=0.3, red) drawn first, far (z=0.7, green) rejected by Less
+    {
+        MTLTextureDescriptor *dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                      width:8 height:8 mipmapped:NO];
+        dtd.usage = MTLTextureUsageRenderTarget;
+        dtd.storageMode = MTLStorageModeShared;
+        id<MTLTexture> texDepth = [dev newTextureWithDescriptor:dtd];
+        id<MTLTexture> texD = [dev newTextureWithDescriptor:td];
+        if (!texDepth || !texD) {
+            [self nm_append:[NSString stringWithFormat:@"depth texture = nil (mali backend: %@) -> METAL DEPTH RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+        id<MTLDepthStencilState> dssFar = [dev newDepthStencilStateWithDescriptor:dsd];
+        if (!dss || !dssFar) {
+            [self nm_append:[NSString stringWithFormat:@"newDepthStencilStateWithDescriptor = nil (mali backend: %@) -> METAL DEPTH RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdd = [[MTLRenderPipelineDescriptor alloc] init];
+        pdd.vertexFunction = vs;
+        pdd.fragmentFunction = fs3;
+        pdd.vertexDescriptor = vd;
+        pdd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        error = nil;
+        id<MTLRenderPipelineState> psoD = [dev newRenderPipelineStateWithDescriptor:pdd error:&error];
+        if (!psoD) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(depth) = nil (%@; mali backend: %@) -> METAL DEPTH RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        const float vNear[3][8] = {
+            { -1.0f, -1.0f, 0.3f, 1.0f,  1.0f, 0.0f, 0.0f, 1.0f },
+            {  1.0f, -1.0f, 0.3f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f },
+            {  0.0f,  1.0f, 0.3f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f },
+        };
+        const float vFar[3][8] = {
+            { -1.0f, -1.0f, 0.7f, 1.0f,  1.0f, 0.0f, 0.0f, 1.0f },
+            {  1.0f, -1.0f, 0.7f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f },
+            {  0.0f,  1.0f, 0.7f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f },
+        };
+        const float redT[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        const float grnT[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        id<MTLBuffer> vbNear = [dev newBufferWithBytes:vNear length:sizeof(vNear) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vbFar = [dev newBufferWithBytes:vFar length:sizeof(vFar) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> redBuf = [dev newBufferWithBytes:redT length:sizeof(redT) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> grnBuf = [dev newBufferWithBytes:grnT length:sizeof(grnT) options:MTLResourceStorageModeShared];
+        if (!vbNear || !vbFar || !redBuf || !grnBuf) {
+            [self nm_append:[NSString stringWithFormat:@"depth buffers = nil (mali backend: %@) -> METAL DEPTH RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdD = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdD.colorAttachments[0].texture = texD;
+        rpdD.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdD.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdD.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        rpdD.depthAttachment.texture = texDepth;
+        rpdD.depthAttachment.loadAction = MTLLoadActionClear;
+        rpdD.depthAttachment.storeAction = MTLStoreActionStore;
+        rpdD.depthAttachment.clearDepth = 1.0;
+        id<MTLCommandBuffer> cbD = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encD = [cbD renderCommandEncoderWithDescriptor:rpdD];
+        if (!encD) {
+            [self nm_append:[NSString stringWithFormat:@"depth renderCommandEncoder = nil (mali backend: %@) -> METAL DEPTH RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [encD setRenderPipelineState:psoD];
+        [encD setDepthStencilState:dss];
+        [encD setVertexBuffer:vbNear offset:0 atIndex:0];
+        [encD setFragmentBuffer:redBuf offset:0 atIndex:0];
+        [encD drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encD setVertexBuffer:vbFar offset:0 atIndex:0];
+        [encD setDepthStencilState:dssFar];
+        [encD setFragmentBuffer:grnBuf offset:0 atIndex:0];
+        [encD drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encD endEncoding];
+        [cbD commit];
+        [cbD waitUntilCompleted];
+        error = cbD.error;
+        if (cbD.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"depth status %lu, error %@ (mali backend: %s) -> METAL DEPTH RENDER FAILED\n",
+                (unsigned long)cbD.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qD[8 * 8 * 4];
+        memset(qD, 0, sizeof(qD));
+        [texD getBytes:qD bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *d_bg = &qD[(0 * 8 + 0) * 4];
+        const uint8_t *d_a = &qD[(6 * 8 + 1) * 4];
+        const uint8_t *d_b = &qD[(6 * 8 + 6) * 4];
+        const uint8_t *d_c = &qD[(1 * 8 + 4) * 4];
+        const uint8_t *d_d = &qD[(7 * 8 + 7) * 4];
+        int d_bg_ok = d_bg[0] < 24 && d_bg[1] < 24 && d_bg[2] < 24 && d_bg[3] > 200;
+        int d_in = 1;
+        const uint8_t *dpts[4] = { d_a, d_b, d_c, d_d };
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = dpts[i];
+            if (!(p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] > 200)) d_in = 0;
+        }
+        int d_ok = d_bg_ok && d_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"depth near=red far=green-blocked px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d near %d) -> %@\n",
+            d_bg[0], d_bg[1], d_bg[2], d_bg[3], d_d[0], d_d[1], d_d[2], d_d[3],
+            d_bg_ok, d_in, d_ok ? @"METAL DEPTH RENDER WORK" : @"METAL DEPTH RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {
