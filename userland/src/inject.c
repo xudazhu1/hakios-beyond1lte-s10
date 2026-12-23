@@ -2081,6 +2081,12 @@ watch_metallib_lookups(const char *arguments)
 		path[length] = 0;
 		ca_metallib = path;
 	}
+	/* gl1045: this image carries QuartzCore's shaders at /quartzcore/default.metallib
+	 * (not under QuartzCore.framework); answer a missing default.metallib lookup with it
+	 * without spending cmdline characters. */
+	if (ca_metallib == NULL && access("/quartzcore/default.metallib", R_OK) == 0) {
+		ca_metallib = "/quartzcore/default.metallib";
+	}
 	if (bundle == NULL) {
 		return;
 	}
@@ -2260,9 +2266,9 @@ hakios_init(void)
 				say("hakios: caenv: %s=%s for the window server\n", setting, equals + 1);
 			}
 		}
-		if (scion_boot_arg_is_in(arguments, "metal_watch", "1") || scion_boot_arg_set_in(arguments, "ca_metallib")) {
-			watch_metallib_lookups(arguments);
-		}
+		/* gl1045: always answer default.metallib lookups (fallback path set in
+		 * watch_metallib_lookups) so CoreAnimation's Metal renderer can start. */
+		watch_metallib_lookups(arguments);
 		opengl_es();
 		window_server_fixes();
 		harmony_fixes();

@@ -39654,6 +39654,15 @@ static inline Class nm_v2_device_superclass(void) {
 
 @implementation NMV2DeviceMethods
 
+#ifdef HAKIOS_NATIVE_METAL_PORT
+/* gl1045: userland/src/inject.c keeps the Metal device in backboardd when it has no camtl=
+ * boot-arg and the device answers YES to this selector. The window server's CoreAnimation
+ * then takes the Metal path with NativeMetal. */
+- (BOOL)hakiosOpenedForWindowServer {
+    return YES;
+}
+#endif
+
 - (BOOL)respondsToSelector:(SEL)selector {
     if (selector == sel_registerName("targetDeviceInfo")) return NO;
     Class superCls = nm_v2_device_superclass();
