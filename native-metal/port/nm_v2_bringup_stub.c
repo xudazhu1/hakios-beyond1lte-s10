@@ -493,6 +493,67 @@ static int nm_m1_find_entry(uint64_t token, struct NmM1ResEntry *out) {
 extern int nm_air_m2b_lookup_binary(const void *bin, size_t len,
                                     const unsigned char **bc, size_t *bc_len,
                                     const char **entry);
+extern int nm_air_m2b_vertex_locations(const void *bin, size_t len,
+                                       uint32_t *out_locs, uint32_t *inout_count);
+
+/* NativeMetal's NmVertexFormat -> Metal's MTLVertexFormat (the two enums number
+ * the same formats differently; rwa_vertex_attribute.format takes Metal's). */
+static uint32_t nm_m1_vtxfmt_nm_to_mtl(uint32_t nm) {
+    switch (nm) {
+    case 1: return 28;  /* float  -> MTLVertexFormatFloat */
+    case 2: return 29;  /* float2 */
+    case 3: return 30;  /* float3 */
+    case 4: return 31;  /* float4 */
+    case 5: return 9;   /* uchar4 normalised -> UChar4Normalized */
+    case 6: return 25;  /* half2 */
+    case 7: return 27;  /* half4 */
+    case 8: return 36;  /* uint */
+    case 9: return 39;  /* uint4 */
+    case 10: return 45; /* uchar */
+    case 11: return 47; /* uchar normalised */
+    case 12: return 1;  /* uchar2 */
+    case 13: return 7;  /* uchar2 normalised */
+    case 14: return 2;  /* uchar3 */
+    case 15: return 8;  /* uchar3 normalised */
+    case 16: return 3;  /* uchar4 */
+    case 17: return 46; /* char */
+    case 18: return 48; /* char normalised */
+    case 19: return 4;  /* char2 */
+    case 20: return 10; /* char2 normalised */
+    case 21: return 5;  /* char3 */
+    case 22: return 11; /* char3 normalised */
+    case 23: return 6;  /* char4 */
+    case 24: return 12; /* char4 normalised */
+    case 25: return 49; /* ushort */
+    case 26: return 51; /* ushort normalised */
+    case 27: return 13; /* ushort2 */
+    case 28: return 19; /* ushort2 normalised */
+    case 29: return 14; /* ushort3 */
+    case 30: return 20; /* ushort3 normalised */
+    case 31: return 15; /* ushort4 */
+    case 32: return 21; /* ushort4 normalised */
+    case 33: return 50; /* short */
+    case 34: return 52; /* short normalised */
+    case 35: return 16; /* short2 */
+    case 36: return 22; /* short2 normalised */
+    case 37: return 17; /* short3 */
+    case 38: return 23; /* short3 normalised */
+    case 39: return 18; /* short4 */
+    case 40: return 24; /* short4 normalised */
+    case 41: return 53; /* half */
+    case 42: return 26; /* half3 */
+    case 43: return 32; /* int */
+    case 44: return 33; /* int2 */
+    case 45: return 34; /* int3 */
+    case 46: return 35; /* int4 */
+    case 47: return 37; /* uint2 */
+    case 48: return 38; /* uint3 */
+    case 49: return 42; /* uchar4 normalised BGRA */
+    case 50: return 41; /* uint1010102 normalised */
+    case 51: return 40; /* int1010102 normalised */
+    default: return 0;  /* MTLVertexFormatInvalid */
+    }
+}
 static int32_t nm_m1_add_batch_op(NmV2CommandBatch *batch, int op, uint64_t src, uint64_t dst,
                                   uint64_t src_off, uint64_t dst_off, uint64_t size, uint32_t fill) {
     NmM1Batch *b = (NmM1Batch *)batch;
@@ -974,6 +1035,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_render_shape shape;
     memset(&shape, 0, sizeof(shape));
     struct rwa_texture *ctex[8] = {0};
+    struct rwa_vertex_stream vstreams[16];
+    memset(vstreams, 0, sizeof(vstreams));
+    uint32_t nvstreams = 0u;
     const uint32_t ncol = b->rp.color_count;
     shape.color_count = ncol;
     shape.sample_count = b->rp.sample_count ? b->rp.sample_count : 1u;
@@ -986,6 +1050,42 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
         ctex[i] = ce.tex;
         shape.color_format[i] = ce.pixel_format ? ce.pixel_format : 70u;
+    }
+    if (bundle->vertex_binding_count && bundle->vertex_bindings &&
+        bundle->vertex_attr_count && bundle->vertex_attrs) {
+        uint32_t nb = bundle->vertex_binding_count > 16u ? 16u : bundle->vertex_binding_count;
+        for (uint32_t i = 0; i < nb; i++) {
+            const NmV2VertexBindingDesc *vb = &bundle->vertex_bindings[i];
+            uint64_t rsz = 0;
+            struct rwa_buffer *rb = NULL;
+            (void)nm_m1_find_res_info(vb->token_id, &rsz, &rb);
+            if (!rb) {
+                nm_mali_error(di, "vertex buffer %u (token %llu) is not a Mali buffer",
+                              i, (unsigned long long)vb->token_id);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            vstreams[i].buffer = rb;
+            vstreams[i].offset = (size_t)vb->offset;
+            shape.vertex_layout[i].stride = vb->stride;
+            shape.vertex_layout[i].step_function = vb->per_instance ? 2u : 1u;
+            shape.vertex_layout[i].step_rate = vb->per_instance ? 1u : 0u;
+        }
+        uint32_t locs[16];
+        uint32_t nloc = 16u;
+        int have_locs = nm_air_m2b_vertex_locations(vse.ptr, (size_t)vse.size, locs, &nloc);
+        uint32_t na = bundle->vertex_attr_count > 16u ? 16u : bundle->vertex_attr_count;
+        for (uint32_t i = 0; i < na; i++) {
+            const NmV2VertexAttrDesc *at = &bundle->vertex_attrs[i];
+            uint32_t loc = (have_locs && i < nloc) ? locs[i] : i;
+            if (loc >= 16u) continue;
+            uint32_t fmt = nm_m1_vtxfmt_nm_to_mtl(at->vertex_format);
+            if (!fmt) continue;
+            shape.vertex_attribute[loc].format = fmt;
+            shape.vertex_attribute[loc].offset = at->offset;
+            shape.vertex_attribute[loc].buffer_index =
+                at->buffer_index < 16u ? at->buffer_index : 0u;
+        }
+        nvstreams = nb;
     }
     char why[256] = {};
     struct rwa_render_info rinfo;
@@ -1021,6 +1121,10 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         scissor[0] = (int32_t)b->sc_x; scissor[1] = (int32_t)b->sc_y;
         scissor[2] = (int32_t)b->sc_w; scissor[3] = (int32_t)b->sc_h;
         d.scissor = scissor;
+    }
+    if (nvstreams) {
+        d.vertex_streams = vstreams;
+        d.vertex_stream_count = nvstreams;
     }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);

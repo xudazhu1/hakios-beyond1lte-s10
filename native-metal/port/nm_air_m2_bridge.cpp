@@ -37,6 +37,9 @@ struct M2bBinaryCacheEntry {
     std::vector<uint8_t> binary;
     std::vector<uint8_t> bitcode;
     std::string entry;
+    /* M3b: for a vertex stage, the Metal [[attribute(n)]] locations of its
+     * active stage_in inputs in reflection order (used by the render path). */
+    std::vector<uint32_t> vs_attr_locs;
 };
 std::mutex g_m2b_bin_cache_mu;
 std::vector<std::unique_ptr<M2bBinaryCacheEntry>> g_m2b_bin_cache;
@@ -54,6 +57,28 @@ extern "C" int nm_air_m2b_lookup_binary(const void *bin, size_t len,
             *bc = e->bitcode.data();
             *bc_len = e->bitcode.size();
             *entry = e->entry.c_str();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* M3b: the Metal attribute locations of a compiled vertex stage, in the order
+ * rwa_air_result.inputs lists them (the order the frontend's NmV2VertexAttrDesc
+ * entries are in). Returns 1 when the binary is known; *inout_count is set to
+ * the full count and up to the caller's capacity entries are written. */
+extern "C" int nm_air_m2b_vertex_locations(const void *bin, size_t len,
+                                           uint32_t *out_locs, uint32_t *inout_count) {
+    if (!bin || !len || !out_locs || !inout_count) return 0;
+    std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+    for (const auto &e : g_m2b_bin_cache) {
+        if (!e->binary.empty() && len >= e->binary.size() &&
+            std::memcmp(bin, e->binary.data(), e->binary.size()) == 0) {
+            const uint32_t n = (uint32_t)e->vs_attr_locs.size();
+            const uint32_t cap = *inout_count;
+            *inout_count = n;
+            const uint32_t wr = n < cap ? n : cap;
+            for (uint32_t i = 0; i < wr; i++) out_locs[i] = e->vs_attr_locs[i];
             return 1;
         }
     }
@@ -757,12 +782,19 @@ nm_air_compile(NmAirCompiler *compiler,
 
     fill_nm_reflection(res, out_shader->reflection, req, bin, res.binary_size, fcs, fc_count);
     {
+        std::vector<uint32_t> vs_locs;
+        if (res.stage == RWA_AIR_STAGE_VERTEX && res.inputs) {
+            for (uint32_t i = 0; i < res.num_inputs; i++)
+                vs_locs.push_back(res.inputs[i].location);
+        }
         std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
         bool exists = false;
         for (const auto &e : g_m2b_bin_cache) {
             if (e->binary.size() == res.binary_size &&
                 std::memcmp(e->binary.data(), bin, res.binary_size) == 0) {
                 exists = true;
+                if (e->vs_attr_locs.empty() && !vs_locs.empty())
+                    e->vs_attr_locs = vs_locs;
                 break;
             }
         }
@@ -771,6 +803,7 @@ nm_air_compile(NmAirCompiler *compiler,
             e->binary.assign(bin, bin + res.binary_size);
             e->bitcode.assign(bc, bc + bc_size);
             if (req->function_name) e->entry = req->function_name;
+            e->vs_attr_locs = std::move(vs_locs);
             g_m2b_bin_cache.push_back(std::move(e));
         }
     }
