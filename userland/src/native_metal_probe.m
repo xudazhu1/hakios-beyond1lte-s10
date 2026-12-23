@@ -38,7 +38,7 @@ static UIWindow *gProbeWindow = nil;
     self.logText = [NSMutableString string];
 
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.text = @"NativeMetal 测试（M2a AIR 解析 / metal=1）";
+    self.titleLabel.text = @"NativeMetal 测试（M2b Bifrost / metal=1）";
     self.titleLabel.font = [UIFont boldSystemFontOfSize:17.0];
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -49,7 +49,8 @@ static UIWindow *gProbeWindow = nil;
         @"2. Buffer 读写",
         @"3. Blit 拷贝/填充",
         @"4. Library（AIR 解析）",
-        @"5. 全部运行",
+        @"5. 编译（AIR→Bifrost）",
+        @"6. 全部运行",
         @"复制日志",
         @"清空日志",
     ];
@@ -79,9 +80,9 @@ static UIWindow *gProbeWindow = nil;
     self.logView.textColor = [UIColor labelColor];
     [self.view addSubview:self.logView];
 
-    [self nm_append:@"点下面的按钮开始；全部运行 = 1~4。\n"];
+    [self nm_append:@"点下面的按钮开始；全部运行 = 1~5。\n"];
     [self nm_append:@"复制日志后可到电脑网页 http://192.168.0.26:8765/ 粘贴上传（或传文件/截图）。\n"];
-    [self nm_append:@"设备/Buffer/Blit 仍走假后端；Library 用 NativeMetal AIR 解析器列出函数。\n"];
+    [self nm_append:@"设备/Buffer/Blit 仍走假后端；Library 用 AIR 解析器；编译用 libhakiosair 的 AIR→Bifrost。\n"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -250,28 +251,66 @@ static UIWindow *gProbeWindow = nil;
     }
 }
 
+- (void)nm_testCompile {
+    [self nm_append:@"\n--- 5. 编译（AIR→Bifrost） ---\n"];
+    id<MTLDevice> dev = [self nm_device];
+    if (!dev) return;
+    NSError *error = nil;
+    NSString *path = @"/System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib";
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!lib) {
+        [self nm_append:[NSString stringWithFormat:@"newLibraryWithURL: = nil (%@)\n",
+            error ? [error localizedDescription] : @"no error"]];
+        return;
+    }
+    NSArray<NSString *> *names = [lib functionNames];
+    NSMutableArray<NSString *> *tryNames = [NSMutableArray array];
+    for (NSString *wanted in @[@"clearVertex", @"texturedVertex2D", @"clearFragment00"]) {
+        if ([names containsObject:wanted]) [tryNames addObject:wanted];
+    }
+    if (tryNames.count == 0) {
+        NSUInteger lim = names.count < 3 ? names.count : 3;
+        for (NSUInteger i = 0; i < lim; i++) [tryNames addObject:names[i]];
+    }
+    MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+    for (NSString *fnName in tryNames) {
+        NSError *ce = nil;
+        id<MTLFunction> f = [lib newFunctionWithName:fnName constantValues:cv error:&ce];
+        if (f) {
+            [self nm_append:[NSString stringWithFormat:@"%@ -> OK (class %s, type %lu)\n",
+                fnName, class_getName([(id)f class]), (unsigned long)[f functionType]]];
+        } else {
+            [self nm_append:[NSString stringWithFormat:@"%@ -> FAILED (%@)\n",
+                fnName, ce ? [ce localizedDescription] : @"no error"]];
+        }
+    }
+    [self nm_append:@"编译完成（Bifrost，详见上方每项结果）\n"];
+}
+
 - (void)nm_buttonTapped:(UIButton *)sender {
     switch (sender.tag) {
         case 0: [self nm_testDevice]; break;
         case 1: [self nm_testBuffer]; break;
         case 2: [self nm_testBlit]; break;
         case 3: [self nm_testLibrary]; break;
-        case 4:
+        case 4: [self nm_testCompile]; break;
+        case 5:
             [self nm_append:@"\n======== 全部运行 ========\n"];
             [self nm_testDevice];
             [self nm_testBuffer];
             [self nm_testBlit];
             [self nm_testLibrary];
+            [self nm_testCompile];
             [self nm_append:@"======== 完成 ========\n"];
             break;
-        case 5: {
+        case 6: {
             NSString *text = [self.logText copy];
             [UIPasteboard generalPasteboard].string = text;
             [self nm_append:[NSString stringWithFormat:@"\n[已复制日志 %lu 字符到剪贴板，可到电脑网页粘贴上传]\n",
                 (unsigned long)text.length]];
             break;
         }
-        case 6:
+        case 7:
             self.logText = [NSMutableString string];
             self.logView.text = @"";
             break;

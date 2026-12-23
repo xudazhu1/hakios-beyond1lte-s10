@@ -34,6 +34,8 @@
 #include <unistd.h>
 
 #include "air_metal.h"
+#include "air_bifrost.h"
+#include "air_bifrost_priv.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -9022,4 +9024,36 @@ unbind:
       }
    }
    return rc;
+}
+
+/* ---- HakiOS M2b: AIR -> NIR -> Bifrost compile-only API (air_bifrost.h) ---- */
+
+int
+rwa_air_compile(const void *bitcode, size_t size, const char *entry,
+                const uint32_t *fc_index, const uint64_t *fc_bits, uint32_t fc_count,
+                int compile_binary, struct rwa_air_result *out,
+                char *why, size_t why_size)
+{
+   return nair_bifrost_compile(bitcode, size, entry, fc_index, fc_bits, fc_count,
+                               compile_binary, out, why, why_size);
+}
+
+void
+rwa_air_result_free(struct rwa_air_result *out)
+{
+   nair_bifrost_result_free(out);
+}
+
+int
+rwa_air_list_function_constants(const void *bitcode, size_t size,
+                                struct rwa_air_fc **out, uint32_t *out_count,
+                                char *why, size_t why_size)
+{
+   return nair_bifrost_list_function_constants(bitcode, size, out, out_count, why, why_size);
+}
+
+void
+rwa_air_free_function_constants(struct rwa_air_fc *fcs)
+{
+   nair_bifrost_free_function_constants(fcs);
 }

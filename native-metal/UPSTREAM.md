@@ -16,7 +16,7 @@
 | `schema/include/native_metal/*.h` | C ABI structs/enums used by the frontend and PM4 headers |
 | `cpp/pm4-a740/include/pm4_a740/*.h,*.hpp` | Adreno PM4/UBWC/descriptor declarations (headers only; `third_party/mesa-registers/generated` is not imported and is not needed by the M1 frontend compile) |
 | `cpp/air-to-nir/include/air_to_nir/{air_to_nir_cabi.h,air_cache_cabi.h,mtlb_parser.hpp}` + `cpp/air-to-nir/src/mtlb_parser.cpp` | Upstream AIR C ABI header, cache ABI header, and self-contained MTLB/FAT32 + LLVM bitcode parser (real `nm_air_metallib_list_functions` in M2a); BSD-2-Clause-Patent |
-| `port/nm_air_m2_bridge.cpp` | HakiOS M2a bridge: real `nm_air_metallib_list_functions`/free using `mtlb_parser.cpp`; stubs for function constants/reflection/argument buffer/compile/link/cache returning backend unavailable or cache miss (M2b replaces with Bifrost compiler) |
+| `port/nm_air_m2_bridge.cpp` | HakiOS M2b bridge: real AIR metadata/functions via `mtlb_parser.cpp`; real `nm_air_compile` / reflection / function constants / argument buffer via `dlopen("/redwood/lib/libhakiosair.dylib")` → `rwa_air_*` (AIR→NIR→Bifrost v7 in `tools/mesa/air/air_bifrost.c`); Adreno-specific regids set invalid; linked/stitched functions and disk cache still stubbed (M3) |
 
 ## Local patches to `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`
 

@@ -620,7 +620,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			NMCXXPLAIN="xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -std=c++20 -fuse-cxa-atexit -stdlib=libc++"
 			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
 				-c $NMN/cpp/air-to-nir/src/mtlb_parser.cpp -o obj/NativeMetalAirMtlb.o
-			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
+			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include -I ../tools/mesa/air \
 				-c $NMN/port/nm_air_m2_bridge.cpp -o obj/NativeMetalAirBridge.o
 			$NMCXX -bundle -fuse-cxa-atexit -stdlib=libc++ \
 				-framework Foundation -framework Metal -framework IOKit -framework CoreFoundation \
