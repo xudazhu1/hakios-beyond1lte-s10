@@ -6678,7 +6678,13 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       /* The state every draw before now used, and the mask reported for it is the
        * PIPE_MASK_RGBA actually programmed on render target 0 -- which governs them all
        * with independent blending off.
+       *
+       * max_rt still has to cover every attachment: panfrost sizes its per-target blend
+       * state by max_rt + 1 (panfrost_create_blend_state), and an attachment left out of
+       * that list is emitted with its Bifrost BLEND descriptor disabled -- so a fragment
+       * shader writing render target 2 never reached it and the clear colour stayed.
        */
+      out->max_rt = shape->color_count ? shape->color_count - 1 : 0;
       for (unsigned i = 0; i < shape->color_count && i < 8; i++)
          *write_masks |= PIPE_MASK_RGBA << (4 * i);
       return true;
