@@ -157,6 +157,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalXR10.h"
 #ifdef HAKIOS_NATIVE_METAL_PORT
 #include "hakios_metal_shown.h"
+extern "C" const char *nm_v2_mali_last_error(void);
 /* gl1047: say why this process may or may not create the device (the listed name, the
  * metal= level, camtl): printed to backboardd's stderr so the serial console shows whether
  * HakiosMetal.clients beside the bundle was read. */
@@ -37987,7 +37988,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (bnd.flags != 0u || bnd.extra_ubo_count > 0u) {
         const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
         if (rc != NM_V2_OK) {
+#ifdef HAKIOS_NATIVE_METAL_PORT
+            const char *nmWhy = nm_v2_mali_last_error();
+            NSString *nmMsg = (nmWhy && nmWhy[0])
+                ? [NSString stringWithFormat:@"nm_v2_batch_commit_draw_bundle failed: %s", nmWhy]
+                : @"nm_v2_batch_commit_draw_bundle failed";
+            [self _recordError:rc message:nmMsg];
+#else
             [self _recordError:rc message:@"nm_v2_batch_commit_draw_bundle failed"];
+#endif
             return NO;
         }
         _cmdBuf->_hasGpuCommands = YES;
@@ -46535,6 +46544,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
             parsedAttrs[attrCount].vertex_format = vfmt;
             parsedAttrs[attrCount].dst_regid = attrDstRegid;
+            parsedAttrs[attrCount].metal_index = (uint32_t)a;
             parsedAttrMetalLoc[attrCount] = (uint32_t)a;
             attrCount += 1;
         }

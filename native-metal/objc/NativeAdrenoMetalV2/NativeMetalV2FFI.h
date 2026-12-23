@@ -412,6 +412,10 @@ typedef struct NmV2VertexAttrDesc {
     uint32_t offset;
     uint32_t vertex_format;
     uint32_t dst_regid;
+    /* Metal [[attribute(n)]] index (gl1048). AIR lists vertex inputs in declaration
+     * order (fixed_vert_lph_spc: 0, 4, 1, 2, 3), which is not Metal index order, so the
+     * backend must place each attribute at its own Metal slot. */
+    uint32_t metal_index;
 } NmV2VertexAttrDesc;
 
 typedef struct NmV2ViewportScissorEntry {

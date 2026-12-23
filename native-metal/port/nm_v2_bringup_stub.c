@@ -2213,7 +2213,11 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         uint32_t na = bundle->vertex_attr_count > 16u ? 16u : bundle->vertex_attr_count;
         for (uint32_t i = 0; i < na; i++) {
             const NmV2VertexAttrDesc *at = &bundle->vertex_attrs[i];
-            uint32_t loc = (have_locs && i < nloc) ? locs[i] : i;
+            /* gl1048: AIR lists vertex inputs in declaration order (fixed_vert_lph_spc:
+             * 0, 4, 1, 2, 3), not Metal index order; the frontend carries the Metal
+             * [[attribute(n)]] index so each attribute lands at its own slot. */
+            uint32_t loc = (at->metal_index < 16u) ? at->metal_index
+                         : (have_locs && i < nloc) ? locs[i] : i;
             if (loc >= 16u) continue;
             uint32_t fmt = nm_m1_vtxfmt_nm_to_mtl(at->vertex_format);
             if (!fmt) continue;
