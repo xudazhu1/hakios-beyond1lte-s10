@@ -6144,6 +6144,54 @@ struct rwa_render {
    struct rwa_vertex_state vstate;
 };
 
+/* (hakios, M3b) Fill the nir->info fields Panfrost reads that air_to_nir leaves zero.
+ *
+ * air_to_nir never runs nir_shader_gather_info: it sets the few fields its consumers
+ * needed (num_ubos, num_textures/images and their used bitsets, framebuffer fetch) by
+ * hand. Panfrost reads more, and on the render path two of those zero fields stop the
+ * draw before any shader output is visible:
+ *
+ *   - pan_jm.c's cfg.render_target_mask is
+ *       (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask,
+ *     so outputs_written == 0 masks off every colour render target in the Bifrost
+ *     renderer state (gl1020 still read "clear only" for that reason).
+ *   - panfrost's VS attribute_count/attributes_read come from s->info.inputs_read, so
+ *     the generated quad fetched no vertex attributes at all.
+ *
+ * The gather runs on a clone and its fields are OR-ed into the real shader, so every
+ * field air_to_nir fills by hand (num_textures, textures_used, fbfetch_coherent, ...)
+ * stays exactly as it set it.
+ */
+static void
+gather_used_io(nir_shader *nir)
+{
+   nir_shader *tmp = nir_shader_clone(NULL, nir);
+   if (!tmp)
+      return;
+   nir_shader_gather_info(tmp, nir_shader_get_entrypoint(tmp));
+
+   nir->info.inputs_read |= tmp->info.inputs_read;
+   nir->info.outputs_written |= tmp->info.outputs_written;
+   nir->info.outputs_read |= tmp->info.outputs_read;
+   BITSET_OR(nir->info.system_values_read, nir->info.system_values_read,
+             tmp->info.system_values_read);
+   nir->info.writes_memory |= tmp->info.writes_memory;
+   nir->info.uses_memory_barrier |= tmp->info.uses_memory_barrier;
+   nir->info.uses_control_barrier |= tmp->info.uses_control_barrier;
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir->info.fs.uses_discard |= tmp->info.fs.uses_discard;
+      nir->info.fs.early_fragment_tests |= tmp->info.fs.early_fragment_tests;
+      nir->info.fs.uses_fbfetch_output |= tmp->info.fs.uses_fbfetch_output;
+      nir->info.fs.fbfetch_coherent |= tmp->info.fs.fbfetch_coherent;
+      nir->info.fs.needs_quad_helper_invocations |=
+         tmp->info.fs.needs_quad_helper_invocations;
+      nir->info.fs.uses_sample_qualifier |= tmp->info.fs.uses_sample_qualifier;
+      nir->info.fs.uses_sample_shading |= tmp->info.fs.uses_sample_shading;
+      nir->info.fs.untyped_color_outputs |= tmp->info.fs.untyped_color_outputs;
+   }
+   ralloc_free(tmp);
+}
+
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
  * clone is not freed on failure, for compute_state_for's reason: a driver that refused
  * it may or may not have taken it, and neither driver in this build reaches this (both
@@ -6179,6 +6227,7 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    }
    rwa_trace("stage %s: finalize", stage_name);
    finalize_for_gallium(clone, device->screen, device->ubo_base);
+   gather_used_io(clone);
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
