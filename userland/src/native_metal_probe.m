@@ -132,7 +132,8 @@ static UIWindow *gProbeWindow = nil;
         @"6. GPU 计算（Mali）",
         @"7. Metal 计算管线",
         @"8. 渲染管线（Mali）",
-        @"9. 全部运行",
+        @"9. Metal 渲染管线",
+        @"10. 全部运行",
         @"复制日志",
         @"清空日志",
     ];
@@ -162,9 +163,9 @@ static UIWindow *gProbeWindow = nil;
     self.logView.textColor = [UIColor labelColor];
     [self.view addSubview:self.logView];
 
-    [self nm_append:@"点下面的按钮开始；全部运行 = 1~8。\n"];
+    [self nm_append:@"点下面的按钮开始；全部运行 = 1~9。\n"];
     [self nm_append:@"复制日志后可到电脑网页 http://192.168.0.26:8765/ 粘贴上传（或传文件/截图）。\n"];
-    [self nm_append:@"1~4 为 M1/M2 假后端对象；5 编译 Bifrost；6 直接 rwa_dispatch 跑 Mali；7 Metal 计算管线走 Mali；8 直接 rwa_render 渲染回读。\n"];
+    [self nm_append:@"1~4 为 M1/M2 假后端对象；5 编译 Bifrost；6 直接 rwa_dispatch 跑 Mali；7 Metal 计算管线走 Mali；8 直接 rwa_render 渲染回读；9 Metal API 渲染管线（read_surf_vert + path_clear_frag_lpf）。\n"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -669,6 +670,114 @@ render_cleanup:
     gMaliApi.device_close(rdev);
 }
 
+- (void)nm_testMetalRender {
+    [self nm_append:@"\n--- 9. Metal 渲染管线 ---\n"];
+    id<MTLDevice> dev = [self nm_device];
+    if (!dev) return;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSError *error = nil;
+    NSString *libPath = @"/System/Library/Frameworks/QuartzCore.framework/default.metallib";
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:libPath] error:&error];
+    if (!lib) {
+        [self nm_append:[NSString stringWithFormat:@"newLibraryWithURL: = nil (%@)\n",
+            error ? [error localizedDescription] : @"no error"]];
+        return;
+    }
+    MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+    NSError *fe = nil;
+    id<MTLFunction> vs = [lib newFunctionWithName:@"read_surf_vert" constantValues:cv error:&fe];
+    if (!vs) {
+        [self nm_append:[NSString stringWithFormat:@"read_surf_vert -> nil (%@)\n",
+            fe ? [fe localizedDescription] : @"no error"]];
+        return;
+    }
+    fe = nil;
+    id<MTLFunction> fs = [lib newFunctionWithName:@"path_clear_frag_lpf" constantValues:cv error:&fe];
+    if (!fs) {
+        [self nm_append:[NSString stringWithFormat:@"path_clear_frag_lpf -> nil (%@)\n",
+            fe ? [fe localizedDescription] : @"no error"]];
+        return;
+    }
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    for (NSUInteger i = 0; i < 3; i++)
+        pd.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    error = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!pso) {
+        [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor: = nil (%@; mali backend: %@)\n",
+            error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+        return;
+    }
+    [self nm_append:[NSString stringWithFormat:@"render PSO = OK (class %s)\n", class_getName([(id)pso class])]];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:4 height:4 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex[3] = { nil, nil, nil };
+    for (int i = 0; i < 3; i++) {
+        tex[i] = [dev newTextureWithDescriptor:td];
+        if (!tex[i]) {
+            [self nm_append:[NSString stringWithFormat:@"newTextureWithDescriptor[%d] = nil (mali backend: %@)\n",
+                i, nm_mali_backend_last_error()]];
+            return;
+        }
+    }
+    [self nm_append:@"textures 3 x 4x4 RGBA8Unorm Shared RenderTarget = OK\n"];
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (NSUInteger i = 0; i < 3; i++) {
+        rpd.colorAttachments[i].texture = tex[i];
+        rpd.colorAttachments[i].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[i].clearColor = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+    }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
+        [self nm_append:[NSString stringWithFormat:@"renderCommandEncoderWithDescriptor = nil (mali backend: %@)\n",
+            nm_mali_backend_last_error()]];
+        return;
+    }
+    [enc setRenderPipelineState:pso];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    error = cb.error;
+    double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    const char *detail = nm_mali_backend_last_error().UTF8String;
+    if (cb.status != MTLCommandBufferStatusCompleted || error) {
+        [self nm_append:[NSString stringWithFormat:@"status %lu, error %@ (mali backend: %s) -> METAL RENDER FAILED (%.1f ms)\n",
+            (unsigned long)cb.status, error ? [error localizedDescription] : @"none", detail, ms]];
+        return;
+    }
+    uint8_t out2[64], out0[64];
+    memset(out2, 0, sizeof(out2));
+    memset(out0, 0, sizeof(out0));
+    MTLRegion region = MTLRegionMake2D(0, 0, 4, 4);
+    [tex[2] getBytes:out2 bytesPerRow:16 fromRegion:region mipmapLevel:0];
+    [tex[0] getBytes:out0 bytesPerRow:16 fromRegion:region mipmapLevel:0];
+    int same2 = 1, red2 = 1, red0 = 1;
+    for (unsigned k = 0; k < sizeof(out2); k += 4) {
+        if (out2[k] != 255 || out2[k + 1] != 0 || out2[k + 2] != 0 || out2[k + 3] != 255) red2 = 0;
+        if (out0[k] != 255 || out0[k + 1] != 0 || out0[k + 2] != 0 || out0[k + 3] != 255) red0 = 0;
+        if (k > 0 && memcmp(out2 + k, out2, 4) != 0) same2 = 0;
+    }
+    int ok = same2 && !red2 && red0;
+    NSString *verdict = ok ? @"METAL RENDER WORK"
+        : red2 ? @"METAL RENDER FAILED (clear only)"
+        : !red0 ? @"METAL RENDER FAILED (att0 changed)"
+        : @"METAL RENDER FAILED (not uniform)";
+    [self nm_append:[NSString stringWithFormat:
+        @"att2: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x | att0: %02x%02x%02x%02x (clear ff0000ff) -> %@ (%.1f ms)\n",
+        out2[0], out2[1], out2[2], out2[3], out2[4], out2[5], out2[6], out2[7], out2[8], out2[9], out2[10], out2[11],
+        out0[0], out0[1], out0[2], out0[3], verdict, ms]];
+}
+
 - (void)nm_buttonTapped:(UIButton *)sender {
     switch (sender.tag) {
         case 0: [self nm_testDevice]; break;
@@ -679,7 +788,8 @@ render_cleanup:
         case 5: [self nm_testGpuCompute]; break;
         case 6: [self nm_testMetalCompute]; break;
         case 7: [self nm_testGpuRender]; break;
-        case 8:
+        case 8: [self nm_testMetalRender]; break;
+        case 9:
             [self nm_append:@"\n======== 全部运行 ========\n"];
             [self nm_testDevice];
             [self nm_testBuffer];
@@ -689,16 +799,17 @@ render_cleanup:
             [self nm_testGpuCompute];
             [self nm_testMetalCompute];
             [self nm_testGpuRender];
+            [self nm_testMetalRender];
             [self nm_append:@"======== 完成 ========\n"];
             break;
-        case 9: {
+        case 10: {
             NSString *text = [self.logText copy];
             [UIPasteboard generalPasteboard].string = text;
             [self nm_append:[NSString stringWithFormat:@"\n[已复制日志 %lu 字符到剪贴板，可到电脑网页粘贴上传]\n",
                 (unsigned long)text.length]];
             break;
         }
-        case 10:
+        case 11:
             self.logText = [NSMutableString string];
             self.logView.text = @"";
             break;

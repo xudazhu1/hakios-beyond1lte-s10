@@ -612,7 +612,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-c $NMN/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o obj/NativeMetalFrontend.o
 			$NMCXX -Wno-deprecated-declarations -include $NMN/port/NativeMetalIOS165Compat.h \
 				-c $NMN/port/NativeMetalIOS165Compat.mm -o obj/NativeMetalIOS165Compat.o
-			$NMCC -I $NMN/objc/NativeAdrenoMetalV2 \
+			$NMCC -I $NMN/objc/NativeAdrenoMetalV2 -I ../tools/mesa/air \
 				-c $NMN/port/nm_v2_bringup_stub.c -o obj/NativeMetalBringupStub.o
 			$NMCC -I $NMN/schema/include -I $NMN/cpp/pm4-a740/include \
 				-c $NMN/port/nm_a740_bringup_stub.c -o obj/NativeMetalA740Stub.o
