@@ -42,6 +42,19 @@ static struct {
     int (*dispatch)(struct rwa_compute *, const struct rwa_bindings *, const unsigned[3],
                     const unsigned[3], char *, size_t);
     int (*finish)(struct rwa_device *, char *, size_t);
+    struct rwa_texture *(*texture_create)(struct rwa_device *, const struct rwa_texture_shape *,
+                                          char *, size_t);
+    void (*texture_destroy)(struct rwa_texture *);
+    int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                         const unsigned[3], const void *, size_t, char *, size_t);
+    int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+                        const unsigned[3], void *, size_t, char *, size_t);
+    struct rwa_render *(*render_create)(struct rwa_device *, const void *, size_t, const char *,
+                                        const void *, size_t, const char *,
+                                        const struct rwa_render_shape *, struct rwa_render_info *,
+                                        char *, size_t);
+    void (*render_destroy)(struct rwa_render *);
+    int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
 } gMaliApi;
 
 static NSString *nm_mali_backend_last_error(void) {
@@ -70,10 +83,20 @@ static int nm_mali_load(void) {
     NM_LOAD_RWA(compute_destroy);
     NM_LOAD_RWA(dispatch);
     NM_LOAD_RWA(finish);
+    NM_LOAD_RWA(texture_create);
+    NM_LOAD_RWA(texture_destroy);
+    NM_LOAD_RWA(texture_write);
+    NM_LOAD_RWA(texture_read);
+    NM_LOAD_RWA(render_create);
+    NM_LOAD_RWA(render_destroy);
+    NM_LOAD_RWA(render_draw);
     #undef NM_LOAD_RWA
     gMaliApi.ok = gMaliApi.device_open && gMaliApi.device_close && gMaliApi.buffer_create &&
                   gMaliApi.buffer_map && gMaliApi.buffer_destroy && gMaliApi.compute_create &&
-                  gMaliApi.compute_destroy && gMaliApi.dispatch && gMaliApi.finish;
+                  gMaliApi.compute_destroy && gMaliApi.dispatch && gMaliApi.finish &&
+                  gMaliApi.texture_create && gMaliApi.texture_destroy &&
+                  gMaliApi.texture_write && gMaliApi.texture_read &&
+                  gMaliApi.render_create && gMaliApi.render_destroy && gMaliApi.render_draw;
     return gMaliApi.ok;
 }
 
@@ -108,7 +131,8 @@ static UIWindow *gProbeWindow = nil;
         @"5. 编译（AIR→Bifrost）",
         @"6. GPU 计算（Mali）",
         @"7. Metal 计算管线",
-        @"8. 全部运行",
+        @"8. 渲染管线（Mali）",
+        @"9. 全部运行",
         @"复制日志",
         @"清空日志",
     ];
@@ -138,9 +162,9 @@ static UIWindow *gProbeWindow = nil;
     self.logView.textColor = [UIColor labelColor];
     [self.view addSubview:self.logView];
 
-    [self nm_append:@"点下面的按钮开始；全部运行 = 1~7。\n"];
+    [self nm_append:@"点下面的按钮开始；全部运行 = 1~8。\n"];
     [self nm_append:@"复制日志后可到电脑网页 http://192.168.0.26:8765/ 粘贴上传（或传文件/截图）。\n"];
-    [self nm_append:@"1~4 为 M1/M2 假后端对象；5 编译 Bifrost；6 直接 rwa_dispatch 跑 Mali；7 Metal 计算管线走 Mali。\n"];
+    [self nm_append:@"1~4 为 M1/M2 假后端对象；5 编译 Bifrost；6 直接 rwa_dispatch 跑 Mali；7 Metal 计算管线走 Mali；8 直接 rwa_render 渲染回读。\n"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -518,6 +542,133 @@ static UIWindow *gProbeWindow = nil;
         ok ? @"METAL COMPUTE WORK" : @"METAL COMPUTE FAILED", ms]];
 }
 
+- (void)nm_testGpuRender {
+    [self nm_append:@"\n--- 8. 渲染管线（Mali） ---\n"];
+    if (!nm_mali_load()) {
+        [self nm_append:@"dlopen libhakiosair.dylib failed or rwa_* symbols incomplete\n"];
+        return;
+    }
+    char why[384] = {};
+    struct rwa_device *rdev = gMaliApi.device_open(why, sizeof(why));
+    if (!rdev) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_device_open failed: %s\n",
+            why[0] ? why : "(no detail)"]];
+        return;
+    }
+    const char *dname = gMaliApi.device_name ? gMaliApi.device_name(rdev) : NULL;
+    [self nm_append:[NSString stringWithFormat:@"rwa_device_open = OK (%s)\n", dname ? dname : "(null)"]];
+
+    NSData *ml = [NSData dataWithContentsOfFile:@"/System/Library/Frameworks/QuartzCore.framework/default.metallib"];
+    size_t bcLen = 0;
+    const void *bc = ml.length ? nm_probe_extract_bitcode(ml.bytes, ml.length, "path_clear_frag_lpf", &bcLen) : NULL;
+    if (!bc || bcLen == 0) {
+        [self nm_append:@"path_clear_frag_lpf bitcode extract failed\n"];
+        gMaliApi.device_close(rdev);
+        return;
+    }
+
+    struct rwa_render_shape shape;
+    memset(&shape, 0, sizeof(shape));
+    shape.color_count = 3;
+    for (unsigned i = 0; i < 3; i++) shape.color_format[i] = 70; /* MTLPixelFormatRGBA8Unorm */
+    shape.sample_count = 1;
+    struct rwa_render_info rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    why[0] = 0;
+    struct rwa_render *render = gMaliApi.render_create(rdev, NULL, 0, NULL, bc, bcLen,
+                                                       "path_clear_frag_lpf", &shape,
+                                                       &rinfo, why, sizeof(why));
+    if (!render) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_render_create failed: %s\n",
+            why[0] ? why : "(no detail)"]];
+        gMaliApi.device_close(rdev);
+        return;
+    }
+    [self nm_append:[NSString stringWithFormat:
+        @"rwa_render_create = OK: vbuf=%u fbuf=%u ftex=%u fsamp=%u vertex=%s\n",
+        rinfo.vertex_buffers, rinfo.fragment_buffers, rinfo.fragment_textures,
+        rinfo.fragment_samplers, rinfo.generated_vertex_stage ? "generated" : "supplied"]];
+
+    const unsigned W = 4, H = 4;
+    struct rwa_texture_shape ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.pixel_format = 70; /* RGBA8Unorm */
+    ts.type = 2;          /* MTLTextureType2D */
+    ts.width = W; ts.height = H; ts.depth = 1;
+    ts.array_length = 1; ts.mip_levels = 1; ts.sample_count = 1;
+    ts.usage = 1u | 4u;   /* ShaderRead | RenderTarget */
+    struct rwa_texture *tex[3] = { NULL, NULL, NULL };
+    for (unsigned i = 0; i < 3; i++) {
+        why[0] = 0;
+        tex[i] = gMaliApi.texture_create(rdev, &ts, why, sizeof(why));
+        if (!tex[i]) {
+            [self nm_append:[NSString stringWithFormat:@"rwa_texture_create[%u] failed: %s\n",
+                i, why[0] ? why : "(no detail)"]];
+            for (unsigned k = 0; k < i; k++) gMaliApi.texture_destroy(tex[k]);
+            gMaliApi.render_destroy(render);
+            gMaliApi.device_close(rdev);
+            return;
+        }
+    }
+    const unsigned origin[3] = { 0, 0, 0 };
+    const unsigned extent[3] = { W, H, 1 };
+    uint8_t fill[4 * 4 * 4];
+    memset(fill, 0xA5, sizeof(fill));
+    for (unsigned i = 0; i < 3; i++) {
+        why[0] = 0;
+        if (gMaliApi.texture_write(tex[i], 0, 0, origin, extent, fill, 0, why, sizeof(why)) != 0) {
+            [self nm_append:[NSString stringWithFormat:@"rwa_texture_write[%u] failed: %s\n",
+                i, why[0] ? why : "(no detail)"]];
+            goto render_cleanup;
+        }
+    }
+
+    {
+        struct rwa_draw d;
+        memset(&d, 0, sizeof(d));
+        const float clear_color[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        d.color = tex;
+        d.color_count = 3;
+        d.clear_color = clear_color;
+        d.primitive = 4; /* MTLPrimitiveTypeTriangleStrip (generated full-screen quad) */
+        d.vertex_start = 0;
+        d.vertex_count = 4;
+        why[0] = 0;
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        int rc = gMaliApi.render_draw(render, &d, why, sizeof(why));
+        double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+        if (rc != 0) {
+            [self nm_append:[NSString stringWithFormat:@"rwa_render_draw failed: %s\n",
+                why[0] ? why : "(no detail)"]];
+            goto render_cleanup;
+        }
+        uint8_t out[4 * 4 * 4];
+        memset(out, 0, sizeof(out));
+        why[0] = 0;
+        if (gMaliApi.texture_read(tex[2], 0, 0, origin, extent, out, 0, why, sizeof(why)) != 0) {
+            [self nm_append:[NSString stringWithFormat:@"rwa_texture_read failed: %s\n",
+                why[0] ? why : "(no detail)"]];
+            goto render_cleanup;
+        }
+        int all_a5 = 1, all_red = 1, all_same = 1;
+        for (unsigned k = 0; k < sizeof(out); k += 4) {
+            if (!(out[k] == 0xA5 && out[k + 1] == 0xA5 && out[k + 2] == 0xA5 && out[k + 3] == 0xA5)) all_a5 = 0;
+            if (!(out[k] == 255 && out[k + 1] == 0 && out[k + 2] == 0 && out[k + 3] == 255)) all_red = 0;
+            if (k > 0 && memcmp(out + k, out, 4) != 0) all_same = 0;
+        }
+        int ok = all_same && !all_a5 && !all_red;
+        [self nm_append:[NSString stringWithFormat:
+            @"pixels: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x ... (init a5a5a5a5, clear ff0000ff) -> %@ (%.1f ms)\n",
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11],
+            ok ? @"GPU RENDER WORK" : all_a5 ? @"GPU RENDER FAILED (untouched)" : all_red ? @"GPU RENDER FAILED (clear only)" : @"GPU RENDER FAILED (not uniform)", ms]];
+    }
+
+render_cleanup:
+    for (unsigned i = 0; i < 3; i++) gMaliApi.texture_destroy(tex[i]);
+    gMaliApi.render_destroy(render);
+    gMaliApi.device_close(rdev);
+}
+
 - (void)nm_buttonTapped:(UIButton *)sender {
     switch (sender.tag) {
         case 0: [self nm_testDevice]; break;
@@ -527,7 +678,8 @@ static UIWindow *gProbeWindow = nil;
         case 4: [self nm_testCompile]; break;
         case 5: [self nm_testGpuCompute]; break;
         case 6: [self nm_testMetalCompute]; break;
-        case 7:
+        case 7: [self nm_testGpuRender]; break;
+        case 8:
             [self nm_append:@"\n======== 全部运行 ========\n"];
             [self nm_testDevice];
             [self nm_testBuffer];
@@ -536,16 +688,17 @@ static UIWindow *gProbeWindow = nil;
             [self nm_testCompile];
             [self nm_testGpuCompute];
             [self nm_testMetalCompute];
+            [self nm_testGpuRender];
             [self nm_append:@"======== 完成 ========\n"];
             break;
-        case 8: {
+        case 9: {
             NSString *text = [self.logText copy];
             [UIPasteboard generalPasteboard].string = text;
             [self nm_append:[NSString stringWithFormat:@"\n[已复制日志 %lu 字符到剪贴板，可到电脑网页粘贴上传]\n",
                 (unsigned long)text.length]];
             break;
         }
-        case 9:
+        case 10:
             self.logText = [NSMutableString string];
             self.logView.text = @"";
             break;
