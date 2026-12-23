@@ -830,7 +830,7 @@ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint
         struct rwa_texture_shape ts;
         memset(&ts, 0, sizeof(ts));
         ts.pixel_format = ent->pixel_format;
-        ts.type = 2u; /* MTLTextureType2D */
+        ts.type = sample_count > 1u ? 4u : 2u; /* MTLTextureType2DMultisample / 2D */
         ts.width = ent->width ? ent->width : 1u;
         ts.height = ent->height ? ent->height : 1u;
         ts.depth = 1u;
@@ -1090,6 +1090,47 @@ static int32_t nm_m1_end_render_pass(NmV2CommandBatch *batch) {
     if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
     if (b->rp_active) {
         struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
+        /* A render pass with loadAction=Clear but no draw still clears its attachments on Metal.
+         * commit_draw_bundle is what normally clears when the first draw creates the rwa render,
+         * so do the equivalent here for an empty pass (colour formats with known byte order). */
+        if (!b->rp_drawn) {
+            for (uint32_t i = 0; i < b->rp.color_count && i < 8u; i++) {
+                if (b->rp.colors[i].load_action != NM_LOAD_ACTION_CLEAR) continue;
+                if (b->rp.colors[i].store_action == 0u) continue;
+                struct NmM1ResEntry ce;
+                if (!nm_m1_find_entry(b->rp.colors[i].token_id, &ce) || !ce.tex || !ce.ptr) continue;
+                if (ce.sample_count > 1u) continue;
+                const uint32_t bpp = nm_m1_fmt_bpp(ce.pixel_format);
+                float cv[4];
+                for (unsigned k = 0; k < 4u; k++)
+                    memcpy(&cv[k], &b->rp.colors[i].clear_value[k], sizeof(float));
+                for (unsigned k = 0; k < 4u; k++) {
+                    if (cv[k] < 0.0f) cv[k] = 0.0f;
+                    if (cv[k] > 1.0f) cv[k] = 1.0f;
+                }
+                const uint8_t r8 = (uint8_t)(cv[0] * 255.0f + 0.5f);
+                const uint8_t g8 = (uint8_t)(cv[1] * 255.0f + 0.5f);
+                const uint8_t b8 = (uint8_t)(cv[2] * 255.0f + 0.5f);
+                const uint8_t a8 = (uint8_t)(cv[3] * 255.0f + 0.5f);
+                uint8_t px[16];
+                memset(px, 0, sizeof(px));
+                if (ce.pixel_format == 70u || ce.pixel_format == 71u) {
+                    px[0] = r8; px[1] = g8; px[2] = b8; px[3] = a8;
+                } else if (ce.pixel_format == 80u || ce.pixel_format == 81u) {
+                    px[0] = b8; px[1] = g8; px[2] = r8; px[3] = a8;
+                }
+                if (bpp == 4u) {
+                    const uint32_t w = ce.width ? ce.width : 1u;
+                    const uint32_t h = ce.height ? ce.height : 1u;
+                    const size_t pitch = ce.stride ? (size_t)ce.stride : (size_t)w * 4u;
+                    for (uint32_t y = 0; y < h; y++) {
+                        uint8_t *row = (uint8_t *)ce.ptr + (size_t)y * pitch;
+                        for (uint32_t x = 0; x < w; x++) memcpy(row + (size_t)x * 4u, px, 4u);
+                    }
+                    nm_m1_upload_attachment(&ce);
+                }
+            }
+        }
         for (uint32_t i = 0; i < b->rp.color_count && i < 8u; i++) {
             struct NmM1ResEntry ce;
             const int has_ce = nm_m1_find_entry(b->rp.colors[i].token_id, &ce) && ce.tex;

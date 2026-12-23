@@ -2168,6 +2168,9 @@ render_cleanup:
             [self nm_append:@"sync enc1 = nil -> METAL SYNC RENDER FAILED\n"];
             return;
         }
+        [encS1 setRenderPipelineState:pso];
+        [encS1 setVertexBuffer:vb offset:0 atIndex:0];
+        [encS1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encS1 endEncoding];
         id<MTLBlitCommandEncoder> blS1 = [cbS1 blitCommandEncoder];
         if (!blS1) {
