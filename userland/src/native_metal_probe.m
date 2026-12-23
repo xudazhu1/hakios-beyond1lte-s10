@@ -908,6 +908,64 @@ render_cleanup:
         bg_ok, red_ok, grn_ok, blu_ok,
         ok ? @"METAL VBUF RENDER WORK" : @"METAL VBUF RENDER FAILED", ms]];
 
+    // gl1028: indexed draw (drawIndexedPrimitives with a uint16 index buffer 0,1,2)
+    {
+        const uint16_t idx[3] = { 0, 1, 2 };
+        id<MTLBuffer> ib = [dev newBufferWithBytes:idx length:sizeof(idx) options:MTLResourceStorageModeShared];
+        id<MTLTexture> tex4 = [dev newTextureWithDescriptor:td];
+        if (!ib || !tex4) {
+            [self nm_append:[NSString stringWithFormat:@"indexed index buffer or texture = nil (mali backend: %@) -> METAL INDEXED RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpd4 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd4.colorAttachments[0].texture = tex4;
+        rpd4.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd4.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd4.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cb4 = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc4 = [cb4 renderCommandEncoderWithDescriptor:rpd4];
+        if (!enc4) {
+            [self nm_append:[NSString stringWithFormat:@"indexed renderCommandEncoder = nil (mali backend: %@) -> METAL INDEXED RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [enc4 setRenderPipelineState:pso];
+        [enc4 setVertexBuffer:vb offset:0 atIndex:0];
+        [enc4 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                         indexCount:3
+                          indexType:MTLIndexTypeUInt16
+                        indexBuffer:ib
+                  indexBufferOffset:0];
+        [enc4 endEncoding];
+        [cb4 commit];
+        [cb4 waitUntilCompleted];
+        error = cb4.error;
+        if (cb4.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"indexed status %lu, error %@ (mali backend: %s) -> METAL INDEXED RENDER FAILED\n",
+                (unsigned long)cb4.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t q4[8 * 8 * 4];
+        memset(q4, 0, sizeof(q4));
+        [tex4 getBytes:q4 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *i_bg = &q4[(0 * 8 + 0) * 4];
+        const uint8_t *i_red = &q4[(6 * 8 + 1) * 4];
+        const uint8_t *i_grn = &q4[(6 * 8 + 6) * 4];
+        const uint8_t *i_blu = &q4[(1 * 8 + 4) * 4];
+        int i_bg_ok = i_bg[0] < 24 && i_bg[1] < 24 && i_bg[2] < 24 && i_bg[3] > 200;
+        int i_red_ok = i_red[0] > i_red[1] + 40 && i_red[0] > i_red[2] + 40 && i_red[0] > 60;
+        int i_grn_ok = i_grn[1] > i_grn[0] + 40 && i_grn[1] > i_grn[2] + 40 && i_grn[1] > 60;
+        int i_blu_ok = i_blu[2] > i_blu[0] + 40 && i_blu[2] > i_blu[1] + 40 && i_blu[2] > 60;
+        int i_ok = i_bg_ok && i_red_ok && i_grn_ok && i_blu_ok;
+        [self nm_append:[NSString stringWithFormat:
+            @"indexed red=%02x%02x%02x%02x green=%02x%02x%02x%02x blue=%02x%02x%02x%02x (bg %d red %d green %d blue %d) -> %@\n",
+            i_red[0], i_red[1], i_red[2], i_red[3], i_grn[0], i_grn[1], i_grn[2], i_grn[3],
+            i_blu[0], i_blu[1], i_blu[2], i_blu[3], i_bg_ok, i_red_ok, i_grn_ok, i_blu_ok,
+            i_ok ? @"METAL INDEXED RENDER WORK" : @"METAL INDEXED RENDER FAILED"]];
+    }
+
     // gl1024: same triangle with hk_ubo_frag (interpolated color * [[buffer(0)]] tint)
     fe = nil;
     id<MTLFunction> fs2 = [lib newFunctionWithName:@"hk_ubo_frag" constantValues:cv error:&fe];

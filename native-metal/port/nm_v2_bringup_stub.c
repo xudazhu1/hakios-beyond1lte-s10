@@ -1139,10 +1139,28 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nm_mali_error(di, "draw without an active colour render pass");
         return NM_V2_ERR_INVALID_ARG;
     }
-    if (!(bundle->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) || !bundle->draw_count) {
-        nm_mali_error(di, "only direct draws are implemented on the Mali render backend (flags=0x%x count=%u)",
+    const int is_indexed = (bundle->flags & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0u;
+    if ((!(bundle->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) && !is_indexed) || !bundle->draw_count) {
+        nm_mali_error(di, "only direct and indexed draws are implemented on the Mali render backend (flags=0x%x count=%u)",
                       bundle->flags, bundle->draw_count);
         return NM_V2_ERR_UNSUPPORTED;
+    }
+    struct rwa_buffer *index_rb = NULL;
+    if (is_indexed) {
+        if (!bundle->draw_idx_id) {
+            nm_mali_error(di, "indexed draw without an index buffer");
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        (void)nm_m1_find_res_info(bundle->draw_idx_id, NULL, &index_rb);
+        if (!index_rb) {
+            nm_mali_error(di, "index buffer (token %llu) is not a Mali buffer",
+                          (unsigned long long)bundle->draw_idx_id);
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if (bundle->draw_prim_restart_flags) {
+            nm_mali_error(di, "primitive restart is not supported on the Mali render backend");
+            return NM_V2_ERR_UNSUPPORTED;
+        }
     }
     const NmV2RenderPipelineDesc *pd = bundle->pipe_desc;
     const uint64_t vs_tok = pd ? pd->vs_token_id : (b->has_pipe ? b->pipe_vs_token : 0ull);
@@ -1317,10 +1335,16 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.clear_color = clear_color;
     }
     d.primitive = bundle->draw_prim_type;
-    d.vertex_start = bundle->draw_vertex_start;
+    d.vertex_start = is_indexed ? 0u : bundle->draw_vertex_start;
     d.vertex_count = bundle->draw_count;
     d.instance_count = bundle->draw_instance_count;
     d.base_instance = bundle->draw_base_instance;
+    if (is_indexed) {
+        d.index_buffer = index_rb;
+        d.index_type = bundle->draw_index_type;
+        d.index_buffer_offset = (size_t)bundle->draw_idx_offset;
+        d.base_vertex = bundle->draw_vertex_offset;
+    }
     int32_t scissor[4];
     if (b->has_scissor) {
         scissor[0] = (int32_t)b->sc_x; scissor[1] = (int32_t)b->sc_y;
