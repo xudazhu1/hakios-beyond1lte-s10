@@ -2476,6 +2476,34 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     nm_m1_destroy_samplers(ssamp, nsamp);
     nm_m1_destroy_samplers(vsamp, nvsamp);
     if (rc != 0) {
+        static unsigned nm1050_diag_n;
+        if (nm1050_diag_n < 4u) {
+            nm1050_diag_n++;
+            fprintf(stderr, "nm-g1050: render_draw failed vs=%s fs=%s fs_bufs=%u(flag=%u) extra_ubos=%u fu=%u vu=%u\n",
+                    vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?",
+                    (bundle->flags & NM_V2_DRAW_BUNDLE_FS_BUFFERS) ? bundle->fs_buffer_count : 0u,
+                    (bundle->flags & NM_V2_DRAW_BUNDLE_FS_BUFFERS) ? 1u : 0u,
+                    bundle->extra_ubo_count, fu_count, vu_count);
+            if ((bundle->flags & NM_V2_DRAW_BUNDLE_FS_BUFFERS) && bundle->fs_buffers) {
+                for (uint32_t di = 0; di < bundle->fs_buffer_count && di < 32u; di++) {
+                    const NmV2BufferBindingDesc *bd = &bundle->fs_buffers[di];
+                    fprintf(stderr, "nm-g1050: fs_buf[%u] idx=%u tok=%llu off=%llu size=%llu\n", di,
+                            bd->index, (unsigned long long)bd->token_id,
+                            (unsigned long long)bd->offset, (unsigned long long)bd->size_bytes);
+                }
+            }
+            for (uint32_t di = 0; bundle->extra_ubos && di < bundle->extra_ubo_count && di < 16u; di++) {
+                const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[di];
+                fprintf(stderr, "nm-g1050: extra_ubo[%u] stage=%u ubo_idx=%u buf_id=%llu off=%llu size=%llu\n", di,
+                        ub->stage, ub->ubo_idx, (unsigned long long)ub->buf_id,
+                        (unsigned long long)ub->offset, (unsigned long long)ub->size_bytes);
+            }
+            fprintf(stderr, "nm-g1050: fubufs:");
+            for (uint32_t di = 0; di < 16u; di++) if (fubufs[di]) fprintf(stderr, " %u(off=%zu)", di, futab[di].offset);
+            fprintf(stderr, " | vubufs:");
+            for (uint32_t di = 0; di < 16u; di++) if (vubufs[di]) fprintf(stderr, " %u(off=%zu)", di, vutab[di].offset);
+            fprintf(stderr, "\n");
+        }
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");
         return NM_V2_ERR_BACKEND;

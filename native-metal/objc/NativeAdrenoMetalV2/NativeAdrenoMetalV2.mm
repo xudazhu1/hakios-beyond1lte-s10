@@ -37604,12 +37604,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                           BOOL forceAll,
                                           BOOL *outPrepared) -> BOOL {
             if (count == 0u) return YES;
-            if (!forceAll && (dirtyBufMask & refBufMask) == 0u) return YES;
+            /* gl1050: the Mali stub rebuilds rwa_draw on every commit_draw_bundle, so every
+             * draw must carry the full direct-UBO set. The Adreno backend only needs the dirty
+             * slots because its descriptor pool persists; AIR does not. */
             constexpr uint64_t kMaxDirectUboBytes = 524272ULL;
             _slots->scratchPhysAcc.clear();
             for (uint32_t i = 0u; i < count && i < kNMV2MaxDirectUbos; ++i) {
                 const NMV2DirectUboSlot &u = slots[i];
-                const BOOL uDirty = forceAll ||
+                const BOOL uDirty = YES ||
+                    forceAll ||
                     (u.bufIndex < 32u && ((dirtyBufMask & (1u << u.bufIndex)) != 0u)) ||
                     (u.isArgbufPtr && u.dynBufIndex < 32u && ((dirtyBufMask & (1u << u.dynBufIndex)) != 0u));
                 if (!uDirty) continue;
@@ -38039,6 +38042,41 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
         if (rc != NM_V2_OK) {
 #ifdef HAKIOS_NATIVE_METAL_PORT
+            {
+                static std::atomic<uint32_t> sNm1050Diag{0};
+                if (sNm1050Diag.fetch_add(1u, std::memory_order_relaxed) < 3u) {
+                    const char *nmWhy0 = nm_v2_mali_last_error();
+                    fprintf(stderr, "nm-g1050: commit_draw_bundle rc=%d why=%s pipe_dirty=%d fs_du=%u vs_du=%u fs_bufs=%u fs_mask=0x%x fs_dirty=0x%x\n",
+                            (int)rc, (nmWhy0 && nmWhy0[0]) ? nmWhy0 : "(none)",
+                            (int)pipelineJustChanged, (unsigned)_pipeline->_fsDirectUboCount,
+                            (unsigned)_pipeline->_vsDirectUboCount, (unsigned)fsBufDescCount,
+                            (unsigned)_fsBufMask, (unsigned)_fsDirectUboDirtyBufMask);
+                    for (uint32_t di = 0u; di < _pipeline->_fsDirectUboCount && di < kNMV2MaxDirectUbos; ++di) {
+                        const NMV2DirectUboSlot &du = _pipeline->_fsDirectUbos[di];
+                        fprintf(stderr, "nm-g1050: fsdu[%u] uboIdx=%u bufIndex=%u argbuf=%u\n",
+                                (unsigned)di, (unsigned)du.uboIdx, (unsigned)du.bufIndex, (unsigned)du.isArgbufPtr);
+                    }
+                    for (uint32_t di = 0u; di < fsBufDescCount; ++di) {
+                        fprintf(stderr, "nm-g1050: fsbuf[%u] index=%u tok=%llu off=%llu size=%llu\n",
+                                (unsigned)di, (unsigned)fsBufDescs[di].index,
+                                (unsigned long long)fsBufDescs[di].token_id,
+                                (unsigned long long)fsBufDescs[di].offset,
+                                (unsigned long long)fsBufDescs[di].size_bytes);
+                    }
+                    for (uint32_t bi = 0u; bi < 8u && bi < kNMV2MaxComputeBufferSlots; ++bi) {
+                        __unsafe_unretained NMV2Buffer *b0 = _slots->fragmentBuffers[bi];
+                        __unsafe_unretained NMV2TransientBO *t0 = _slots->fragmentTransientBuffers[bi];
+                        if (b0 || t0) {
+                            const NmV2ResourceInfo *r0 = b0 ? &b0->_res : &t0->_res;
+                            fprintf(stderr, "nm-g1050: fslot[%u] %s tok=%llu off=%llu size=%llu\n",
+                                    (unsigned)bi, b0 ? "buf" : "transient",
+                                    (unsigned long long)r0->token_id,
+                                    (unsigned long long)_slots->fragmentOffsets[bi],
+                                    (unsigned long long)_slots->fragmentSizes[bi]);
+                        }
+                    }
+                }
+            }
             const char *nmWhy = nm_v2_mali_last_error();
             NSString *nmMsg = (nmWhy && nmWhy[0])
                 ? [NSString stringWithFormat:@"nm_v2_batch_commit_draw_bundle failed: %s", nmWhy]
