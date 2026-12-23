@@ -2588,16 +2588,23 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_UNSUPPORTED;
         }
     }
+    /* gl1055: the frontend's cached-PSO path (v448) only initialises the few header
+     * fields (flags, extra_ubo_count, cached_pso) and cached_*; it leaves pipe_desc and
+     * mrt_ext as stack garbage because the adrene Rust backend does not read them when
+     * cached_pso is set.  Never touch those uninitialised pointers on the cached path:
+     * use our deep-copied descriptor instead. */
     const NmV2CachedRenderPipeline *cps = bundle->cached_pso;
-    const NmV2RenderPipelineDesc *pd = bundle->pipe_desc
-        ? bundle->pipe_desc : (cps ? &cps->desc : NULL);
+    const NmV2RenderPipelineDesc *pd = cps ? &cps->desc : bundle->pipe_desc;
     if (pd) {
         b->pipe_vs_token = pd->vs_token_id;
         b->pipe_fs_token = pd->fs_token_id;
         b->has_pipe = 1;
     }
-    if (bundle->mrt_ext) b->pipe_mrt = *bundle->mrt_ext;
-    else if (cps && cps->has_mrt) b->pipe_mrt = cps->mrt;
+    if (cps) {
+        if (cps->has_mrt) b->pipe_mrt = cps->mrt;
+    } else if (bundle->mrt_ext) {
+        b->pipe_mrt = *bundle->mrt_ext;
+    }
     if (bundle->flags & NM_V2_DRAW_BUNDLE_BLEND_COLOR) {
         for (unsigned k = 0; k < 4u; k++) b->blend_color[k] = bundle->blend_color[k];
         b->has_blend_color = 1;
@@ -2717,8 +2724,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         shape.color_format[i] = ce.pixel_format ? ce.pixel_format : 70u;
     }
     {
-        const NmV2RenderPipelineMrtExt *me = bundle->mrt_ext;
-        if (!me && b->has_pipe) me = &b->pipe_mrt;
+        const NmV2RenderPipelineMrtExt *me = cps ? (cps->has_mrt ? &cps->mrt : NULL)
+                                                 : bundle->mrt_ext;
+        if (!me && !cps && b->has_pipe) me = &b->pipe_mrt;
         if (me) {
             for (uint32_t i = 0; i < ncol; i++) {
                 struct rwa_color_blend *cb = &shape.color_blend[i];
@@ -2766,14 +2774,18 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         const NmV2VertexBindingDesc *vb_src = NULL;
         const NmV2VertexAttrDesc *va_src = NULL;
         uint32_t vb_n = 0u, va_n = 0u;
-        if (bundle->vertex_binding_count && bundle->vertex_bindings) {
+        /* gl1055: v448 leaves every bundle field that is not gated by flags uninitialised;
+         * only read the vertex descriptor fields when VERTEX_BUFFERS is set (in the cached
+         * PSO path only the header fields and cached_pso are written). */
+        const int has_vbuf = (bundle->flags & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0;
+        if (has_vbuf && bundle->vertex_binding_count && bundle->vertex_bindings) {
             vb_src = bundle->vertex_bindings;
             vb_n = bundle->vertex_binding_count;
         } else if (b->vb_count && b->vbs[0].token_id) {
             vb_src = b->vbs;
             vb_n = b->vb_count;
         }
-        if (bundle->vertex_attr_count && bundle->vertex_attrs) {
+        if (has_vbuf && bundle->vertex_attr_count && bundle->vertex_attrs) {
             va_src = bundle->vertex_attrs;
             va_n = bundle->vertex_attr_count;
         } else if (b->vb_attr_count) {
