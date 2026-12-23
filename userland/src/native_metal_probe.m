@@ -13,6 +13,7 @@
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
@@ -176,6 +177,13 @@ static int nm_probe_draw_texture(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
     [tgt getBytes:outPx bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
     return 1;
 }
+
+/* gl1043: private MTLDevice method CAMetalLayer uses to wrap an IOSurface as a drawable. */
+@protocol NMIOSurfaceTextureDevice <NSObject>
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane;
+@end
 
 @interface NMProbeViewController : UIViewController
 @property (nonatomic, strong) NSMutableString *logText;
@@ -3062,6 +3070,346 @@ render_cleanup:
                 }
             }
         }
+    }
+
+    // gl1043a: framebuffer fetch — hk_fbfetch_frag reads [[color(0)]] (the cleared target)
+    // and returns (g, b, r, 1), so clear (0.25, 0.5, 0.75) must come back as (0.5, 0.75, 0.25).
+    {
+        fe = nil;
+        id<MTLFunction> fsFb = [lib newFunctionWithName:@"hk_fbfetch_frag" constantValues:cv error:&fe];
+        MTLRenderPipelineDescriptor *pfb = [[MTLRenderPipelineDescriptor alloc] init];
+        pfb.vertexFunction = vs;
+        pfb.fragmentFunction = fsFb;
+        pfb.vertexDescriptor = vd;
+        pfb.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoFb = fsFb
+            ? [dev newRenderPipelineStateWithDescriptor:pfb error:&error] : nil;
+        id<MTLTexture> fbTex = [dev newTextureWithDescriptor:td];
+        if (!fsFb || !psoFb || !fbTex) {
+            [self nm_append:[NSString stringWithFormat:
+                @"fbfetch setup failed (fs %d pso %d tex %d; %@; mali: %@) -> METAL FB FETCH FAILED\n",
+                fsFb != nil, psoFb != nil, fbTex != nil,
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+        } else {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = fbTex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+            id<MTLCommandBuffer> cbf = [q commandBuffer];
+            id<MTLRenderCommandEncoder> ef = [cbf renderCommandEncoderWithDescriptor:rp];
+            if (!ef) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"fbfetch encoder = nil (mali: %@) -> METAL FB FETCH FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [ef setRenderPipelineState:psoFb];
+                [ef setVertexBuffer:vb offset:0 atIndex:0];
+                [ef drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ef endEncoding];
+                [cbf commit];
+                [cbf waitUntilCompleted];
+                error = cbf.error;
+                if (cbf.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"fbfetch status %lu error %@ (mali: %@) -> METAL FB FETCH FAILED\n",
+                        (unsigned long)cbf.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    uint8_t qfb[8 * 8 * 4];
+                    memset(qfb, 0, sizeof(qfb));
+                    [fbTex getBytes:qfb bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const uint8_t *fbg = &qfb[0];
+                    const uint8_t *fg = &qfb[(6 * 8 + 1) * 4];
+                    int bg_ok = fbg[0] >= 54 && fbg[0] <= 74 && fbg[1] >= 118 && fbg[1] <= 138 &&
+                                fbg[2] >= 180 && fbg[2] <= 202 && fbg[3] > 200;
+                    int fg_ok = fg[0] >= 112 && fg[0] <= 144 && fg[1] >= 174 && fg[1] <= 208 &&
+                                fg[2] >= 48 && fg[2] <= 82 && fg[3] > 200;
+                    int fb_ok = bg_ok && fg_ok;
+                    [self nm_append:[NSString stringWithFormat:
+                        @"fbfetch bg=%02x%02x%02x%02x tri=%02x%02x%02x%02x (bg %d fetch %d) -> %@\n",
+                        fbg[0], fbg[1], fbg[2], fbg[3], fg[0], fg[1], fg[2], fg[3],
+                        bg_ok, fg_ok,
+                        fb_ok ? @"METAL FB FETCH WORK" : @"METAL FB FETCH FAILED"]];
+                }
+            }
+        }
+    }
+
+    // gl1043b: indirect draws — both drawPrimitives:indirectBuffer: and
+    // drawIndexedPrimitives:...indirectBuffer: decode MTLDraw*IndirectArguments from the
+    // CPU-visible buffer and must draw the same RGB triangle as the direct forms.
+    {
+        const uint16_t indIdx[3] = { 0, 1, 2 };
+        const MTLDrawPrimitivesIndirectArguments indDirect = { 3, 1, 0, 0 };
+        const MTLDrawIndexedPrimitivesIndirectArguments indIndexed = { 3, 1, 0, 0, 0 };
+        id<MTLBuffer> idxIb = [dev newBufferWithBytes:indIdx length:sizeof(indIdx) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> indDb = [dev newBufferWithBytes:&indDirect length:sizeof(indDirect) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> indXb = [dev newBufferWithBytes:&indIndexed length:sizeof(indIndexed) options:MTLResourceStorageModeShared];
+        id<MTLTexture> indTexD = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> indTexI = [dev newTextureWithDescriptor:td];
+        if (!idxIb || !indDb || !indXb || !indTexD || !indTexI) {
+            [self nm_append:[NSString stringWithFormat:
+                @"indirect setup failed (idx %d args %d/%d tex %d/%d; mali: %@) -> METAL INDIRECT DRAW FAILED\n",
+                idxIb != nil, indDb != nil, indXb != nil, indTexD != nil, indTexI != nil,
+                nm_mali_backend_last_error()]];
+        } else {
+            // non-indexed pass
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = indTexD;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cbd = [q commandBuffer];
+            id<MTLRenderCommandEncoder> ed = [cbd renderCommandEncoderWithDescriptor:rpd];
+            BOOL passD = NO, passI = NO;
+            uint8_t qd[8 * 8 * 4], qi[8 * 8 * 4];
+            memset(qd, 0, sizeof(qd));
+            memset(qi, 0, sizeof(qi));
+            if (!ed) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"indirect direct encoder = nil (mali: %@) -> METAL INDIRECT DRAW FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [ed setRenderPipelineState:pso];
+                [ed setVertexBuffer:vb offset:0 atIndex:0];
+                [ed drawPrimitives:MTLPrimitiveTypeTriangle
+                    indirectBuffer:indDb
+              indirectBufferOffset:0];
+                [ed endEncoding];
+                [cbd commit];
+                [cbd waitUntilCompleted];
+                error = cbd.error;
+                if (cbd.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"indirect direct status %lu error %@ (mali: %@) -> METAL INDIRECT DRAW FAILED\n",
+                        (unsigned long)cbd.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    [indTexD getBytes:qd bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const uint8_t *dbg0 = &qd[0];
+                    const uint8_t *dr0 = &qd[(6 * 8 + 1) * 4];
+                    const uint8_t *dg0 = &qd[(6 * 8 + 6) * 4];
+                    const uint8_t *db0 = &qd[(1 * 8 + 4) * 4];
+                    int b0 = dbg0[0] < 24 && dbg0[1] < 24 && dbg0[2] < 24 && dbg0[3] > 200;
+                    int r0 = dr0[0] > dr0[1] + 40 && dr0[0] > dr0[2] + 40 && dr0[0] > 60;
+                    int g0 = dg0[1] > dg0[0] + 40 && dg0[1] > dg0[2] + 40 && dg0[1] > 60;
+                    int bl0 = db0[2] > db0[0] + 40 && db0[2] > db0[1] + 40 && db0[2] > 60;
+                    passD = (b0 && r0 && g0 && bl0);
+                    // indexed pass
+                    MTLRenderPassDescriptor *rpi = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpi.colorAttachments[0].texture = indTexI;
+                    rpi.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpi.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpi.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cbi = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> ei = [cbi renderCommandEncoderWithDescriptor:rpi];
+                    if (!ei) {
+                        [self nm_append:[NSString stringWithFormat:
+                            @"indirect indexed encoder = nil (mali: %@) -> METAL INDIRECT DRAW FAILED\n",
+                            nm_mali_backend_last_error()]];
+                    } else {
+                        [ei setRenderPipelineState:pso];
+                        [ei setVertexBuffer:vb offset:0 atIndex:0];
+                        [ei drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                       indexType:MTLIndexTypeUInt16
+                                     indexBuffer:idxIb
+                               indexBufferOffset:0
+                                indirectBuffer:indXb
+                          indirectBufferOffset:0];
+                        [ei endEncoding];
+                        [cbi commit];
+                        [cbi waitUntilCompleted];
+                        error = cbi.error;
+                        if (cbi.status != MTLCommandBufferStatusCompleted || error) {
+                            [self nm_append:[NSString stringWithFormat:
+                                @"indirect indexed status %lu error %@ (mali: %@) -> METAL INDIRECT DRAW FAILED\n",
+                                (unsigned long)cbi.status, error ? [error localizedDescription] : @"none",
+                                nm_mali_backend_last_error()]];
+                        } else {
+                            [indTexI getBytes:qi bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            const uint8_t *ibg0 = &qi[0];
+                            const uint8_t *ir0 = &qi[(6 * 8 + 1) * 4];
+                            const uint8_t *ig0 = &qi[(6 * 8 + 6) * 4];
+                            const uint8_t *ib0 = &qi[(1 * 8 + 4) * 4];
+                            int b1 = ibg0[0] < 24 && ibg0[1] < 24 && ibg0[2] < 24 && ibg0[3] > 200;
+                            int r1 = ir0[0] > ir0[1] + 40 && ir0[0] > ir0[2] + 40 && ir0[0] > 60;
+                            int g1 = ig0[1] > ig0[0] + 40 && ig0[1] > ig0[2] + 40 && ig0[1] > 60;
+                            int bl1 = ib0[2] > ib0[0] + 40 && ib0[2] > ib0[1] + 40 && ib0[2] > 60;
+                            passI = (b1 && r1 && g1 && bl1);
+                            [self nm_append:[NSString stringWithFormat:
+                                @"indirect direct=%02x%02x%02x%02x/%d indexed=%02x%02x%02x%02x/%d -> %@\n",
+                                dr0[0], dr0[1], dr0[2], dr0[3], passD,
+                                ir0[0], ir0[1], ir0[2], ir0[3], passI,
+                                (passD && passI) ? @"METAL INDIRECT DRAW WORK" : @"METAL INDIRECT DRAW FAILED"]];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // gl1043c: IOSurface-backed texture — newTextureWithDescriptor:iosurface:plane: must
+    // import the existing surface memory (NM_RES_EXTERNAL_IOSURFACE) and GPU writes must be
+    // visible in the IOSurface's CPU view without a copy.
+    {
+        IOSurfaceRef surf = NULL;
+        id<MTLTexture> isoTex = nil;
+        NSDictionary *props = @{
+            (__bridge NSString *)kIOSurfaceWidth: @8,
+            (__bridge NSString *)kIOSurfaceHeight: @8,
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @32,
+            (__bridge NSString *)kIOSurfaceAllocSize: @256,
+            (__bridge NSString *)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+        };
+        surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (surf) {
+            MTLTextureDescriptor *idsc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:8 height:8 mipmapped:NO];
+            idsc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            idsc.storageMode = MTLStorageModeShared;
+            if ([dev respondsToSelector:@selector(newTextureWithDescriptor:iosurface:plane:)]) {
+                isoTex = [(id<NMIOSurfaceTextureDevice>)dev newTextureWithDescriptor:idsc
+                                                                          iosurface:surf plane:0];
+            }
+        }
+        if (!surf || !isoTex) {
+            [self nm_append:[NSString stringWithFormat:
+                @"iosurface setup failed (surf %d tex %d; mali: %@) -> METAL IOSURFACE RENDER FAILED\n",
+                surf != NULL, isoTex != nil, nm_mali_backend_last_error()]];
+        } else {
+            void *isBase = NULL;
+            IOSurfaceLock(surf, 0, NULL);
+            isBase = IOSurfaceGetBaseAddress(surf);
+            if (isBase) memset(isBase, 0, IOSurfaceGetAllocSize(surf));
+            IOSurfaceUnlock(surf, 0, NULL);
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = isoTex;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cbi = [q commandBuffer];
+            id<MTLRenderCommandEncoder> ei = [cbi renderCommandEncoderWithDescriptor:rpd];
+            if (!ei) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"iosurface encoder = nil (mali: %@) -> METAL IOSURFACE RENDER FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [ei setRenderPipelineState:pso];
+                [ei setVertexBuffer:vb offset:0 atIndex:0];
+                [ei drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ei endEncoding];
+                [cbi commit];
+                [cbi waitUntilCompleted];
+                error = cbi.error;
+                if (cbi.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"iosurface status %lu error %@ (mali: %@) -> METAL IOSURFACE RENDER FAILED\n",
+                        (unsigned long)cbi.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+                    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+                    if (!base) {
+                        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+                        [self nm_append:@"iosurface base address = NULL -> METAL IOSURFACE RENDER FAILED\n"];
+                    } else {
+                        const uint8_t *ir = base + (6 * 8 + 1) * 4;
+                        const uint8_t *ig = base + (6 * 8 + 6) * 4;
+                        const uint8_t *ib = base + (1 * 8 + 4) * 4;
+                        int r_ok = ir[2] > ir[0] + 40 && ir[2] > ir[1] + 40 && ir[2] > 60 && ir[3] > 200;
+                        int g_ok = ig[1] > ig[0] + 40 && ig[1] > ig[2] + 40 && ig[1] > 60 && ig[3] > 200;
+                        int b_ok = ib[0] > ib[2] + 40 && ib[0] > ib[1] + 40 && ib[0] > 60 && ib[3] > 200;
+                        int ios_ok = r_ok && g_ok && b_ok;
+                        [self nm_append:[NSString stringWithFormat:
+                            @"iosurface px61=%02x%02x%02x%02x px66=%02x%02x%02x%02x px41=%02x%02x%02x%02x (b %d g %d r %d bgra) -> %@\n",
+                            ir[0], ir[1], ir[2], ir[3], ig[0], ig[1], ig[2], ig[3],
+                            ib[0], ib[1], ib[2], ib[3], b_ok, g_ok, r_ok,
+                            ios_ok ? @"METAL IOSURFACE RENDER WORK" : @"METAL IOSURFACE RENDER FAILED"]];
+                        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+                    }
+                }
+            }
+        }
+        if (surf) CFRelease(surf);
+    }
+
+    // gl1043d: CAMetalLayer — nextDrawable must return an IOSurface-backed drawable the
+    // device can render into (runs last: if CoreAnimation's side trips, earlier rows exist).
+    {
+        BOOL camtlOk = NO;
+        NSString *camtlWhy = nil;
+        uint8_t cr = 0, cg = 0, cbv = 0, ca = 0;
+        BOOL haveDrawable = NO, haveTex = NO, haveSurf = NO;
+        @try {
+            CAMetalLayer *ml = [[CAMetalLayer alloc] init];
+            ml.device = dev;
+            ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            ml.framebufferOnly = NO;
+            ml.drawableSize = CGSizeMake(8, 8);
+            if ([ml respondsToSelector:@selector(setAllowsNextDrawableTimeout:)]) {
+                ml.allowsNextDrawableTimeout = YES;
+            }
+            id<CAMetalDrawable> dr = [ml nextDrawable];
+            haveDrawable = (dr != nil);
+            if (dr) {
+                id<MTLTexture> ctex = dr.texture;
+                haveTex = (ctex != nil);
+                if (ctex) {
+                    haveSurf = (ctex.iosurface != NULL);
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = ctex;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cbc = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> ec = [cbc renderCommandEncoderWithDescriptor:rpd];
+                    if (!ec) {
+                        camtlWhy = [NSString stringWithFormat:@"encoder nil (mali: %@)", nm_mali_backend_last_error()];
+                    } else {
+                        [ec setRenderPipelineState:pso];
+                        [ec setVertexBuffer:vb offset:0 atIndex:0];
+                        [ec drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [ec endEncoding];
+                        [dr present];
+                        [cbc commit];
+                        [cbc waitUntilCompleted];
+                        if (cbc.status != MTLCommandBufferStatusCompleted || cbc.error) {
+                            camtlWhy = [NSString stringWithFormat:@"status %lu error %@ (mali: %@)",
+                                        (unsigned long)cbc.status,
+                                        cbc.error ? cbc.error.localizedDescription : @"none",
+                                        nm_mali_backend_last_error()];
+                        } else {
+                            uint8_t qc[8 * 8 * 4];
+                            memset(qc, 0, sizeof(qc));
+                            [ctex getBytes:qc bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            const uint8_t *p1 = &qc[(6 * 8 + 1) * 4];
+                            const uint8_t *p2 = &qc[(6 * 8 + 6) * 4];
+                            const uint8_t *p3 = &qc[(1 * 8 + 4) * 4];
+                            cr = p1[2]; cg = p2[1]; cbv = p3[0]; ca = p1[3];
+                            int r_ok = p1[2] > p1[0] + 40 && p1[2] > p1[1] + 40 && p1[2] > 60 && p1[3] > 200;
+                            int g_ok = p2[1] > p2[0] + 40 && p2[1] > p2[2] + 40 && p2[1] > 60 && p2[3] > 200;
+                            int b_ok = p3[0] > p3[2] + 40 && p3[0] > p3[1] + 40 && p3[0] > 60 && p3[3] > 200;
+                            camtlOk = r_ok && g_ok && b_ok;
+                        }
+                    }
+                } else {
+                    camtlWhy = @"drawable.texture nil";
+                }
+            } else {
+                camtlWhy = @"nextDrawable nil";
+            }
+        } @catch (NSException *ex) {
+            camtlWhy = [NSString stringWithFormat:@"exception %@: %@", ex.name, ex.reason];
+            camtlOk = NO;
+        }
+        [self nm_append:[NSString stringWithFormat:
+            @"cametallayer drawable=%d tex=%d iosurf=%d rgb=%02x%02x%02x/%02x%s%@ -> %@\n",
+            haveDrawable, haveTex, haveSurf, cr, cg, cbv, ca,
+            camtlWhy ? " why=" : "", camtlWhy ?: @"",
+            camtlOk ? @"METAL CAMETAL LAYER WORK" : @"METAL CAMETAL LAYER FAILED"]];
     }
 }
 

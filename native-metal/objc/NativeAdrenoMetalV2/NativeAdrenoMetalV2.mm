@@ -38330,7 +38330,6 @@ regularIndexed:
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
     if (!ind) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
@@ -38347,23 +38346,24 @@ regularIndexed:
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    if (ind->_physRange.byteExtent != 0ULL) {
-        _slots->scratchPhysAcc.clear();
-        nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 16ULL, NO);
-        if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
-    }
-    nm_v2_cb_retain_fast(_cmdBuf, ind);
-    const int32_t rc = nm_v2_batch_draw_primitives_indirect(
-        _cmdBuf->_batch, pt,
-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
-        (uint64_t)indirectBufferOffset, 1u, 16u);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_primitives_indirect failed"];
+    // gl1043: the Mali stub renders eagerly and has no command stream for indirect args,
+    // so decode MTLDrawPrimitivesIndirectArguments (vertexCount, instanceCount, vertexStart,
+    // baseInstance) from the buffer's CPU mapping and issue the equivalent direct draw.
+    const uint8_t *bytes = ind->_noCopyPtr ? (const uint8_t *)ind->_noCopyPtr
+                                           : (const uint8_t *)ind->_res.cpu_ptr;
+    if (!bytes) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"drawPrimitives indirectBuffer has no CPU mapping on the Mali backend"];
         return;
     }
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    uint32_t args[4];
+    memcpy(args, bytes + indirectBufferOffset, sizeof(args));
+    if (args[0] == 0 || args[1] == 0) return;
+    [self drawPrimitives:primitiveType
+             vertexStart:(NSUInteger)args[2]
+             vertexCount:(NSUInteger)args[0]
+           instanceCount:(NSUInteger)args[1]
+            baseInstance:(NSUInteger)args[3]];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -38372,7 +38372,6 @@ regularIndexed:
             indexBufferOffset:(NSUInteger)indexBufferOffset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
     if (!ib || !ind) {
@@ -38398,35 +38397,33 @@ regularIndexed:
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
-    if (ib->_physRange.byteExtent != 0ULL || ind->_physRange.byteExtent != 0ULL) {
-        _slots->scratchPhysAcc.clear();
-        if (ib->_physRange.byteExtent != 0ULL) {
-            nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ib, (uint64_t)indexBufferOffset, (uint64_t)(ib->_length - indexBufferOffset), NO);
-        }
-        if (ind->_physRange.byteExtent != 0ULL) {
-            nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, ind, (uint64_t)indirectBufferOffset, 20ULL, NO);
-        }
-        if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
-    }
-    nm_v2_cb_retain_fast(_cmdBuf, ib);
-    nm_v2_cb_retain_fast(_cmdBuf, ind);
-    uint32_t prFlags = 0u;
-    if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
-    if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
-        _cmdBuf->_batch, pt,
-        ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
-        (uint64_t)indexBufferOffset, it,
-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
-        (uint64_t)indirectBufferOffset, 1u, 20u,
-        prFlags, _primitiveRestartIndex);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
+    // gl1043: decode MTLDrawIndexedPrimitivesIndirectArguments (indexCount, instanceCount,
+    // indexStart, baseVertex, baseInstance) on the CPU and issue the direct indexed draw.
+    // indexStart is in index elements (added to indexBufferOffset, which is in bytes).
+    const uint8_t *bytes = ind->_noCopyPtr ? (const uint8_t *)ind->_noCopyPtr
+                                           : (const uint8_t *)ind->_res.cpu_ptr;
+    if (!bytes) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"drawIndexedPrimitives indirectBuffer has no CPU mapping on the Mali backend"];
         return;
     }
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    uint32_t args[5];
+    memcpy(args, bytes + indirectBufferOffset, sizeof(args));
+    if (args[0] == 0 || args[1] == 0) return;
+    const NSUInteger idxSize = (it == NM_INDEX_TYPE_UINT32) ? 4u : 2u;
+    const NSUInteger idxOff = indexBufferOffset + (NSUInteger)args[2] * idxSize;
+    if (idxOff < indexBufferOffset || idxOff >= ib->_length) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirect indexStart out of indexBuffer bounds"];
+        return;
+    }
+    [self drawIndexedPrimitives:primitiveType
+                     indexCount:(NSUInteger)args[0]
+                      indexType:indexType
+                    indexBuffer:indexBuffer
+              indexBufferOffset:idxOff
+                  instanceCount:(NSUInteger)args[1]
+                     baseVertex:(NSInteger)(int32_t)args[3]
+                   baseInstance:(NSUInteger)args[4]];
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {

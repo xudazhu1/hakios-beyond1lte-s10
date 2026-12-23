@@ -16,6 +16,7 @@
  * header this stub includes does not pull them in. */
 #define NM_RES_TEXTURE_2D   2u
 #define NM_RES_TEXTURE_VIEW 3u
+#define NM_RES_EXTERNAL_IOSURFACE 5u
 #define NM_LOAD_ACTION_DONT_CARE 0u
 #define NM_LOAD_ACTION_LOAD      1u
 #define NM_LOAD_ACTION_CLEAR     2u
@@ -176,6 +177,7 @@ struct NmM1ResEntry {
     uint32_t rwa_type;      /* rwa_texture_shape.type (RWA_TYPE_* numbering) */
     uint32_t depth;         /* MTLTextureType3D depth, otherwise 1 */
     uint32_t array_layers;  /* arrayLength for arrays/cube arrays, otherwise 1 */
+    int owns_ptr;           /* 1 when ptr is our malloc (free it), 0 for rwa_buffer/IOSurface memory */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -239,14 +241,16 @@ static void *nm_m1_alloc_aligned(uint64_t size) {
 static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                                     uint32_t width, uint32_t height, uint32_t stride_bytes,
                                     uint16_t pixel_format, uint16_t layout, uint16_t flags,
-                                    NmV2ResourceInfo *out_res) {
+                                    uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
     if (!out_res) return NM_V2_ERR_INVALID_ARG;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
     const uint64_t real_size = size_bytes ? size_bytes : 4096u;
+    const int is_external = (kind == NM_RES_EXTERNAL_IOSURFACE);
     void *p = NULL;
+    int owns_ptr = 0;
     struct rwa_buffer *rb = NULL;
     struct rwa_texture *tex = NULL;
-    if ((kind == NM_RES_TEXTURE_2D || kind == NM_RES_TEXTURE_VIEW) &&
+    if ((kind == NM_RES_TEXTURE_2D || kind == NM_RES_TEXTURE_VIEW || is_external) &&
         pixel_format != 0 && width != 0 && height != 0 &&
         di && di->rwa && g_nm_rwa.ok && g_nm_rwa.texture_create) {
         struct rwa_texture_shape ts;
@@ -263,10 +267,18 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         char e[200] = {};
         tex = g_nm_rwa.texture_create(di->rwa, &ts, e, sizeof(e));
         if (tex) {
-            p = nm_m1_alloc_aligned(real_size);
-            if (!p) {
-                g_nm_rwa.texture_destroy(tex);
-                return NM_V2_ERR_BACKEND;
+            if (is_external && host_import_addr) {
+                /* gl1043: IOSurface memory belongs to the caller; ent->ptr is the
+                 * plane's CPU view, written back after renders and never freed here. */
+                p = (void *)(uintptr_t)host_import_addr;
+                owns_ptr = 0;
+            } else {
+                p = nm_m1_alloc_aligned(real_size);
+                if (!p) {
+                    g_nm_rwa.texture_destroy(tex);
+                    return NM_V2_ERR_BACKEND;
+                }
+                owns_ptr = 1;
             }
         } else if (e[0]) {
             snprintf(di->last_error, sizeof(di->last_error),
@@ -277,7 +289,12 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
     if (!tex) {
         /* Non-texture resource, or a texture shape rwa refused: keep the M1 rwa_buffer
          * backing so buffers/compute and boot UI keep working unchanged. */
-        if (di && di->rwa && g_nm_rwa.ok && g_nm_rwa.buffer_create) {
+        if (is_external && host_import_addr) {
+            /* IOSurface-backed MTLBuffer (NM_FMT_NONE): the CPU view is the surface
+             * itself; no rwa_buffer is needed on the Mali stub. */
+            p = (void *)(uintptr_t)host_import_addr;
+            owns_ptr = 0;
+        } else if (di && di->rwa && g_nm_rwa.ok && g_nm_rwa.buffer_create) {
             char e[200] = {};
             rb = g_nm_rwa.buffer_create(di->rwa, (size_t)real_size, e, sizeof(e));
             if (rb) {
@@ -290,6 +307,7 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         if (!p) {
             p = nm_m1_alloc_aligned(size_bytes);
             if (!p) return NM_V2_ERR_BACKEND;
+            owns_ptr = 1;
         }
     }
     pthread_mutex_lock(&g_nm_m1_lock);
@@ -314,6 +332,7 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         ent->rwa_type = 2u;
         ent->depth = 1u;
         ent->array_layers = 1u;
+        ent->owns_ptr = owns_ptr;
     }
     uint64_t va = g_nm_m1_va;
     uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
@@ -336,10 +355,11 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
 
 static int32_t nm_m1_make_res(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                               uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
-                              uint32_t stride_bytes, uint16_t flags, NmV2ResourceInfo *out_res) {
+                              uint32_t stride_bytes, uint16_t flags, uint64_t host_import_addr,
+                              NmV2ResourceInfo *out_res) {
     (void)align_bytes;
     return nm_m1_alloc_resource(dev, kind, size_bytes, width, height, stride_bytes,
-                                pixel_format, layout, flags, out_res);
+                                pixel_format, layout, flags, host_import_addr, out_res);
 }
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev) {
@@ -399,39 +419,51 @@ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_press
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev) { (void)dev; return 0; }
 int32_t nm_v2_resource_wait_idle(NmV2Device *dev, uint64_t timeout_ns, uint32_t token_gen, uint16_t token_kind, uint16_t token_flags, uint64_t token_id) { (void)dev; (void)timeout_ns; (void)token_gen; (void)token_kind; (void)token_flags; (void)token_id; return NM_V2_OK; }
 
+static int nm_m1_find_entry(uint64_t token, struct NmM1ResEntry *out);
+
 int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                                 uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
                                 uint32_t stride_bytes, uint64_t host_import_addr, uint32_t gpu_access_mask,
                                 uint32_t *out_gpu_access_mask, NmV2ResourceInfo *out_res) {
-    (void)host_import_addr; if (out_gpu_access_mask) *out_gpu_access_mask = gpu_access_mask;
-    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, out_res);
+    if (out_gpu_access_mask) *out_gpu_access_mask = gpu_access_mask;
+    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
 }
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                              uint16_t pixel_format, uint32_t width, uint32_t height, uint32_t stride_bytes,
                              uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
-    (void)host_import_addr;
-    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, 0u, width, height, stride_bytes, 0u, out_res);
+    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, 0u, width, height, stride_bytes, 0u, host_import_addr, out_res);
 }
 int32_t nm_v2_resource_alloc_with_layout(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                                          uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
                                          uint32_t stride_bytes, uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
-    (void)host_import_addr;
-    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, out_res);
+    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
 }
 int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t parent_gen, uint16_t parent_kind,
                                    uint16_t parent_flags, uint16_t view_kind, uint64_t byte_offset,
                                    uint64_t view_size_bytes, uint16_t pixel_format, uint32_t width,
                                    uint32_t height, uint32_t stride_bytes, NmV2ResourceInfo *out_res) {
-    (void)parent_id; (void)parent_gen; (void)parent_kind; (void)parent_flags; (void)byte_offset;
-    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u, width, height, stride_bytes, 0u, out_res);
+    (void)parent_gen; (void)parent_kind; (void)parent_flags;
+    uint64_t host = 0;
+    if (view_kind == NM_RES_EXTERNAL_IOSURFACE) {
+        struct NmM1ResEntry pe;
+        if (!nm_m1_find_entry(parent_id, &pe) || !pe.ptr) return NM_V2_ERR_INVALID_ARG;
+        host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
+    }
+    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u, width, height, stride_bytes, 0u, host, out_res);
 }
 int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev, uint64_t parent_id, uint32_t parent_gen,
                                                uint16_t parent_kind, uint16_t parent_flags, uint16_t view_kind,
                                                uint16_t view_layout, uint64_t byte_offset, uint64_t view_size_bytes,
                                                uint16_t pixel_format, uint32_t width, uint32_t height,
                                                uint32_t stride_bytes, NmV2ResourceInfo *out_res) {
-    (void)parent_id; (void)parent_gen; (void)parent_kind; (void)parent_flags; (void)byte_offset;
-    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout, width, height, stride_bytes, 0u, out_res);
+    (void)parent_gen; (void)parent_kind; (void)parent_flags;
+    uint64_t host = 0;
+    if (view_kind == NM_RES_EXTERNAL_IOSURFACE) {
+        struct NmM1ResEntry pe;
+        if (!nm_m1_find_entry(parent_id, &pe) || !pe.ptr) return NM_V2_ERR_INVALID_ARG;
+        host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
+    }
+    return nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout, width, height, stride_bytes, 0u, host, out_res);
 }
 int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev, uint64_t heap_id, uint32_t heap_gen, uint16_t heap_kind,
                                      uint16_t heap_flags, uint16_t res_kind, uint64_t byte_offset,
@@ -439,18 +471,20 @@ int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev, uint64_t heap_id, uint32_t
                                      uint16_t layout, uint32_t width, uint32_t height, uint32_t stride_bytes,
                                      NmV2ResourceInfo *out_res) {
     (void)heap_id; (void)heap_gen; (void)heap_kind; (void)heap_flags; (void)byte_offset;
-    return nm_m1_make_res(dev, res_kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, out_res);
+    return nm_m1_make_res(dev, res_kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, 0ull, out_res);
 }
 static void nm_m1_free_res(uint64_t token) {
     struct rwa_buffer *rb = NULL;
     struct rwa_texture *tex = NULL;
     void *ptr = NULL;
+    int owns_ptr = 0;
     pthread_mutex_lock(&g_nm_m1_lock);
     for (unsigned i = 0; i < g_nm_m1_nres; i++) {
         if (g_nm_m1_res[i].token == token) {
             ptr = g_nm_m1_res[i].ptr;
             rb = g_nm_m1_res[i].rwa;
             tex = g_nm_m1_res[i].tex;
+            owns_ptr = g_nm_m1_res[i].owns_ptr;
             g_nm_m1_res[i] = g_nm_m1_res[--g_nm_m1_nres];
             break;
         }
@@ -458,10 +492,10 @@ static void nm_m1_free_res(uint64_t token) {
     pthread_mutex_unlock(&g_nm_m1_lock);
     if (tex) {
         if (g_nm_rwa.ok && g_nm_rwa.texture_destroy) g_nm_rwa.texture_destroy(tex);
-        free(ptr);
+        if (owns_ptr) free(ptr);
     } else if (rb && g_nm_rwa.ok && g_nm_rwa.buffer_destroy) {
         g_nm_rwa.buffer_destroy(rb);
-    } else {
+    } else if (owns_ptr) {
         free(ptr);
     }
 }

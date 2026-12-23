@@ -80,10 +80,23 @@ for name, data in entries:
         data = new_loader
         print('loader.efi: 替换为 %s（%d 字节，与原条目等长）' % (loader_path, len(data)))
     if name == b'cmdline':
+        orig_len = len(data)
         if b'autounlock=' in data:
             toks = [t for t in data.rstrip(b'\0').decode('ascii').split() if not t.startswith('autounlock=')]
             data = ' '.join(toks).encode('ascii') + b'\0'
             print('cmdline: 去掉 autounlock=（不再开机自动解锁）')
+        # gl1043: 去掉冗余/默认项，给后续 boot-arg 腾出空间：
+        #   torch=3    S10 的 hakios.s2mpb02_torch.c 默认 steps 即 3 (8 chars with space)
+        #   ax_rt=0/ax_rm=0  inject_sb.c 的降低透明度/减弱动态效果强制开关，默认即关 (15 chars)
+        drop = {b'ax_rt=0', b'ax_rm=0', b'torch=3'}
+        toks = data.rstrip(b'\0').split()
+        kept = [t for t in toks if t not in drop]
+        if len(kept) != len(toks):
+            s = b' '.join(kept)
+            if len(s) > 527:
+                sys.exit('cmdline exceeds 527 characters after removing redundant tokens: %d' % len(s))
+            print('cmdline: 去掉 ax_rt=0/ax_rm=0/torch=3 (%d chars)' % len(s))
+            data = s + b'\0'
         if shub:
             # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
             data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
@@ -119,6 +132,12 @@ for name, data in entries:
                 sys.exit('cmdline exceeds 527 characters (607 boot line less the loader prefix): %d' % len(s))
             data = s.encode('ascii') + b'\0'
             print('cmdline: + %s (%d chars)' % (extra_cmd, len(s)))
+        # Keep the payload entry's original size (528 bytes) so every following entry
+        # stays at the same offset as in the base image.
+        if len(data) < orig_len:
+            data = data + b'\0' * (orig_len - len(data))
+        elif len(data) > orig_len:
+            sys.exit('cmdline entry grew beyond its original %d bytes' % orig_len)
     rebuilt.append((name, data))
 if not found:
     sys.exit('基底 payload 里没有 kernel 条目')
