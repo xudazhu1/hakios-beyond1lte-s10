@@ -15,11 +15,57 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "air_metal.h"
+
 extern void setprogname(const char *name);
+extern const void *nm_probe_extract_bitcode(const void *metallib, size_t length,
+                                            const char *function_name, size_t *out_length);
+
+/* Real Mali execution API loaded from libhakiosair.dylib (M3). */
+static struct {
+    void *handle;
+    int ok;
+    struct rwa_device *(*device_open)(char *, size_t);
+    void (*device_close)(struct rwa_device *);
+    const char *(*device_name)(struct rwa_device *);
+    struct rwa_buffer *(*buffer_create)(struct rwa_device *, size_t, char *, size_t);
+    void *(*buffer_map)(struct rwa_buffer *);
+    void (*buffer_destroy)(struct rwa_buffer *);
+    struct rwa_compute *(*compute_create)(struct rwa_device *, const void *, size_t, const char *,
+                                          struct rwa_compute_info *, char *, size_t);
+    void (*compute_destroy)(struct rwa_compute *);
+    int (*dispatch)(struct rwa_compute *, const struct rwa_bindings *, const unsigned[3],
+                    const unsigned[3], char *, size_t);
+    int (*finish)(struct rwa_device *, char *, size_t);
+} gMaliApi;
+
+static int nm_mali_load(void) {
+    if (gMaliApi.handle) return gMaliApi.ok;
+    gMaliApi.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!gMaliApi.handle) gMaliApi.handle = dlopen("/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!gMaliApi.handle) return 0;
+    #define NM_LOAD_RWA(name) *(void **)(&gMaliApi.name) = dlsym(gMaliApi.handle, "rwa_" #name)
+    NM_LOAD_RWA(device_open);
+    NM_LOAD_RWA(device_close);
+    NM_LOAD_RWA(device_name);
+    NM_LOAD_RWA(buffer_create);
+    NM_LOAD_RWA(buffer_map);
+    NM_LOAD_RWA(buffer_destroy);
+    NM_LOAD_RWA(compute_create);
+    NM_LOAD_RWA(compute_destroy);
+    NM_LOAD_RWA(dispatch);
+    NM_LOAD_RWA(finish);
+    #undef NM_LOAD_RWA
+    gMaliApi.ok = gMaliApi.device_open && gMaliApi.device_close && gMaliApi.buffer_create &&
+                  gMaliApi.buffer_map && gMaliApi.buffer_destroy && gMaliApi.compute_create &&
+                  gMaliApi.compute_destroy && gMaliApi.dispatch && gMaliApi.finish;
+    return gMaliApi.ok;
+}
 
 static UIWindow *gProbeWindow = nil;
 
@@ -38,7 +84,7 @@ static UIWindow *gProbeWindow = nil;
     self.logText = [NSMutableString string];
 
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.text = @"NativeMetal 测试（M2b Bifrost / metal=1）";
+    self.titleLabel.text = @"NativeMetal 测试（M3 Mali / metal=1）";
     self.titleLabel.font = [UIFont boldSystemFontOfSize:17.0];
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -50,7 +96,9 @@ static UIWindow *gProbeWindow = nil;
         @"3. Blit 拷贝/填充",
         @"4. Library（AIR 解析）",
         @"5. 编译（AIR→Bifrost）",
-        @"6. 全部运行",
+        @"6. GPU 计算（Mali）",
+        @"7. Metal 计算管线",
+        @"8. 全部运行",
         @"复制日志",
         @"清空日志",
     ];
@@ -80,9 +128,9 @@ static UIWindow *gProbeWindow = nil;
     self.logView.textColor = [UIColor labelColor];
     [self.view addSubview:self.logView];
 
-    [self nm_append:@"点下面的按钮开始；全部运行 = 1~5。\n"];
+    [self nm_append:@"点下面的按钮开始；全部运行 = 1~7。\n"];
     [self nm_append:@"复制日志后可到电脑网页 http://192.168.0.26:8765/ 粘贴上传（或传文件/截图）。\n"];
-    [self nm_append:@"设备/Buffer/Blit 仍走假后端；Library 用 AIR 解析器；编译用 libhakiosair 的 AIR→Bifrost。\n"];
+    [self nm_append:@"1~4 为 M1/M2 假后端对象；5 编译 Bifrost；6 直接 rwa_dispatch 跑 Mali；7 Metal 计算管线走 Mali。\n"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -95,10 +143,17 @@ static UIWindow *gProbeWindow = nil;
 
     self.titleLabel.frame = CGRectMake(x, y, w, 28.0);
     y += 36.0;
-    for (UIButton *b in self.buttons) {
-        b.frame = CGRectMake(x, y, w, 44.0);
-        y += 50.0;
+    const NSUInteger cols = 2;
+    const NSUInteger count = self.buttons.count;
+    const NSUInteger rows = (count + cols - 1) / cols;
+    const CGFloat gap = 8.0;
+    const CGFloat bw = (w - gap) / 2.0;
+    for (NSUInteger i = 0; i < count; i++) {
+        const NSUInteger col = i % cols;
+        const NSUInteger row = i / cols;
+        self.buttons[i].frame = CGRectMake(x + col * (bw + gap), y + row * 50.0, bw, 44.0);
     }
+    y += rows * 50.0;
     CGFloat logH = self.view.bounds.size.height - y - safe.bottom - 12.0;
     if (logH < 80.0) logH = 80.0;
     self.logView.frame = CGRectMake(x, y, w, logH);
@@ -168,7 +223,7 @@ static UIWindow *gProbeWindow = nil;
         [self nm_append:@"newBufferWithBytes: = nil\n"];
     } else {
         const void *p = [copy contents];
-        [self nm_append:[NSString stringWithFormat:@"newBufferWithBytes: %s\n",
+        [self nm_append:[NSString stringWithFormat:@"newBufferWithBytes: %@\n",
             (p && memcmp(p, text, sizeof(text)) == 0) ? @"a copy of them" : @"SOMETHING ELSE"]];
     }
 }
@@ -224,7 +279,7 @@ static UIWindow *gProbeWindow = nil;
         class_getName([(id)cb class]), (unsigned long)cb.status,
         handled == 1 ? "ran" : handled ? "saw an error" : "DID NOT RUN",
         same ? "ok" : "WRONG", filled ? "ok" : "WRONG", edges ? "untouched" : "CHANGED", ms]];
-    [self nm_append:[NSString stringWithFormat:@"blits %s\n",
+    [self nm_append:[NSString stringWithFormat:@"blits %@\n",
         (cb.status == MTLCommandBufferStatusCompleted && handled == 1 && same && filled && edges) ? @"WORK" : @"FAILED"]];
 }
 
@@ -287,6 +342,171 @@ static UIWindow *gProbeWindow = nil;
     [self nm_append:@"编译完成（Bifrost，详见上方每项结果）\n"];
 }
 
+- (void)nm_testGpuCompute {
+    [self nm_append:@"\n--- 6. GPU 计算（Mali） ---\n"];
+    if (!nm_mali_load()) {
+        [self nm_append:@"dlopen libhakiosair.dylib failed or rwa_* symbols incomplete\n"];
+        return;
+    }
+    char why[384] = {};
+    struct rwa_device *rdev = gMaliApi.device_open(why, sizeof(why));
+    if (!rdev) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_device_open failed: %s\n",
+            why[0] ? why : "(no detail)"]];
+        return;
+    }
+    const char *dname = gMaliApi.device_name ? gMaliApi.device_name(rdev) : NULL;
+    [self nm_append:[NSString stringWithFormat:@"rwa_device_open = OK (%s)\n", dname ? dname : "(null)"]];
+
+    NSData *ml = [NSData dataWithContentsOfFile:@"/System/Library/CoreImage/PortraitFilters.cifilter/default.metallib"];
+    size_t bcLen = 0;
+    const void *bc = ml.length ? nm_probe_extract_bitcode(ml.bytes, ml.length, "MetalFaceMask_InitMinMax", &bcLen) : NULL;
+    if (!bc || bcLen == 0) {
+        [self nm_append:@"MetalFaceMask_InitMinMax bitcode extract failed\n"];
+        gMaliApi.device_close(rdev);
+        return;
+    }
+
+    why[0] = 0;
+    const size_t bufBytes = 256;
+    struct rwa_buffer *rb = gMaliApi.buffer_create(rdev, bufBytes, why, sizeof(why));
+    if (!rb) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_buffer_create failed: %s\n", why[0] ? why : "(no detail)"]];
+        gMaliApi.device_close(rdev);
+        return;
+    }
+    uint8_t *p = (uint8_t *)gMaliApi.buffer_map(rb);
+    if (!p) {
+        [self nm_append:@"rwa_buffer_map = NULL\n"];
+        gMaliApi.buffer_destroy(rb);
+        gMaliApi.device_close(rdev);
+        return;
+    }
+    for (size_t i = 0; i < bufBytes; i++) p[i] = (uint8_t)((i * 7u + 13u) & 0xffu);
+
+    why[0] = 0;
+    struct rwa_compute_info cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
+    struct rwa_compute *comp = gMaliApi.compute_create(rdev, bc, bcLen, "MetalFaceMask_InitMinMax",
+                                                      &cinfo, why, sizeof(why));
+    if (!comp) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_compute_create failed: %s\n", why[0] ? why : "(no detail)"]];
+        gMaliApi.buffer_destroy(rb);
+        gMaliApi.device_close(rdev);
+        return;
+    }
+    [self nm_append:[NSString stringWithFormat:@"rwa_compute_create = OK: maxThreads=%u width=%u shared=%u buffers=%u textures=%u samplers=%u\n",
+        cinfo.max_threads_per_group, cinfo.thread_execution_width, cinfo.static_shared_bytes,
+        cinfo.buffers, cinfo.textures, cinfo.samplers]];
+
+    struct rwa_buffer *bufs[1] = { rb };
+    struct rwa_bindings bindings;
+    memset(&bindings, 0, sizeof(bindings));
+    bindings.buffers = bufs;
+    bindings.buffer_count = 1;
+    const unsigned groups[3] = { 1, 1, 1 };
+    const unsigned group_size[3] = { 4, 4, 1 };
+    why[0] = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    int rc = gMaliApi.dispatch(comp, &bindings, groups, group_size, why, sizeof(why));
+    if (rc == 0) rc = gMaliApi.finish(rdev, why, sizeof(why));
+    double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (rc != 0) {
+        [self nm_append:[NSString stringWithFormat:@"rwa_dispatch/finish failed: %s\n", why[0] ? why : "(no detail)"]];
+    } else {
+        uint32_t w[7] = {};
+        memcpy(w, p, sizeof(w));
+        int ok = (w[0] == 0x7fffffffu && w[1] == 0x7fffffffu && w[2] == 0x7fffffffu &&
+                  w[3] == 0x80000000u && w[4] == 0x80000000u && w[5] == 0x80000000u &&
+                  w[6] == 0xcac3bcb5u);
+        [self nm_append:[NSString stringWithFormat:
+            @"words: %08x %08x %08x %08x %08x %08x | word6=%08x (want cac3bcb5) -> %@ (%.1f ms)\n",
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], ok ? @"GPU COMPUTE WORK" : @"GPU COMPUTE FAILED", ms]];
+    }
+    gMaliApi.compute_destroy(comp);
+    gMaliApi.buffer_destroy(rb);
+    gMaliApi.device_close(rdev);
+}
+
+- (void)nm_testMetalCompute {
+    [self nm_append:@"\n--- 7. Metal 计算管线（Mali 后端） ---\n"];
+    id<MTLDevice> dev = [self nm_device];
+    if (!dev) return;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@"/System/Library/CoreImage/PortraitFilters.cifilter/default.metallib"]
+                                         error:&err];
+    if (!lib) {
+        [self nm_append:[NSString stringWithFormat:@"newLibraryWithURL: = nil (%@)\n",
+            err ? [err localizedDescription] : @"no error"]];
+        return;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"MetalFaceMask_InitMinMax"];
+    if (!fn) {
+        [self nm_append:@"newFunctionWithName:MetalFaceMask_InitMinMax = nil\n"];
+        return;
+    }
+    err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        [self nm_append:[NSString stringWithFormat:@"newComputePipelineStateWithFunction = nil (%@)\n",
+            err ? [err localizedDescription] : @"no error"]];
+        return;
+    }
+    [self nm_append:[NSString stringWithFormat:@"pipeline %s: maxThreads=%lu width=%lu shared=%lu\n",
+        class_getName([(id)pso class]), (unsigned long)[pso maxTotalThreadsPerThreadgroup],
+        (unsigned long)[pso threadExecutionWidth], (unsigned long)[pso staticThreadgroupMemoryLength]]];
+
+    const size_t bufBytes = 256;
+    id<MTLBuffer> buf = [dev newBufferWithLength:bufBytes options:MTLResourceStorageModeShared];
+    if (!buf) {
+        [self nm_append:@"newBufferWithLength:256 = nil\n"];
+        return;
+    }
+    uint8_t *p = (uint8_t *)[buf contents];
+    if (!p) {
+        [self nm_append:@"[buf contents] = NULL\n"];
+        return;
+    }
+    for (size_t i = 0; i < bufBytes; i++) p[i] = (uint8_t)((i * 7u + 13u) & 0xffu);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    if (!q || !cb) {
+        [self nm_append:@"newCommandQueue/commandBuffer = nil\n"];
+        return;
+    }
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) {
+        [self nm_append:@"computeCommandEncoder = nil\n"];
+        return;
+    }
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+    [enc endEncoding];
+    __block int handled = 0;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        handled = done.status == MTLCommandBufferStatusCompleted ? 1 : -1;
+    }];
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    [cb commit];
+    [cb waitUntilCompleted];
+    double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    uint32_t w[7] = {};
+    memcpy(w, p, sizeof(w));
+    int ok = (cb.status == MTLCommandBufferStatusCompleted && handled == 1 &&
+              w[0] == 0x7fffffffu && w[1] == 0x7fffffffu && w[2] == 0x7fffffffu &&
+              w[3] == 0x80000000u && w[4] == 0x80000000u && w[5] == 0x80000000u &&
+              w[6] == 0xcac3bcb5u);
+    NSError *cberr = cb.error;
+    [self nm_append:[NSString stringWithFormat:
+        @"status %lu, handler %@, error %@\nwords: %08x %08x %08x %08x %08x %08x | word6=%08x -> %@ (%.1f ms)\n",
+        (unsigned long)cb.status, handled == 1 ? @"ran" : (handled ? @"error" : @"DID NOT RUN"),
+        cberr ? [cberr localizedDescription] : @"none",
+        w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+        ok ? @"METAL COMPUTE WORK" : @"METAL COMPUTE FAILED", ms]];
+}
+
 - (void)nm_buttonTapped:(UIButton *)sender {
     switch (sender.tag) {
         case 0: [self nm_testDevice]; break;
@@ -294,23 +514,27 @@ static UIWindow *gProbeWindow = nil;
         case 2: [self nm_testBlit]; break;
         case 3: [self nm_testLibrary]; break;
         case 4: [self nm_testCompile]; break;
-        case 5:
+        case 5: [self nm_testGpuCompute]; break;
+        case 6: [self nm_testMetalCompute]; break;
+        case 7:
             [self nm_append:@"\n======== 全部运行 ========\n"];
             [self nm_testDevice];
             [self nm_testBuffer];
             [self nm_testBlit];
             [self nm_testLibrary];
             [self nm_testCompile];
+            [self nm_testGpuCompute];
+            [self nm_testMetalCompute];
             [self nm_append:@"======== 完成 ========\n"];
             break;
-        case 6: {
+        case 8: {
             NSString *text = [self.logText copy];
             [UIPasteboard generalPasteboard].string = text;
             [self nm_append:[NSString stringWithFormat:@"\n[已复制日志 %lu 字符到剪贴板，可到电脑网页粘贴上传]\n",
                 (unsigned long)text.length]];
             break;
         }
-        case 7:
+        case 9:
             self.logText = [NSMutableString string];
             self.logView.text = @"";
             break;

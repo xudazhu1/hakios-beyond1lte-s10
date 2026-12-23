@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <type_traits>
@@ -25,6 +27,38 @@
 struct NmAirCompiler {
     uint32_t chip_id;
 };
+
+namespace {
+
+/* M3: maps a compiled Bifrost binary (copied into a frontend shader resource)
+ * back to the AIR bitcode + entry name so the Mali compute backend can compile
+ * and dispatch it through libhakiosair's rwa_compute_create/rwa_dispatch. */
+struct M2bBinaryCacheEntry {
+    std::vector<uint8_t> binary;
+    std::vector<uint8_t> bitcode;
+    std::string entry;
+};
+std::mutex g_m2b_bin_cache_mu;
+std::vector<std::unique_ptr<M2bBinaryCacheEntry>> g_m2b_bin_cache;
+
+} // namespace
+
+extern "C" int nm_air_m2b_lookup_binary(const void *bin, size_t len,
+                                        const unsigned char **bc, size_t *bc_len,
+                                        const char **entry) {
+    if (!bin || !len || !bc || !bc_len || !entry) return 0;
+    std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+    for (const auto &e : g_m2b_bin_cache) {
+        if (!e->binary.empty() && len >= e->binary.size() &&
+            std::memcmp(bin, e->binary.data(), e->binary.size()) == 0) {
+            *bc = e->bitcode.data();
+            *bc_len = e->bitcode.size();
+            *entry = e->entry.c_str();
+            return 1;
+        }
+    }
+    return 0;
+}
 
 namespace {
 
@@ -722,6 +756,24 @@ nm_air_compile(NmAirCompiler *compiler,
     out_shader->ir3_byte_count = res.binary_size;
 
     fill_nm_reflection(res, out_shader->reflection, req, bin, res.binary_size, fcs, fc_count);
+    {
+        std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+        bool exists = false;
+        for (const auto &e : g_m2b_bin_cache) {
+            if (e->binary.size() == res.binary_size &&
+                std::memcmp(e->binary.data(), bin, res.binary_size) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            auto e = std::make_unique<M2bBinaryCacheEntry>();
+            e->binary.assign(bin, bin + res.binary_size);
+            e->bitcode.assign(bc, bc + bc_size);
+            if (req->function_name) e->entry = req->function_name;
+            g_m2b_bin_cache.push_back(std::move(e));
+        }
+    }
     if (fcs) api.free_fc(fcs);
     api.result_free(&res);
     return NM_AIR_OK;

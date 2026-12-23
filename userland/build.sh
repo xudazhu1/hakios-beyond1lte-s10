@@ -628,9 +628,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-o obj/HakiosMetal obj/NativeMetalFrontend.o obj/NativeMetalIOS165Compat.o \
 				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o \
 				obj/NativeMetalAirMtlb.o obj/NativeMetalAirBridge.o
-			$DYN -fobjc-arc -dynamiclib -install_name /redwood/lib/libhakios.metalprobe.dylib \
+			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
+				-c src/native_metal_probe_bitcode.cpp -o obj/native_metal_probe_bitcode.o
+			xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++ \
+				-I ../tools/mesa/air -I $NMN/cpp/air-to-nir/include \
+				-dynamiclib -install_name /redwood/lib/libhakios.metalprobe.dylib \
 				-framework Foundation -framework UIKit -framework QuartzCore -framework Metal -lobjc \
-				-o obj/libhakios.metalprobe.dylib src/native_metal_probe.m
+				-o obj/libhakios.metalprobe.dylib src/native_metal_probe.m \
+				obj/native_metal_probe_bitcode.o obj/NativeMetalAirMtlb.o
 			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/); UI probe in obj/libhakios.metalprobe.dylib"
 		elif [ "$METAL" = vk ]; then
 			# METAL=vk: Metal on Vulkan instead (src/metalvk/HakiosMetalVK.mm says how its device is made). The library is built

@@ -7,20 +7,109 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <dlfcn.h>
 #include "NativeMetalV2FFI.h"
 
-/* ---- M1 bring-up fake backend (only enough for the NativeMetal frontend to enumerate and make objects) ---- */
+/* ---- M3: real Mali backend over libhakiosair's rwa_* API (loaded lazily) ---- */
+struct rwa_device;
+struct rwa_buffer;
+struct rwa_compute;
+struct nm_rwa_compute_info {
+    unsigned max_threads_per_group, thread_execution_width, static_shared_bytes;
+    unsigned buffers, textures, samplers, argbuf_mask;
+};
+struct nm_rwa_bindings {
+    struct rwa_buffer *const *buffers;
+    unsigned buffer_count;
+    void *const *textures;
+    unsigned texture_count;
+    void *const *samplers;
+    unsigned sampler_count;
+};
+struct nm_rwa_buffer_bind { struct rwa_buffer *buffer; size_t offset; };
+struct NmV2DeviceInternal { struct rwa_device *rwa; char last_error[256]; };
+
+static struct {
+    int tried, ok;
+    void *h;
+    struct rwa_device *(*device_open)(char *, size_t);
+    void (*device_close)(struct rwa_device *);
+    const char *(*device_name)(struct rwa_device *);
+    struct rwa_buffer *(*buffer_create)(struct rwa_device *, size_t, char *, size_t);
+    void *(*buffer_map)(struct rwa_buffer *);
+    void (*buffer_destroy)(struct rwa_buffer *);
+    struct rwa_compute *(*compute_create)(struct rwa_device *, const void *, size_t, const char *,
+                                          struct nm_rwa_compute_info *, char *, size_t);
+    void (*compute_destroy)(struct rwa_compute *);
+    int (*dispatch_buffers)(struct rwa_compute *, const struct nm_rwa_bindings *,
+                            const struct nm_rwa_buffer_bind *, unsigned,
+                            const unsigned[3], const unsigned[3], char *, size_t);
+    int (*finish)(struct rwa_device *, char *, size_t);
+} g_nm_rwa;
+static pthread_mutex_t g_nm_rwa_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rwa_device *g_nm_rwa_device;
+static int g_nm_rwa_refs;
+
+static void nm_rwa_load(void) {
+    pthread_mutex_lock(&g_nm_rwa_lock);
+    if (!g_nm_rwa.tried) {
+        g_nm_rwa.tried = 1;
+        g_nm_rwa.h = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_nm_rwa.h) g_nm_rwa.h = dlopen("/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (g_nm_rwa.h) {
+            *(void **)(&g_nm_rwa.device_open) = dlsym(g_nm_rwa.h, "rwa_device_open");
+            *(void **)(&g_nm_rwa.device_close) = dlsym(g_nm_rwa.h, "rwa_device_close");
+            *(void **)(&g_nm_rwa.device_name) = dlsym(g_nm_rwa.h, "rwa_device_name");
+            *(void **)(&g_nm_rwa.buffer_create) = dlsym(g_nm_rwa.h, "rwa_buffer_create");
+            *(void **)(&g_nm_rwa.buffer_map) = dlsym(g_nm_rwa.h, "rwa_buffer_map");
+            *(void **)(&g_nm_rwa.buffer_destroy) = dlsym(g_nm_rwa.h, "rwa_buffer_destroy");
+            *(void **)(&g_nm_rwa.compute_create) = dlsym(g_nm_rwa.h, "rwa_compute_create");
+            *(void **)(&g_nm_rwa.compute_destroy) = dlsym(g_nm_rwa.h, "rwa_compute_destroy");
+            *(void **)(&g_nm_rwa.dispatch_buffers) = dlsym(g_nm_rwa.h, "rwa_dispatch_buffers");
+            *(void **)(&g_nm_rwa.finish) = dlsym(g_nm_rwa.h, "rwa_finish");
+            g_nm_rwa.ok = g_nm_rwa.device_open && g_nm_rwa.device_close && g_nm_rwa.buffer_create &&
+                          g_nm_rwa.buffer_map && g_nm_rwa.buffer_destroy && g_nm_rwa.compute_create &&
+                          g_nm_rwa.compute_destroy && g_nm_rwa.dispatch_buffers && g_nm_rwa.finish;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_rwa_lock);
+}
+
+static struct rwa_device *nm_rwa_acquire(char *why, size_t why_size) {
+    nm_rwa_load();
+    pthread_mutex_lock(&g_nm_rwa_lock);
+    if (!g_nm_rwa_device && g_nm_rwa.ok) {
+        char e[200] = {};
+        g_nm_rwa_device = g_nm_rwa.device_open(e, sizeof(e));
+        if (!g_nm_rwa_device && why && why_size)
+            snprintf(why, why_size, "rwa_device_open: %s", e[0] ? e : "failed");
+    }
+    if (g_nm_rwa_device) g_nm_rwa_refs++;
+    pthread_mutex_unlock(&g_nm_rwa_lock);
+    return g_nm_rwa_device;
+}
+
+static void nm_rwa_release(void) {
+    pthread_mutex_lock(&g_nm_rwa_lock);
+    if (g_nm_rwa_refs > 0) g_nm_rwa_refs--;
+    /* Keep the shared panfrost device open for the process lifetime: resources
+     * may still be freed after the Metal device wrapper deallocs. */
+    pthread_mutex_unlock(&g_nm_rwa_lock);
+}
+
+/* Real Mali resource table: CPU pointer is the mapped rwa_buffer when available. */
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
 static uint64_t g_nm_m1_fence = 1;
 static uint64_t g_nm_m1_va = 0x100000000ull;
 #define NM_M1_MAX_RES 1024
-static struct { uint64_t token; void *ptr; uint64_t size; } g_nm_m1_res[NM_M1_MAX_RES];
+static struct { uint64_t token; void *ptr; uint64_t size; struct rwa_buffer *rwa; } g_nm_m1_res[NM_M1_MAX_RES];
 static unsigned g_nm_m1_nres, g_nm_m1_allocs, g_nm_m1_batches;
 
 #define NM_M1_MAX_OPS 256
 typedef struct NmM1Op { int op; uint64_t src, dst, src_off, dst_off, size; uint32_t fill; } NmM1Op;
-typedef struct NmM1Batch { uint64_t magic; unsigned nops; NmM1Op ops[NM_M1_MAX_OPS]; } NmM1Batch;
+typedef struct NmM1Batch { uint64_t magic; unsigned nops; NmM1Op ops[NM_M1_MAX_OPS];
+                           NmV2Device *dev; uint64_t shader_token; } NmM1Batch;
 #define NM_M1_BATCH_MAGIC 0x4e4d4231ull
 #define NM_M1_OP_COPY 1
 #define NM_M1_OP_FILL 2
@@ -37,22 +126,40 @@ static void *nm_m1_alloc_aligned(uint64_t size) {
 static int32_t nm_m1_make_res(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                               uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
                               uint32_t stride_bytes, uint16_t flags, NmV2ResourceInfo *out_res) {
-    (void)dev; (void)align_bytes; (void)pixel_format; (void)layout; (void)width; (void)height; (void)stride_bytes; (void)flags;
+    (void)align_bytes; (void)pixel_format; (void)layout; (void)width; (void)height; (void)stride_bytes; (void)flags;
     if (!out_res) return NM_V2_ERR_INVALID_ARG;
-    void *p = nm_m1_alloc_aligned(size_bytes);
-    if (!p) return NM_V2_ERR_BACKEND;
+    struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
+    const uint64_t real_size = size_bytes ? size_bytes : 4096u;
+    void *p = NULL;
+    struct rwa_buffer *rb = NULL;
+    if (di && di->rwa && g_nm_rwa.ok && g_nm_rwa.buffer_create) {
+        char e[200] = {};
+        rb = g_nm_rwa.buffer_create(di->rwa, (size_t)real_size, e, sizeof(e));
+        if (rb) {
+            p = g_nm_rwa.buffer_map(rb);
+            if (!p) { g_nm_rwa.buffer_destroy(rb); rb = NULL; }
+        }
+        if (!rb && e[0]) snprintf(di->last_error, sizeof(di->last_error),
+                                  "rwa_buffer_create(%llu): %s", (unsigned long long)real_size, e);
+    }
+    if (!p) {
+        p = nm_m1_alloc_aligned(size_bytes);
+        if (!p) return NM_V2_ERR_BACKEND;
+    }
     pthread_mutex_lock(&g_nm_m1_lock);
     uint64_t tok = g_nm_m1_token++;
     if (g_nm_m1_nres < NM_M1_MAX_RES) {
         g_nm_m1_res[g_nm_m1_nres].token = tok;
         g_nm_m1_res[g_nm_m1_nres].ptr = p;
-        g_nm_m1_res[g_nm_m1_nres].size = size_bytes ? size_bytes : 4096u;
+        g_nm_m1_res[g_nm_m1_nres].size = real_size;
+        g_nm_m1_res[g_nm_m1_nres].rwa = rb;
         g_nm_m1_nres++;
     }
     uint64_t va = g_nm_m1_va;
-    uint64_t sz = size_bytes ? ((size_bytes + 0xffffull) & ~0xffffull) : 0x10000ull;
+    uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
+    if (sz == 0) sz = 0x10000ull;
     g_nm_m1_va += sz + 0x10000ull;
-    unsigned allocs = ++g_nm_m1_allocs;
+    (void)++g_nm_m1_allocs;
     pthread_mutex_unlock(&g_nm_m1_lock);
     memset(out_res, 0, sizeof(*out_res));
     out_res->token_id = tok;
@@ -60,29 +167,37 @@ static int32_t nm_m1_make_res(NmV2Device *dev, uint16_t kind, uint64_t size_byte
     out_res->token_kind = kind;
     out_res->token_flags = flags;
     out_res->gpu_va = va;
-    out_res->size_bytes = size_bytes ? size_bytes : 4096u;
+    out_res->size_bytes = real_size;
     out_res->cpu_ptr = p;
     out_res->coherency_mode = 2u; /* HostImportExplicitMaint */
     out_res->stride_bytes = stride_bytes;
-    if (allocs <= 16u) fprintf(stderr, "[nm-m1] resource_alloc #%u kind=%u size=%llu token=%llu va=0x%llx\n",
-        allocs, (unsigned)kind, (unsigned long long)size_bytes, (unsigned long long)tok, (unsigned long long)va);
     return NM_V2_OK;
 }
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev) {
+    (void)accelerator_port;
     if (!out_dev) return NM_V2_ERR_INVALID_ARG;
-    *out_dev = (NmV2Device *)calloc(1, 64);
-    fprintf(stderr, "[nm-m1] device_create port=%u dev=%p\n", accelerator_port, (void *)*out_dev);
-    return *out_dev ? NM_V2_OK : NM_V2_ERR_BACKEND;
+    struct NmV2DeviceInternal *d = (struct NmV2DeviceInternal *)calloc(1, sizeof(*d));
+    if (!d) return NM_V2_ERR_BACKEND;
+    char why[200] = {};
+    d->rwa = nm_rwa_acquire(why, sizeof(why));
+    if (!d->rwa && why[0]) snprintf(d->last_error, sizeof(d->last_error), "%s", why);
+    *out_dev = (NmV2Device *)d;
+    return NM_V2_OK;
 }
 void nm_v2_device_destroy(NmV2Device *dev) {
-    fprintf(stderr, "[nm-m1] device_destroy dev=%p\n", (void *)dev);
+    if (!dev) return;
+    nm_rwa_release();
     free(dev);
 }
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len) {
-    (void)dev;
-    const char *msg = "nm-m1 bring-up stub backend";
-    if (buf && buf_len) { strncpy(buf, msg, buf_len - 1); buf[buf_len - 1] = 0; return (uint32_t)strlen(buf); }
+    struct NmV2DeviceInternal *d = (struct NmV2DeviceInternal *)dev;
+    const char *msg = (d && d->last_error[0]) ? d->last_error
+                    : (d && d->rwa) ? "Mali backend (libhakiosair panfrost)" : "Mali backend unavailable";
+    if (buf && buf_len) {
+        snprintf(buf, buf_len, "%s", msg);
+        return (uint32_t)strlen(buf);
+    }
     return (uint32_t)strlen(msg);
 }
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info) {
@@ -159,15 +274,20 @@ int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev, uint64_t heap_id, uint32_t
     return nm_m1_make_res(dev, res_kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, out_res);
 }
 static void nm_m1_free_res(uint64_t token) {
+    struct rwa_buffer *rb = NULL;
+    void *ptr = NULL;
     pthread_mutex_lock(&g_nm_m1_lock);
     for (unsigned i = 0; i < g_nm_m1_nres; i++) {
         if (g_nm_m1_res[i].token == token) {
-            free(g_nm_m1_res[i].ptr);
+            ptr = g_nm_m1_res[i].ptr;
+            rb = g_nm_m1_res[i].rwa;
             g_nm_m1_res[i] = g_nm_m1_res[--g_nm_m1_nres];
             break;
         }
     }
     pthread_mutex_unlock(&g_nm_m1_lock);
+    if (rb && g_nm_rwa.ok && g_nm_rwa.buffer_destroy) g_nm_rwa.buffer_destroy(rb);
+    else free(ptr);
 }
 int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                uint16_t token_kind, uint16_t token_flags) {
@@ -212,6 +332,23 @@ static void *nm_m1_find_res(uint64_t token) {
     pthread_mutex_unlock(&g_nm_m1_lock);
     return p;
 }
+static void *nm_m1_find_res_info(uint64_t token, uint64_t *out_size, struct rwa_buffer **out_rwa) {
+    void *p = NULL; uint64_t sz = 0; struct rwa_buffer *rb = NULL;
+    pthread_mutex_lock(&g_nm_m1_lock);
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token) {
+            p = g_nm_m1_res[i].ptr; sz = g_nm_m1_res[i].size; rb = g_nm_m1_res[i].rwa;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+    if (out_size) *out_size = sz;
+    if (out_rwa) *out_rwa = rb;
+    return p;
+}
+extern int nm_air_m2b_lookup_binary(const void *bin, size_t len,
+                                    const unsigned char **bc, size_t *bc_len,
+                                    const char **entry);
 static int32_t nm_m1_add_batch_op(NmV2CommandBatch *batch, int op, uint64_t src, uint64_t dst,
                                   uint64_t src_off, uint64_t dst_off, uint64_t size, uint32_t fill) {
     NmM1Batch *b = (NmM1Batch *)batch;
@@ -244,17 +381,20 @@ int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, u
     return nm_m1_add_batch_op(batch, NM_M1_OP_FILL, 0, dst_id, 0, dst_offset, size_bytes, fill_dword);
 }
 int32_t nm_v2_batch_create(NmV2Device *dev, NmV2CommandBatch **out_batch) {
-    (void)dev; if (!out_batch) return NM_V2_ERR_INVALID_ARG;
+    if (!out_batch) return NM_V2_ERR_INVALID_ARG;
     NmM1Batch *b = (NmM1Batch *)calloc(1, sizeof(*b));
     if (!b) return NM_V2_ERR_BACKEND;
     b->magic = NM_M1_BATCH_MAGIC;
+    b->dev = dev;
     *out_batch = (NmV2CommandBatch *)b;
-    pthread_mutex_lock(&g_nm_m1_lock); unsigned n = ++g_nm_m1_batches; pthread_mutex_unlock(&g_nm_m1_lock);
-    if (n <= 8u) fprintf(stderr, "[nm-m1] batch_create #%u batch=%p\n", n, (void *)b);
+    (void)++g_nm_m1_batches;
     return NM_V2_OK;
 }
 void nm_v2_batch_destroy(NmV2CommandBatch *batch) { free(batch); }
-uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch) { (void)batch; return 0u; }
+uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch) {
+    const NmM1Batch *b = (const NmM1Batch *)batch;
+    return (b && b->magic == NM_M1_BATCH_MAGIC) ? b->nops : 0u;
+}
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value) {
     (void)dev;
     NmM1Batch *b = (NmM1Batch *)batch;
@@ -277,7 +417,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     }
     uint64_t f = g_nm_m1_fence++;
     if (out_fence_value) *out_fence_value = f;
-    fprintf(stderr, "[nm-m1] batch_commit fence=%llu ops=%u\n", (unsigned long long)f, done);
+    (void)done;
     return NM_V2_OK;
 }
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, const NmV2ImportSeed *import_seeds,
@@ -319,9 +459,15 @@ int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch 
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) { return 0; }
 int32_t nm_v2_batch_blit_copy_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint32_t width, uint32_t height) { return 0; }
 int32_t nm_v2_batch_blit_copy_texture_rotated(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint32_t width, uint32_t height, uint32_t rot_mode) { return 0; }
-int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack) { return 0; }
-int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack, uint32_t instrlen, uint32_t shared_size_bytes, uint32_t threadsize_mode, uint32_t reflect_flags, uint32_t local_id_regid, uint32_t wgid_constid, uint32_t wgsize_constid, uint32_t wgoffset_constid) { return 0; }
-int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack, uint32_t instrlen, uint32_t shared_size_bytes, uint32_t threadsize_mode, uint32_t reflect_flags, uint32_t local_id_regid, uint32_t wgid_constid, uint32_t wgsize_constid, uint32_t wgoffset_constid, uint64_t pvt_id, uint32_t pvt_gen, uint16_t pvt_kind, uint16_t pvt_flags, uint32_t pvtmem_size_per_item, uint32_t pvtmem_total_size, uint32_t pvtmem_stack_offset, uint32_t pvtmem_per_wave) { return 0; }
+static int32_t nm_m1_record_shader(NmV2CommandBatch *batch, uint64_t shader_id) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->shader_token = shader_id;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_bind_compute_pipeline(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack) { (void)shader_gen; (void)shader_kind; (void)shader_flags; (void)shader_offset; (void)constlen_vec4s; (void)full_regs; (void)half_regs; (void)branchstack; return nm_m1_record_shader(batch, shader_id); }
+int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack, uint32_t instrlen, uint32_t shared_size_bytes, uint32_t threadsize_mode, uint32_t reflect_flags, uint32_t local_id_regid, uint32_t wgid_constid, uint32_t wgsize_constid, uint32_t wgoffset_constid) { (void)shader_gen; (void)shader_kind; (void)shader_flags; (void)shader_offset; (void)constlen_vec4s; (void)full_regs; (void)half_regs; (void)branchstack; (void)instrlen; (void)shared_size_bytes; (void)threadsize_mode; (void)reflect_flags; (void)local_id_regid; (void)wgid_constid; (void)wgsize_constid; (void)wgoffset_constid; return nm_m1_record_shader(batch, shader_id); }
+int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t shader_id, uint32_t shader_gen, uint16_t shader_kind, uint16_t shader_flags, uint64_t shader_offset, uint32_t constlen_vec4s, uint32_t full_regs, uint32_t half_regs, uint32_t branchstack, uint32_t instrlen, uint32_t shared_size_bytes, uint32_t threadsize_mode, uint32_t reflect_flags, uint32_t local_id_regid, uint32_t wgid_constid, uint32_t wgsize_constid, uint32_t wgoffset_constid, uint64_t pvt_id, uint32_t pvt_gen, uint16_t pvt_kind, uint16_t pvt_flags, uint32_t pvtmem_size_per_item, uint32_t pvtmem_total_size, uint32_t pvtmem_stack_offset, uint32_t pvtmem_per_wave) { (void)shader_gen; (void)shader_kind; (void)shader_flags; (void)shader_offset; (void)constlen_vec4s; (void)full_regs; (void)half_regs; (void)branchstack; (void)instrlen; (void)shared_size_bytes; (void)threadsize_mode; (void)reflect_flags; (void)local_id_regid; (void)wgid_constid; (void)wgsize_constid; (void)wgoffset_constid; (void)pvt_id; (void)pvt_gen; (void)pvt_kind; (void)pvt_flags; (void)pvtmem_size_per_item; (void)pvtmem_total_size; (void)pvtmem_stack_offset; (void)pvtmem_per_wave; return nm_m1_record_shader(batch, shader_id); }
 int32_t nm_v2_batch_set_compute_bindless(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags) { return 0; }
 int32_t nm_v2_batch_set_compute_bindless_ex(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) { return 0; }
 int32_t nm_v2_batch_set_compute_bindless_at(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, uint64_t pool_offset, uint64_t pool_slice_bytes, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) { return 0; }
@@ -387,7 +533,87 @@ int32_t nm_v2_resource_redescribe_for_reuse(NmV2Device *dev, uint64_t token_id, 
 int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev, const uint64_t *token_ids, const uint32_t *token_gens, const uint16_t *token_kinds, const uint16_t *token_flags, uint32_t count, uint32_t *out_reusable) { return 0; }
 int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) { return 0; }
 int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint32_t *out_dwords, uint32_t max_dwords, uint32_t *out_written_dwords) { return 0; }
-int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2ComputeBundle *bundle) { return 0; }
+int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch, const NmV2ComputeBundle *bundle) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
+    struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
+    if (!di || !di->rwa || !g_nm_rwa.ok) {
+        if (di) snprintf(di->last_error, sizeof(di->last_error), "Mali device unavailable");
+        return NM_V2_ERR_BACKEND;
+    }
+    uint64_t shader_tok = b->shader_token;
+    if (!shader_tok && bundle->ubo_id && (bundle->flags & NM_V2_COMPUTE_BUNDLE_CONSTS_UBO))
+        shader_tok = bundle->ubo_id;
+    uint64_t shader_size = 0;
+    void *shader_ptr = nm_m1_find_res_info(shader_tok, &shader_size, NULL);
+    const unsigned char *bc = NULL;
+    size_t bc_len = 0;
+    const char *entry = NULL;
+    if (!shader_ptr || !nm_air_m2b_lookup_binary(shader_ptr, (size_t)shader_size, &bc, &bc_len, &entry)) {
+        snprintf(di->last_error, sizeof(di->last_error),
+                 "no AIR bitcode registered for shader token=%llu", (unsigned long long)shader_tok);
+        return NM_V2_ERR_UNSUPPORTED;
+    }
+    struct nm_rwa_compute_info cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
+    char why[256] = {};
+    struct rwa_compute *comp = g_nm_rwa.compute_create(di->rwa, bc, bc_len, entry && entry[0] ? entry : NULL,
+                                                       &cinfo, why, sizeof(why));
+    if (!comp) {
+        snprintf(di->last_error, sizeof(di->last_error), "rwa_compute_create: %s", why[0] ? why : "failed");
+        return NM_V2_ERR_BACKEND;
+    }
+    uint32_t max_slot = cinfo.buffers;
+    if (max_slot > NM_M1_MAX_OPS) max_slot = NM_M1_MAX_OPS;
+    if (bundle->bound_count && bundle->bound_slots) {
+        for (uint32_t i = 0; i < bundle->bound_count; i++) {
+            uint32_t s = bundle->bound_slots[i] + 1u;
+            if (s > max_slot) max_slot = s;
+        }
+    }
+    if (max_slot == 0) max_slot = 1;
+    struct rwa_buffer **bufs = (struct rwa_buffer **)calloc(max_slot, sizeof(*bufs));
+    struct nm_rwa_buffer_bind *table = (struct nm_rwa_buffer_bind *)calloc(max_slot, sizeof(*table));
+    if (!bufs || !table) {
+        free(bufs); free(table);
+        g_nm_rwa.compute_destroy(comp);
+        snprintf(di->last_error, sizeof(di->last_error), "out of memory binding compute buffers");
+        return NM_V2_ERR_BACKEND;
+    }
+    for (uint32_t i = 0; i < bundle->bound_count && bundle->bound_ids; i++) {
+        uint32_t slot = bundle->bound_slots ? bundle->bound_slots[i] : i;
+        if (slot >= max_slot) continue;
+        uint64_t rsize = 0;
+        struct rwa_buffer *rb = NULL;
+        void *ptr = nm_m1_find_res_info(bundle->bound_ids[i], &rsize, &rb);
+        (void)ptr;
+        if (!rb) continue;
+        bufs[slot] = rb;
+        table[slot].buffer = rb;
+        table[slot].offset = bundle->bound_offsets ? (size_t)bundle->bound_offsets[i] : 0;
+    }
+    struct nm_rwa_bindings bindings;
+    memset(&bindings, 0, sizeof(bindings));
+    bindings.buffers = bufs;
+    bindings.buffer_count = max_slot;
+    unsigned groups[3] = { bundle->gx ? bundle->gx : 1u, bundle->gy ? bundle->gy : 1u, bundle->gz ? bundle->gz : 1u };
+    unsigned gsize[3] = { bundle->lx, bundle->ly, bundle->lz };
+    if (!gsize[0] || !gsize[1] || !gsize[2]) {
+        gsize[0] = 1; gsize[1] = 1; gsize[2] = 1;
+    }
+    int rc = g_nm_rwa.dispatch_buffers(comp, &bindings, table, max_slot, groups, gsize, why, sizeof(why));
+    if (rc == 0) rc = g_nm_rwa.finish(di->rwa, why, sizeof(why));
+    g_nm_rwa.compute_destroy(comp);
+    free(bufs);
+    free(table);
+    if (rc != 0) {
+        snprintf(di->last_error, sizeof(di->last_error), "Mali compute dispatch: %s", why[0] ? why : "failed");
+        return NM_V2_ERR_BACKEND;
+    }
+    b->shader_token = 0;
+    (void)++g_nm_m1_fence;
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_draw_indexed_multi(NmV2CommandBatch *batch, const NmV2DrawIndexedItem *items, uint32_t count) { return 0; }
 int32_t nm_v2_batch_draw_indexed_multi_ubo(NmV2CommandBatch *batch, const NmV2DrawIndexedItem *items, uint32_t count, const NmV2ShaderUboBinding *vertex_buffer, const uint64_t *offsets) { return 0; }
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) { return 0; }
