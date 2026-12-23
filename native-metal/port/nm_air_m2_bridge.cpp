@@ -28,6 +28,17 @@ struct NmAirCompiler {
     uint32_t chip_id;
 };
 
+/* gl1052: one Metal [[texture(n)]] slot a compiled shader declares, with the
+ * MTLTextureType and element class needed to build a matching default placeholder
+ * texture when the encoder leaves the slot unbound.  elem_class: 0 float/half/unknown,
+ * 1 uint, 2 int. */
+typedef struct NmAirM2bTextureSlot {
+    uint32_t index;
+    uint32_t tex_type;
+    uint32_t is_depth;
+    uint32_t elem_class;
+} NmAirM2bTextureSlot;
+
 namespace {
 
 /* M3: maps a compiled Bifrost binary (copied into a frontend shader resource)
@@ -44,6 +55,8 @@ struct M2bBinaryCacheEntry {
      * device buffer (and argument-buffer roots), so the render path can zero-placeholder
      * declared-but-unbound arguments instead of failing check_bindings(). */
     std::vector<uint32_t> buffer_slots;
+    /* gl1052: every declared texture slot with its Metal type/depth/element class. */
+    std::vector<NmAirM2bTextureSlot> texture_slots;
 };
 std::mutex g_m2b_bin_cache_mu;
 std::vector<std::unique_ptr<M2bBinaryCacheEntry>> g_m2b_bin_cache;
@@ -104,6 +117,28 @@ extern "C" int nm_air_m2b_buffer_slots(const void *bin, size_t len,
             *inout_count = n;
             const uint32_t wr = n < cap ? n : cap;
             for (uint32_t i = 0; i < wr; i++) out_slots[i] = e->buffer_slots[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* gl1052: declared texture slots of a compiled shader (index, MTLTextureType, depth,
+ * element class). Returns 1 when the binary is known; same count/capacity contract as
+ * nm_air_m2b_buffer_slots. */
+extern "C" int nm_air_m2b_texture_slots(const void *bin, size_t len,
+                                        NmAirM2bTextureSlot *out_slots,
+                                        uint32_t *inout_count) {
+    if (!bin || !len || !out_slots || !inout_count) return 0;
+    std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+    for (const auto &e : g_m2b_bin_cache) {
+        if (!e->binary.empty() && len >= e->binary.size() &&
+            std::memcmp(bin, e->binary.data(), e->binary.size()) == 0) {
+            const uint32_t n = (uint32_t)e->texture_slots.size();
+            const uint32_t cap = *inout_count;
+            *inout_count = n;
+            const uint32_t wr = n < cap ? n : cap;
+            for (uint32_t i = 0; i < wr; i++) out_slots[i] = e->texture_slots[i];
             return 1;
         }
     }
@@ -835,6 +870,26 @@ nm_air_compile(NmAirCompiler *compiler,
             for (uint32_t s : buf_slots) if (s == slot) { seen = true; break; }
             if (!seen) buf_slots.push_back(slot);
         }
+        std::vector<NmAirM2bTextureSlot> tex_slots;
+        for (uint32_t i = 0; i < res.num_bindings && res.bindings; i++) {
+            const rwa_air_binding &rb = res.bindings[i];
+            if (rb.argbuf_set != RWA_AIR_NO_ARGBUF) continue;
+            if (rb.kind != RWA_AIR_RES_TEXTURE) continue;
+            if (rb.index >= 16u) continue;
+            bool seen = false;
+            for (const auto &x : tex_slots) if (x.index == rb.index) { seen = true; break; }
+            if (seen) continue;
+            NmAirM2bTextureSlot ts{};
+            ts.index = rb.index;
+            ts.tex_type = rb.tex_type;
+            ts.is_depth = rb.tex_is_depth ? 1u : 0u;
+            ts.elem_class = 0u;
+            if (rb.type_name[0]) {
+                if (strstr(rb.type_name, "uint")) ts.elem_class = 1u;
+                else if (strstr(rb.type_name, "int")) ts.elem_class = 2u;
+            }
+            tex_slots.push_back(ts);
+        }
         std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
         bool exists = false;
         for (const auto &e : g_m2b_bin_cache) {
@@ -845,6 +900,8 @@ nm_air_compile(NmAirCompiler *compiler,
                     e->vs_attr_locs = vs_locs;
                 if (e->buffer_slots.empty() && !buf_slots.empty())
                     e->buffer_slots = buf_slots;
+                if (e->texture_slots.empty() && !tex_slots.empty())
+                    e->texture_slots = tex_slots;
                 break;
             }
         }
@@ -855,6 +912,7 @@ nm_air_compile(NmAirCompiler *compiler,
             if (req->function_name) e->entry = req->function_name;
             e->vs_attr_locs = std::move(vs_locs);
             e->buffer_slots = std::move(buf_slots);
+            e->texture_slots = std::move(tex_slots);
             g_m2b_bin_cache.push_back(std::move(e));
         }
     }

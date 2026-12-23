@@ -647,6 +647,16 @@ extern int nm_air_m2b_vertex_locations(const void *bin, size_t len,
                                        uint32_t *out_locs, uint32_t *inout_count);
 extern int nm_air_m2b_buffer_slots(const void *bin, size_t len,
                                    uint32_t *out_slots, uint32_t *inout_count);
+/* gl1052: declared texture slots of a compiled shader (see nm_air_m2_bridge.cpp). */
+typedef struct NmAirM2bTextureSlot {
+    uint32_t index;
+    uint32_t tex_type;
+    uint32_t is_depth;
+    uint32_t elem_class;
+} NmAirM2bTextureSlot;
+extern int nm_air_m2b_texture_slots(const void *bin, size_t len,
+                                    NmAirM2bTextureSlot *out_slots,
+                                    uint32_t *inout_count);
 
 /* NativeMetal's NmVertexFormat -> Metal's MTLVertexFormat (the two enums number
  * the same formats differently; rwa_vertex_attribute.format takes Metal's). */
@@ -877,6 +887,66 @@ static uint32_t nm_m1_mtl_to_rwa_type(uint32_t mtl_type) {
      * 1D=0, 1DArray=1, 2D=2, 2DArray=3, 2DMultisample=4, Cube=5, CubeArray=6, 3D=7,
      * 2DMultisampleArray=8, TextureBuffer=9. */
     return mtl_type;
+}
+static pthread_mutex_t g_nm1052_tex_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rwa_device *g_nm1052_tex_dev;
+static struct {
+    uint32_t key;
+    struct rwa_texture *tex;
+} g_nm1052_tex[16];
+
+/* gl1052: shared 1x1 default texture matching a declared-but-unbound [[texture(n)]]
+ * slot (same kind of placeholder as nm_m1_zero_buffer: Metal leaves unused texture
+ * arguments unbound, while air_metal.c's check_bindings() requires every declared slot
+ * non-null and texture_fits() checked its declared type/element/depth). */
+static struct rwa_texture *nm_m1_default_texture(struct rwa_device *rwa,
+                                                 uint32_t tex_type, uint32_t is_depth,
+                                                 uint32_t elem_class) {
+    if (!rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create) return NULL;
+    const uint32_t key = (tex_type & 0xFFu) | ((is_depth & 1u) << 8) |
+                         ((elem_class & 3u) << 9);
+    pthread_mutex_lock(&g_nm1052_tex_lock);
+    if (g_nm1052_tex_dev != rwa) {
+        g_nm1052_tex_dev = rwa;
+        memset(g_nm1052_tex, 0, sizeof(g_nm1052_tex));
+    }
+    for (unsigned i = 0; i < 16u; i++) {
+        if (g_nm1052_tex[i].tex && g_nm1052_tex[i].key == key) {
+            struct rwa_texture *t = g_nm1052_tex[i].tex;
+            pthread_mutex_unlock(&g_nm1052_tex_lock);
+            return t;
+        }
+    }
+    struct rwa_texture_shape ts;
+    memset(&ts, 0, sizeof(ts));
+    uint32_t fmt = 80u;                    /* BGRA8Unorm */
+    if (is_depth) fmt = 252u;              /* Depth32Float */
+    else if (elem_class == 1u) fmt = 53u;  /* R32Uint */
+    else if (elem_class == 2u) fmt = 54u;  /* R32Sint */
+    ts.pixel_format = fmt;
+    ts.type = nm_m1_mtl_to_rwa_type(tex_type);
+    ts.width = 1u;
+    ts.height = 1u;
+    ts.depth = 1u;
+    ts.array_length = 1u;
+    ts.mip_levels = 1u;
+    ts.sample_count = 1u;
+    ts.usage = 1u | 4u;                    /* ShaderRead | RenderTarget */
+    char why[160] = {};
+    struct rwa_texture *nt = g_nm_rwa.texture_create(rwa, &ts, why, sizeof(why));
+    if (!nt) {
+        pthread_mutex_unlock(&g_nm1052_tex_lock);
+        return NULL;
+    }
+    for (unsigned i = 0; i < 16u; i++) {
+        if (!g_nm1052_tex[i].tex) {
+            g_nm1052_tex[i].key = key;
+            g_nm1052_tex[i].tex = nt;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nm1052_tex_lock);
+    return nt;
 }
 static uint32_t nm_m1_eff_layers(const struct NmM1ResEntry *e) {
     switch (e->mtl_type) {
@@ -2409,6 +2479,38 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 futab[slot].buffer = zb;
                 futab[slot].offset = 0;
                 if (slot + 1u > fu_count) fu_count = slot + 1u;
+            }
+        }
+    }
+    /* gl1052: same placeholder rule for declared-but-unbound texture slots. The encoder
+     * may bind only the textures its shader reads (e.g. CA's fragment texture 3), while
+     * check_bindings() requires every declared [[texture(n)]] slot non-null. */
+    {
+        NmAirM2bTextureSlot tslots[16];
+        uint32_t nts = 16u;
+        if (nm_air_m2b_texture_slots(vse.ptr, (size_t)vse.size, tslots, &nts)) {
+            for (uint32_t ti = 0; ti < nts && ti < 16u; ti++) {
+                const uint32_t slot = tslots[ti].index;
+                if (slot >= 16u || vstex[slot]) continue;
+                struct rwa_texture *dt = nm_m1_default_texture(di->rwa, tslots[ti].tex_type,
+                                                               tslots[ti].is_depth,
+                                                               tslots[ti].elem_class);
+                if (!dt) continue;
+                vstex[slot] = dt;
+                if (slot + 1u > nvstex) nvstex = slot + 1u;
+            }
+        }
+        nts = 16u;
+        if (nm_air_m2b_texture_slots(fse.ptr, (size_t)fse.size, tslots, &nts)) {
+            for (uint32_t ti = 0; ti < nts && ti < 16u; ti++) {
+                const uint32_t slot = tslots[ti].index;
+                if (slot >= 16u || fstex[slot]) continue;
+                struct rwa_texture *dt = nm_m1_default_texture(di->rwa, tslots[ti].tex_type,
+                                                               tslots[ti].is_depth,
+                                                               tslots[ti].elem_class);
+                if (!dt) continue;
+                fstex[slot] = dt;
+                if (slot + 1u > nfstex) nfstex = slot + 1u;
             }
         }
     }
