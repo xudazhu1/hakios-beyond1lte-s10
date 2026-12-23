@@ -766,27 +766,24 @@ static int32_t nm_m1_compute_linear_mip_layout(uint32_t width0, uint32_t height0
 }
 
 static uint32_t nm_m1_mtl_to_rwa_type(uint32_t mtl_type) {
-    switch (mtl_type) {
-    case 0u: return 0u; /* 1D */
-    case 1u: return 1u; /* 1DArray */
-    case 2u: return 2u; /* 2D */
-    case 3u: return 3u; /* 2DArray */
-    case 4u: return 4u; /* 2DMultisample */
-    case 5u: return 8u; /* 2DMultisampleArray -> RWA 2D_MULTISAMPLE_ARRAY */
-    case 6u: return 5u; /* Cube */
-    case 7u: return 6u; /* CubeArray */
-    case 8u: return 7u; /* 3D */
-    case 9u: return 9u; /* TextureBuffer */
-    default: return 2u;
-    }
+    /* The SDK's MTLTextureType values are the same numbering rwa_texture_create uses:
+     * 1D=0, 1DArray=1, 2D=2, 2DArray=3, 2DMultisample=4, Cube=5, CubeArray=6, 3D=7,
+     * 2DMultisampleArray=8, TextureBuffer=9. */
+    return mtl_type;
 }
 static uint32_t nm_m1_eff_layers(const struct NmM1ResEntry *e) {
     switch (e->mtl_type) {
-    case 3u: case 5u: return e->array_layers ? e->array_layers : 1u;
-    case 6u: return 6u; /* Cube: six faces, array_length stays 1 */
-    case 7u: return 6u * (e->array_layers ? e->array_layers : 1u);
-    case 8u: return e->depth ? e->depth : 1u;
-    default: return 1u;
+    case 3u: /* 2DArray */
+    case 8u: /* 2DMultisampleArray */
+        return e->array_layers ? e->array_layers : 1u;
+    case 5u: /* Cube: six faces, array_length stays 1 */
+        return 6u;
+    case 6u: /* CubeArray */
+        return 6u * (e->array_layers ? e->array_layers : 1u);
+    case 7u: /* 3D */
+        return e->depth ? e->depth : 1u;
+    default:
+        return 1u;
     }
 }
 static int nm_m1_fmt_is_depth_stencil(uint16_t fmt) {
@@ -835,11 +832,11 @@ static int32_t nm_m1_rebuild_texture_locked(struct NmV2DeviceInternal *di, struc
     ts.height = ent->height ? ent->height : 1u;
     ts.mip_levels = ent->mip_levels ? ent->mip_levels : 1u;
     switch (ent->mtl_type) {
-    case 8u: /* 3D */
+    case 7u: /* 3D */
         ts.depth = ent->depth ? ent->depth : 1u;
         ts.array_length = 1u;
         break;
-    case 3u: case 5u: case 7u:
+    case 3u: case 6u: case 8u: /* 2DArray, CubeArray, 2DMultisampleArray */
         ts.depth = 1u;
         ts.array_length = ent->array_layers ? ent->array_layers : 1u;
         break;
@@ -918,7 +915,7 @@ int32_t nm_v2_resource_set_texture_type(NmV2Device *dev, uint64_t token_id, uint
         tmp.rwa_type = nm_m1_mtl_to_rwa_type(texture_type);
         tmp.depth = dep;
         tmp.array_layers = layers;
-        if (texture_type == 8u) { /* 3D */
+        if (texture_type == 7u) { /* 3D */
             if ((uint64_t)w * (uint64_t)h * (uint64_t)dep * (uint64_t)nm_m1_fmt_bpp(ent->pixel_format) >
                 ent->size) {
                 rc = NM_V2_ERR_INVALID_ARG;
@@ -1054,7 +1051,7 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     char why[160] = {};
     const uint32_t w0 = e->width ? e->width : 1u;
     const uint32_t h0 = e->height ? e->height : 1u;
-    if (e->mtl_type == 8u) { /* 3D: one rwa_texture_write per z slice, layer stays 0 */
+    if (e->mtl_type == 7u) { /* 3D: one rwa_texture_write per z slice, layer stays 0 */
         const uint32_t depth = e->depth ? e->depth : 1u;
         const size_t pitch = e->stride ? (size_t)e->stride
                                         : (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
@@ -1072,7 +1069,7 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
         return;
     }
     const uint32_t layers = (e->mtl_type == 3u || e->mtl_type == 5u || e->mtl_type == 6u ||
-                             e->mtl_type == 7u) ? nm_m1_eff_layers(e) : 1u;
+                             e->mtl_type == 8u) ? nm_m1_eff_layers(e) : 1u;
     const uint32_t mips = e->mip_levels ? e->mip_levels : 1u;
     if (mips > 1u || layers > 1u) {
         NmV2LinearMipLayout lay;
@@ -1112,7 +1109,7 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     char why[160] = {};
     const uint32_t w0 = e->width ? e->width : 1u;
     const uint32_t h0 = e->height ? e->height : 1u;
-    if (e->mtl_type == 8u) { /* 3D */
+    if (e->mtl_type == 7u) { /* 3D */
         const uint32_t depth = e->depth ? e->depth : 1u;
         const size_t pitch = e->stride ? (size_t)e->stride
                                         : (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
@@ -1132,7 +1129,7 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
         return;
     }
     const uint32_t layers = (e->mtl_type == 3u || e->mtl_type == 5u || e->mtl_type == 6u ||
-                             e->mtl_type == 7u) ? nm_m1_eff_layers(e) : 1u;
+                             e->mtl_type == 8u) ? nm_m1_eff_layers(e) : 1u;
     const uint32_t mips = e->mip_levels ? e->mip_levels : 1u;
     if (mips > 1u || layers > 1u) {
         NmV2LinearMipLayout lay;

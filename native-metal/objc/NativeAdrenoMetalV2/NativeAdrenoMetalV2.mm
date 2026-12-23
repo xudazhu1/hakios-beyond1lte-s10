@@ -1100,6 +1100,23 @@ static inline uint32_t nm_v2_map_tex_type(MTLTextureType tt) {
     }
 }
 
+static inline int32_t nm_v2_set_descriptor_texture_type(NmV2Device *dev, uint64_t token_id,
+                                                        MTLTextureDescriptor *desc) {
+    if (!desc) return NM_V2_OK;
+    switch (desc.textureType) {
+        case MTLTextureType2DArray:
+        case MTLTextureTypeCube:
+        case MTLTextureTypeCubeArray:
+        case MTLTextureType3D:
+            return nm_v2_resource_set_texture_type(
+                dev, token_id, (uint32_t)desc.textureType,
+                (uint32_t)(desc.depth ? desc.depth : 1u),
+                (uint32_t)(desc.arrayLength ? desc.arrayLength : 1u));
+        default:
+            return NM_V2_OK;
+    }
+}
+
 static inline BOOL nm_v2_volatile_backing_purge_enabled(void) {
     static const BOOL sEnabled = []() {
         const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
@@ -18447,16 +18464,11 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         }
         return nil;
     }
-    if (desc.textureType == MTLTextureType2DArray || desc.textureType == MTLTextureTypeCube ||
-        desc.textureType == MTLTextureTypeCubeArray || desc.textureType == MTLTextureType3D) {
-        if (nm_v2_resource_set_texture_type(dev, info.token_id, (uint32_t)desc.textureType,
-                                            (uint32_t)(desc.depth ? desc.depth : 1u),
-                                            (uint32_t)(desc.arrayLength ? desc.arrayLength : 1u)) != NM_V2_OK) {
-            nm_v2_resource_destroy(dev, info.token_id, info.token_generation,
-                                   info.token_kind, info.token_flags);
-            [self _reclaimAliasableRangeOffset:off size:totalBytes];
-            return nil;
-        }
+    if (nm_v2_set_descriptor_texture_type(dev, info.token_id, desc) != NM_V2_OK) {
+        nm_v2_resource_destroy(dev, info.token_id, info.token_generation,
+                               info.token_kind, info.token_flags);
+        [self _reclaimAliasableRangeOffset:off size:totalBytes];
+        return nil;
     }
     if (isDepthStencil && sampleCount > 1) {
         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
@@ -40895,6 +40907,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "3d_mips_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
         }
+        if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+            nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            return nil;
+        }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
         tex->_device = (id<MTLDevice>)self;
         tex->_backendBox = st->_backendBox;
@@ -41075,6 +41092,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                     return nil;
                 }
             }
+            if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                       info.token_kind, info.token_flags);
+                return nil;
+            }
             NmA740Ubwc4MipLayout depthArrayUbwcMip{};
             BOOL hasDepthArrayUbwcMip = NO;
             if (isDepthArrayUbwc && layers > 1) {
@@ -41165,6 +41187,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                     nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_mip_alloc_err", desc, fmt, arc, st->_dev);
                     return nil;
                 }
+            }
+            if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                       info.token_kind, info.token_flags);
+                return nil;
             }
             NMV2Texture *tex = [[NMV2Texture alloc] init];
             tex->_device = (id<MTLDevice>)self;
@@ -41262,6 +41289,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_sample_count_err", desc, fmt, scRc, st->_dev);
                 return nil;
             }
+        }
+        if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+            nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            return nil;
         }
         NMV2Texture *tex = [[NMV2Texture alloc] init];
         tex->_device = (id<MTLDevice>)self;
@@ -41410,6 +41442,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 return nil;
             }
         }
+        if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+            nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            return nil;
+        }
         tex->_bufferOffset = 0;
         tex->_nmPixelFormat = fmt;
         tex->_layout = chosenLayout;
@@ -41447,6 +41484,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                               tiled.pixel_pitch, 0, texGpuMaskNoCpu, nullptr, &info);
             }
             if (arc == NM_V2_OK) {
+                if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+                    nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                           info.token_kind, info.token_flags);
+                    return nil;
+                }
                 NMV2Texture *tex = [[NMV2Texture alloc] init];
                 tex->_device = (id<MTLDevice>)self;
                 tex->_backendBox = st->_backendBox;
@@ -41529,6 +41571,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 }
             }
             if (arc == NM_V2_OK) {
+                if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+                    nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                           info.token_kind, info.token_flags);
+                    return nil;
+                }
                 NMV2Texture *tex = [[NMV2Texture alloc] init];
                 tex->_device = (id<MTLDevice>)self;
                 tex->_backendBox = st->_backendBox;
@@ -41733,6 +41780,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "sample_count_err", desc, fmt, scRc, st->_dev);
             return nil;
         }
+    }
+    if (nm_v2_set_descriptor_texture_type(st->_dev, info.token_id, desc) != NM_V2_OK) {
+        nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                               info.token_kind, info.token_flags);
+        return nil;
     }
     NMV2Texture *tex = [[NMV2Texture alloc] init];
     tex->_device = (id<MTLDevice>)self;
