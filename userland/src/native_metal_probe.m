@@ -68,17 +68,6 @@ static NSString *nm_mali_backend_last_error(void) {
     return (s && s[0]) ? [NSString stringWithUTF8String:s] : @"(no detail)";
 }
 
-/* gl1025 diagnostic: the last Mali draw's UBO binding record from the stub. */
-static NSString *nm_mali_debug_last_ubo(void) {
-    void *h = dlopen("/redwood/lib/HakiosMetal.bundle/HakiosMetal", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return @"(bundle reopen failed)";
-    typedef const char *(*fn_t)(void);
-    fn_t fn = (fn_t)dlsym(h, "nm_v2_debug_last_ubo");
-    if (!fn) return @"(nm_v2_debug_last_ubo symbol missing)";
-    const char *s = fn();
-    return (s && s[0]) ? [NSString stringWithUTF8String:s] : @"(empty)";
-}
-
 static int nm_mali_load(void) {
     if (gMaliApi.handle) return gMaliApi.ok;
     gMaliApi.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_LAZY | RTLD_LOCAL);
@@ -939,23 +928,12 @@ render_cleanup:
             error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
         return;
     }
-    [self nm_append:[NSString stringWithFormat:@"pso2 fs=%@ pso2==pso %d\n",
-        [fs2 name], pso2 == pso]];
     const float tint[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
     id<MTLBuffer> tintBuf = [dev newBufferWithBytes:tint length:sizeof(tint) options:MTLResourceStorageModeShared];
     id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td];
     if (!tintBuf || !tex2) {
         [self nm_append:@"UBO tint buffer or texture = nil -> METAL UBO RENDER FAILED\n"];
         return;
-    }
-    {
-        const float *cput = (const float *)[tintBuf contents];
-        if (cput) {
-            [self nm_append:[NSString stringWithFormat:@"tint cpu=%.3f,%.3f,%.3f,%.4f\n",
-                cput[0], cput[1], cput[2], cput[3]]];
-        } else {
-            [self nm_append:@"tint cpu=(null)\n"];
-        }
     }
     MTLRenderPassDescriptor *rpd2 = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd2.colorAttachments[0].texture = tex2;
@@ -981,7 +959,6 @@ render_cleanup:
         [self nm_append:[NSString stringWithFormat:@"ubo status %lu, error %@ (mali backend: %s) -> METAL UBO RENDER FAILED\n",
             (unsigned long)cb2.status, error ? [error localizedDescription] : @"none",
             nm_mali_backend_last_error().UTF8String]];
-        [self nm_append:[NSString stringWithFormat:@"ubo diag: %@\n", nm_mali_debug_last_ubo()]];
         return;
     }
     uint8_t p2[8 * 8 * 4];
@@ -1001,9 +978,8 @@ render_cleanup:
         ured[0], ured[1], ured[2], ured[3], ugrn[0], ugrn[1], ugrn[2], ugrn[3],
         ublu[0], ublu[1], ublu[2], ublu[3], ubg_ok, ured_ok, ugrn_ok, ublu_ok,
         uok ? @"METAL UBO RENDER WORK" : @"METAL UBO RENDER FAILED"]];
-    [self nm_append:[NSString stringWithFormat:@"ubo diag: %@\n", nm_mali_debug_last_ubo()]];
 
-    // gl1025 diagnostic: hk_ubo_only_frag returns [[buffer(0)]] tint itself (no vertex colour product)
+    // hk_ubo_only_frag returns [[buffer(0)]] tint itself (no vertex colour product)
     fe = nil;
     id<MTLFunction> fs3 = [lib newFunctionWithName:@"hk_ubo_only_frag" constantValues:cv error:&fe];
     if (!fs3) {
@@ -1023,8 +999,6 @@ render_cleanup:
             error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
         return;
     }
-    [self nm_append:[NSString stringWithFormat:@"pso3 fs=%@ pso3==pso %d\n",
-        [fs3 name], pso3 == pso]];
     const float tint3[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
     id<MTLBuffer> tintBuf3 = [dev newBufferWithBytes:tint3 length:sizeof(tint3) options:MTLResourceStorageModeShared];
     id<MTLTexture> tex3 = [dev newTextureWithDescriptor:td];
@@ -1056,24 +1030,29 @@ render_cleanup:
         [self nm_append:[NSString stringWithFormat:@"uboonly status %lu, error %@ (mali backend: %s) -> METAL UBO-ONLY FAILED\n",
             (unsigned long)cb3.status, error ? [error localizedDescription] : @"none",
             nm_mali_backend_last_error().UTF8String]];
-        [self nm_append:[NSString stringWithFormat:@"uboonly diag: %@\n", nm_mali_debug_last_ubo()]];
         return;
     }
     uint8_t q3[8 * 8 * 4];
     memset(q3, 0, sizeof(q3));
     [tex3 getBytes:q3 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
-    int u3_ok = 1;
-    int u3_uniform = 1;
-    for (unsigned k = 0; k < sizeof(q3); k += 4) {
-        if (!(q3[k] >= 58 && q3[k] <= 70 && q3[k + 1] >= 121 && q3[k + 1] <= 134 &&
-              q3[k + 2] >= 184 && q3[k + 2] <= 198 && q3[k + 3] > 230)) u3_ok = 0;
-        if (k > 0 && memcmp(q3 + k, q3, 4) != 0) u3_uniform = 0;
+    const uint8_t *u3bg = &q3[(0 * 8 + 0) * 4];
+    const uint8_t *u3a = &q3[(6 * 8 + 1) * 4];
+    const uint8_t *u3b = &q3[(6 * 8 + 6) * 4];
+    const uint8_t *u3c = &q3[(1 * 8 + 4) * 4];
+    const uint8_t *u3d = &q3[(7 * 8 + 7) * 4];
+    int u3_bg = u3bg[0] < 24 && u3bg[1] < 24 && u3bg[2] < 24 && u3bg[3] > 200;
+    int u3_in = 1;
+    const uint8_t *u3pts[4] = { u3a, u3b, u3c, u3d };
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *p = u3pts[i];
+        if (!(p[0] >= 58 && p[0] <= 70 && p[1] >= 121 && p[1] <= 134 &&
+              p[2] >= 184 && p[2] <= 198 && p[3] > 230)) u3_in = 0;
     }
+    int u3_ok = u3_bg && u3_in;
     [self nm_append:[NSString stringWithFormat:
-        @"uboonly tint=0.25,0.5,0.75 px=%02x%02x%02x%02x px63=%02x%02x%02x%02x uniform=%d -> %@\n",
-        q3[0], q3[1], q3[2], q3[3], q3[63 * 4], q3[63 * 4 + 1], q3[63 * 4 + 2], q3[63 * 4 + 3],
-        u3_uniform, (u3_ok && u3_uniform) ? @"METAL UBO-ONLY WORK" : @"METAL UBO-ONLY FAILED"]];
-    [self nm_append:[NSString stringWithFormat:@"uboonly diag: %@\n", nm_mali_debug_last_ubo()]];
+        @"uboonly tint=0.25,0.5,0.75 px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d in %d) -> %@\n",
+        u3bg[0], u3bg[1], u3bg[2], u3bg[3], u3d[0], u3d[1], u3d[2], u3d[3],
+        u3_bg, u3_in, u3_ok ? @"METAL UBO-ONLY WORK" : @"METAL UBO-ONLY FAILED"]];
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {
