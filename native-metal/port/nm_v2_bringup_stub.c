@@ -842,8 +842,140 @@ int32_t nm_v2_batch_set_graphics_bindless_ex(NmV2CommandBatch *batch, uint32_t s
 int32_t nm_v2_batch_set_graphics_bindless_at(NmV2CommandBatch *batch, uint32_t slot, uint64_t pool_id, uint32_t pool_gen, uint16_t pool_kind, uint16_t pool_flags, uint64_t pool_offset, uint64_t pool_slice_bytes, const uint64_t *ref_ids, const uint32_t *ref_gens, const uint16_t *ref_kinds, const uint16_t *ref_flags, const uint8_t *ref_is_write, uint32_t ref_count) { return 0; }
 int32_t nm_v2_batch_set_shader_ubo(NmV2CommandBatch *batch, uint32_t stage, uint32_t ubo_idx, uint64_t buf_id, uint32_t buf_gen, uint16_t buf_kind, uint16_t buf_flags, uint64_t offset, uint64_t size_bytes) { return 0; }
 int32_t nm_v2_batch_set_fs_prefetch(NmV2CommandBatch *batch, const NmV2FsPrefetchDesc *desc) { return 0; }
-int32_t nm_v2_pipeline_cache_key_digest(const char *compiler_rev, uint32_t shader_abi, const uint8_t shader_hash[32], const uint8_t fc_hash[32], const uint16_t *attachment_formats, uint32_t attachment_format_count, uint32_t sample_count, const uint8_t resource_layout_hash[32], const uint8_t specialization_hash[32], uint64_t driver_feature_bits, uint32_t missing_linked_function_count, uint8_t out_digest[16]) { return 0; }
-int32_t nm_v2_pipeline_cache_key_digest_ex(const char *compiler_rev, uint32_t shader_abi, const uint8_t shader_hash[32], const uint8_t fc_hash[32], const uint16_t *attachment_formats, uint32_t attachment_format_count, uint32_t sample_count, const uint8_t *linked_hashes_32, uint32_t linked_hash_count, const uint8_t resource_layout_hash[32], const uint8_t specialization_hash[32], uint64_t driver_feature_bits, uint32_t missing_linked_function_count, uint8_t out_digest[16]) { return 0; }
+/* gl1026: self-contained SHA-256 for the pipeline cache key. The stub used to answer these
+ * two calls with a bare `return 0` and leave out_digest zeroed, which collapsed every
+ * pipeline to the key "gr:00000000000000000000000000000000": the first PSO cached won
+ * every later newRenderPipelineStateWithDescriptor:/newComputePipelineStateWithDescriptor:.
+ * A real 16-byte digest of every key input keeps each pipeline its own cache entry. */
+typedef struct {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t buf[64];
+    size_t used;
+} nm_sha256_ctx;
+
+static const uint32_t nm_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+#define NM_SHA_ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void nm_sha256_block(nm_sha256_ctx *c, const uint8_t p[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = NM_SHA_ROR(w[i - 15], 7) ^ NM_SHA_ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = NM_SHA_ROR(w[i - 2], 17) ^ NM_SHA_ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3];
+    uint32_t e = c->h[4], f = c->h[5], g = c->h[6], h = c->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = NM_SHA_ROR(e, 6) ^ NM_SHA_ROR(e, 11) ^ NM_SHA_ROR(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + nm_sha256_k[i] + w[i];
+        uint32_t S0 = NM_SHA_ROR(a, 2) ^ NM_SHA_ROR(a, 13) ^ NM_SHA_ROR(a, 22);
+        uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+static void nm_sha256_init(nm_sha256_ctx *c) {
+    c->h[0] = 0x6a09e667u; c->h[1] = 0xbb67ae85u; c->h[2] = 0x3c6ef372u; c->h[3] = 0xa54ff53au;
+    c->h[4] = 0x510e527fu; c->h[5] = 0x9b05688cu; c->h[6] = 0x1f83d9abu; c->h[7] = 0x5be0cd19u;
+    c->bits = 0; c->used = 0;
+}
+static void nm_sha256_update(nm_sha256_ctx *c, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    if (!p || !n) return;
+    c->bits += (uint64_t)n * 8u;
+    while (n) {
+        size_t take = 64u - c->used;
+        if (take > n) take = n;
+        memcpy(c->buf + c->used, p, take);
+        c->used += take; p += take; n -= take;
+        if (c->used == 64u) { nm_sha256_block(c, c->buf); c->used = 0; }
+    }
+}
+static void nm_sha256_final(nm_sha256_ctx *c, uint8_t out[32]) {
+    uint64_t bits = c->bits;
+    c->buf[c->used++] = 0x80u;
+    if (c->used > 56u) {
+        while (c->used < 64u) c->buf[c->used++] = 0;
+        nm_sha256_block(c, c->buf); c->used = 0;
+    }
+    while (c->used < 56u) c->buf[c->used++] = 0;
+    for (int i = 0; i < 8; i++) c->buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
+    nm_sha256_block(c, c->buf);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(c->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(c->h[i]);
+    }
+}
+static void nm_sha_add_u16(nm_sha256_ctx *c, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xffu), (uint8_t)(v >> 8) };
+    nm_sha256_update(c, b, 2);
+}
+static void nm_sha_add_u32(nm_sha256_ctx *c, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)(v & 0xffu), (uint8_t)((v >> 8) & 0xffu),
+                     (uint8_t)((v >> 16) & 0xffu), (uint8_t)((v >> 24) & 0xffu) };
+    nm_sha256_update(c, b, 4);
+}
+static void nm_sha_add_u64(nm_sha256_ctx *c, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
+    nm_sha256_update(c, b, 8);
+}
+static void nm_sha_add_hash(nm_sha256_ctx *c, const uint8_t *h) {
+    static const uint8_t zero[32] = {0};
+    nm_sha256_update(c, h ? h : zero, 32u);
+}
+int32_t nm_v2_pipeline_cache_key_digest_ex(const char *compiler_rev, uint32_t shader_abi, const uint8_t shader_hash[32], const uint8_t fc_hash[32], const uint16_t *attachment_formats, uint32_t attachment_format_count, uint32_t sample_count, const uint8_t *linked_hashes_32, uint32_t linked_hash_count, const uint8_t resource_layout_hash[32], const uint8_t specialization_hash[32], uint64_t driver_feature_bits, uint32_t missing_linked_function_count, uint8_t out_digest[16]) {
+    if (!out_digest) return NM_V2_ERR_INVALID_ARG;
+    nm_sha256_ctx c;
+    nm_sha256_init(&c);
+    const char *rev = compiler_rev ? compiler_rev : "";
+    const uint32_t rev_len = (uint32_t)strlen(rev);
+    nm_sha_add_u32(&c, rev_len);
+    nm_sha256_update(&c, rev, rev_len);
+    nm_sha_add_u32(&c, shader_abi);
+    nm_sha_add_hash(&c, shader_hash);
+    nm_sha_add_hash(&c, fc_hash);
+    nm_sha_add_u32(&c, sample_count);
+    nm_sha_add_u32(&c, attachment_format_count);
+    for (uint32_t i = 0; i < attachment_format_count; i++)
+        nm_sha_add_u16(&c, attachment_formats ? attachment_formats[i] : 0u);
+    nm_sha_add_u32(&c, linked_hash_count);
+    if (linked_hashes_32 && linked_hash_count)
+        nm_sha256_update(&c, linked_hashes_32, (size_t)linked_hash_count * 32u);
+    nm_sha_add_hash(&c, resource_layout_hash);
+    nm_sha_add_hash(&c, specialization_hash);
+    nm_sha_add_u64(&c, driver_feature_bits);
+    nm_sha_add_u32(&c, missing_linked_function_count);
+    uint8_t digest[32];
+    nm_sha256_final(&c, digest);
+    memcpy(out_digest, digest, 16u);
+    return NM_V2_OK;
+}
+int32_t nm_v2_pipeline_cache_key_digest(const char *compiler_rev, uint32_t shader_abi, const uint8_t shader_hash[32], const uint8_t fc_hash[32], const uint16_t *attachment_formats, uint32_t attachment_format_count, uint32_t sample_count, const uint8_t resource_layout_hash[32], const uint8_t specialization_hash[32], uint64_t driver_feature_bits, uint32_t missing_linked_function_count, uint8_t out_digest[16]) {
+    return nm_v2_pipeline_cache_key_digest_ex(compiler_rev, shader_abi, shader_hash, fc_hash,
+                                              attachment_formats, attachment_format_count, sample_count,
+                                              NULL, 0u, resource_layout_hash, specialization_hash,
+                                              driver_feature_bits, missing_linked_function_count,
+                                              out_digest);
+}
 int32_t nm_v2_batch_draw_primitives(NmV2CommandBatch *batch, uint32_t prim_type, uint32_t vertex_start, uint32_t vertex_count, uint32_t instance_count, uint32_t base_instance) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint32_t index_count, uint32_t instance_count, int32_t vertex_offset, uint32_t base_instance) { return 0; }
 int32_t nm_v2_batch_draw_indexed_primitives_ex(NmV2CommandBatch *batch, uint32_t prim_type, uint64_t idx_id, uint32_t idx_gen, uint16_t idx_kind, uint16_t idx_flags, uint64_t idx_offset, uint32_t index_type, uint32_t index_count, uint32_t instance_count, int32_t vertex_offset, uint32_t base_instance, uint32_t prim_restart_flags, uint32_t prim_restart_index) { return 0; }

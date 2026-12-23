@@ -939,6 +939,8 @@ render_cleanup:
             error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
         return;
     }
+    [self nm_append:[NSString stringWithFormat:@"pso2 fs=%@ pso2==pso %d\n",
+        [fs2 name], pso2 == pso]];
     const float tint[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
     id<MTLBuffer> tintBuf = [dev newBufferWithBytes:tint length:sizeof(tint) options:MTLResourceStorageModeShared];
     id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td];
@@ -1021,6 +1023,8 @@ render_cleanup:
             error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
         return;
     }
+    [self nm_append:[NSString stringWithFormat:@"pso3 fs=%@ pso3==pso %d\n",
+        [fs3 name], pso3 == pso]];
     const float tint3[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
     id<MTLBuffer> tintBuf3 = [dev newBufferWithBytes:tint3 length:sizeof(tint3) options:MTLResourceStorageModeShared];
     id<MTLTexture> tex3 = [dev newTextureWithDescriptor:td];
