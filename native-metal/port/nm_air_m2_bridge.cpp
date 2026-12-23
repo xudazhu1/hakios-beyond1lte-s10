@@ -40,6 +40,10 @@ struct M2bBinaryCacheEntry {
     /* M3b: for a vertex stage, the Metal [[attribute(n)]] locations of its
      * active stage_in inputs in reflection order (used by the render path). */
     std::vector<uint32_t> vs_attr_locs;
+    /* gl1051: every Metal [[buffer(n)]] slot this shader declares as a constant or
+     * device buffer (and argument-buffer roots), so the render path can zero-placeholder
+     * declared-but-unbound arguments instead of failing check_bindings(). */
+    std::vector<uint32_t> buffer_slots;
 };
 std::mutex g_m2b_bin_cache_mu;
 std::vector<std::unique_ptr<M2bBinaryCacheEntry>> g_m2b_bin_cache;
@@ -79,6 +83,27 @@ extern "C" int nm_air_m2b_vertex_locations(const void *bin, size_t len,
             *inout_count = n;
             const uint32_t wr = n < cap ? n : cap;
             for (uint32_t i = 0; i < wr; i++) out_locs[i] = e->vs_attr_locs[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* gl1051: Metal [[buffer(n)]] slots a compiled shader declares (constant/device buffers
+ * and argument-buffer roots). Returns 1 when the binary is known; *inout_count is set
+ * to the full count and up to the caller's capacity entries are written. */
+extern "C" int nm_air_m2b_buffer_slots(const void *bin, size_t len,
+                                       uint32_t *out_slots, uint32_t *inout_count) {
+    if (!bin || !len || !out_slots || !inout_count) return 0;
+    std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+    for (const auto &e : g_m2b_bin_cache) {
+        if (!e->binary.empty() && len >= e->binary.size() &&
+            std::memcmp(bin, e->binary.data(), e->binary.size()) == 0) {
+            const uint32_t n = (uint32_t)e->buffer_slots.size();
+            const uint32_t cap = *inout_count;
+            *inout_count = n;
+            const uint32_t wr = n < cap ? n : cap;
+            for (uint32_t i = 0; i < wr; i++) out_slots[i] = e->buffer_slots[i];
             return 1;
         }
     }
@@ -795,6 +820,21 @@ nm_air_compile(NmAirCompiler *compiler,
             for (uint32_t i = 0; i < res.num_inputs; i++)
                 vs_locs.push_back(res.inputs[i].location);
         }
+        std::vector<uint32_t> buf_slots;
+        for (uint32_t i = 0; i < res.num_bindings && res.bindings; i++) {
+            const rwa_air_binding &rb = res.bindings[i];
+            uint32_t slot = 0xFFFFFFFFu;
+            if (rb.argbuf_set != RWA_AIR_NO_ARGBUF) {
+                slot = rb.argbuf_set;
+            } else if (rb.kind == RWA_AIR_RES_CONSTANT_BUFFER ||
+                       rb.kind == RWA_AIR_RES_DEVICE_BUFFER) {
+                slot = rb.index;
+            }
+            if (slot == 0xFFFFFFFFu || slot >= 32u) continue;
+            bool seen = false;
+            for (uint32_t s : buf_slots) if (s == slot) { seen = true; break; }
+            if (!seen) buf_slots.push_back(slot);
+        }
         std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
         bool exists = false;
         for (const auto &e : g_m2b_bin_cache) {
@@ -803,6 +843,8 @@ nm_air_compile(NmAirCompiler *compiler,
                 exists = true;
                 if (e->vs_attr_locs.empty() && !vs_locs.empty())
                     e->vs_attr_locs = vs_locs;
+                if (e->buffer_slots.empty() && !buf_slots.empty())
+                    e->buffer_slots = buf_slots;
                 break;
             }
         }
@@ -812,6 +854,7 @@ nm_air_compile(NmAirCompiler *compiler,
             e->bitcode.assign(bc, bc + bc_size);
             if (req->function_name) e->entry = req->function_name;
             e->vs_attr_locs = std::move(vs_locs);
+            e->buffer_slots = std::move(buf_slots);
             g_m2b_bin_cache.push_back(std::move(e));
         }
     }

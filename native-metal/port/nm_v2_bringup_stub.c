@@ -570,6 +570,49 @@ static void *nm_m1_find_res(uint64_t token) {
     pthread_mutex_unlock(&g_nm_m1_lock);
     return p;
 }
+static pthread_mutex_t g_nm1051_zero_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct rwa_buffer *g_nm1051_zero;
+static struct rwa_device *g_nm1051_zero_dev;
+static size_t g_nm1051_zero_size;
+
+/* gl1051: shared all-zero buffer used as the default binding for declared-but-unbound
+ * shader buffer arguments. Metal leaves unused [[buffer(n)]] slots unbound and
+ * CoreAnimation binds only the slots its shaders actually read; air_metal.c's
+ * check_bindings() instead requires every declared buffer slot to be non-null. */
+static struct rwa_buffer *nm_m1_zero_buffer(struct rwa_device *rwa) {
+    if (!rwa || !g_nm_rwa.ok || !g_nm_rwa.buffer_create || !g_nm_rwa.buffer_map)
+        return NULL;
+    pthread_mutex_lock(&g_nm1051_zero_lock);
+    if (g_nm1051_zero && g_nm1051_zero_dev == rwa && g_nm1051_zero_size >= (size_t)(1u << 20)) {
+        struct rwa_buffer *b = g_nm1051_zero;
+        pthread_mutex_unlock(&g_nm1051_zero_lock);
+        return b;
+    }
+    if (g_nm1051_zero && g_nm1051_zero_dev == rwa && g_nm_rwa.buffer_destroy)
+        g_nm_rwa.buffer_destroy(g_nm1051_zero);
+    g_nm1051_zero = NULL;
+    g_nm1051_zero_dev = NULL;
+    g_nm1051_zero_size = 0;
+    char why[128] = {};
+    const size_t sz = (size_t)(1u << 20);
+    struct rwa_buffer *nb = g_nm_rwa.buffer_create(rwa, sz, why, sizeof(why));
+    if (!nb) {
+        pthread_mutex_unlock(&g_nm1051_zero_lock);
+        return NULL;
+    }
+    void *p = g_nm_rwa.buffer_map(nb);
+    if (!p) {
+        if (g_nm_rwa.buffer_destroy) g_nm_rwa.buffer_destroy(nb);
+        pthread_mutex_unlock(&g_nm1051_zero_lock);
+        return NULL;
+    }
+    memset(p, 0, sz);
+    g_nm1051_zero = nb;
+    g_nm1051_zero_dev = rwa;
+    g_nm1051_zero_size = sz;
+    pthread_mutex_unlock(&g_nm1051_zero_lock);
+    return nb;
+}
 static void *nm_m1_find_res_info(uint64_t token, uint64_t *out_size, struct rwa_buffer **out_rwa) {
     void *p = NULL; uint64_t sz = 0; struct rwa_buffer *rb = NULL;
     pthread_mutex_lock(&g_nm_m1_lock);
@@ -602,6 +645,8 @@ extern int nm_air_m2b_lookup_binary(const void *bin, size_t len,
                                     const char **entry);
 extern int nm_air_m2b_vertex_locations(const void *bin, size_t len,
                                        uint32_t *out_locs, uint32_t *inout_count);
+extern int nm_air_m2b_buffer_slots(const void *bin, size_t len,
+                                   uint32_t *out_slots, uint32_t *inout_count);
 
 /* NativeMetal's NmVertexFormat -> Metal's MTLVertexFormat (the two enums number
  * the same formats differently; rwa_vertex_attribute.format takes Metal's). */
@@ -2329,6 +2374,42 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 futab[idx].offset = (size_t)bundle->fs_ubo_offset;
             }
             if (rb && idx + 1u > fu_count) fu_count = idx + 1u;
+        }
+    }
+    /* gl1051: bind a shared zero buffer to every declared shader buffer slot the
+     * encoder left unbound (CoreAnimation binds only the slots its shaders actually
+     * read; check_bindings() in libhakiosair otherwise rejects the whole draw with
+     * "fixed_frag_lph_cph reads buffer 0 and 2 buffers were bound"). Real bindings
+     * gathered above stay untouched; unbound declared slots read zero instead. */
+    {
+        uint32_t slots[32];
+        uint32_t ns;
+        struct rwa_buffer *zb = NULL;
+        ns = 32u;
+        if (nm_air_m2b_buffer_slots(vse.ptr, (size_t)vse.size, slots, &ns)) {
+            for (uint32_t zi = 0; zi < ns && zi < 32u; zi++) {
+                const uint32_t slot = slots[zi];
+                if (slot >= 32u || vubufs[slot]) continue;
+                if (!zb) zb = nm_m1_zero_buffer(di->rwa);
+                if (!zb) break;
+                vubufs[slot] = zb;
+                vutab[slot].buffer = zb;
+                vutab[slot].offset = 0;
+                if (slot + 1u > vu_count) vu_count = slot + 1u;
+            }
+        }
+        ns = 32u;
+        if (nm_air_m2b_buffer_slots(fse.ptr, (size_t)fse.size, slots, &ns)) {
+            for (uint32_t zi = 0; zi < ns && zi < 32u; zi++) {
+                const uint32_t slot = slots[zi];
+                if (slot >= 32u || fubufs[slot]) continue;
+                if (!zb) zb = nm_m1_zero_buffer(di->rwa);
+                if (!zb) break;
+                fubufs[slot] = zb;
+                futab[slot].buffer = zb;
+                futab[slot].offset = 0;
+                if (slot + 1u > fu_count) fu_count = slot + 1u;
+            }
         }
     }
     char why[256] = {};
