@@ -1964,6 +1964,354 @@ render_cleanup:
             l1_ok, l2_ok, (mp_bg_ok && mp_in),
             mip_ok ? @"METAL MIP RENDER WORK" : @"METAL MIP RENDER FAILED"]];
     }
+
+    // gl1037a: formats RGBA8Unorm_sRGB + R32Float
+    {
+        fe = nil;
+        id<MTLFunction> fsG = [lib newFunctionWithName:@"hk_texsample_frag" constantValues:cv error:&fe];
+        if (!fsG) {
+            [self nm_append:@"fmt2 hk_texsample_frag -> nil -> METAL FORMAT2 RENDER FAILED\n"];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdg = [[MTLRenderPipelineDescriptor alloc] init];
+        pdg.vertexFunction = vs;
+        pdg.fragmentFunction = fsG;
+        pdg.vertexDescriptor = vd;
+        pdg.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoG = [dev newRenderPipelineStateWithDescriptor:pdg error:&error];
+        if (!psoG) {
+            [self nm_append:[NSString stringWithFormat:@"fmt2 pso nil (%@; %@) -> METAL FORMAT2 RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLSamplerDescriptor *sdg = [[MTLSamplerDescriptor alloc] init];
+        sdg.minFilter = MTLSamplerMinMagFilterLinear;
+        sdg.magFilter = MTLSamplerMinMagFilterLinear;
+        sdg.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sdg.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdg.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdg.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdg.normalizedCoordinates = YES;
+        id<MTLSamplerState> sampG = [dev newSamplerStateWithDescriptor:sdg];
+        uint8_t qSrgb[8 * 8 * 4], qR32[8 * 8 * 4];
+        memset(qSrgb, 0, sizeof(qSrgb));
+        memset(qR32, 0, sizeof(qR32));
+        int rSrgb = 0, rR32 = 0;
+        {
+            MTLTextureDescriptor *tdG = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+                                                                                         width:2 height:2 mipmapped:NO];
+            tdG.usage = MTLTextureUsageShaderRead;
+            tdG.storageMode = MTLStorageModeShared;
+            id<MTLTexture> src = [dev newTextureWithDescriptor:tdG];
+            if (src && sampG) {
+                uint8_t px[2 * 2 * 4];
+                for (unsigned k = 0; k < 4; k++) {
+                    px[k * 4 + 0] = 128; px[k * 4 + 1] = 64; px[k * 4 + 2] = 192; px[k * 4 + 3] = 255;
+                }
+                [src replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:px bytesPerRow:8];
+                id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+                if (dst) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = dst;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                    if (enc) {
+                        [enc setRenderPipelineState:psoG];
+                        [enc setVertexBuffer:vb offset:0 atIndex:0];
+                        [enc setFragmentTexture:src atIndex:0];
+                        [enc setFragmentSamplerState:sampG atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) {
+                            [dst getBytes:qSrgb bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            rSrgb = 1;
+                        }
+                    }
+                }
+            }
+        }
+        {
+            MTLTextureDescriptor *tdG = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                         width:2 height:2 mipmapped:NO];
+            tdG.usage = MTLTextureUsageShaderRead;
+            tdG.storageMode = MTLStorageModeShared;
+            id<MTLTexture> src = [dev newTextureWithDescriptor:tdG];
+            if (src && sampG) {
+                float px[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+                [src replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:px bytesPerRow:8];
+                id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+                if (dst) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = dst;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                    if (enc) {
+                        [enc setRenderPipelineState:psoG];
+                        [enc setVertexBuffer:vb offset:0 atIndex:0];
+                        [enc setFragmentTexture:src atIndex:0];
+                        [enc setFragmentSamplerState:sampG atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) {
+                            [dst getBytes:qR32 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                            rR32 = 1;
+                        }
+                    }
+                }
+            }
+        }
+        const uint8_t *gs_bg = &qSrgb[0];
+        const uint8_t *gs_d = &qSrgb[(6 * 8 + 6) * 4];
+        const uint8_t *gr_bg = &qR32[0];
+        const uint8_t *gr_d = &qR32[(6 * 8 + 6) * 4];
+        int srgb_ok = rSrgb && gs_bg[0] < 24 && gs_bg[1] < 24 && gs_bg[2] < 24 &&
+                      gs_d[0] >= 48 && gs_d[0] <= 62 && gs_d[1] >= 8 && gs_d[1] <= 20 &&
+                      gs_d[2] >= 126 && gs_d[2] <= 142 && gs_d[3] > 230;
+        int r32_ok = rR32 && gr_bg[0] < 24 && gr_bg[1] < 24 && gr_bg[2] < 24 &&
+                     gr_d[0] >= 120 && gr_d[0] <= 136 && gr_d[1] < 12 && gr_d[2] < 12 && gr_d[3] > 230;
+        [self nm_append:[NSString stringWithFormat:
+            @"fmt2 srgb=%02x%02x%02x%02x r32f=%02x%02x%02x%02x (srgb %d r32f %d) -> %@\n",
+            gs_d[0], gs_d[1], gs_d[2], gs_d[3], gr_d[0], gr_d[1], gr_d[2], gr_d[3],
+            srgb_ok, r32_ok, (srgb_ok && r32_ok) ? @"METAL FORMAT2 RENDER WORK" : @"METAL FORMAT2 RENDER FAILED"]];
+    }
+
+    // gl1037b: render pass store action (Load+Store preserves; DontCare completes)
+    {
+        id<MTLTexture> saTex = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> saTex2 = [dev newTextureWithDescriptor:td];
+        if (!saTex || !saTex2) {
+            [self nm_append:@"store tex = nil -> METAL STORE RENDER FAILED\n"];
+            return;
+        }
+        uint8_t green[8 * 8 * 4];
+        for (unsigned k = 0; k < 64; k++) {
+            green[k * 4 + 0] = 0; green[k * 4 + 1] = 255; green[k * 4 + 2] = 0; green[k * 4 + 3] = 255;
+        }
+        [saTex replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:green bytesPerRow:32];
+        MTLRenderPassDescriptor *rpdSA = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdSA.colorAttachments[0].texture = saTex;
+        rpdSA.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rpdSA.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cbSA = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encSA = [cbSA renderCommandEncoderWithDescriptor:rpdSA];
+        if (!encSA) {
+            [self nm_append:@"store encoder nil -> METAL STORE RENDER FAILED\n"];
+            return;
+        }
+        [encSA setRenderPipelineState:pso];
+        [encSA setVertexBuffer:vb offset:0 atIndex:0];
+        [encSA drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encSA endEncoding];
+        [cbSA commit];
+        [cbSA waitUntilCompleted];
+        error = cbSA.error;
+        int sa_done = (cbSA.status == MTLCommandBufferStatusCompleted && !error);
+        uint8_t qsa[8 * 8 * 4];
+        memset(qsa, 0, sizeof(qsa));
+        [saTex getBytes:qsa bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        int sa_bg_ok = qsa[1] > 200 && qsa[0] < 30 && qsa[2] < 30;
+        int sa_drawn = 0;
+        for (unsigned k = 0; k < 64; k++) {
+            const uint8_t *p = qsa + k * 4;
+            if (!(p[1] > 200 && p[0] < 30 && p[2] < 30)) sa_drawn++;
+        }
+        int sa_ok = sa_done && sa_bg_ok && sa_drawn > 8;
+        MTLRenderPassDescriptor *rpdSB = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdSB.colorAttachments[0].texture = saTex2;
+        rpdSB.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdSB.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rpdSB.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
+        id<MTLCommandBuffer> cbSB = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encSB = [cbSB renderCommandEncoderWithDescriptor:rpdSB];
+        if (encSB) {
+            [encSB setRenderPipelineState:pso];
+            [encSB setVertexBuffer:vb offset:0 atIndex:0];
+            [encSB drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encSB endEncoding];
+            [cbSB commit];
+            [cbSB waitUntilCompleted];
+        }
+        int dc_ok = (encSB != nil && cbSB.status == MTLCommandBufferStatusCompleted && !cbSB.error);
+        [self nm_append:[NSString stringWithFormat:
+            @"store load_bg=%02x%02x%02x%02x drawn=%d dontcare=%d -> %@\n",
+            qsa[0], qsa[1], qsa[2], qsa[3], sa_drawn, dc_ok,
+            (sa_ok && dc_ok) ? @"METAL STORE RENDER WORK" : @"METAL STORE RENDER FAILED"]];
+    }
+
+    // gl1037c: fence update/wait between command buffers
+    {
+        id<MTLTexture> syncTex = [dev newTextureWithDescriptor:td];
+        id<MTLFence> fence = [dev newFence];
+        if (!syncTex || !fence) {
+            [self nm_append:@"sync tex/fence = nil -> METAL SYNC RENDER FAILED\n"];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdS1 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdS1.colorAttachments[0].texture = syncTex;
+        rpdS1.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdS1.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdS1.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cbS1 = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encS1 = [cbS1 renderCommandEncoderWithDescriptor:rpdS1];
+        if (!encS1) {
+            [self nm_append:@"sync enc1 = nil -> METAL SYNC RENDER FAILED\n"];
+            return;
+        }
+        [encS1 endEncoding];
+        id<MTLBlitCommandEncoder> blS1 = [cbS1 blitCommandEncoder];
+        if (!blS1) {
+            [self nm_append:@"sync blit1 = nil -> METAL SYNC RENDER FAILED\n"];
+            return;
+        }
+        [blS1 updateFence:fence];
+        [blS1 endEncoding];
+        [cbS1 commit];
+        [cbS1 waitUntilCompleted];
+        int s1_ok = (cbS1.status == MTLCommandBufferStatusCompleted && !cbS1.error);
+        id<MTLCommandBuffer> cbS2 = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blS2 = [cbS2 blitCommandEncoder];
+        if (!blS2) {
+            [self nm_append:@"sync blit2 = nil -> METAL SYNC RENDER FAILED\n"];
+            return;
+        }
+        [blS2 waitForFence:fence];
+        [blS2 endEncoding];
+        MTLRenderPassDescriptor *rpdS2 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdS2.colorAttachments[0].texture = syncTex;
+        rpdS2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rpdS2.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encS2 = [cbS2 renderCommandEncoderWithDescriptor:rpdS2];
+        if (!encS2) {
+            [self nm_append:@"sync enc2 = nil -> METAL SYNC RENDER FAILED\n"];
+            return;
+        }
+        [encS2 setRenderPipelineState:pso];
+        [encS2 setVertexBuffer:vb offset:0 atIndex:0];
+        [encS2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encS2 endEncoding];
+        [cbS2 commit];
+        [cbS2 waitUntilCompleted];
+        error = cbS2.error;
+        int s2_ok = (cbS2.status == MTLCommandBufferStatusCompleted && !error);
+        uint8_t qsy[8 * 8 * 4];
+        memset(qsy, 0, sizeof(qsy));
+        [syncTex getBytes:qsy bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        int sy_bg_ok = qsy[0] > 200 && qsy[1] < 30 && qsy[2] < 30;
+        int sy_drawn = 0;
+        for (unsigned k = 0; k < 64; k++) {
+            const uint8_t *p = qsy + k * 4;
+            if (!(p[0] > 200 && p[1] < 30 && p[2] < 30)) sy_drawn++;
+        }
+        int sy_ok = s1_ok && s2_ok && sy_bg_ok && sy_drawn > 8;
+        [self nm_append:[NSString stringWithFormat:
+            @"sync fence bg=%02x%02x%02x%02x drawn=%d (cb1 %d cb2 %d) -> %@\n",
+            qsy[0], qsy[1], qsy[2], qsy[3], sy_drawn, s1_ok, s2_ok,
+            sy_ok ? @"METAL SYNC RENDER WORK" : @"METAL SYNC RENDER FAILED"]];
+    }
+
+    // gl1037d: MSAA 4x render pass + MultisampleResolve / StoreAndMultisampleResolve
+    {
+        setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+        MTLTextureDescriptor *tdMs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                       width:8 height:8 mipmapped:NO];
+        tdMs.textureType = MTLTextureType2DMultisample;
+        tdMs.sampleCount = 4;
+        tdMs.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        tdMs.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> msaaA = [dev newTextureWithDescriptor:tdMs];
+        id<MTLTexture> msaaB = [dev newTextureWithDescriptor:tdMs];
+        id<MTLTexture> resA = [dev newTextureWithDescriptor:td];
+        id<MTLTexture> resB = [dev newTextureWithDescriptor:td];
+        if (!msaaA || !msaaB || !resA || !resB) {
+            [self nm_append:[NSString stringWithFormat:@"msaa objects = nil (mali backend: %@) -> METAL MSAA RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdms = [[MTLRenderPipelineDescriptor alloc] init];
+        pdms.vertexFunction = vs;
+        pdms.fragmentFunction = fs;
+        pdms.vertexDescriptor = vd;
+        pdms.rasterSampleCount = 4;
+        pdms.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoMs = [dev newRenderPipelineStateWithDescriptor:pdms error:&error];
+        if (!psoMs) {
+            [self nm_append:[NSString stringWithFormat:@"msaa pso = nil (%@; mali backend: %@) -> METAL MSAA RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+            return;
+        }
+        int msaa_rs[2] = { 0, 0 };
+        for (int pass = 0; pass < 2; pass++) {
+            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.colorAttachments[0].texture = (pass == 0) ? msaaA : msaaB;
+            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpd.colorAttachments[0].storeAction = (pass == 0) ? MTLStoreActionMultisampleResolve
+                                                              : MTLStoreActionStoreAndMultisampleResolve;
+            rpd.colorAttachments[0].resolveTexture = (pass == 0) ? resA : resB;
+            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+            if (!enc) {
+                unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+                [self nm_append:@"msaa renderCommandEncoder = nil -> METAL MSAA RENDER FAILED\n"];
+                return;
+            }
+            [enc setRenderPipelineState:psoMs];
+            [enc setVertexBuffer:vb offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+                [self nm_append:[NSString stringWithFormat:@"msaa pass %d status %lu, error %@ (mali backend: %s) -> METAL MSAA RENDER FAILED\n",
+                    pass, (unsigned long)cb.status, cb.error ? [cb.error localizedDescription] : @"none",
+                    nm_mali_backend_last_error().UTF8String]];
+                unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+                return;
+            }
+            msaa_rs[pass] = 1;
+        }
+        uint8_t qA[8 * 8 * 4], qB[8 * 8 * 4];
+        memset(qA, 0, sizeof(qA));
+        memset(qB, 0, sizeof(qB));
+        [resA getBytes:qA bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        [resB getBytes:qB bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        int r1_ok = 1, r2_ok = 1, n1 = 0, n2 = 0;
+        for (unsigned k = 0; k < 64; k++) {
+            const uint8_t *p = qA + k * 4;
+            if (p[0] < 24 && p[1] < 24 && p[2] < 24) continue;
+            n1++;
+            if (p[3] < 200) r1_ok = 0;
+            const uint8_t *q = qB + k * 4;
+            if (q[0] < 24 && q[1] < 24 && q[2] < 24) continue;
+            n2++;
+            if (q[3] < 200) r2_ok = 0;
+        }
+        r1_ok = r1_ok && n1 > 8 && qA[0] < 24 && qA[1] < 24 && qA[2] < 24;
+        r2_ok = r2_ok && n2 > 8 && qB[0] < 24 && qB[1] < 24 && qB[2] < 24;
+        const uint8_t *mA = &qA[(6 * 8 + 6) * 4];
+        const uint8_t *mB = &qB[(6 * 8 + 6) * 4];
+        int msaa_ok = (msaa_rs[0] && msaa_rs[1] && r1_ok && r2_ok);
+        [self nm_append:[NSString stringWithFormat:
+            @"msaa 4x resolve=%02x%02x%02x%02x s+r=%02x%02x%02x%02x (r1 %d r2 %d px %d/%d) -> %@\n",
+            mA[0], mA[1], mA[2], mA[3], mB[0], mB[1], mB[2], mB[3],
+            r1_ok, r2_ok, n1, n2,
+            msaa_ok ? @"METAL MSAA RENDER WORK" : @"METAL MSAA RENDER FAILED"]];
+        unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

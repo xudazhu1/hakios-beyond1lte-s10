@@ -75,6 +75,7 @@ static struct {
     struct rwa_sampler *(*sampler_create)(struct rwa_device *, const struct rwa_sampler_state *,
                                           char *, size_t);
     void (*sampler_destroy)(struct rwa_sampler *);
+    int (*texture_resolve)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 } g_nm_rwa;
 static pthread_mutex_t g_nm_rwa_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rwa_device *g_nm_rwa_device;
@@ -124,6 +125,7 @@ static void nm_rwa_load(void) {
             *(void **)(&g_nm_rwa.depth_stencil_destroy) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_destroy");
             *(void **)(&g_nm_rwa.sampler_create) = dlsym(g_nm_rwa.h, "rwa_sampler_create");
             *(void **)(&g_nm_rwa.sampler_destroy) = dlsym(g_nm_rwa.h, "rwa_sampler_destroy");
+            *(void **)(&g_nm_rwa.texture_resolve) = dlsym(g_nm_rwa.h, "rwa_texture_resolve");
             g_nm_rwa.ok = g_nm_rwa.device_open && g_nm_rwa.device_close && g_nm_rwa.buffer_create &&
                           g_nm_rwa.buffer_map && g_nm_rwa.buffer_destroy && g_nm_rwa.compute_create &&
                           g_nm_rwa.compute_destroy && g_nm_rwa.dispatch_buffers && g_nm_rwa.finish &&
@@ -131,7 +133,7 @@ static void nm_rwa_load(void) {
                           g_nm_rwa.render_create && g_nm_rwa.render_destroy &&
                           g_nm_rwa.render_draw && g_nm_rwa.depth_stencil_create &&
                           g_nm_rwa.depth_stencil_destroy && g_nm_rwa.sampler_create &&
-                          g_nm_rwa.sampler_destroy;
+                          g_nm_rwa.sampler_destroy && g_nm_rwa.texture_resolve;
         }
     }
     pthread_mutex_unlock(&g_nm_rwa_lock);
@@ -174,6 +176,19 @@ struct NmM1ResEntry {
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
 static uint64_t g_nm_m1_fence = 1;
+struct NmM1EventEntry { uint64_t token; uint64_t value; };
+static struct NmM1EventEntry g_nm_m1_events[64];
+static unsigned g_nm_m1_nevents;
+static pthread_mutex_t g_nm_m1_event_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int nm_m1_flush_gpu(void) {
+    if (g_nm_rwa.ok && g_nm_rwa.finish && g_nm_rwa_device) {
+        char why[160] = {};
+        if (g_nm_rwa.finish(g_nm_rwa_device, why, sizeof(why)) != 0)
+            return -1;
+    }
+    return 0;
+}
 static uint64_t g_nm_m1_va = 0x100000000ull;
 #define NM_M1_MAX_RES 1024
 static struct NmM1ResEntry g_nm_m1_res[NM_M1_MAX_RES];
@@ -197,6 +212,8 @@ typedef struct NmM1Batch {
     uint32_t sc_x, sc_y, sc_w, sc_h;
     uint32_t vb_count;
     NmV2VertexBindingDesc vbs[16];
+    NmV2RenderAttachmentDesc resolve_colors[8];
+    uint32_t resolve_mask;
 } NmM1Batch;
 #define NM_M1_BATCH_MAGIC 0x4e4d4231ull
 #define NM_M1_OP_COPY 1
@@ -647,7 +664,8 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, 
     return nm_v2_batch_commit(dev, batch, out_fence_value);
 }
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns) {
-    (void)dev; (void)fence_value; (void)timeout_ns; return NM_V2_OK;
+    (void)dev; (void)fence_value; (void)timeout_ns;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
 }
 static uint32_t nm_m1_fmt_bpp(uint16_t fmt) {
     switch (fmt) {
@@ -790,7 +808,51 @@ int32_t nm_v2_resource_set_mip_levels(NmV2Device *dev, uint64_t token_id, uint32
 }
 
 uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t) { return 0; }
-int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count) { return 0; }
+int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count) {
+    struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
+    if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.texture_create ||
+        !g_nm_rwa.texture_destroy || sample_count == 0u)
+        return NM_V2_ERR_INVALID_ARG;
+    int32_t rc = NM_V2_OK;
+    pthread_mutex_lock(&g_nm_m1_lock);
+    struct NmM1ResEntry *ent = NULL;
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token_id) {
+            ent = &g_nm_m1_res[i];
+            break;
+        }
+    }
+    if (!ent) {
+        rc = NM_V2_ERR_INVALID_ARG;
+    } else if (!ent->tex) {
+        rc = NM_V2_ERR_UNSUPPORTED;
+    } else {
+        struct rwa_texture_shape ts;
+        memset(&ts, 0, sizeof(ts));
+        ts.pixel_format = ent->pixel_format;
+        ts.type = 2u; /* MTLTextureType2D */
+        ts.width = ent->width ? ent->width : 1u;
+        ts.height = ent->height ? ent->height : 1u;
+        ts.depth = 1u;
+        ts.array_length = 1u;
+        ts.mip_levels = ent->mip_levels ? ent->mip_levels : 1u;
+        ts.sample_count = sample_count;
+        ts.usage = 1u | 4u; /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+        char why[200] = {};
+        struct rwa_texture *nt = g_nm_rwa.texture_create(di->rwa, &ts, why, sizeof(why));
+        if (!nt) {
+            nm_mali_error(di, "rwa_texture_create(sample_count %u): %s", sample_count,
+                          why[0] ? why : "failed");
+            rc = NM_V2_ERR_BACKEND;
+        } else {
+            g_nm_rwa.texture_destroy(ent->tex);
+            ent->tex = nt;
+            ent->sample_count = sample_count;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+    return rc;
+}
 int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id, uint64_t pixel_va, uint64_t flag_va, uint32_t flag_pitch, uint32_t flag_layer_size) { return 0; }
 int32_t nm_v2_resource_make_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation, uint16_t token_kind, uint16_t token_flags) { return 0; }
 int32_t nm_v2_resource_is_aliasable(NmV2Device *dev, uint64_t token_id, uint32_t token_generation, uint16_t token_kind, uint16_t token_flags, uint32_t *out_aliasable) { return 0; }
@@ -985,13 +1047,24 @@ static int32_t nm_m1_make_samplers(struct NmV2DeviceInternal *di,
     return NM_V2_OK;
 }
 
-static int32_t nm_m1_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc) {
+static int32_t nm_m1_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                          const NmV2RenderAttachmentDesc *resolves_8,
+                                          uint32_t resolve_mask) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !desc) return NM_V2_ERR_INVALID_ARG;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
     g_nm_mali_last_error[0] = 0;
     if (di) di->last_error[0] = 0;
     b->rp = *desc;
+    memset(b->resolve_colors, 0, sizeof(b->resolve_colors));
+    b->resolve_mask = 0u;
+    if (resolves_8 && resolve_mask) {
+        b->resolve_mask = resolve_mask & 0xFFu;
+        for (uint32_t i = 0; i < 8u; i++) {
+            if (b->resolve_mask & (1u << i))
+                b->resolve_colors[i] = resolves_8[i];
+        }
+    }
     b->rp_active = 1;
     b->rp_drawn = 0;
     b->has_pipe = 0;
@@ -1008,20 +1081,51 @@ static int32_t nm_m1_begin_render_pass(NmV2CommandBatch *batch, const NmV2Render
     }
     return NM_V2_OK;
 }
+static int32_t nm_m1_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc) {
+    return nm_m1_begin_render_pass_ex(batch, desc, NULL, 0u);
+}
 
 static int32_t nm_m1_end_render_pass(NmV2CommandBatch *batch) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
     if (b->rp_active) {
+        struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
         for (uint32_t i = 0; i < b->rp.color_count && i < 8u; i++) {
-            struct NmM1ResEntry e;
-            if (nm_m1_find_entry(b->rp.colors[i].token_id, &e) && e.tex)
-                nm_m1_readback_attachment(&e);
+            struct NmM1ResEntry ce;
+            const int has_ce = nm_m1_find_entry(b->rp.colors[i].token_id, &ce) && ce.tex;
+            const uint32_t store = b->rp.colors[i].store_action;
+            if (b->resolve_mask & (1u << i)) {
+                struct NmM1ResEntry re;
+                if (!has_ce || !nm_m1_find_entry(b->resolve_colors[i].token_id, &re) || !re.tex) {
+                    nm_mali_error(di, "resolve attachment %u is missing", i);
+                    b->rp_active = 0; b->resolve_mask = 0;
+                    return NM_V2_ERR_INVALID_ARG;
+                }
+                if (!g_nm_rwa.ok || !g_nm_rwa.texture_resolve) {
+                    nm_mali_error(di, "rwa_texture_resolve is unavailable");
+                    b->rp_active = 0; b->resolve_mask = 0;
+                    return NM_V2_ERR_UNSUPPORTED;
+                }
+                char why[200] = {};
+                if (g_nm_rwa.texture_resolve(re.tex, ce.tex, why, sizeof(why)) != 0) {
+                    nm_mali_error(di, "rwa_texture_resolve(attachment %u): %s", i,
+                                  why[0] ? why : "failed");
+                    b->rp_active = 0; b->resolve_mask = 0;
+                    return NM_V2_ERR_BACKEND;
+                }
+                nm_m1_readback_attachment(&re);
+                continue;
+            }
+            if (store == 0u /* NM_STORE_ACTION_DONT_CARE */) continue;
+            if (has_ce && ce.sample_count <= 1u)
+                nm_m1_readback_attachment(&ce);
         }
     }
     b->rp_active = 0;
     b->rp_drawn = 0;
     b->has_pipe = 0;
+    b->resolve_mask = 0u;
+    memset(b->resolve_colors, 0, sizeof(b->resolve_colors));
     return NM_V2_OK;
 }
 
@@ -1029,11 +1133,34 @@ int32_t nm_v2_batch_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderP
     return nm_m1_begin_render_pass(batch, desc);
 }
 int32_t nm_v2_batch_begin_render_pass_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc, const NmV2RenderAttachmentDesc *resolve_color0) {
-    (void)resolve_color0; return nm_m1_begin_render_pass(batch, desc);
+    const uint32_t mask = (resolve_color0 && resolve_color0->token_id) ? 1u : 0u;
+    return nm_m1_begin_render_pass_ex(batch, desc, resolve_color0, mask);
 }
-int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index, uint32_t store_action, const NmV2RenderAttachmentDesc *resolve_desc) { (void)batch; (void)color_index; (void)store_action; (void)resolve_desc; return 0; }
-int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action) { (void)batch; (void)store_action; return 0; }
-int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action) { (void)batch; (void)store_action; return 0; }
+int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index, uint32_t store_action, const NmV2RenderAttachmentDesc *resolve_desc) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC || color_index >= 8u) return NM_V2_ERR_INVALID_ARG;
+    b->rp.colors[color_index].store_action = store_action;
+    if (resolve_desc && resolve_desc->token_id) {
+        b->resolve_colors[color_index] = *resolve_desc;
+        b->resolve_mask |= (1u << color_index);
+    } else if (resolve_desc) {
+        memset(&b->resolve_colors[color_index], 0, sizeof(b->resolve_colors[color_index]));
+        b->resolve_mask &= ~(1u << color_index);
+    }
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    b->rp.depth_stencil.store_action = store_action;
+    return NM_V2_OK;
+}
+int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action) {
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    (void)store_action;
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch) { return nm_m1_end_render_pass(batch); }
 static int32_t nm_m1_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc,
                                           const NmV2RenderPipelineMrtExt *mrt_ext) {
@@ -1311,13 +1438,48 @@ int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_
     nm_m1_upload_attachment(&e);
     return NM_V2_OK;
 }
-int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value) { return 0; }
+int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value) {
+    (void)ev_gen; (void)ev_kind; (void)ev_flags; (void)ev_offset;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    pthread_mutex_lock(&g_nm_m1_event_lock);
+    struct NmM1EventEntry *slot = NULL;
+    for (unsigned i = 0; i < g_nm_m1_nevents; i++) {
+        if (g_nm_m1_events[i].token == ev_id) {
+            slot = &g_nm_m1_events[i];
+            break;
+        }
+    }
+    if (!slot && g_nm_m1_nevents < 64u)
+        slot = &g_nm_m1_events[g_nm_m1_nevents++];
+    if (slot) {
+        slot->token = ev_id;
+        slot->value = value;
+    }
+    pthread_mutex_unlock(&g_nm_m1_event_lock);
+    return NM_V2_OK;
+}
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset) { return 0; }
-int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value, uint32_t gpu_poll) { return 0; }
-int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal) { return 0; }
-int32_t nm_v2_batch_fence_sync_scoped(NmV2CommandBatch *batch, uint32_t is_signal, uint32_t src_stages, uint32_t dst_stages, uint32_t res_hints) { return 0; }
+int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen, uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset, uint64_t value, uint32_t gpu_poll) {
+    (void)ev_id; (void)ev_gen; (void)ev_kind; (void)ev_flags; (void)ev_offset; (void)value; (void)gpu_poll;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
+int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal) {
+    (void)is_signal;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
+int32_t nm_v2_batch_fence_sync_scoped(NmV2CommandBatch *batch, uint32_t is_signal, uint32_t src_stages, uint32_t dst_stages, uint32_t res_hints) {
+    (void)is_signal; (void)src_stages; (void)dst_stages; (void)res_hints;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
 int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc, const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask) {
-    (void)resolves_8; (void)resolve_mask; return nm_m1_begin_render_pass(batch, desc);
+    return nm_m1_begin_render_pass_ex(batch, desc, resolves_8, resolve_mask);
 }
 int32_t nm_v2_batch_bind_render_pipeline_mrt(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext) {
     return nm_m1_bind_render_pipeline(batch, desc, mrt_ext);
@@ -1326,15 +1488,15 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch, const NmV
     (void)linkage_ext; return nm_m1_bind_render_pipeline(batch, desc, mrt_ext);
 }
 int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc, const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask, uint32_t render_array_length) {
-    (void)resolves_8; (void)resolve_mask; (void)render_array_length; return nm_m1_begin_render_pass(batch, desc);
+    (void)render_array_length; return nm_m1_begin_render_pass_ex(batch, desc, resolves_8, resolve_mask);
 }
 int32_t nm_v2_batch_begin_render_pass_mrt_with_visibility(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc, const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask, uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility) {
-    (void)resolves_8; (void)resolve_mask; (void)render_array_length; (void)visibility;
-    return nm_m1_begin_render_pass(batch, desc);
+    (void)render_array_length; (void)visibility;
+    return nm_m1_begin_render_pass_ex(batch, desc, resolves_8, resolve_mask);
 }
 int32_t nm_v2_batch_begin_render_pass_mrt_full(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc, const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask, const NmV2RenderAttachmentDesc *separate_stencil, uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility) {
-    (void)resolves_8; (void)resolve_mask; (void)separate_stencil; (void)render_array_length; (void)visibility;
-    return nm_m1_begin_render_pass(batch, desc);
+    (void)separate_stencil; (void)render_array_length; (void)visibility;
+    return nm_m1_begin_render_pass_ex(batch, desc, resolves_8, resolve_mask);
 }
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset) { return 0; }
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc, const NmV2RenderPipelineMrtExt *mrt_ext, const NmV2RenderPipelineLinkageExt *linkage_ext, const NmV2RenderPipelineExt2 *ext2, uint64_t vs_pvt_id, uint32_t vs_pvt_gen, uint16_t vs_pvt_kind, uint16_t vs_pvt_flags, uint64_t fs_pvt_id, uint32_t fs_pvt_gen, uint16_t fs_pvt_kind, uint16_t fs_pvt_flags, uint32_t fill_mode) {
@@ -1881,8 +2043,18 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
 }
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t lx, uint32_t ly, uint32_t lz, uint32_t num_wg_constid, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes, uint64_t scratch_id, uint32_t scratch_gen, uint16_t scratch_kind, uint16_t scratch_flags, uint64_t scratch_offset) { return 0; }
 int32_t nm_v2_batch_dispatch_compute_indirect_ex2(NmV2CommandBatch *batch, uint64_t ind_id, uint32_t ind_gen, uint16_t ind_kind, uint16_t ind_flags, uint64_t ind_offset, uint32_t lx, uint32_t ly, uint32_t lz, uint32_t num_wg_constid, const uint64_t *bound_token_ids, const uint32_t *bound_token_gens, const uint16_t *bound_token_kinds, const uint64_t *bound_offsets, const uint32_t *bound_slots, const uint8_t *bound_is_write, uint32_t bound_count, const uint8_t *push_consts, uint32_t push_const_bytes, uint64_t scratch_id, uint32_t scratch_gen, uint16_t scratch_kind, uint16_t scratch_flags, uint64_t scratch_offset) { return 0; }
-int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache) { return 0; }
-int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache, uint32_t src_stages, uint32_t dst_stages, uint32_t res_hints) { return 0; }
+int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache) {
+    (void)flush_cache; (void)invalidate_cache;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
+int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache, uint32_t invalidate_cache, uint32_t src_stages, uint32_t dst_stages, uint32_t res_hints) {
+    (void)flush_cache; (void)invalidate_cache; (void)src_stages; (void)dst_stages; (void)res_hints;
+    NmM1Batch *b = (NmM1Batch *)batch;
+    if (!b || b->magic != NM_M1_BATCH_MAGIC) return NM_V2_ERR_INVALID_ARG;
+    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+}
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale, float clamp, uint32_t depth_clip_clamp, uint32_t flags) { return 0; }
 int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch, uint64_t src_id, uint32_t src_gen, uint16_t src_kind, uint16_t src_flags, uint64_t src_offset, uint32_t src_bpr, uint64_t dst_id, uint32_t dst_gen, uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_tex_byte_offset, uint32_t dst_tex_w, uint32_t dst_tex_h, uint32_t dst_tex_stride, uint32_t origin_x, uint32_t origin_y, uint32_t copy_w, uint32_t copy_h) {
     (void)src_gen; (void)src_kind; (void)src_flags; (void)dst_gen; (void)dst_kind; (void)dst_flags;
