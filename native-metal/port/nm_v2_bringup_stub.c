@@ -72,6 +72,9 @@ static struct {
                                                        const struct rwa_depth_stencil_state *,
                                                        char *, size_t);
     void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
+    struct rwa_sampler *(*sampler_create)(struct rwa_device *, const struct rwa_sampler_state *,
+                                          char *, size_t);
+    void (*sampler_destroy)(struct rwa_sampler *);
 } g_nm_rwa;
 static pthread_mutex_t g_nm_rwa_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct rwa_device *g_nm_rwa_device;
@@ -119,13 +122,16 @@ static void nm_rwa_load(void) {
             *(void **)(&g_nm_rwa.render_draw) = dlsym(g_nm_rwa.h, "rwa_render_draw");
             *(void **)(&g_nm_rwa.depth_stencil_create) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_create");
             *(void **)(&g_nm_rwa.depth_stencil_destroy) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_destroy");
+            *(void **)(&g_nm_rwa.sampler_create) = dlsym(g_nm_rwa.h, "rwa_sampler_create");
+            *(void **)(&g_nm_rwa.sampler_destroy) = dlsym(g_nm_rwa.h, "rwa_sampler_destroy");
             g_nm_rwa.ok = g_nm_rwa.device_open && g_nm_rwa.device_close && g_nm_rwa.buffer_create &&
                           g_nm_rwa.buffer_map && g_nm_rwa.buffer_destroy && g_nm_rwa.compute_create &&
                           g_nm_rwa.compute_destroy && g_nm_rwa.dispatch_buffers && g_nm_rwa.finish &&
                           g_nm_rwa.texture_create && g_nm_rwa.texture_destroy &&
                           g_nm_rwa.render_create && g_nm_rwa.render_destroy &&
                           g_nm_rwa.render_draw && g_nm_rwa.depth_stencil_create &&
-                          g_nm_rwa.depth_stencil_destroy;
+                          g_nm_rwa.depth_stencil_destroy && g_nm_rwa.sampler_create &&
+                          g_nm_rwa.sampler_destroy;
         }
     }
     pthread_mutex_unlock(&g_nm_rwa_lock);
@@ -1421,6 +1427,48 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_BACKEND;
         }
     }
+    struct rwa_sampler *ssamp[16];
+    memset(ssamp, 0, sizeof(ssamp));
+    uint32_t nsamp = 0u;
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_FS_SAMPLERS) {
+        const NmV2SamplerStateDesc *sd = bundle->fs_samplers;
+        for (uint32_t si = 0; sd && si < bundle->fs_sampler_count; si++) {
+            const uint32_t slot = sd[si].index;
+            if (slot >= 16u) {
+                nm_mali_error(di, "fragment sampler at slot %u is past 16", slot);
+                if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
+                g_nm_rwa.render_destroy(render);
+                for (uint32_t k = 0; k < nsamp; k++)
+                    if (ssamp[k]) g_nm_rwa.sampler_destroy(ssamp[k]);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            struct rwa_sampler_state ss;
+            memset(&ss, 0, sizeof(ss));
+            ss.address[0] = sd[si].address[0];
+            ss.address[1] = sd[si].address[1];
+            ss.address[2] = sd[si].address[2];
+            ss.min_filter = sd[si].min_filter;
+            ss.mag_filter = sd[si].mag_filter;
+            ss.mip_filter = sd[si].mip_filter;
+            ss.compare_function = sd[si].compare_function;
+            ss.max_anisotropy = sd[si].max_anisotropy ? sd[si].max_anisotropy : 1u;
+            ss.normalized_coordinates = sd[si].normalized_coordinates;
+            ss.lod_min = sd[si].lod_min;
+            ss.lod_max = sd[si].lod_max;
+            struct rwa_sampler *sp = g_nm_rwa.sampler_create(di->rwa, &ss, why, sizeof(why));
+            if (!sp) {
+                nm_mali_error(di, "rwa_sampler_create(slot %u): %s", slot,
+                              why[0] ? why : "failed");
+                if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
+                g_nm_rwa.render_destroy(render);
+                for (uint32_t k = 0; k < nsamp; k++)
+                    if (ssamp[k]) g_nm_rwa.sampler_destroy(ssamp[k]);
+                return NM_V2_ERR_BACKEND;
+            }
+            ssamp[slot] = sp;
+            if (slot + 1u > nsamp) nsamp = slot + 1u;
+        }
+    }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
     d.depth_stencil = dsobj;
@@ -1477,9 +1525,15 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.fragment.textures = (void *const *)stex;
         d.fragment.texture_count = nstex;
     }
+    if (nsamp) {
+        d.fragment.samplers = (struct rwa_sampler *const *)ssamp;
+        d.fragment.sampler_count = nsamp;
+    }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);
     if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
+    for (uint32_t si = 0; si < nsamp; si++)
+        if (ssamp[si]) g_nm_rwa.sampler_destroy(ssamp[si]);
     if (rc != 0) {
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");

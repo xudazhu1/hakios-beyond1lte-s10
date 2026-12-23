@@ -1393,6 +1393,111 @@ render_cleanup:
             t_bg[0], t_bg[1], t_bg[2], t_bg[3], t_d[0], t_d[1], t_d[2], t_d[3],
             t_bg_ok, t_in, t_ok ? @"METAL TEXTURE RENDER WORK" : @"METAL TEXTURE RENDER FAILED"]];
     }
+
+    // gl1032: sampler state + sample() linear filtering over a 2x2 red|blue texture
+    {
+        MTLTextureDescriptor *tdS = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:2 height:2 mipmapped:NO];
+        tdS.usage = MTLTextureUsageShaderRead;
+        tdS.storageMode = MTLStorageModeShared;
+        id<MTLTexture> texS = [dev newTextureWithDescriptor:tdS];
+        if (!texS) {
+            [self nm_append:[NSString stringWithFormat:@"sample src = nil (mali backend: %@) -> METAL SAMPLE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        uint8_t spx[2 * 2 * 4] = {
+            255, 0, 0, 255,   0, 0, 255, 255,
+            255, 0, 0, 255,   0, 0, 255, 255,
+        };
+        [texS replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:spx bytesPerRow:8];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.normalizedCoordinates = YES;
+        id<MTLSamplerState> sampS = [dev newSamplerStateWithDescriptor:sd];
+        if (!sampS) {
+            [self nm_append:@"newSamplerStateWithDescriptor = nil -> METAL SAMPLE RENDER FAILED\n"];
+            return;
+        }
+        fe = nil;
+        id<MTLFunction> fsS = [lib newFunctionWithName:@"hk_texsample_frag" constantValues:cv error:&fe];
+        if (!fsS) {
+            [self nm_append:[NSString stringWithFormat:@"hk_texsample_frag -> nil (%@) -> METAL SAMPLE RENDER FAILED\n",
+                fe ? [fe localizedDescription] : @"no error"]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pds = [[MTLRenderPipelineDescriptor alloc] init];
+        pds.vertexFunction = vs;
+        pds.fragmentFunction = fsS;
+        pds.vertexDescriptor = vd;
+        pds.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoS = [dev newRenderPipelineStateWithDescriptor:pds error:&error];
+        if (!psoS) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(sample) = nil (%@; mali backend: %@) -> METAL SAMPLE RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        id<MTLTexture> texST = [dev newTextureWithDescriptor:td];
+        if (!texST) {
+            [self nm_append:[NSString stringWithFormat:@"sample dst = nil (mali backend: %@) -> METAL SAMPLE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdS = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdS.colorAttachments[0].texture = texST;
+        rpdS.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdS.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdS.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cbS = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encS = [cbS renderCommandEncoderWithDescriptor:rpdS];
+        if (!encS) {
+            [self nm_append:[NSString stringWithFormat:@"sample renderCommandEncoder = nil (mali backend: %@) -> METAL SAMPLE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [encS setRenderPipelineState:psoS];
+        [encS setVertexBuffer:vb offset:0 atIndex:0];
+        [encS setFragmentTexture:texS atIndex:0];
+        [encS setFragmentSamplerState:sampS atIndex:0];
+        [encS drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encS endEncoding];
+        [cbS commit];
+        [cbS waitUntilCompleted];
+        error = cbS.error;
+        if (cbS.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"sample status %lu, error %@ (mali backend: %s) -> METAL SAMPLE RENDER FAILED\n",
+                (unsigned long)cbS.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qS[8 * 8 * 4];
+        memset(qS, 0, sizeof(qS));
+        [texST getBytes:qS bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *s_bg = &qS[(0 * 8 + 0) * 4];
+        const uint8_t *s_a = &qS[(6 * 8 + 1) * 4];
+        const uint8_t *s_b = &qS[(6 * 8 + 6) * 4];
+        const uint8_t *s_c = &qS[(1 * 8 + 4) * 4];
+        const uint8_t *s_d = &qS[(7 * 8 + 7) * 4];
+        int s_bg_ok = s_bg[0] < 24 && s_bg[1] < 24 && s_bg[2] < 24 && s_bg[3] > 200;
+        int s_in = 1;
+        const uint8_t *spts[4] = { s_a, s_b, s_c, s_d };
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = spts[i];
+            if (!(p[0] >= 112 && p[0] <= 144 && p[1] < 16 &&
+                  p[2] >= 112 && p[2] <= 144 && p[3] > 230)) s_in = 0;
+        }
+        int s_ok = s_bg_ok && s_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"sample linear 2x2 red|blue px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d mix %d) -> %@\n",
+            s_bg[0], s_bg[1], s_bg[2], s_bg[3], s_d[0], s_d[1], s_d[2], s_d[3],
+            s_bg_ok, s_in, s_ok ? @"METAL SAMPLE RENDER WORK" : @"METAL SAMPLE RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

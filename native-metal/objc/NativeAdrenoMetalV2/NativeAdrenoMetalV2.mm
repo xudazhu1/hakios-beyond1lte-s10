@@ -1306,6 +1306,18 @@ static inline uint32_t nm_v2_map_sampler_border(MTLSamplerBorderColor bc) {
     }
 }
 
+/* M3b (gl1032): the reverse of nm_v2_map_sampler_addr, to pass a bound sampler to the
+ * Mali stub in MTLSamplerAddressMode numbering (rwa_sampler_state's address[]). */
+static inline uint32_t nm_v2_a740_addr_to_mtl(uint32_t a) {
+    switch (a) {
+        case NM_A740_ADDR_REPEAT:          return MTLSamplerAddressModeRepeat;
+        case NM_A740_ADDR_MIRROR_REPEAT:   return MTLSamplerAddressModeMirrorRepeat;
+        case NM_A740_ADDR_CLAMP_TO_BORDER: return MTLSamplerAddressModeClampToZero;
+        case NM_A740_ADDR_MIRROR_CLAMP:    return MTLSamplerAddressModeMirrorClampToEdge;
+        default:                           return MTLSamplerAddressModeClampToEdge;
+    }
+}
+
 static inline uint8_t nm_v2_map_tex_swizzle(MTLTextureSwizzle sw, uint8_t defaultSwiz) {
     switch (sw) {
         case MTLTextureSwizzleZero:  return NM_A740_SWIZ_ZERO;
@@ -36636,6 +36648,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         blRefs = _parallelBlRefs.get();
     }
     uint32_t blCount = 0u;
+    NmV2SamplerStateDesc fsSamplerDescs[kNMV2MaxSamplerSlots];
+    uint32_t fsSamplerDescCount = 0u;
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
@@ -37828,6 +37842,34 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         bnd.draw_idx_offset = drawTail->draw_idx_offset;
         bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
         bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
+    }
+
+    if (_fsSampMask != 0u) {
+        for (uint32_t sIdx = 0u; sIdx < kNMV2MaxSamplerSlots; ++sIdx) {
+            if ((_fsSampMask & (uint16_t)(1u << sIdx)) == 0u) continue;
+            __unsafe_unretained NMV2SamplerState *samp = _slots->fragmentSamplers[sIdx];
+            if (!samp || !samp->_hasParams) continue;
+            const NmA740SamplerDescParams &sp = samp->_params;
+            NmV2SamplerStateDesc &sd = fsSamplerDescs[fsSamplerDescCount++];
+            sd.index = sIdx;
+            sd.address[0] = nm_v2_a740_addr_to_mtl(sp.addr_s);
+            sd.address[1] = nm_v2_a740_addr_to_mtl(sp.addr_t);
+            sd.address[2] = nm_v2_a740_addr_to_mtl(sp.addr_r);
+            sd.min_filter = sp.min_filter;
+            sd.mag_filter = sp.mag_filter;
+            sd.mip_filter = sp.mip_filter;
+            sd.compare_function = sp.compare_enable ? sp.compare_func : 0u;
+            sd.max_anisotropy = sp.max_anisotropy ? sp.max_anisotropy : 1u;
+            sd.normalized_coordinates = sp.unnormalized_coords ? 0u : 1u;
+            sd.lod_min = sp.lod_min_clamp;
+            sd.lod_max = sp.lod_max_clamp;
+            sd._pad = 0u;
+        }
+        if (fsSamplerDescCount > 0u) {
+            bnd.flags |= NM_V2_DRAW_BUNDLE_FS_SAMPLERS;
+            bnd.fs_samplers = fsSamplerDescs;
+            bnd.fs_sampler_count = fsSamplerDescCount;
+        }
     }
 
     if (bnd.flags != 0u || bnd.extra_ubo_count > 0u) {

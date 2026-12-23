@@ -825,6 +825,7 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_DRAW_INDEXED        (1u << 15)
 #define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
+#define NM_V2_DRAW_BUNDLE_FS_SAMPLERS         (1u << 18)
 
 typedef struct NmV2ShaderUboBinding {
     uint32_t stage;      /* 0 = VS, 4 = FS */
@@ -867,6 +868,18 @@ typedef struct NmV2BindlessBundleSlot {
 } NmV2BindlessBundleSlot;
 
 typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;
+
+/* M3b (gl1032): one fragment sampler state bound at Metal sampler slot `index`, in
+ * MTL vocabulary (address modes are MTLSamplerAddressMode, filters MTLSamplerMinMagFilter /
+ * MTLSamplerMipFilter, compare_function MTLCompareFunction with 0 = no comparison). */
+typedef struct NmV2SamplerStateDesc {
+    uint32_t index;
+    uint32_t address[3];
+    uint32_t min_filter, mag_filter, mip_filter;
+    uint32_t compare_function, max_anisotropy, normalized_coordinates;
+    float lod_min, lod_max;
+    uint32_t _pad;
+} NmV2SamplerStateDesc;
 
 typedef struct NmV2DrawBundle {
     uint32_t flags;
@@ -989,6 +1002,10 @@ typedef struct NmV2DrawBundle {
     const NmV2CachedRenderPipeline *cached_pso;
     uint32_t cached_cull_mode;
     uint32_t cached_front_facing_cw;
+    /* M3b (gl1032): fragment samplers bound this draw, for backends that bind by state */
+    const NmV2SamplerStateDesc *fs_samplers;
+    uint32_t fs_sampler_count;
+    uint32_t _pad_fs_samplers;
 } NmV2DrawBundle;
 
 NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);

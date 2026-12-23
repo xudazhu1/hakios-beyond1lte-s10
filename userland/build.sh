@@ -636,10 +636,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			${LLVM_AS:-llvm-as} -o obj/hk_ubo_frag.bc src/airtest/hk_ubo_frag.ll
 			${LLVM_AS:-llvm-as} -o obj/hk_ubo_only_frag.bc src/airtest/hk_ubo_only_frag.ll
 			${LLVM_AS:-llvm-as} -o obj/hk_tex_frag.bc src/airtest/hk_tex_frag.ll
+			${LLVM_AS:-llvm-as} -o obj/hk_texsample_frag.bc src/airtest/hk_texsample_frag.ll
 			python3 ../tools/metal/mkmetallib.py obj/hk_attr.metallib \
 				hk_attr_vert:vertex:obj/hk_attr_vert.bc hk_attr_frag:fragment:obj/hk_attr_frag.bc \
 				hk_ubo_frag:fragment:obj/hk_ubo_frag.bc hk_ubo_only_frag:fragment:obj/hk_ubo_only_frag.bc \
-				hk_tex_frag:fragment:obj/hk_tex_frag.bc
+				hk_tex_frag:fragment:obj/hk_tex_frag.bc hk_texsample_frag:fragment:obj/hk_texsample_frag.bc
 			python3 ../tools/metal/mk-air-blob.py obj/hk_attr.metallib obj/hk_attr_metallib.inc kHkAttrMetallib
 			xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++ \
 				-I obj -I ../tools/mesa/air -I $NMN/cpp/air-to-nir/include \
