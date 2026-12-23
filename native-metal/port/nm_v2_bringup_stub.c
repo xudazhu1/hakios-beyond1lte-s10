@@ -725,6 +725,51 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     }
 }
 
+static void nm_m1_destroy_samplers(struct rwa_sampler **arr, uint32_t count) {
+    if (!g_nm_rwa.ok || !g_nm_rwa.sampler_destroy) return;
+    for (uint32_t i = 0; i < count; i++)
+        if (arr[i]) g_nm_rwa.sampler_destroy(arr[i]);
+}
+
+static int32_t nm_m1_make_samplers(struct NmV2DeviceInternal *di,
+                                   const NmV2SamplerStateDesc *sd, uint32_t count,
+                                   const char *stage, struct rwa_sampler **out,
+                                   uint32_t *out_count, char *why, size_t why_size) {
+    memset(out, 0, sizeof(struct rwa_sampler *) * 16u);
+    *out_count = 0u;
+    for (uint32_t si = 0; sd && si < count; si++) {
+        const uint32_t slot = sd[si].index;
+        if (slot >= 16u) {
+            nm_mali_error(di, "%s sampler at slot %u is past 16", stage, slot);
+            nm_m1_destroy_samplers(out, *out_count);
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        struct rwa_sampler_state ss;
+        memset(&ss, 0, sizeof(ss));
+        ss.address[0] = sd[si].address[0];
+        ss.address[1] = sd[si].address[1];
+        ss.address[2] = sd[si].address[2];
+        ss.min_filter = sd[si].min_filter;
+        ss.mag_filter = sd[si].mag_filter;
+        ss.mip_filter = sd[si].mip_filter;
+        ss.compare_function = sd[si].compare_function;
+        ss.max_anisotropy = sd[si].max_anisotropy ? sd[si].max_anisotropy : 1u;
+        ss.normalized_coordinates = sd[si].normalized_coordinates;
+        ss.lod_min = sd[si].lod_min;
+        ss.lod_max = sd[si].lod_max;
+        struct rwa_sampler *sp = g_nm_rwa.sampler_create(di->rwa, &ss, why, why_size);
+        if (!sp) {
+            nm_mali_error(di, "rwa_sampler_create(%s slot %u): %s", stage, slot,
+                          why[0] ? why : "failed");
+            nm_m1_destroy_samplers(out, *out_count);
+            return NM_V2_ERR_BACKEND;
+        }
+        out[slot] = sp;
+        if (slot + 1u > *out_count) *out_count = slot + 1u;
+    }
+    return NM_V2_OK;
+}
+
 static int32_t nm_m1_begin_render_pass(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !desc) return NM_V2_ERR_INVALID_ARG;
@@ -1214,20 +1259,51 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_render_shape shape;
     memset(&shape, 0, sizeof(shape));
     struct rwa_texture *ctex[8] = {0};
-    struct rwa_texture *stex[16];
-    memset(stex, 0, sizeof(stex));
-    uint32_t nstex = 0u;
-    if (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1)) {
-        for (uint32_t bi = 0; bi < 2u && nstex < 16u; bi++) {
+    struct rwa_texture *fstex[16], *vstex[16];
+    memset(fstex, 0, sizeof(fstex));
+    memset(vstex, 0, sizeof(vstex));
+    uint32_t nfstex = 0u, nvstex = 0u;
+    const int has_fs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_FS_TEXTURES) != 0;
+    const int has_vs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_VS_TEXTURES) != 0;
+    for (int stage = 0; stage < 2; stage++) {
+        if (stage == 0 && !has_fs_tex) continue;
+        if (stage == 1 && !has_vs_tex) continue;
+        const NmV2TextureBindingDesc *td = stage == 0 ? bundle->fs_textures : bundle->vs_textures;
+        const uint32_t ntd = stage == 0 ? bundle->fs_texture_count : bundle->vs_texture_count;
+        struct rwa_texture **dst = stage == 0 ? fstex : vstex;
+        uint32_t *ndst = stage == 0 ? &nfstex : &nvstex;
+        for (uint32_t ti = 0; td && ti < ntd; ti++) {
+            const uint32_t slot = td[ti].index;
+            if (slot >= 16u) {
+                nm_mali_error(di, "%s texture at slot %u is past 16",
+                              stage == 0 ? "fragment" : "vertex", slot);
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            struct NmM1ResEntry te;
+            if (!nm_m1_find_entry(td[ti].token_id, &te) || !te.tex) {
+                nm_mali_error(di, "%s texture at slot %u (token %llu) is not a Mali texture resource",
+                              stage == 0 ? "fragment" : "vertex", slot,
+                              (unsigned long long)td[ti].token_id);
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            nm_m1_upload_attachment(&te);
+            dst[slot] = te.tex;
+            if (slot + 1u > *ndst) *ndst = slot + 1u;
+        }
+    }
+    if (!has_fs_tex && !has_vs_tex &&
+        (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1))) {
+        /* Legacy fallback when the frontend only carries bindless ref lists. */
+        for (uint32_t bi = 0; bi < 2u && nfstex < 16u; bi++) {
             if (bi == 0u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
             if (bi == 1u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
             const NmV2BindlessBundleSlot *bs = &bundle->bindless[bi];
             if (!bs->ref_ids || !bs->ref_count) continue;
-            for (uint32_t ri = 0; ri < bs->ref_count && nstex < 16u; ri++) {
+            for (uint32_t ri = 0; ri < bs->ref_count && nfstex < 16u; ri++) {
                 struct NmM1ResEntry te;
                 if (!nm_m1_find_entry(bs->ref_ids[ri], &te) || !te.tex) continue;
                 nm_m1_upload_attachment(&te);
-                stex[nstex++] = te.tex;
+                fstex[nfstex++] = te.tex;
             }
         }
     }
@@ -1427,47 +1503,23 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_BACKEND;
         }
     }
-    struct rwa_sampler *ssamp[16];
+    struct rwa_sampler *ssamp[16], *vsamp[16];
     memset(ssamp, 0, sizeof(ssamp));
-    uint32_t nsamp = 0u;
-    if (bundle->flags & NM_V2_DRAW_BUNDLE_FS_SAMPLERS) {
-        const NmV2SamplerStateDesc *sd = bundle->fs_samplers;
-        for (uint32_t si = 0; sd && si < bundle->fs_sampler_count; si++) {
-            const uint32_t slot = sd[si].index;
-            if (slot >= 16u) {
-                nm_mali_error(di, "fragment sampler at slot %u is past 16", slot);
-                if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
-                g_nm_rwa.render_destroy(render);
-                for (uint32_t k = 0; k < nsamp; k++)
-                    if (ssamp[k]) g_nm_rwa.sampler_destroy(ssamp[k]);
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            struct rwa_sampler_state ss;
-            memset(&ss, 0, sizeof(ss));
-            ss.address[0] = sd[si].address[0];
-            ss.address[1] = sd[si].address[1];
-            ss.address[2] = sd[si].address[2];
-            ss.min_filter = sd[si].min_filter;
-            ss.mag_filter = sd[si].mag_filter;
-            ss.mip_filter = sd[si].mip_filter;
-            ss.compare_function = sd[si].compare_function;
-            ss.max_anisotropy = sd[si].max_anisotropy ? sd[si].max_anisotropy : 1u;
-            ss.normalized_coordinates = sd[si].normalized_coordinates;
-            ss.lod_min = sd[si].lod_min;
-            ss.lod_max = sd[si].lod_max;
-            struct rwa_sampler *sp = g_nm_rwa.sampler_create(di->rwa, &ss, why, sizeof(why));
-            if (!sp) {
-                nm_mali_error(di, "rwa_sampler_create(slot %u): %s", slot,
-                              why[0] ? why : "failed");
-                if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
-                g_nm_rwa.render_destroy(render);
-                for (uint32_t k = 0; k < nsamp; k++)
-                    if (ssamp[k]) g_nm_rwa.sampler_destroy(ssamp[k]);
-                return NM_V2_ERR_BACKEND;
-            }
-            ssamp[slot] = sp;
-            if (slot + 1u > nsamp) nsamp = slot + 1u;
-        }
+    memset(vsamp, 0, sizeof(vsamp));
+    uint32_t nsamp = 0u, nvsamp = 0u;
+    int32_t samp_rc = NM_V2_OK;
+    if (bundle->flags & NM_V2_DRAW_BUNDLE_FS_SAMPLERS)
+        samp_rc = nm_m1_make_samplers(di, bundle->fs_samplers, bundle->fs_sampler_count,
+                                      "fragment", ssamp, &nsamp, why, sizeof(why));
+    if (samp_rc == NM_V2_OK && (bundle->flags & NM_V2_DRAW_BUNDLE_VS_SAMPLERS))
+        samp_rc = nm_m1_make_samplers(di, bundle->vs_samplers, bundle->vs_sampler_count,
+                                      "vertex", vsamp, &nvsamp, why, sizeof(why));
+    if (samp_rc != NM_V2_OK) {
+        if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
+        g_nm_rwa.render_destroy(render);
+        nm_m1_destroy_samplers(ssamp, nsamp);
+        nm_m1_destroy_samplers(vsamp, nvsamp);
+        return samp_rc;
     }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
@@ -1521,19 +1573,27 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.fragment_buffer_table = futab;
         d.fragment_buffer_table_count = fu_count;
     }
-    if (nstex) {
-        d.fragment.textures = (void *const *)stex;
-        d.fragment.texture_count = nstex;
+    if (nfstex) {
+        d.fragment.textures = (void *const *)fstex;
+        d.fragment.texture_count = nfstex;
+    }
+    if (nvstex) {
+        d.vertex.textures = (struct rwa_texture *const *)vstex;
+        d.vertex.texture_count = nvstex;
     }
     if (nsamp) {
         d.fragment.samplers = (struct rwa_sampler *const *)ssamp;
         d.fragment.sampler_count = nsamp;
     }
+    if (nvsamp) {
+        d.vertex.samplers = (struct rwa_sampler *const *)vsamp;
+        d.vertex.sampler_count = nvsamp;
+    }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);
     if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
-    for (uint32_t si = 0; si < nsamp; si++)
-        if (ssamp[si]) g_nm_rwa.sampler_destroy(ssamp[si]);
+    nm_m1_destroy_samplers(ssamp, nsamp);
+    nm_m1_destroy_samplers(vsamp, nvsamp);
     if (rc != 0) {
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");

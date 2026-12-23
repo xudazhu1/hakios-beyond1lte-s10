@@ -1498,6 +1498,128 @@ render_cleanup:
             s_bg[0], s_bg[1], s_bg[2], s_bg[3], s_d[0], s_d[1], s_d[2], s_d[3],
             s_bg_ok, s_in, s_ok ? @"METAL SAMPLE RENDER WORK" : @"METAL SAMPLE RENDER FAILED"]];
     }
+
+    // gl1033: multi texture / multi sampler Metal slot mapping (texture 0 & 2, sampler 0 & 2)
+    {
+        MTLTextureDescriptor *td2m = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:2 height:2 mipmapped:NO];
+        td2m.usage = MTLTextureUsageShaderRead;
+        td2m.storageMode = MTLStorageModeShared;
+        id<MTLTexture> mTexA = [dev newTextureWithDescriptor:td2m];
+        id<MTLTexture> mTexB = [dev newTextureWithDescriptor:td2m];
+        if (!mTexA || !mTexB) {
+            [self nm_append:[NSString stringWithFormat:@"multi src = nil (mali backend: %@) -> METAL MULTI RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        uint8_t mpxA[2 * 2 * 4] = {
+            255, 0, 0, 255,   0, 0, 255, 255,
+            255, 0, 0, 255,   0, 0, 255, 255,
+        };
+        uint8_t mpxB[2 * 2 * 4];
+        for (unsigned k = 0; k < 2 * 2; k++) {
+            mpxB[k * 4 + 0] = 0; mpxB[k * 4 + 1] = 255; mpxB[k * 4 + 2] = 0; mpxB[k * 4 + 3] = 255;
+        }
+        [mTexA replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:mpxA bytesPerRow:8];
+        [mTexB replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:mpxB bytesPerRow:8];
+        MTLSamplerDescriptor *sdL = [[MTLSamplerDescriptor alloc] init];
+        sdL.minFilter = MTLSamplerMinMagFilterLinear;
+        sdL.magFilter = MTLSamplerMinMagFilterLinear;
+        sdL.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sdL.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdL.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdL.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdL.normalizedCoordinates = YES;
+        id<MTLSamplerState> mSampL = [dev newSamplerStateWithDescriptor:sdL];
+        MTLSamplerDescriptor *sdN = [[MTLSamplerDescriptor alloc] init];
+        sdN.minFilter = MTLSamplerMinMagFilterNearest;
+        sdN.magFilter = MTLSamplerMinMagFilterNearest;
+        sdN.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sdN.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdN.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdN.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdN.normalizedCoordinates = YES;
+        id<MTLSamplerState> mSampN = [dev newSamplerStateWithDescriptor:sdN];
+        if (!mSampL || !mSampN) {
+            [self nm_append:@"multi newSamplerStateWithDescriptor = nil -> METAL MULTI RENDER FAILED\n"];
+            return;
+        }
+        fe = nil;
+        id<MTLFunction> fsM = [lib newFunctionWithName:@"hk_multi_frag" constantValues:cv error:&fe];
+        if (!fsM) {
+            [self nm_append:[NSString stringWithFormat:@"hk_multi_frag -> nil (%@) -> METAL MULTI RENDER FAILED\n",
+                fe ? [fe localizedDescription] : @"no error"]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdm = [[MTLRenderPipelineDescriptor alloc] init];
+        pdm.vertexFunction = vs;
+        pdm.fragmentFunction = fsM;
+        pdm.vertexDescriptor = vd;
+        pdm.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoM = [dev newRenderPipelineStateWithDescriptor:pdm error:&error];
+        if (!psoM) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(multi) = nil (%@; mali backend: %@) -> METAL MULTI RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        id<MTLTexture> mTexT = [dev newTextureWithDescriptor:td];
+        if (!mTexT) {
+            [self nm_append:[NSString stringWithFormat:@"multi dst = nil (mali backend: %@) -> METAL MULTI RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdm = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdm.colorAttachments[0].texture = mTexT;
+        rpdm.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdm.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdm.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cbm = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encm = [cbm renderCommandEncoderWithDescriptor:rpdm];
+        if (!encm) {
+            [self nm_append:[NSString stringWithFormat:@"multi renderCommandEncoder = nil (mali backend: %@) -> METAL MULTI RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [encm setRenderPipelineState:psoM];
+        [encm setVertexBuffer:vb offset:0 atIndex:0];
+        [encm setFragmentTexture:mTexA atIndex:0];
+        [encm setFragmentTexture:mTexB atIndex:2];
+        [encm setFragmentSamplerState:mSampL atIndex:0];
+        [encm setFragmentSamplerState:mSampN atIndex:2];
+        [encm drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encm endEncoding];
+        [cbm commit];
+        [cbm waitUntilCompleted];
+        error = cbm.error;
+        if (cbm.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"multi status %lu, error %@ (mali backend: %s) -> METAL MULTI RENDER FAILED\n",
+                (unsigned long)cbm.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qM[8 * 8 * 4];
+        memset(qM, 0, sizeof(qM));
+        [mTexT getBytes:qM bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *m_bg = &qM[(0 * 8 + 0) * 4];
+        const uint8_t *m_a = &qM[(6 * 8 + 1) * 4];
+        const uint8_t *m_b = &qM[(6 * 8 + 6) * 4];
+        const uint8_t *m_c = &qM[(1 * 8 + 4) * 4];
+        const uint8_t *m_d = &qM[(7 * 8 + 7) * 4];
+        int m_bg_ok = m_bg[0] < 24 && m_bg[1] < 24 && m_bg[2] < 24 && m_bg[3] > 200;
+        int m_in = 1;
+        const uint8_t *mpts[4] = { m_a, m_b, m_c, m_d };
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = mpts[i];
+            if (!(p[0] >= 88 && p[0] <= 104 && p[1] >= 56 && p[1] <= 72 &&
+                  p[2] >= 88 && p[2] <= 104 && p[3] > 230)) m_in = 0;
+        }
+        int m_ok = m_bg_ok && m_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"multi tex0/2 samp0/2 px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d mix %d) -> %@\n",
+            m_bg[0], m_bg[1], m_bg[2], m_bg[3], m_d[0], m_d[1], m_d[2], m_d[3],
+            m_bg_ok, m_in, m_ok ? @"METAL MULTI RENDER WORK" : @"METAL MULTI RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

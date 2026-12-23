@@ -36650,6 +36650,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     uint32_t blCount = 0u;
     NmV2SamplerStateDesc fsSamplerDescs[kNMV2MaxSamplerSlots];
     uint32_t fsSamplerDescCount = 0u;
+    NmV2SamplerStateDesc vsSamplerDescs[kNMV2MaxSamplerSlots];
+    uint32_t vsSamplerDescCount = 0u;
+    NmV2TextureBindingDesc fsTexDescs[16];
+    uint32_t fsTexDescCount = 0u;
+    NmV2TextureBindingDesc vsTexDescs[16];
+    uint32_t vsTexDescCount = 0u;
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
@@ -37870,6 +37876,67 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.fs_samplers = fsSamplerDescs;
             bnd.fs_sampler_count = fsSamplerDescCount;
         }
+    }
+    if (_vsSampMask != 0u) {
+        for (uint32_t sIdx = 0u; sIdx < kNMV2MaxSamplerSlots; ++sIdx) {
+            if ((_vsSampMask & (uint16_t)(1u << sIdx)) == 0u) continue;
+            __unsafe_unretained NMV2SamplerState *samp = _slots->vertexSamplers[sIdx];
+            if (!samp || !samp->_hasParams) continue;
+            const NmA740SamplerDescParams &sp = samp->_params;
+            NmV2SamplerStateDesc &sd = vsSamplerDescs[vsSamplerDescCount++];
+            sd.index = sIdx;
+            sd.address[0] = nm_v2_a740_addr_to_mtl(sp.addr_s);
+            sd.address[1] = nm_v2_a740_addr_to_mtl(sp.addr_t);
+            sd.address[2] = nm_v2_a740_addr_to_mtl(sp.addr_r);
+            sd.min_filter = sp.min_filter;
+            sd.mag_filter = sp.mag_filter;
+            sd.mip_filter = sp.mip_filter;
+            sd.compare_function = sp.compare_enable ? sp.compare_func : 0u;
+            sd.max_anisotropy = sp.max_anisotropy ? sp.max_anisotropy : 1u;
+            sd.normalized_coordinates = sp.unnormalized_coords ? 0u : 1u;
+            sd.lod_min = sp.lod_min_clamp;
+            sd.lod_max = sp.lod_max_clamp;
+            sd._pad = 0u;
+        }
+        if (vsSamplerDescCount > 0u) {
+            bnd.flags |= NM_V2_DRAW_BUNDLE_VS_SAMPLERS;
+            bnd.vs_samplers = vsSamplerDescs;
+            bnd.vs_sampler_count = vsSamplerDescCount;
+        }
+    }
+    for (uint32_t tIdx = 0u; tIdx < 16u; ++tIdx) {
+        if ((_fsTexMaskLo & (1ULL << tIdx)) == 0ULL) continue;
+        __unsafe_unretained NMV2Texture *tex = _slots->fragmentTextures[tIdx];
+        if (!tex || !tex->_res.token_id) continue;
+        NmV2TextureBindingDesc &td = fsTexDescs[fsTexDescCount++];
+        memset(&td, 0, sizeof(td));
+        td.index = tIdx;
+        td.token_id = tex->_res.token_id;
+        td.token_generation = tex->_res.token_generation;
+        td.token_kind = tex->_res.token_kind;
+        td.token_flags = tex->_res.token_flags;
+    }
+    if (fsTexDescCount > 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_FS_TEXTURES;
+        bnd.fs_textures = fsTexDescs;
+        bnd.fs_texture_count = fsTexDescCount;
+    }
+    for (uint32_t tIdx = 0u; tIdx < 16u; ++tIdx) {
+        if ((_vsTexMaskLo & (1ULL << tIdx)) == 0ULL) continue;
+        __unsafe_unretained NMV2Texture *tex = _slots->vertexTextures[tIdx];
+        if (!tex || !tex->_res.token_id) continue;
+        NmV2TextureBindingDesc &td = vsTexDescs[vsTexDescCount++];
+        memset(&td, 0, sizeof(td));
+        td.index = tIdx;
+        td.token_id = tex->_res.token_id;
+        td.token_generation = tex->_res.token_generation;
+        td.token_kind = tex->_res.token_kind;
+        td.token_flags = tex->_res.token_flags;
+    }
+    if (vsTexDescCount > 0u) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_VS_TEXTURES;
+        bnd.vs_textures = vsTexDescs;
+        bnd.vs_texture_count = vsTexDescCount;
     }
 
     if (bnd.flags != 0u || bnd.extra_ubo_count > 0u) {

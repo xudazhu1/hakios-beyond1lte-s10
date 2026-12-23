@@ -826,6 +826,9 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
 #define NM_V2_DRAW_BUNDLE_FS_SAMPLERS         (1u << 18)
+#define NM_V2_DRAW_BUNDLE_VS_TEXTURES         (1u << 19)
+#define NM_V2_DRAW_BUNDLE_FS_TEXTURES         (1u << 20)
+#define NM_V2_DRAW_BUNDLE_VS_SAMPLERS         (1u << 21)
 
 typedef struct NmV2ShaderUboBinding {
     uint32_t stage;      /* 0 = VS, 4 = FS */
@@ -880,6 +883,16 @@ typedef struct NmV2SamplerStateDesc {
     float lod_min, lod_max;
     uint32_t _pad;
 } NmV2SamplerStateDesc;
+
+/* M3b (gl1033): one texture bound at Metal texture slot `index`, carried by its resource handle. */
+typedef struct NmV2TextureBindingDesc {
+    uint32_t index;
+    uint32_t _pad;
+    uint64_t token_id;
+    uint32_t token_generation;
+    uint16_t token_kind;
+    uint16_t token_flags;
+} NmV2TextureBindingDesc;
 
 typedef struct NmV2DrawBundle {
     uint32_t flags;
@@ -1006,6 +1019,16 @@ typedef struct NmV2DrawBundle {
     const NmV2SamplerStateDesc *fs_samplers;
     uint32_t fs_sampler_count;
     uint32_t _pad_fs_samplers;
+    /* M3b (gl1033): textures/samplers by their Metal stage slots for state-binding backends */
+    const NmV2TextureBindingDesc *vs_textures;
+    uint32_t vs_texture_count;
+    uint32_t _pad_vs_textures;
+    const NmV2TextureBindingDesc *fs_textures;
+    uint32_t fs_texture_count;
+    uint32_t _pad_fs_textures;
+    const NmV2SamplerStateDesc *vs_samplers;
+    uint32_t vs_sampler_count;
+    uint32_t _pad_vs_samplers;
 } NmV2DrawBundle;
 
 NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
