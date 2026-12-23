@@ -89,6 +89,22 @@ const char *nm_v2_mali_last_error(void) {
     return g_nm_mali_last_error;
 }
 
+/* gl1025 diagnostic: what the last draw bundle asked for, how each extra UBO
+ * resolved to a Mali buffer, and what that buffer's mapped bytes hold. */
+static char g_nm_ubo_diag[1536];
+static size_t g_nm_ubo_diag_len;
+static void nm_ubo_diag_add(const char *fmt, ...) {
+    if (g_nm_ubo_diag_len >= sizeof(g_nm_ubo_diag) - 1u) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_nm_ubo_diag + g_nm_ubo_diag_len, sizeof(g_nm_ubo_diag) - g_nm_ubo_diag_len, fmt, ap);
+    va_end(ap);
+    g_nm_ubo_diag_len = strlen(g_nm_ubo_diag);
+}
+const char *nm_v2_debug_last_ubo(void) {
+    return g_nm_ubo_diag;
+}
+
 static void nm_rwa_load(void) {
     pthread_mutex_lock(&g_nm_rwa_lock);
     if (!g_nm_rwa.tried) {
@@ -998,6 +1014,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
     g_nm_mali_last_error[0] = 0;
+    g_nm_ubo_diag[0] = 0;
+    g_nm_ubo_diag_len = 0;
     if (di) di->last_error[0] = 0;
     if (!di || !di->rwa || !g_nm_rwa.ok || !g_nm_rwa.render_create || !g_nm_rwa.render_draw) {
         nm_mali_error(di, "Mali render backend unavailable");
@@ -1094,9 +1112,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         }
         nvstreams = nb;
     }
+    nm_ubo_diag_add("flags=0x%x extra=%u ubos=%p vs=%llu/%u fs=%llu/%u; ",
+                    bundle->flags, bundle->extra_ubo_count, (const void *)bundle->extra_ubos,
+                    (unsigned long long)bundle->vs_ubo_id, bundle->vs_ubo_idx,
+                    (unsigned long long)bundle->fs_ubo_id, bundle->fs_ubo_idx);
     if (bundle->extra_ubo_count && bundle->extra_ubos) {
         for (uint32_t i = 0; i < bundle->extra_ubo_count; i++) {
             const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[i];
+            nm_ubo_diag_add("ex[%u]{st=%u idx=%u tok=%llu off=%llu sz=%llu patch=%u}; ",
+                            i, ub->stage, ub->ubo_idx, (unsigned long long)ub->buf_id,
+                            (unsigned long long)ub->offset, (unsigned long long)ub->size_bytes,
+                            ub->patch_id);
             if (ub->patch_id) {
                 nm_mali_error(di, "deferred UBO patch %u is not supported on the Mali backend",
                               ub->patch_id);
@@ -1115,6 +1141,19 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 nm_mali_error(di, "UBO buffer %u (token %llu) is not a Mali buffer",
                               idx, (unsigned long long)ub->buf_id);
                 return NM_V2_ERR_INVALID_ARG;
+            }
+            {
+                void *rbm = g_nm_rwa.buffer_map ? g_nm_rwa.buffer_map(rb) : NULL;
+                if (rbm && rsz >= 16u) {
+                    float f[4];
+                    memcpy(f, rbm, sizeof(f));
+                    nm_ubo_diag_add("rb=%p sz=%llu map=%p f=%.3f,%.3f,%.3f,%.4f; ",
+                                    (void *)rb, (unsigned long long)rsz, rbm,
+                                    f[0], f[1], f[2], f[3]);
+                } else {
+                    nm_ubo_diag_add("rb=%p sz=%llu map=%p; ",
+                                    (void *)rb, (unsigned long long)rsz, rbm);
+                }
             }
             if (ub->stage == 0u) {
                 vubufs[idx] = rb;
@@ -1212,8 +1251,12 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.fragment_buffer_table = futab;
         d.fragment_buffer_table_count = fu_count;
     }
+    nm_ubo_diag_add("pre fu=%u fut0=%p/%zu vu=%u vut0=%p/%zu; ",
+                    fu_count, (void *)futab[0].buffer, futab[0].offset,
+                    vu_count, (void *)vutab[0].buffer, vutab[0].offset);
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);
+    nm_ubo_diag_add("draw rc=%d why=%s", rc, rc ? (why[0] ? why : "?") : "ok");
     if (rc != 0) {
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");
