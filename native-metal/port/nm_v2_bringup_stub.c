@@ -238,13 +238,26 @@ static void *nm_m1_alloc_aligned(uint64_t size) {
     return p;
 }
 
+static uint32_t nm_m1_fmt_bpp(uint16_t fmt);
+
+static uint64_t nm_m1_tex_min_bytes(uint32_t width, uint32_t height, uint32_t stride,
+                                    uint16_t fmt) {
+    const uint32_t bpp = nm_m1_fmt_bpp(fmt);
+    if (bpp == 0u || width == 0u || height == 0u) return 0ull;
+    const uint64_t row = (uint64_t)width * (uint64_t)bpp;
+    uint64_t pitch = stride ? (uint64_t)stride : row;
+    if (pitch < row) pitch = row;
+    if (pitch > UINT64_MAX / (uint64_t)height) return 0ull;
+    return pitch * (uint64_t)height;
+}
+
 static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                                     uint32_t width, uint32_t height, uint32_t stride_bytes,
                                     uint16_t pixel_format, uint16_t layout, uint16_t flags,
                                     uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
     if (!out_res) return NM_V2_ERR_INVALID_ARG;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)dev;
-    const uint64_t real_size = size_bytes ? size_bytes : 4096u;
+    uint64_t real_size = size_bytes ? size_bytes : 4096u;
     const int is_external = (kind == NM_RES_EXTERNAL_IOSURFACE);
     void *p = NULL;
     int owns_ptr = 0;
@@ -273,6 +286,21 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
                 p = (void *)(uintptr_t)host_import_addr;
                 owns_ptr = 0;
             } else {
+                /* gl1046: the CPU shadow has to hold stride * height bytes even when the
+                 * frontend's size_bytes is the packed size or a tiled estimate; the clear
+                 * loop and upload/readback walk `height` rows at `stride`, so a short
+                 * shadow corrupts the neighbouring heap objects (objc method caches,
+                 * malloc checksums) and then faults on the page past it. */
+                const uint64_t need = nm_m1_tex_min_bytes(width, height, stride_bytes, pixel_format);
+                if (need > real_size) {
+                    static unsigned grow_said;
+                    if (grow_said++ < 24u)
+                        fprintf(stderr, "nm-m1: texture shadow grown fmt=%u %ux%u stride=%u was=%llu need=%llu\n",
+                                (unsigned)pixel_format, (unsigned)width, (unsigned)height,
+                                (unsigned)stride_bytes, (unsigned long long)real_size,
+                                (unsigned long long)need);
+                    real_size = need;
+                }
                 p = nm_m1_alloc_aligned(real_size);
                 if (!p) {
                     g_nm_rwa.texture_destroy(tex);
@@ -1082,6 +1110,17 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     /* Depth/stencil textures are filled by the render pass; rwa_texture_write refuses
      * them by name and a CPU shadow upload would only print a failure on every sample. */
     if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
+    {
+        static unsigned up_said;
+        if (up_said < 120u) {
+            up_said++;
+            fprintf(stderr, "nm-m1-up #%u tok=%llu kind=%u fmt=%u type=%u %ux%u stride=%u size=%llu ptr=%p\n",
+                    up_said, (unsigned long long)e->token, (unsigned)e->kind,
+                    (unsigned)e->pixel_format, (unsigned)e->mtl_type,
+                    (unsigned)e->width, (unsigned)e->height, (unsigned)e->stride,
+                    (unsigned long long)e->size, e->ptr);
+        }
+    }
     char why[160] = {};
     const uint32_t w0 = e->width ? e->width : 1u;
     const uint32_t h0 = e->height ? e->height : 1u;
@@ -1128,10 +1167,27 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
         return;
     }
     const unsigned w = w0;
-    const unsigned h = h0;
     const unsigned origin[3] = {0u, 0u, 0u};
-    const unsigned extent[3] = {w, h, 1u};
-    const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * nm_m1_fmt_bpp(e->pixel_format);
+    const uint32_t bpp = nm_m1_fmt_bpp(e->pixel_format);
+    const size_t row_bytes = (size_t)w * (size_t)(bpp ? bpp : 4u);
+    size_t pitch = e->stride ? (size_t)e->stride : row_bytes;
+    if (pitch < row_bytes) pitch = row_bytes;
+    uint32_t hh = h0;
+    if (e->size && row_bytes > 0u) {
+        const uint64_t max_h = ((uint64_t)e->size >= (uint64_t)row_bytes)
+            ? 1ull + ((uint64_t)e->size - (uint64_t)row_bytes) / (uint64_t)pitch : 0ull;
+        if (max_h < hh) {
+            static unsigned small_said;
+            if (small_said++ < 24u)
+                fprintf(stderr, "nm-m1-up: shadow too small tok=%llu fmt=%u %ux%u stride=%zu size=%llu -> h=%llu\n",
+                        (unsigned long long)e->token, (unsigned)e->pixel_format,
+                        (unsigned)w, (unsigned)h0, pitch, (unsigned long long)e->size,
+                        (unsigned long long)max_h);
+            hh = (uint32_t)max_h;
+            if (hh == 0u) return;
+        }
+    }
+    const unsigned extent[3] = {w, hh, 1u};
     if (g_nm_rwa.texture_write(e->tex, 0u, 0u, origin, extent, e->ptr,
                                pitch, why, sizeof(why)) != 0)
         fprintf(stderr, "nm-m1: rwa_texture_write: %s\n", why);
@@ -1140,6 +1196,17 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
 static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr || !g_nm_rwa.ok || !g_nm_rwa.texture_read) return;
     if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
+    {
+        static unsigned rb_said;
+        if (rb_said < 120u) {
+            rb_said++;
+            fprintf(stderr, "nm-m1-rb #%u tok=%llu kind=%u fmt=%u type=%u %ux%u stride=%u size=%llu ptr=%p\n",
+                    rb_said, (unsigned long long)e->token, (unsigned)e->kind,
+                    (unsigned)e->pixel_format, (unsigned)e->mtl_type,
+                    (unsigned)e->width, (unsigned)e->height, (unsigned)e->stride,
+                    (unsigned long long)e->size, e->ptr);
+        }
+    }
     char why[160] = {};
     const uint32_t w0 = e->width ? e->width : 1u;
     const uint32_t h0 = e->height ? e->height : 1u;
@@ -1190,9 +1257,26 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
         }
         return;
     }
-    const size_t tight = (size_t)w0 * nm_m1_fmt_bpp(e->pixel_format);
-    const size_t pitch = e->stride ? (size_t)e->stride : tight;
-    for (uint32_t y = 0; y < h0; y++) {
+    const uint32_t bpp = nm_m1_fmt_bpp(e->pixel_format);
+    const size_t tight = (size_t)w0 * (size_t)(bpp ? bpp : 4u);
+    size_t pitch = e->stride ? (size_t)e->stride : tight;
+    if (pitch < tight) pitch = tight;
+    uint32_t hh = h0;
+    if (e->size && tight > 0u) {
+        const uint64_t max_h = ((uint64_t)e->size >= (uint64_t)tight)
+            ? 1ull + ((uint64_t)e->size - (uint64_t)tight) / (uint64_t)pitch : 0ull;
+        if (max_h < hh) {
+            static unsigned small_rb_said;
+            if (small_rb_said++ < 24u)
+                fprintf(stderr, "nm-m1-rb: shadow too small tok=%llu fmt=%u %ux%u stride=%zu size=%llu -> h=%llu\n",
+                        (unsigned long long)e->token, (unsigned)e->pixel_format,
+                        (unsigned)w0, (unsigned)h0, pitch, (unsigned long long)e->size,
+                        (unsigned long long)max_h);
+            hh = (uint32_t)max_h;
+            if (hh == 0u) return;
+        }
+    }
+    for (uint32_t y = 0; y < hh; y++) {
         const unsigned origin[3] = {0u, y, 0u};
         const unsigned extent[3] = {w0, 1u, 1u};
         uint8_t *dst = (uint8_t *)e->ptr + (size_t)y * pitch;
@@ -1331,8 +1415,23 @@ static int32_t nm_m1_end_render_pass(NmV2CommandBatch *batch) {
                 }
                 if (bpp == 4u) {
                     const uint32_t w = ce.width ? ce.width : 1u;
-                    const uint32_t h = ce.height ? ce.height : 1u;
-                    const size_t pitch = ce.stride ? (size_t)ce.stride : (size_t)w * 4u;
+                    uint32_t h = ce.height ? ce.height : 1u;
+                    const size_t row_bytes = (size_t)w * 4u;
+                    size_t pitch = ce.stride ? (size_t)ce.stride : row_bytes;
+                    if (pitch < row_bytes) pitch = row_bytes;
+                    if (ce.size && row_bytes > 0u) {
+                        const uint64_t max_h = ((uint64_t)ce.size >= (uint64_t)row_bytes)
+                            ? 1ull + ((uint64_t)ce.size - (uint64_t)row_bytes) / (uint64_t)pitch : 0ull;
+                        if (max_h < h) {
+                            static unsigned small_clr_said;
+                            if (small_clr_said++ < 24u)
+                                fprintf(stderr, "nm-m1-clr: shadow too small tok=%llu fmt=%u %ux%u stride=%zu size=%llu -> h=%llu\n",
+                                        (unsigned long long)ce.token, (unsigned)ce.pixel_format,
+                                        (unsigned)w, (unsigned)h, pitch,
+                                        (unsigned long long)ce.size, (unsigned long long)max_h);
+                            h = (uint32_t)max_h;
+                        }
+                    }
                     for (uint32_t y = 0; y < h; y++) {
                         uint8_t *row = (uint8_t *)ce.ptr + (size_t)y * pitch;
                         for (uint32_t x = 0; x < w; x++) memcpy(row + (size_t)x * 4u, px, 4u);

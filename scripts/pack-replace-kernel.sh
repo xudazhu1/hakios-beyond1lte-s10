@@ -97,16 +97,9 @@ for name, data in entries:
                 sys.exit('cmdline exceeds 527 characters after removing redundant tokens: %d' % len(s))
             print('cmdline: 去掉 ax_rt=0/ax_rm=0/torch=3 (%d chars)' % len(s))
             data = s + b'\0'
-        # gl1045: metal=4 shows NativeMetal to every process, backboardd included (same
-        # length as metal=1, so the cmdline entry keeps its size).
-        toks = data.rstrip(b'\0').split()
-        if b'metal=1' in toks:
-            toks[toks.index(b'metal=1')] = b'metal=4'
-            s = b' '.join(toks)
-            if len(s) > 527:
-                sys.exit('cmdline exceeds 527 characters after metal=1 -> metal=4: %d' % len(s))
-            data = s + b'\0'
-            print('cmdline: metal=1 -> metal=4 (%d chars)' % len(s))
+        # gl1046: keep metal=1 in the cmdline; the window server is the only daemon
+        # shown NativeMetal, through HakiosMetal.clients beside the bundle (backboardd
+        # and metal_test), so every other process keeps its previous renderer.
         if shub:
             # 运行时的 boot-arg：payload 的 cmdline 条目（loader 读它）
             data = data.rstrip(b'\0') + b' shub=' + shub.encode() + b'\0'
