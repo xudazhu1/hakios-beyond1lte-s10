@@ -2315,6 +2315,285 @@ render_cleanup:
             msaa_ok ? @"METAL MSAA RENDER WORK" : @"METAL MSAA RENDER FAILED"]];
         unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
     }
+
+    // gl1039a: MRT (two colour attachments, fragment outputs c0=vertex colour, c1=ff0040bf)
+    {
+        fe = nil;
+        id<MTLFunction> fsM = [lib newFunctionWithName:@"hk_mrt_frag" constantValues:cv error:&fe];
+        id<MTLRenderPipelineState> psoM = nil;
+        MTLRenderPipelineDescriptor *pm = nil;
+        if (fsM) {
+            pm = [[MTLRenderPipelineDescriptor alloc] init];
+            pm.vertexFunction = vs;
+            pm.fragmentFunction = fsM;
+            pm.vertexDescriptor = vd;
+            pm.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            pm.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            error = nil;
+            psoM = [dev newRenderPipelineStateWithDescriptor:pm error:&error];
+        }
+        id<MTLTexture> mrtA = psoM ? [dev newTextureWithDescriptor:td] : nil;
+        id<MTLTexture> mrtB = psoM ? [dev newTextureWithDescriptor:td] : nil;
+        if (!fsM || !psoM || !mrtA || !mrtB) {
+            [self nm_append:[NSString stringWithFormat:
+                @"mrt setup failed (fs %d pso %d tex %d/%d; %@; mali: %@) -> METAL MRT RENDER FAILED\n",
+                fsM != nil, psoM != nil, mrtA != nil, mrtB != nil,
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+        } else {
+            MTLRenderPassDescriptor *rm = [MTLRenderPassDescriptor renderPassDescriptor];
+            rm.colorAttachments[0].texture = mrtA;
+            rm.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rm.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rm.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            rm.colorAttachments[1].texture = mrtB;
+            rm.colorAttachments[1].loadAction = MTLLoadActionClear;
+            rm.colorAttachments[1].storeAction = MTLStoreActionStore;
+            rm.colorAttachments[1].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cbm = [q commandBuffer];
+            id<MTLRenderCommandEncoder> em = [cbm renderCommandEncoderWithDescriptor:rm];
+            if (!em) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"mrt encoder = nil (mali: %@) -> METAL MRT RENDER FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [em setRenderPipelineState:psoM];
+                [em setVertexBuffer:vb offset:0 atIndex:0];
+                [em drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [em endEncoding];
+                [cbm commit];
+                [cbm waitUntilCompleted];
+                error = cbm.error;
+                if (cbm.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"mrt status %lu error %@ (mali: %@) -> METAL MRT RENDER FAILED\n",
+                        (unsigned long)cbm.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    uint8_t qM0[8 * 8 * 4], qM1[8 * 8 * 4];
+                    memset(qM0, 0, sizeof(qM0));
+                    memset(qM1, 0, sizeof(qM1));
+                    [mrtA getBytes:qM0 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    [mrtB getBytes:qM1 bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    int n0 = 0, n1 = 0;
+                    for (unsigned k = 0; k < 64; k++) {
+                        if (qM0[k * 4] > 23 || qM0[k * 4 + 1] > 23 || qM0[k * 4 + 2] > 23) n0++;
+                        if (qM1[k * 4] > 23 || qM1[k * 4 + 1] > 23 || qM1[k * 4 + 2] > 23) n1++;
+                    }
+                    const uint8_t *m0r = &qM0[(6 * 8 + 1) * 4];
+                    const uint8_t *m0g = &qM0[(6 * 8 + 6) * 4];
+                    const uint8_t *m1p = &qM1[(6 * 8 + 1) * 4];
+                    const uint8_t *m1q = &qM1[(6 * 8 + 6) * 4];
+                    int bg_ok = qM0[0] < 24 && qM0[1] < 24 && qM0[2] < 24 &&
+                                qM1[0] < 24 && qM1[1] < 24 && qM1[2] < 24;
+                    int c0r_ok = m0r[0] > m0r[1] + 40 && m0r[0] > m0r[2] + 40 && m0r[0] > 60;
+                    int c0g_ok = m0g[1] > m0g[0] + 40 && m0g[1] > m0g[2] + 40 && m0g[1] > 60;
+                    int c1_ok = m1p[0] > 230 && m1p[1] < 20 && m1p[2] >= 48 && m1p[2] <= 80 &&
+                                m1p[3] >= 170 && m1p[3] <= 215 &&
+                                m1q[0] > 230 && m1q[1] < 20 && m1q[2] >= 48 && m1q[2] <= 80 &&
+                                m1q[3] >= 170 && m1q[3] <= 215;
+                    int mrt_ok = bg_ok && c0r_ok && c0g_ok && c1_ok && n0 > 8 && n1 > 8;
+                    [self nm_append:[NSString stringWithFormat:
+                        @"mrt c0=%02x%02x%02x%02x c1=%02x%02x%02x%02x (bg %d c0r %d c0g %d c1 %d px %d/%d) -> %@\n",
+                        m0r[0], m0r[1], m0r[2], m0r[3], m1p[0], m1p[1], m1p[2], m1p[3],
+                        bg_ok, c0r_ok, c0g_ok, c1_ok, n0, n1,
+                        mrt_ok ? @"METAL MRT RENDER WORK" : @"METAL MRT RENDER FAILED"]];
+                }
+            }
+        }
+    }
+
+    // gl1039b: scissor rect clips drawing to (2,2,4,4)
+    {
+        id<MTLTexture> scTex = [dev newTextureWithDescriptor:td];
+        if (!scTex) {
+            [self nm_append:[NSString stringWithFormat:
+                @"scissor tex = nil (mali: %@) -> METAL SCISSOR RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+        } else {
+            MTLRenderPassDescriptor *rpdSc = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpdSc.colorAttachments[0].texture = scTex;
+            rpdSc.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpdSc.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpdSc.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cbSc = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encSc = [cbSc renderCommandEncoderWithDescriptor:rpdSc];
+            if (!encSc) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"scissor encoder = nil (mali: %@) -> METAL SCISSOR RENDER FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [encSc setRenderPipelineState:pso];
+                [encSc setVertexBuffer:vb offset:0 atIndex:0];
+                [encSc setScissorRect:(MTLScissorRect){ 2, 2, 4, 4 }];
+                [encSc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encSc endEncoding];
+                [cbSc commit];
+                [cbSc waitUntilCompleted];
+                error = cbSc.error;
+                if (cbSc.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"scissor status %lu error %@ (mali: %@) -> METAL SCISSOR RENDER FAILED\n",
+                        (unsigned long)cbSc.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    uint8_t qSc[8 * 8 * 4];
+                    memset(qSc, 0, sizeof(qSc));
+                    [scTex getBytes:qSc bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const uint8_t *pc = &qSc[(3 * 8 + 3) * 4];
+                    const uint8_t *p61 = &qSc[(6 * 8 + 1) * 4];
+                    const uint8_t *p66 = &qSc[(6 * 8 + 6) * 4];
+                    int n_in = 0, n_out = 0;
+                    for (unsigned y = 0; y < 8; y++) {
+                        for (unsigned x = 0; x < 8; x++) {
+                            const uint8_t *p = &qSc[(y * 8 + x) * 4];
+                            int lit = p[0] > 23 || p[1] > 23 || p[2] > 23;
+                            if (x >= 2 && x < 6 && y >= 2 && y < 6) { if (lit) n_in++; }
+                            else if (lit) n_out++;
+                        }
+                    }
+                    int in_ok = pc[0] > 23 || pc[1] > 23 || pc[2] > 23;
+                    int out_ok = p61[0] < 24 && p61[1] < 24 && p61[2] < 24 &&
+                                 p66[0] < 24 && p66[1] < 24 && p66[2] < 24;
+                    int sc_ok = in_ok && out_ok && n_in > 0 && n_out == 0;
+                    [self nm_append:[NSString stringWithFormat:
+                        @"scissor px33=%02x%02x%02x%02x px61=%02x%02x%02x%02x px66=%02x%02x%02x%02x (in %d out %d px %d/%d) -> %@\n",
+                        pc[0], pc[1], pc[2], pc[3], p61[0], p61[1], p61[2], p61[3],
+                        p66[0], p66[1], p66[2], p66[3], in_ok, out_ok, n_in, n_out,
+                        sc_ok ? @"METAL SCISSOR RENDER WORK" : @"METAL SCISSOR RENDER FAILED"]];
+                }
+            }
+        }
+    }
+
+    // gl1039c: colour write mask red-only over a blue clear (green/blue/alpha preserved)
+    {
+        MTLRenderPipelineDescriptor *pw = [[MTLRenderPipelineDescriptor alloc] init];
+        pw.vertexFunction = vs;
+        pw.fragmentFunction = fs;
+        pw.vertexDescriptor = vd;
+        pw.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pw.colorAttachments[0].writeMask = MTLColorWriteMaskRed;
+        error = nil;
+        id<MTLRenderPipelineState> psoW = [dev newRenderPipelineStateWithDescriptor:pw error:&error];
+        id<MTLTexture> wmTex = psoW ? [dev newTextureWithDescriptor:td] : nil;
+        if (!psoW || !wmTex) {
+            [self nm_append:[NSString stringWithFormat:
+                @"wmask setup failed (pso %d tex %d; %@; mali: %@) -> METAL WMASK RENDER FAILED\n",
+                psoW != nil, wmTex != nil,
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+        } else {
+            uint8_t blue[8 * 8 * 4];
+            for (unsigned k = 0; k < 64; k++) {
+                blue[k * 4 + 0] = 0; blue[k * 4 + 1] = 0; blue[k * 4 + 2] = 255; blue[k * 4 + 3] = 255;
+            }
+            [wmTex replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:blue bytesPerRow:32];
+            MTLRenderPassDescriptor *rpdW = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpdW.colorAttachments[0].texture = wmTex;
+            rpdW.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rpdW.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cbW = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encW = [cbW renderCommandEncoderWithDescriptor:rpdW];
+            if (!encW) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"wmask encoder = nil (mali: %@) -> METAL WMASK RENDER FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [encW setRenderPipelineState:psoW];
+                [encW setVertexBuffer:vb offset:0 atIndex:0];
+                [encW drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encW endEncoding];
+                [cbW commit];
+                [cbW waitUntilCompleted];
+                error = cbW.error;
+                if (cbW.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"wmask status %lu error %@ (mali: %@) -> METAL WMASK RENDER FAILED\n",
+                        (unsigned long)cbW.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    uint8_t qWm[8 * 8 * 4];
+                    memset(qWm, 0, sizeof(qWm));
+                    [wmTex getBytes:qWm bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const uint8_t *pr = &qWm[(6 * 8 + 1) * 4];
+                    int drawn = 0, gb_ok = 1;
+                    for (unsigned k = 0; k < 64; k++) {
+                        const uint8_t *p = &qWm[k * 4];
+                        if (p[0] > 12) drawn++;
+                        if (p[1] >= 12 || p[2] < 240 || p[3] < 240) gb_ok = 0;
+                    }
+                    int r_ok = pr[0] > 150 && pr[1] < 12 && pr[2] > 240 && pr[3] > 240;
+                    int wm_ok = r_ok && gb_ok && drawn > 8;
+                    [self nm_append:[NSString stringWithFormat:
+                        @"wmask px61=%02x%02x%02x%02x drawn=%d (r %d gb %d) -> %@\n",
+                        pr[0], pr[1], pr[2], pr[3], drawn, r_ok, gb_ok,
+                        wm_ok ? @"METAL WMASK RENDER WORK" : @"METAL WMASK RENDER FAILED"]];
+                }
+            }
+        }
+    }
+
+    // gl1039d: triangle strip (4-vertex full-screen quad: BL red, BR green, TL blue, TR white)
+    {
+        const float quad[4][8] = {
+            { -1.0f, -1.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f, 1.0f },
+            {  1.0f, -1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 1.0f },
+            { -1.0f,  1.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f, 1.0f },
+            {  1.0f,  1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 1.0f, 1.0f },
+        };
+        id<MTLBuffer> qb = [dev newBufferWithBytes:quad length:sizeof(quad) options:MTLResourceStorageModeShared];
+        id<MTLTexture> stTex = [dev newTextureWithDescriptor:td];
+        if (!qb || !stTex) {
+            [self nm_append:[NSString stringWithFormat:
+                @"strip buffer/tex = nil (mali: %@) -> METAL STRIP RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+        } else {
+            MTLRenderPassDescriptor *rpdSt = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpdSt.colorAttachments[0].texture = stTex;
+            rpdSt.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpdSt.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpdSt.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            id<MTLCommandBuffer> cbSt = [q commandBuffer];
+            id<MTLRenderCommandEncoder> encSt = [cbSt renderCommandEncoderWithDescriptor:rpdSt];
+            if (!encSt) {
+                [self nm_append:[NSString stringWithFormat:
+                    @"strip encoder = nil (mali: %@) -> METAL STRIP RENDER FAILED\n",
+                    nm_mali_backend_last_error()]];
+            } else {
+                [encSt setRenderPipelineState:pso];
+                [encSt setVertexBuffer:qb offset:0 atIndex:0];
+                [encSt drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                [encSt endEncoding];
+                [cbSt commit];
+                [cbSt waitUntilCompleted];
+                error = cbSt.error;
+                if (cbSt.status != MTLCommandBufferStatusCompleted || error) {
+                    [self nm_append:[NSString stringWithFormat:
+                        @"strip status %lu error %@ (mali: %@) -> METAL STRIP RENDER FAILED\n",
+                        (unsigned long)cbSt.status, error ? [error localizedDescription] : @"none",
+                        nm_mali_backend_last_error()]];
+                } else {
+                    uint8_t qSt[8 * 8 * 4];
+                    memset(qSt, 0, sizeof(qSt));
+                    [stTex getBytes:qSt bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const uint8_t *pbl = &qSt[(6 * 8 + 1) * 4];
+                    const uint8_t *pbr = &qSt[(6 * 8 + 6) * 4];
+                    const uint8_t *ptl = &qSt[(1 * 8 + 1) * 4];
+                    const uint8_t *ptr = &qSt[(1 * 8 + 6) * 4];
+                    int r_ok = pbl[0] > pbl[1] + 40 && pbl[0] > pbl[2] + 40 && pbl[0] > 60;
+                    int g_ok = pbr[1] > pbr[0] + 40 && pbr[1] > pbr[2] + 40 && pbr[1] > 60;
+                    int b_ok = ptl[2] > ptl[0] + 40 && ptl[2] > ptl[1] + 40 && ptl[2] > 60;
+                    int w_ok = ptr[0] > 170 && ptr[1] > 170 && ptr[2] > 170 && ptr[3] > 200;
+                    int st_ok = r_ok && g_ok && b_ok && w_ok;
+                    [self nm_append:[NSString stringWithFormat:
+                        @"strip bl=%02x%02x%02x%02x br=%02x%02x%02x%02x tl=%02x%02x%02x%02x tr=%02x%02x%02x%02x (r %d g %d b %d w %d) -> %@\n",
+                        pbl[0], pbl[1], pbl[2], pbl[3], pbr[0], pbr[1], pbr[2], pbr[3],
+                        ptl[0], ptl[1], ptl[2], ptl[3], ptr[0], ptr[1], ptr[2], ptr[3],
+                        r_ok, g_ok, b_ok, w_ok,
+                        st_ok ? @"METAL STRIP RENDER WORK" : @"METAL STRIP RENDER FAILED"]];
+                }
+            }
+        }
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {
