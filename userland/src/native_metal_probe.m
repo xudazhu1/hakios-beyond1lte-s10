@@ -1111,6 +1111,84 @@ render_cleanup:
         @"uboonly tint=0.25,0.5,0.75 px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d in %d) -> %@\n",
         u3bg[0], u3bg[1], u3bg[2], u3bg[3], u3d[0], u3d[1], u3d[2], u3d[3],
         u3_bg, u3_in, u3_ok ? @"METAL UBO-ONLY WORK" : @"METAL UBO-ONLY FAILED"]];
+
+    // gl1029: alpha blending: source (1,0,0,0.5) over white (srcAlpha, oneMinusSrcAlpha) -> (255,128,128,128)
+    {
+        MTLRenderPipelineDescriptor *pdb = [[MTLRenderPipelineDescriptor alloc] init];
+        pdb.vertexFunction = vs;
+        pdb.fragmentFunction = fs3;
+        pdb.vertexDescriptor = vd;
+        pdb.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pdb.colorAttachments[0].blendingEnabled = YES;
+        pdb.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        pdb.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        pdb.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        pdb.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        pdb.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        pdb.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorZero;
+        error = nil;
+        id<MTLRenderPipelineState> psob = [dev newRenderPipelineStateWithDescriptor:pdb error:&error];
+        if (!psob) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(blend) = nil (%@; mali backend: %@) -> METAL BLEND RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        const float tintB[4] = { 1.0f, 0.0f, 0.0f, 0.5f };
+        id<MTLBuffer> tintBufB = [dev newBufferWithBytes:tintB length:sizeof(tintB) options:MTLResourceStorageModeShared];
+        id<MTLTexture> texB = [dev newTextureWithDescriptor:td];
+        if (!tintBufB || !texB) {
+            [self nm_append:[NSString stringWithFormat:@"blend tint buffer or texture = nil (mali backend: %@) -> METAL BLEND RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdB = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdB.colorAttachments[0].texture = texB;
+        rpdB.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdB.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdB.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+        id<MTLCommandBuffer> cbB = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encB = [cbB renderCommandEncoderWithDescriptor:rpdB];
+        if (!encB) {
+            [self nm_append:[NSString stringWithFormat:@"blend renderCommandEncoder = nil (mali backend: %@) -> METAL BLEND RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [encB setRenderPipelineState:psob];
+        [encB setVertexBuffer:vb offset:0 atIndex:0];
+        [encB setFragmentBuffer:tintBufB offset:0 atIndex:0];
+        [encB drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encB endEncoding];
+        [cbB commit];
+        [cbB waitUntilCompleted];
+        error = cbB.error;
+        if (cbB.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"blend status %lu, error %@ (mali backend: %s) -> METAL BLEND RENDER FAILED\n",
+                (unsigned long)cbB.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qB[8 * 8 * 4];
+        memset(qB, 0, sizeof(qB));
+        [texB getBytes:qB bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *b_bg = &qB[(0 * 8 + 0) * 4];
+        const uint8_t *b_a = &qB[(6 * 8 + 1) * 4];
+        const uint8_t *b_b = &qB[(6 * 8 + 6) * 4];
+        const uint8_t *b_c = &qB[(1 * 8 + 4) * 4];
+        const uint8_t *b_d = &qB[(7 * 8 + 7) * 4];
+        int b_bg_ok = b_bg[0] > 240 && b_bg[1] > 240 && b_bg[2] > 240 && b_bg[3] > 240;
+        int b_in = 1;
+        const uint8_t *bpts[4] = { b_a, b_b, b_c, b_d };
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = bpts[i];
+            if (!(p[0] > 240 && p[1] >= 112 && p[1] <= 144 && p[2] >= 112 && p[2] <= 144 &&
+                  p[3] >= 112 && p[3] <= 144)) b_in = 0;
+        }
+        int b_ok = b_bg_ok && b_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"blend src=(1,0,0,0.5) over white px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d in %d) -> %@\n",
+            b_bg[0], b_bg[1], b_bg[2], b_bg[3], b_d[0], b_d[1], b_d[2], b_d[3],
+            b_bg_ok, b_in, b_ok ? @"METAL BLEND RENDER WORK" : @"METAL BLEND RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {

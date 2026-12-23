@@ -1208,6 +1208,33 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         ctex[i] = ce.tex;
         shape.color_format[i] = ce.pixel_format ? ce.pixel_format : 70u;
     }
+    {
+        const NmV2RenderPipelineMrtExt *me = bundle->mrt_ext;
+        if (!me && b->has_pipe) me = &b->pipe_mrt;
+        if (me) {
+            for (uint32_t i = 0; i < ncol; i++) {
+                struct rwa_color_blend *cb = &shape.color_blend[i];
+                if (i < me->mrt_count) {
+                    const NmV2RenderPipelineMrtState *ms = &me->mrts[i];
+                    const uint32_t m = ms->color_write_mask;
+                    cb->blending_enabled = ms->blend_enable ? 1u : 0u;
+                    cb->rgb_blend_operation = ms->rgb_blend_op;
+                    cb->alpha_blend_operation = ms->alpha_blend_op;
+                    cb->source_rgb_blend_factor = ms->src_rgb_factor;
+                    cb->destination_rgb_blend_factor = ms->dst_rgb_factor;
+                    cb->source_alpha_blend_factor = ms->src_alpha_factor;
+                    cb->destination_alpha_blend_factor = ms->dst_alpha_factor;
+                    /* The frontend stores R=bit0,G=bit1,B=bit2,A=bit3; Metal's write mask
+                     * (which rwa_color_blend takes) is A=bit0,B=bit1,G=bit2,R=bit3. */
+                    cb->write_mask = ((m & 1u) ? 8u : 0u) | ((m & 2u) ? 4u : 0u) |
+                                     ((m & 4u) ? 2u : 0u) | ((m & 8u) ? 1u : 0u);
+                } else {
+                    cb->write_mask = 0xFu;
+                }
+            }
+            shape.color_blend_count = ncol;
+        }
+    }
     if (bundle->vertex_binding_count && bundle->vertex_bindings &&
         bundle->vertex_attr_count && bundle->vertex_attrs) {
         uint32_t nb = bundle->vertex_binding_count > 16u ? 16u : bundle->vertex_binding_count;
