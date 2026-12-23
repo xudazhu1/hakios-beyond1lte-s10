@@ -157,6 +157,12 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalXR10.h"
 #ifdef HAKIOS_NATIVE_METAL_PORT
 #include "hakios_metal_shown.h"
+/* gl1047: say why this process may or may not create the device (the listed name, the
+ * metal= level, camtl): printed to backboardd's stderr so the serial console shows whether
+ * HakiosMetal.clients beside the bundle was read. */
+static void nm_shown_say(const char *line) {
+    if (line != NULL) fprintf(stderr, "hakios-metal: %s\n", line);
+}
 #endif
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
@@ -48347,7 +48353,7 @@ static Class nm_v2_metal_device_class(void) {
         return nil;
     }
 #ifdef HAKIOS_NATIVE_METAL_PORT
-    if (!hakios_metal_shown(NULL)) {
+    if (!hakios_metal_shown(nm_shown_say)) {
         return nil;
     }
 #endif
