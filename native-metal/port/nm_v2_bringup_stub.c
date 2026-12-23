@@ -694,9 +694,10 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     const unsigned h = e->height ? e->height : 1u;
     const unsigned origin[3] = {0u, 0u, 0u};
     const unsigned extent[3] = {w, h, 1u};
+    const size_t pitch = e->stride ? (size_t)e->stride : (size_t)w * 4u;
     char why[160] = {};
     if (g_nm_rwa.texture_write(e->tex, 0u, 0u, origin, extent, e->ptr,
-                               (size_t)e->stride, why, sizeof(why)) != 0)
+                               pitch, why, sizeof(why)) != 0)
         fprintf(stderr, "nm-m1: rwa_texture_write: %s\n", why);
 }
 
@@ -1207,6 +1208,23 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     struct rwa_render_shape shape;
     memset(&shape, 0, sizeof(shape));
     struct rwa_texture *ctex[8] = {0};
+    struct rwa_texture *stex[16];
+    memset(stex, 0, sizeof(stex));
+    uint32_t nstex = 0u;
+    if (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1)) {
+        for (uint32_t bi = 0; bi < 2u && nstex < 16u; bi++) {
+            if (bi == 0u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0)) continue;
+            if (bi == 1u && !(bundle->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1)) continue;
+            const NmV2BindlessBundleSlot *bs = &bundle->bindless[bi];
+            if (!bs->ref_ids || !bs->ref_count) continue;
+            for (uint32_t ri = 0; ri < bs->ref_count && nstex < 16u; ri++) {
+                struct NmM1ResEntry te;
+                if (!nm_m1_find_entry(bs->ref_ids[ri], &te) || !te.tex) continue;
+                nm_m1_upload_attachment(&te);
+                stex[nstex++] = te.tex;
+            }
+        }
+    }
     struct rwa_vertex_stream vstreams[16];
     memset(vstreams, 0, sizeof(vstreams));
     uint32_t nvstreams = 0u;
@@ -1454,6 +1472,10 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.fragment.buffer_count = fu_count;
         d.fragment_buffer_table = futab;
         d.fragment_buffer_table_count = fu_count;
+    }
+    if (nstex) {
+        d.fragment.textures = (void *const *)stex;
+        d.fragment.texture_count = nstex;
     }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     g_nm_rwa.render_destroy(render);

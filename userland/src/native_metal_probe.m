@@ -1303,6 +1303,96 @@ render_cleanup:
             d_bg[0], d_bg[1], d_bg[2], d_bg[3], d_d[0], d_d[1], d_d[2], d_d[3],
             d_bg_ok, d_in, d_ok ? @"METAL DEPTH RENDER WORK" : @"METAL DEPTH RENDER FAILED"]];
     }
+
+    // gl1031: texture read ([[texture(0)]] read() of a solid (64,128,192,255) 8x8 texture)
+    {
+        id<MTLTexture> texSrc = [dev newTextureWithDescriptor:td];
+        if (!texSrc) {
+            [self nm_append:[NSString stringWithFormat:@"texture src = nil (mali backend: %@) -> METAL TEXTURE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        uint8_t srcPx[8 * 8 * 4];
+        for (unsigned k = 0; k < 8 * 8; k++) {
+            srcPx[k * 4 + 0] = 64;
+            srcPx[k * 4 + 1] = 128;
+            srcPx[k * 4 + 2] = 192;
+            srcPx[k * 4 + 3] = 255;
+        }
+        [texSrc replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:srcPx bytesPerRow:32];
+        fe = nil;
+        id<MTLFunction> fsT = [lib newFunctionWithName:@"hk_tex_frag" constantValues:cv error:&fe];
+        if (!fsT) {
+            [self nm_append:[NSString stringWithFormat:@"hk_tex_frag -> nil (%@) -> METAL TEXTURE RENDER FAILED\n",
+                fe ? [fe localizedDescription] : @"no error"]];
+            return;
+        }
+        MTLRenderPipelineDescriptor *pdt = [[MTLRenderPipelineDescriptor alloc] init];
+        pdt.vertexFunction = vs;
+        pdt.fragmentFunction = fsT;
+        pdt.vertexDescriptor = vd;
+        pdt.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        error = nil;
+        id<MTLRenderPipelineState> psoT = [dev newRenderPipelineStateWithDescriptor:pdt error:&error];
+        if (!psoT) {
+            [self nm_append:[NSString stringWithFormat:@"newRenderPipelineStateWithDescriptor(texture) = nil (%@; mali backend: %@) -> METAL TEXTURE RENDER FAILED\n",
+                error ? [error localizedDescription] : @"no error", nm_mali_backend_last_error()]];
+            return;
+        }
+        id<MTLTexture> texT = [dev newTextureWithDescriptor:td];
+        if (!texT) {
+            [self nm_append:[NSString stringWithFormat:@"texture dst = nil (mali backend: %@) -> METAL TEXTURE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        MTLRenderPassDescriptor *rpdT = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpdT.colorAttachments[0].texture = texT;
+        rpdT.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpdT.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpdT.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        id<MTLCommandBuffer> cbT = [q commandBuffer];
+        id<MTLRenderCommandEncoder> encT = [cbT renderCommandEncoderWithDescriptor:rpdT];
+        if (!encT) {
+            [self nm_append:[NSString stringWithFormat:@"texture renderCommandEncoder = nil (mali backend: %@) -> METAL TEXTURE RENDER FAILED\n",
+                nm_mali_backend_last_error()]];
+            return;
+        }
+        [encT setRenderPipelineState:psoT];
+        [encT setVertexBuffer:vb offset:0 atIndex:0];
+        [encT setFragmentTexture:texSrc atIndex:0];
+        [encT drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encT endEncoding];
+        [cbT commit];
+        [cbT waitUntilCompleted];
+        error = cbT.error;
+        if (cbT.status != MTLCommandBufferStatusCompleted || error) {
+            [self nm_append:[NSString stringWithFormat:@"texture status %lu, error %@ (mali backend: %s) -> METAL TEXTURE RENDER FAILED\n",
+                (unsigned long)cbT.status, error ? [error localizedDescription] : @"none",
+                nm_mali_backend_last_error().UTF8String]];
+            return;
+        }
+        uint8_t qT[8 * 8 * 4];
+        memset(qT, 0, sizeof(qT));
+        [texT getBytes:qT bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        const uint8_t *t_bg = &qT[(0 * 8 + 0) * 4];
+        const uint8_t *t_a = &qT[(6 * 8 + 1) * 4];
+        const uint8_t *t_b = &qT[(6 * 8 + 6) * 4];
+        const uint8_t *t_c = &qT[(1 * 8 + 4) * 4];
+        const uint8_t *t_d = &qT[(7 * 8 + 7) * 4];
+        int t_bg_ok = t_bg[0] < 24 && t_bg[1] < 24 && t_bg[2] < 24 && t_bg[3] > 200;
+        int t_in = 1;
+        const uint8_t *tpts[4] = { t_a, t_b, t_c, t_d };
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = tpts[i];
+            if (!(p[0] >= 58 && p[0] <= 70 && p[1] >= 121 && p[1] <= 134 &&
+                  p[2] >= 184 && p[2] <= 198 && p[3] > 230)) t_in = 0;
+        }
+        int t_ok = t_bg_ok && t_in;
+        [self nm_append:[NSString stringWithFormat:
+            @"tex read=(64,128,192) px00=%02x%02x%02x%02x px63=%02x%02x%02x%02x (bg %d in %d) -> %@\n",
+            t_bg[0], t_bg[1], t_bg[2], t_bg[3], t_d[0], t_d[1], t_d[2], t_d[3],
+            t_bg_ok, t_in, t_ok ? @"METAL TEXTURE RENDER WORK" : @"METAL TEXTURE RENDER FAILED"]];
+    }
 }
 
 - (void)nm_buttonTapped:(UIButton *)sender {
