@@ -57,6 +57,19 @@ if [ ! -f "$SRC/.mapple_patched" ]; then
 else
 	echo "  patches already applied (.mapple_patched)"
 fi
+LOCAL_PATCH=/mnt/d/project/hakios/src/scion-kernel/tools/mapple-mali/0015-panfrost-bifrost-minmax-before-batch.patch
+if [ -f "$LOCAL_PATCH" ]; then
+	tr -d '\r' < "$LOCAL_PATCH" > /tmp/0015-panfrost-bifrost-minmax-before-batch.patch
+	if git -C "$SRC" apply --check /tmp/0015-panfrost-bifrost-minmax-before-batch.patch 2>/dev/null; then
+		echo "  applying 0015-panfrost-bifrost-minmax-before-batch.patch"
+		git -C "$SRC" apply /tmp/0015-panfrost-bifrost-minmax-before-batch.patch
+	elif git -C "$SRC" apply --check -R /tmp/0015-panfrost-bifrost-minmax-before-batch.patch 2>/dev/null; then
+		echo "  already applied 0015-panfrost-bifrost-minmax-before-batch.patch"
+	else
+		echo "ERROR: patch 0015 failed to apply" >&2
+		exit 1
+	fi
+fi
 
 echo "=== [3/4] Build host tools (mesa_clc, vtn_bindgen2, panfrost_compile) for mesa-26.2.6 ==="
 if [ ! -x "$HOST_BUILD/src/panfrost/clc/panfrost_compile" ] || [ ! -x "$HOST_BUILD/src/compiler/clc/mesa_clc" ]; then

@@ -176,7 +176,24 @@
   - `HakiosMetal`：14 MB，SHA-256 `0235d25032775b87feaa26dc1f5153934de087cbb9f4d6d21c517b440941d69c`
   - `gl1084-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1084-base.tar`，SHA-256 `449e5ca6ce0ce12e30b21e7a0eff937956885af8729ccb887eb52225c837eedf`（新 root.apfs 瘦身至 14.77 MB）
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1084.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `97899e8439912bcf9b1543380a2b1efebb49a4401525c926d212ee6c693e77d3`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`gl=0 metal=4 camtl=1 fb_zc=1`，`cp=6` 1 次）；618 条目校验全过（`ALL GL1084 CHECKS PASSED`），待实机确认未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`gl=0 metal=4 camtl=1 fb_zc=1`，`cp=6` 1 次）；618 条目校验全过（`ALL GL1084 CHECKS PASSED`）。
+- **`gl1084` / `gl1085` 实机排查（`logs/usb-console-bl0001084.txt`、`logs/usb-console-bl0001085.txt`）**：
+  - `backboardd` 仅耗时 **99 ms** 即完成 `Mali-G76 MC12 (Panfrost)` 设备初始化（较路线 A 的 1954 ms 提速近 20 倍），但在首帧绘制白苹果图标时 `SIGSEGV`（`addr=0xd6d8`）。
+  - `gl1085` 临时崩溃回溯反解定位至 `_panfrost_batch_read_rsrc + 0xa0`（`batch->ctx == NULL`）← `_panfrost_get_index_buffer_bounded` ← `_panfrost_draw_vbo`：Bifrost v7 在 `panfrost_multi_draw_direct()` 拿到 `batch` 后再调 `u_vbuf_get_minmax_index()` 映射索引缓冲，触发 `panfrost_flush_writer()` 将当前 `batch` 提前清理（`batch->ctx = NULL`），随后继续使用已悬空的 `batch` 导致空指针解引用。
+
+---
+
+## 10. `gl1086`：修复 Mesa `26.2.6` Panfrost Bifrost v7 索引边界提前 flush 悬空 `batch` 崩溃
+
+- 改动：
+  - 新增补丁 `tools/mapple-mali/0015-panfrost-bifrost-minmax-before-batch.patch`（接入 `mk-mesa262.sh`）：在 `panfrost_multi_draw_direct()` 调用 `prepare_draw()` 拿到 `batch` **之前**预先计算并缓存 `u_vbuf_get_minmax_index()`（单 draw 直接置 `tmp_info.index_bounds_valid = true`），避免持有 `batch` 期间触发 `panfrost_flush_writer()`。
+  - 新增打包脚本 `scripts/pack-gl1086.sh`（暂保留 `gl1085` 临时崩溃回溯打印，待实机确认进桌面稳定固化前统一删除）。
+- 产物与校验：
+  - `HakiosMetal`：14 MB，SHA-256 `4f12fe2ae6becd834b3fd3c9f687469c159ceeec98afa55a35ebe9feb9f9d3f6`
+  - `gl1086-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1086-base.tar`，SHA-256 `e6c027e0963488a79d8906d210e270d092bbd57acc5e51ebe131214586719087`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1086.tar`（44,574,720 字节），SHA-256 `5ad2e34223121e3076068d2120e0f68fbce7a95bffa095b54dfddb8f311f8d6a`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1086 CHECKS PASSED`），待实机确认未打 tag。
+
 
 
 
