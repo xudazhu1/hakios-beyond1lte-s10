@@ -4543,6 +4543,15 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                        (unsigned)t->shape.pixel_format, (void *)t->view);
             }
          }
+         if (stage == PIPE_SHADER_FRAGMENT && r->index == 3u && t->shape.width > 1u) {
+            static unsigned nm1062_tx3;
+            if (nm1062_tx3 < 12u) {
+               nm1062_tx3++;
+               fprintf(stderr, "air-g1062: bind fs tex3 %p %ux%u fmt=%u view=%p\n",
+                       (void *)t, t->shape.width, t->shape.height,
+                       (unsigned)t->shape.pixel_format, (void *)t->view);
+            }
+         }
          break;
 
       case AIR_RESOURCE_IMAGE:
@@ -5028,6 +5037,35 @@ texprobe_fragment_shader(const struct nir_shader_compiler_options *options)
    nb.shader->num_outputs = 1;
    nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
    return nb.shader;
+}
+
+/* (hakios, gl1062 diagnostic) A vertex shader that reads no attributes and no UBO:
+ * gl_VertexID picks the four corners (-1,-1),(3,-1),(-1,3),(3,3) of a square that
+ * covers the whole viewport under index order 0,1,2,2,3,0. */
+static nir_shader *
+simple_fullscreen_vertex_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsfullvs");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out->data.location = VARYING_SLOT_POS;
+   out->data.driver_location = 0;
+
+   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
+   nir_def_init(&vin->instr, &vin->def, 1, 32);
+   nir_builder_instr_insert(&b, &vin->instr);
+   nir_def *vid = &vin->def;
+
+   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
+   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
+   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_store_var(&b, out,
+                 nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 0xf);
+   b.shader->num_inputs = 0;
+   b.shader->num_outputs = 1;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
 }
 
 /* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
@@ -7644,6 +7682,27 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
+   /* gl1062 probe: replace both stages of the fixed pipeline with the simplest
+    * shaders that must draw something: a gl_VertexID full-screen square and a
+    * constant magenta fragment. render->vinfo/render->finfo (bindings and the
+    * vertex elements already built above) are kept untouched. */
+   if (render->finfo.entry_point != NULL &&
+       strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
+      bool replaced_vs = false;
+      fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
+      if (vs != NULL && render->vinfo.entry_point != NULL &&
+          strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc") == 0) {
+         vs = simple_fullscreen_vertex_shader(device->nir_options);
+         replaced_vs = true;
+      }
+      static unsigned nm1062_told;
+      if (nm1062_told < 8u) {
+         nm1062_told++;
+         fprintf(stderr, "air-g1062: fixed_frag_lph_cph -> solid magenta FS%s\n",
+                 replaced_vs ? "; fixed_vert_lph_spc -> constant fullscreen VS (vinfo/vstate kept)" : "");
+      }
+   }
+
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
     */
@@ -8996,6 +9055,35 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          }
          if (!keep)
             hide_big = true;
+      }
+      /* gl1062 diagnostic: fixed_frag#1 clears the bound framebuffer green and is
+       * skipped (tests clear + framebuffer + readback); fixed_frag#2 clears blue and
+       * still draws the constant magenta full-screen probe (tests rasterisation /
+       * FS output / blend into the attachment). Pre-luma then reads magenta, blue or
+       * zero and tells which stage is broken. */
+      {
+         static unsigned nm1062_fixed_n;
+         if (render->finfo.entry_point != NULL &&
+             strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
+            nm1062_fixed_n++;
+            union pipe_color_union cc;
+            memset(&cc, 0, sizeof(cc));
+            if (nm1062_fixed_n == 1u) {
+               cc.f[0] = 0.0f; cc.f[1] = 1.0f; cc.f[2] = 0.0f; cc.f[3] = 1.0f;
+               pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &cc, 0.0, 0u);
+               hide_big = true;
+               fprintf(stderr, "air-g1062: fixed#1 pass %ux%u vp=(%g,%g,%g,%g): clear GREEN + skip draw\n",
+                       w, h, vp_x, vp_y, vp_w, vp_h);
+            } else if (nm1062_fixed_n == 2u) {
+               cc.f[0] = 0.0f; cc.f[1] = 0.0f; cc.f[2] = 1.0f; cc.f[3] = 1.0f;
+               pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &cc, 0.0, 0u);
+               fprintf(stderr, "air-g1062: fixed#2 pass %ux%u vp=(%g,%g,%g,%g) prim=%d verts=%u: clear BLUE + draw magenta solid fullscreen\n",
+                       w, h, vp_x, vp_y, vp_w, vp_h, (int)prim, draw->vertex_count);
+            } else if (nm1062_fixed_n <= 4u) {
+               fprintf(stderr, "air-g1062: fixed#%u pass %ux%u vp=(%g,%g,%g,%g) prim=%d verts=%u: normal draw\n",
+                       nm1062_fixed_n, w, h, vp_x, vp_y, vp_w, vp_h, (int)prim, draw->vertex_count);
+            }
+         }
       }
       if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);
