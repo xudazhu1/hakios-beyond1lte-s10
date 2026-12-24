@@ -1,0 +1,100 @@
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -117,6 +117,84 @@
+  * these operations together because there are natural optimizations which
+  * require them to be together. */
+ 
++/*
++ * (hakios) Reading an index buffer straight out of its mapping is slow when the buffer is
++ * write-combined (the panfrost Darwin backend maps BOs that way). Copy the indices in
++ * chunks to cached memory first, then find the bounds there.
++ */
++static void
++panfrost_get_minmax_index_copy(struct pipe_context *pipe,
++                               const struct pipe_draw_info *info,
++                               const struct pipe_draw_start_count_bias *draw,
++                               unsigned *out_min_index, unsigned *out_max_index)
++{
++   struct pipe_transfer *transfer = NULL;
++   unsigned index_size = info->index_size;
++   const uint8_t *indices;
++   uint8_t buf[4096];
++   unsigned count = draw->count;
++   unsigned min = index_size == 1 ? 0xffu : index_size == 2 ? 0xffffu : 0xffffffffu;
++   unsigned max = 0;
++   unsigned done = 0;
++
++   if (!count) {
++      *out_min_index = 0;
++      *out_max_index = 0;
++      return;
++   }
++   indices = pipe_buffer_map_range(pipe, info->index.resource,
++                                   draw->start * index_size,
++                                   count * index_size, PIPE_MAP_READ, &transfer);
++   if (indices == NULL) {
++      *out_min_index = 0;
++      *out_max_index = 0;
++      return;
++   }
++   unsigned chunk = sizeof(buf) / index_size;
++   while (done < count) {
++      unsigned n = MIN2(count - done, chunk);
++      memcpy(buf, indices + (size_t) done * index_size, (size_t) n * index_size);
++      switch (index_size) {
++      case 4: {
++         const uint32_t *v = (const uint32_t *) buf;
++         for (unsigned i = 0; i < n; i++) {
++            if (info->primitive_restart && v[i] == info->restart_index)
++               continue;
++            if (v[i] < min) min = v[i];
++            if (v[i] > max) max = v[i];
++         }
++         break;
++      }
++      case 2: {
++         const uint16_t *v = (const uint16_t *) buf;
++         for (unsigned i = 0; i < n; i++) {
++            if (info->primitive_restart && (unsigned) v[i] == info->restart_index)
++               continue;
++            if (v[i] < min) min = v[i];
++            if (v[i] > max) max = v[i];
++         }
++         break;
++      }
++      case 1: {
++         const uint8_t *v = buf;
++         for (unsigned i = 0; i < n; i++) {
++            if (info->primitive_restart && (unsigned) v[i] == info->restart_index)
++               continue;
++            if (v[i] < min) min = v[i];
++            if (v[i] > max) max = v[i];
++         }
++         break;
++      }
++      default:
++         break;
++      }
++      done += n;
++   }
++   pipe_buffer_unmap(pipe, transfer);
++   *out_min_index = min;
++   *out_max_index = max;
++}
++
+ uint64_t
+ panfrost_get_index_buffer_bounded(struct panfrost_batch *batch,
+                                   const struct pipe_draw_info *info,
+@@ -146,7 +224,11 @@
+ 
+    if (needs_indices) {
+       /* Fallback */
+-      u_vbuf_get_minmax_index(&ctx->base, info, draw, min_index, max_index);
++      if (!info->has_user_indices) {
++         panfrost_get_minmax_index_copy(&ctx->base, info, draw, min_index, max_index);
++      } else {
++         u_vbuf_get_minmax_index(&ctx->base, info, draw, min_index, max_index);
++      }
+ 
+       if (!info->has_user_indices)
+          panfrost_minmax_cache_add(rsrc->index_cache, info->index_size,
