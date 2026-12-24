@@ -8,6 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include "NativeRenderServer.h"
@@ -1652,20 +1653,154 @@ static constexpr bool kSurfaceFlush=true;
 #endif
 // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
 static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
+// HakiosMali EL1 cache maintenance (kHakiosMaliSync) & display fence (kHakiosMaliSurfaceSeq).
+// iOS's sys_dcache_flush() is a bare barrier (dsb ish; ret) and does not clean/invalidate
+// non-coherent Mali caches; without MALI_SEQ_PENDING the display also scans out mid-draw.
+struct HakiosMaliSurfaceBridge {
+ enum : uint32_t {
+  kDrmGemClose = 0x09,
+  kHakiosMaliSync = 0x7a,
+  kHakiosMaliSurfaceSeq = 0x7c,
+  kHakiosMaliSurface = 0x7e,
+ };
+ struct DrmGemClose { uint32_t handle, pad; };
+ struct MaliSync { uint32_t handle, flags; uint64_t offset, size; };
+ struct MaliSurfaceSeq { uint32_t surface, pad; uint64_t seq; };
+ struct MaliSurface {
+  uint32_t surface, handle;
+  uint64_t size;
+  uint32_t offset, rowBytes, width, height, pixelFormat, planes;
+ };
+ struct Slot { uint32_t sid = 0, handle = 0; uint64_t size = 0, stamp = 0; };
+
+ static constexpr size_t kCacheSlots = 64;
+ std::mutex cacheLock;
+ std::mutex seqLock;
+ io_connect_t conn = 0;
+ bool triedOpen = false;
+ uint64_t tick = 0;
+ std::array<Slot, kCacheSlots> slots{};
+ std::unordered_map<uint32_t, uint32_t> pendingCounts;
+
+ io_connect_t connection() {
+  if(conn)return conn;
+  if(triedOpen)return 0;
+  triedOpen=true;
+  io_service_t svc=IOServiceGetMatchingService(0,IOServiceMatching("HakiosMali"));
+  if(!svc)return 0;
+  io_connect_t c=0;
+  kern_return_t kr=IOServiceOpen(svc,mach_task_self(),0,&c);
+  IOObjectRelease(svc);
+  if(kr==KERN_SUCCESS && c)conn=c;
+  return conn;
+ }
+ void setSurfaceSeqLocked(io_connect_t c,uint32_t sid,uint64_t seq) {
+  MaliSurfaceSeq req{};req.surface=sid;req.seq=seq;
+  size_t outSz=sizeof(req);
+  (void)IOConnectCallStructMethod(c,kHakiosMaliSurfaceSeq,&req,sizeof(req),&req,&outSz);
+ }
+ uint64_t flushSurface(IOSurfaceRef surface) {
+  if(!surface)return 0;
+  const uint32_t sid=IOSurfaceGetID(surface);
+  const size_t alloc=IOSurfaceGetAllocSize(surface);
+  if(!sid || !alloc)return 0;
+  std::lock_guard<std::mutex> guard(cacheLock);
+  io_connect_t c=connection();
+  if(!c)return 0;
+  Slot *hit=nullptr,*victim=&slots[0];
+  for(auto &s:slots) {
+   if(s.sid==sid && s.handle){hit=&s;break;}
+   if(s.handle==0 || s.stamp<victim->stamp)victim=&s;
+  }
+  if(!hit) {
+   if(victim->handle) {
+    DrmGemClose cl{};cl.handle=victim->handle;
+    size_t outSz=sizeof(cl);
+    (void)IOConnectCallStructMethod(c,kDrmGemClose,&cl,sizeof(cl),&cl,&outSz);
+    *victim={};
+   }
+   MaliSurface reg{};reg.surface=sid;
+   size_t outSz=sizeof(reg);
+   if(IOConnectCallStructMethod(c,kHakiosMaliSurface,&reg,sizeof(reg),&reg,&outSz)!=KERN_SUCCESS || !reg.handle)
+    return 0;
+   victim->sid=sid;victim->handle=reg.handle;victim->size=reg.size?reg.size:(uint64_t)alloc;
+   hit=victim;
+  }
+  hit->stamp=++tick;
+  MaliSync sync{};sync.handle=hit->handle;sync.flags=0;sync.offset=0;sync.size=hit->size;
+  size_t outSz=sizeof(sync);
+  kern_return_t kr=IOConnectCallStructMethod(c,kHakiosMaliSync,&sync,sizeof(sync),&sync,&outSz);
+  if(kr!=KERN_SUCCESS) {
+   *hit={};
+   return 0;
+  }
+  return hit->size;
+ }
+ void acquirePending(NSMutableSet *surfaces,std::vector<uint32_t> &outSids) {
+  if(!surfaces.count)return;
+  std::vector<uint32_t> sids;
+  sids.reserve(surfaces.count);
+  for(NBTexture *texture in surfaces) {
+   if(texture.surface) {
+    const uint32_t sid=IOSurfaceGetID(texture.surface);
+    if(sid)sids.push_back(sid);
+   }
+  }
+  if(sids.empty())return;
+  std::sort(sids.begin(),sids.end());
+  sids.erase(std::unique(sids.begin(),sids.end()),sids.end());
+  io_connect_t c=0;
+  {std::lock_guard<std::mutex> guard(cacheLock);c=connection();}
+  if(!c)return;
+  std::lock_guard<std::mutex> guard(seqLock);
+  for(uint32_t sid:sids) {
+   if(++pendingCounts[sid]==1)setSurfaceSeqLocked(c,sid,~0ull);
+   outSids.push_back(sid);
+  }
+ }
+ void releasePending(std::vector<uint32_t> &sids) {
+  if(sids.empty())return;
+  std::vector<uint32_t> local;
+  local.swap(sids);
+  io_connect_t c=0;
+  {std::lock_guard<std::mutex> guard(cacheLock);c=connection();}
+  if(!c)return;
+  std::lock_guard<std::mutex> guard(seqLock);
+  for(uint32_t sid:local) {
+   auto it=pendingCounts.find(sid);
+   if(it==pendingCounts.end())continue;
+   if(it->second<=1) {
+    pendingCounts.erase(it);
+    setSurfaceSeqLocked(c,sid,0);
+   } else {
+    --it->second;
+   }
+  }
+ }
+};
+static HakiosMaliSurfaceBridge &hakiosMaliBridge() {
+ static HakiosMaliSurfaceBridge *bridge=new HakiosMaliSurfaceBridge();
+ return *bridge;
+}
 static uint64_t flushSurfaces(NSMutableSet *surfaces) {
  if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return 0;
- std::vector<std::pair<uintptr_t,size_t>> ranges;
- ranges.reserve(surfaces.count);
- for(NBTexture *texture in surfaces)if(texture.surface)
-  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
- std::sort(ranges.begin(),ranges.end());
- const auto last=std::unique(ranges.begin(),ranges.end());
- gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+ std::vector<std::pair<uint32_t,IOSurfaceRef>> uniqueSurfaces;
+ uniqueSurfaces.reserve(surfaces.count);
+ for(NBTexture *texture in surfaces) {
+  if(texture.surface) {
+   const uint32_t sid=IOSurfaceGetID(texture.surface);
+   if(sid)uniqueSurfaces.emplace_back(sid,texture.surface);
+  }
+ }
+ std::sort(uniqueSurfaces.begin(),uniqueSurfaces.end(),[](const auto &a,const auto &b){return a.first<b.first;});
+ const auto last=std::unique(uniqueSurfaces.begin(),uniqueSurfaces.end(),[](const auto &a,const auto &b){return a.first==b.first;});
+ gSurfaceFlushDuplicates+=(uint64_t)(uniqueSurfaces.end()-last);
  uint64_t flushed=0;
- for(auto it=ranges.begin();it!=last;++it) {
+ auto &bridge=hakiosMaliBridge();
+ for(auto it=uniqueSurfaces.begin();it!=last;++it) {
   const uint64_t began=nowUs();
-  sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);flushed+=it->second;
+  const uint64_t bytes=bridge.flushSurface(it->second);
+  gSurfaceFlushBytes+=bytes;gTimeSurfaceFlush.add(began);flushed+=bytes;
  }
  return flushed;
 }
@@ -2335,6 +2470,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  uint32_t createCpu,createTid,commitCpu,commitTid;
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  std::vector<WatchedSource> watched;
+ std::vector<uint32_t> pendingSids;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -3536,7 +3672,7 @@ static char kUserDictionaryKey;
  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  return self;
 }
-- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
+- (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);hakiosMaliBridge().releasePending(pendingSids);[self disown];nmb_command_buffer_release(_handle);}
 - (void)own:(id)resource {
  const NSUInteger before=_resourceOwners.count;
  [_resourceOwners addObject:resource];
@@ -3806,6 +3942,7 @@ static char kUserDictionaryKey;
  traceThread(3);
  frontStage(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
+ hakiosMaliBridge().releasePending(pendingSids);
  frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
  if(_dumpAppIndex) {
   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
@@ -3885,6 +4022,7 @@ static char kUserDictionaryKey;
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
+ hakiosMaliBridge().acquirePending(_surfaces,pendingSids);
  frontStage(traceNumber,self.commitIndex,2);
  ENCODE([self submit]);
  encodeFlush();

@@ -112,7 +112,30 @@
   - payload：44,556,400 字节（**42.49 MiB** ≤ 64 MiB）；618 条目，其余 616 条目逐字节一致；cmdline 528 字节（`gl=0 ... metal=4 camtl=1 metal_profile=1`，`cp=6` 1 次）。
   - `gl1080-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1080-base.tar`，SHA-256 `e77d6f304e6dda4667bc324a165cb00c507819c833391157d5e728babb12092b`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1080.tar`（44,564,480 字节），SHA-256 `3abf0cf04cb41aab83711e9c9181945650484c69f49c2751f96649009082c640`
-  - 校验：`VERIFY gl1080 ALL PASS`，待实机确认未打 tag。
+  - 校验：`VERIFY gl1080 ALL PASS`
+- **`gl1080` 实机结果（`logs/usb-console-bl0001080.txt`）**：
+  - **已成功开机进入桌面，已打双仓可开机基线标签 `bootable-gl1080`**（主仓 `04048ac` / XNU `23c48f9`）。
+  - 全系统 **0 次 SIGSEGV / SIGABRT / Respring / GPU fault**；`backboardd`、`chronod`、`CollectionsPoster`、`MapKit.SnapshotService` 均正常使用 `Mali-G76 MC12, on /redwood/lib/libvulkan_panfrost.dylib`。
+  - **现象**：动画期间屏幕闪烁严重。
+  - **根因**：
+    1. `native_mali_kmod_hakios.c` 走 `kHakiosMaliUserMemory (0x7b)` 未通过 `kHakiosMaliSurfaceSeq (0x7c)` 标记 `surface->maliSeq`，内核 `HakiosMaliDrawn()` 见 `maliSeq == 0` 直接返回 `true`，导致显示驱动在 GPU 尚未画完时就把半截帧拷贝上屏；
+    2. `NativeBridgeMetalFrontend.mm` 的 `flushSurfaces()` 调的是 iOS 上为空操作的 `sys_dcache_flush()`（仅 `dsb ish; ret`），且 `HakiosMaliDrawn()` 早返回跳过了 `flushSurface()`，非一致性 Mali 写入后缺少真实的 EL1 D-cache clean/invalidate。
+
+---
+
+## 7. `gl1081`：前端接通 `HakiosMali` EL1 缓存刷新与显示围栏（内核 0 改动）
+
+- 改动：
+  - `userland/src/metalvk26/NativeBridgeMetalFrontend.mm`：新增 `HakiosMaliSurfaceBridge`（进程内复用 `HakiosMali` IOUserClient + 64 槽 LRU `kHakiosMaliSurface (0x7e)` 缓存，淘汰自动 `kDrmGemClose`）：
+    - `flushSurfaces()` 改调 `kHakiosMaliSync (0x7a)` 执行真实 EL1 `FlushPoC_DcacheRegion`（替换空的 `sys_dcache_flush`）；
+    - `NBCommandBuffer` 增加按 `surfaceID` 引用计数的显示围栏：`commit` 时（入队前）调用 `kHakiosMaliSurfaceSeq(sid, ~0ull)` 置 `MALI_SEQ_PENDING` 阻塞显示抢跑；`finish` 时先 `flushSurfaces()` 做 GPU→CPU D-cache invalidate，再将计数归零的 `sid` 置回 `0` 唤醒 `HakiosMaliDrawn()`；`dealloc` 兜底释放避免永久卡死。
+  - 新增打包脚本 `scripts/pack-gl1081.sh`。
+- 产物与校验：
+  - `HakiosMetalVK.dylib`：706,608 字节，SHA-256 `654545c850d0c4e43c205ce846b621aef99b657fed5b68ff0bd97f030c56aa87`
+  - `gl1081-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1081-base.tar`，SHA-256 `a9a8748db1553e2c237c14997226d6a7053d19183a7775941d42072e24860412`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1081.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `21b651a759433614a4be355860a1807d7ceffdde786991a5a3e1e7f61130603f`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 528 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1081 CHECKS PASSED`），未打 tag 待实机确认。
+
 
 
 
