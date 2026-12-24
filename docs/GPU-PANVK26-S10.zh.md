@@ -91,6 +91,28 @@
 - 产物：
   - `gl1079-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1079-base.tar`，SHA-256 `83e5740a1e13211d62ccbf5e6fb5e15e77d47b748e5c78601d6e2724c3c76ab9`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1079.tar`（40,192,000 字节），SHA-256 `9507c7f865f9adb5b56c4739b22493c8cec2904a1ac50703bb5ccf5262bad8b6`
-  - 校验：`VERIFY gl1079 ALL PASS`，待实机确认未打 tag。
+  - 校验：`VERIFY gl1079 ALL PASS`，未打 tag。
+- **`gl1079` 实机结果（`logs/usb-console-bl0001079.txt`）**：
+  - `MESA_VK_VERSION_OVERRIDE=1.3` 已生效并进入特性检查，暴露 `UniXNU/metal2vulkan@87a869f7`（runtime v2）的硬门槛（L2299）：`missing: [Extension("VK_EXT_robustness2"), Extension("VK_EXT_calibrated_timestamps"), Feature { structure: "VkPhysicalDeviceVulkan12Features", member: "descriptorBindingPartiallyBound" }, Feature { structure: "VkPhysicalDeviceVulkan12Features", member: "descriptorBindingUpdateUnusedWhilePending" }, ...]`。
+  - Mesa `26.3.1` PanVK 在 Bifrost v7（Mali-G76/G52）上不提供上述 Vulkan 1.3 bindless descriptor indexing 与扩展特性，这正是 `Dracen-W/MaliMetal` 锁定 `steelbrain/metal2vulkan@46e7cc96`（Vulkan 1.2）的原因。
+
+---
+
+## 6. `gl1080`：对齐 `Dracen-W/MaliMetal` 实机验证组合（`metal2vulkan@46e7cc96` + `MaliMetal` 前端）
+
+- 底层保持不变：已验证成功加载并枚举 S10 Mali-G76 的 **Mesa `26.3.1` PanVK (`libvulkan_panfrost.dylib`)** 与 `gl1077` 内核（`1dd1a3c3...`）。
+- 桥接库（`tools/mk-m2v-mm.sh` + `tools/m2v-mm/`）：
+  - `steelbrain/metal2vulkan@46e7cc96a284` + `0063-main-optimizations-on-development-46e7cc96.patch` + `0001-ios-disable-host-shadow-splice.patch`（强制 GPU shadow writeback，防止 App 切换器 `SIGSEGV`）+ `copied.rs` iOS `read_pages()` fallback。
+  - `AdrenoMetal@cc0a4e8e` bridge + Scion `icd.rs`/`coherence.rs`/`incoherent.rs`。
+  - 产物：`libmetal2vulkan.dylib`（24,983,328 字节，SHA-256 `4bb5a9e06019a64e64d569d6986089e6a6f02be9e6c4e5d0ac10384f44d9d7bb`）。
+- 前端（`userland/src/metalvk26/` + `tools/mk-metalvk26.sh`）：
+  - 替换为 `Dracen-W/MaliMetal` 已验证 iOS 16 0-Respring 的 `NativeBridgeMetalFrontend.mm`（含 `IOSurface` pin、`purgeHold` 修复、`-DCONFIG_XNU_DW_MALIMETAL_MTLDEVICE_SIZE=0`），接入 `native_bridge_metal_adopt()`；`HakiosMetalVKOpen.mm` 保持 `MALIMETAL_NATIVE=1` 并把 `MESA_VK_VERSION_OVERRIDE` 设回 `"1.2"`。
+  - 产物：`HakiosMetalVK.dylib`（706,104 字节，SHA-256 `7a5196f906e8359922624cb7c1c9a4d95f94de87b2754d3eba0abd2bb14d3bc5`）、`HakiosMetal`（87,808 字节，SHA-256 `e58e20b48f78ac42f5a590202b0ecb118333deb2841f147eb572f04f8e0d2889`）。
+- 打包与校验（`scripts/pack-gl1080.sh`）：
+  - payload：44,556,400 字节（**42.49 MiB** ≤ 64 MiB）；618 条目，其余 616 条目逐字节一致；cmdline 528 字节（`gl=0 ... metal=4 camtl=1 metal_profile=1`，`cp=6` 1 次）。
+  - `gl1080-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1080-base.tar`，SHA-256 `e77d6f304e6dda4667bc324a165cb00c507819c833391157d5e728babb12092b`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1080.tar`（44,564,480 字节），SHA-256 `3abf0cf04cb41aab83711e9c9181945650484c69f49c2751f96649009082c640`
+  - 校验：`VERIFY gl1080 ALL PASS`，待实机确认未打 tag。
+
 
 
