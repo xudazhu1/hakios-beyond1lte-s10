@@ -5099,6 +5099,33 @@ texonly_fragment_shader(const struct nir_shader_compiler_options *options)
    return nb.shader;
 }
 
+/* gl1064 diagnostic: direct store of the texture 3 sample (no nir_vec4 compose). */
+static nir_shader *
+direct_tex_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "directtex");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 3;
+   tex->sampler_index = 0;
+   tex->coord_components = 2;
+   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
+                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&nb, &tex->instr);
+   nir_store_var(&nb, out, &tex->def, 0xf);
+   nb.shader->num_inputs = 0;
+   nb.shader->num_outputs = 1;
+   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
+   return nb.shader;
+}
+
 static nir_shader *
 fullscreen_varying_vertex_shader(const struct nir_shader_compiler_options *options)
 {
@@ -6358,6 +6385,9 @@ struct rwa_render {
     * the draw binds the streams it names instead of the quad.
     */
    struct rwa_vertex_state vstate;
+
+   /* gl1064 diagnostic: sequence number of this fixed_frag_lph_cph creation. */
+   unsigned gl1064_probe;
 };
 
 /* (hakios, M3b) Fill the nir->info fields Panfrost reads that air_to_nir leaves zero.
@@ -7760,34 +7790,39 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1063 probe ladder on the fixed pipeline only. In the recorded run the
-    * 2nd fixed_frag creation is drawn as bundle draw#2, the 4th as draw#5 and
-    * the 6th as draw#8, the three draws the stub reads back before luma_boost:
-    *   #2 -> original VS + solid magenta FS  (does the original VS rasterise?)
-    *   #4 -> gl_VertexID fullscreen VS + texonly FS (tex3@(0.5,0.5), no varying)
-    *   #6 -> gl_VertexID varying VS VAR0=(0,1,0,1) + varying-only FS
+   /* gl1064 probe matrix on the fixed pipeline only; every fixed_frag draw is
+    * cleared to BLUE right before draw_vbo so a probe output never mixes with the
+    * previous content. Creation #2 is bundle draw#2, #4 is draw#5, #6 is draw#8:
+    *   #2 -> original fixed_vert_lph_spc VS + solid YELLOW FS
+    *         (screen centre lies inside the 466..660 x 1043..1280 quad)
+    *   #4 -> gl_VertexID fullscreen VS + direct store of tex3 sample (no nir_vec4)
+    *   #6 -> gl_VertexID fullscreen VS + texonly vec4(sample.rgb, 1.0)
     * every other fixed_frag creation -> fullscreen VS + solid magenta FS. */
+   render->gl1064_probe = 0u;
    if (render->finfo.entry_point != NULL &&
        strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-      static unsigned nm1063_seq;
-      nm1063_seq++;
-      if (nm1063_seq == 2u) {
-         fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
-         fprintf(stderr, "air-g1063: fixed#2 test1 original VS + solid magenta FS\n");
-      } else if (nm1063_seq == 4u) {
+      static unsigned nm1064_seq;
+      nm1064_seq++;
+      render->gl1064_probe = nm1064_seq;
+      if (nm1064_seq == 2u) {
+         fs = solid_fragment_shader(device->nir_options, 1.0f, 1.0f, 0.0f);
+         fprintf(stderr, "air-g1064: fixed#2 test1 original fixed_vert_lph_spc VS + solid yellow FS\n");
+      } else if (nm1064_seq == 4u) {
+         fs = direct_tex_fragment_shader(device->nir_options);
+         vs = simple_fullscreen_vertex_shader(device->nir_options);
+         fprintf(stderr, "air-g1064: fixed#4 test2 fullscreen VS + direct tex3 sample store (no nir_vec4)\n");
+         { nir_shader *pfs = fs; nir_print_shader(pfs, stderr); }
+      } else if (nm1064_seq == 6u) {
          fs = texonly_fragment_shader(device->nir_options);
          vs = simple_fullscreen_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1063: fixed#4 test2 gl_VertexID fullscreen VS + texonly FS (tex3@(0.5,0.5) f32)\n");
-      } else if (nm1063_seq == 6u) {
-         fs = varying_fragment_shader(device->nir_options);
-         vs = fullscreen_varying_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1063: fixed#6 test3 gl_VertexID VARYING VS (VAR0=0,1,0,1) + varying-only FS\n");
+         fprintf(stderr, "air-g1064: fixed#6 test3 fullscreen VS + texonly vec4(sample.rgb, 1.0)\n");
+         { nir_shader *pfs = fs; nir_print_shader(pfs, stderr); }
       } else {
          fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
          if (vs != NULL && render->vinfo.entry_point != NULL &&
              strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc") == 0)
             vs = simple_fullscreen_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1063: fixed#%u default solid magenta + fullscreen VS\n", nm1063_seq);
+         fprintf(stderr, "air-g1064: fixed#%u default solid magenta + fullscreen VS\n", nm1064_seq);
       }
    }
 
@@ -9143,6 +9178,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          }
          if (!keep)
             hide_big = true;
+      }
+      /* gl1064 diagnostic: clear every fixed_frag_lph_cph draw's target to BLUE
+       * immediately before drawing so the probe output is unambiguous. */
+      if (render->finfo.entry_point != NULL &&
+          strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
+         static unsigned nm1064_clears;
+         union pipe_color_union blue;
+         memset(&blue, 0, sizeof(blue));
+         blue.f[0] = 0.0f; blue.f[1] = 0.0f; blue.f[2] = 1.0f; blue.f[3] = 1.0f;
+         pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &blue, 0.0, 0);
+         nm1064_clears++;
+         if (nm1064_clears <= 16u)
+            fprintf(stderr, "air-g1064: clear BLUE before fixed draw#%u probe#%u %ux%u\n",
+                    nm1064_clears, render->gl1064_probe, w, h);
       }
       if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);
