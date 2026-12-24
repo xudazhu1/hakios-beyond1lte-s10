@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "air_metal.h"
@@ -7870,6 +7871,9 @@ render_create_fc(struct rwa_device *device,
                  struct rwa_render_info *info, char *why, size_t why_size)
 {
    RWA_LOCK(device);
+   struct timespec nm1074_t0, nm1074_tair, nm1074_tfold, nm1074_tcso, nm1074_tend;
+   clock_gettime(CLOCK_MONOTONIC, &nm1074_t0);
+   nm1074_tair = nm1074_tfold = nm1074_tcso = nm1074_tend = nm1074_t0;
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
       return NULL;
@@ -8298,9 +8302,11 @@ render_create_fc(struct rwa_device *device,
     * into scratch stores), constant-fold and delete dead control flow. UBO values are
     * left as runtime load_ubo, so the result depends on the FC set only and the stub's
     * PSO cache can reuse it across draws. No NIR dump here any more. */
+   clock_gettime(CLOCK_MONOTONIC, &nm1074_tair);
    nm_fold_shader_runtime(fs, MESA_SHADER_FRAGMENT, render->finfo.entry_point, false);
    if (vs != NULL)
       nm_fold_shader_runtime(vs, MESA_SHADER_VERTEX, render->vinfo.entry_point, false);
+   clock_gettime(CLOCK_MONOTONIC, &nm1074_tfold);
 
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
@@ -8319,6 +8325,7 @@ render_create_fc(struct rwa_device *device,
       ralloc_free(vs);
    if (!render->vs_cso)
       goto fail;
+   clock_gettime(CLOCK_MONOTONIC, &nm1074_tcso);
 
    /*
     * THE BLEND STATE, which until now was the fixed one air_run draws with -- colormask
@@ -8502,6 +8509,20 @@ render_create_fc(struct rwa_device *device,
 
    if (info)
       *info = out;
+   {
+      clock_gettime(CLOCK_MONOTONIC, &nm1074_tend);
+      static unsigned nm1074_told;
+      if (nm1074_told < 64u) {
+         nm1074_told++;
+         #define NM1074_US(a, b) ((unsigned long long)((b).tv_sec - (a).tv_sec) * 1000000ull + \
+                                  (unsigned long long)((b).tv_nsec - (a).tv_nsec) / 1000ull)
+         fprintf(stderr, "air-g1074: create_fc %s/%s air_to_nir=%llu us fold=%llu us cso=%llu us other=%llu us total=%llu us\n",
+                 fn, vn, NM1074_US(nm1074_t0, nm1074_tair), NM1074_US(nm1074_tair, nm1074_tfold),
+                 NM1074_US(nm1074_tfold, nm1074_tcso), NM1074_US(nm1074_tcso, nm1074_tend),
+                 NM1074_US(nm1074_t0, nm1074_tend));
+         #undef NM1074_US
+      }
+   }
    rwa_trace("render create: done %s/%s", fn, vn);
    return render;
 

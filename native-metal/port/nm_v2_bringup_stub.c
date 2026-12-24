@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <pthread.h>
 #include <dlfcn.h>
 #include "NativeMetalV2FFI.h"
@@ -242,6 +243,8 @@ struct NmM1ResEntry {
     uint8_t *host_import;   /* gl1071: newBufferWithBytesNoCopy host pointer (root or view) */
     uint64_t host_import_bytes; /* gl1071: bytes mirrored to/from the rwa buffer at draw time */
     int host_import_ro;     /* gl1073: 1 when frontend declared the host range read-only (wantRo) */
+    int tex_dirty;          /* gl1074: 1 when the CPU texture shadow must be uploaded before use */
+    int host_import_dirty;  /* gl1074: 1 when CPU wrote the noCopy host range and the mirror is stale */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -466,6 +469,10 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         ent->owns_ptr = owns_ptr;
         ent->host_import = host_import ? host_import_ptr : NULL;
         ent->host_import_bytes = host_import ? host_import_bytes : 0ull;
+        /* gl1074: make_res already seeded the mirror above, so the host range starts clean;
+         * a CPU write marks it dirty again. Textures must be uploaded once on first use. */
+        ent->host_import_dirty = 0;
+        ent->tex_dirty = tex ? 1 : 0;
     }
     uint64_t va = g_nm_m1_va;
     uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
@@ -601,6 +608,41 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
     return rv;
 }
 
+/* gl1074: CPU/GPU sync flags on a resource entry. A texture's CPU shadow only needs an
+ * upload after creation or a CPU write; the host-import mirror only after a CPU write.
+ * Before this every draw re-uploaded every bound texture and re-copied every host buffer. */
+static void nm_m1_res_set_dirty_flag(uint64_t token, int host_flag, int value) {
+    pthread_mutex_lock(&g_nm_m1_lock);
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token) {
+            if (host_flag) g_nm_m1_res[i].host_import_dirty = value ? 1 : 0;
+            else g_nm_m1_res[i].tex_dirty = value ? 1 : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+}
+
+static void nm_m1_mark_cpu_written_token(uint64_t token) {
+    if (!token) return;
+    int is_host = 0;
+    pthread_mutex_lock(&g_nm_m1_lock);
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token != token) continue;
+        if (g_nm_m1_res[i].tex) g_nm_m1_res[i].tex_dirty = 1;
+        if (g_nm_m1_res[i].host_import) is_host = 1;
+        break;
+    }
+    /* The frontend may write a noCopy root while the draw binds a view (or the other way
+     * round); both mirrors read the same host range, so dirty every host-import entry and
+     * let the next bound token refresh itself from its own host slice. */
+    if (is_host) {
+        for (unsigned i = 0; i < g_nm_m1_nres; i++)
+            if (g_nm_m1_res[i].host_import) g_nm_m1_res[i].host_import_dirty = 1;
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+}
+
 static void nm_m1_res_set_host_import(uint64_t token, const uint8_t *host, uint64_t bytes) {
     pthread_mutex_lock(&g_nm_m1_lock);
     for (unsigned i = 0; i < g_nm_m1_nres; i++) {
@@ -613,12 +655,13 @@ static void nm_m1_res_set_host_import(uint64_t token, const uint8_t *host, uint6
     pthread_mutex_unlock(&g_nm_m1_lock);
 }
 
-/* gl1071/gl1073: copy a bound newBufferWithBytesNoCopy host range into its GPU mirror;
- * log the first 64 syncs and every 256th so a crash near one can be matched by address. */
+/* gl1071/gl1073/gl1074: copy a bound newBufferWithBytesNoCopy host range into its GPU
+ * mirror, only when the CPU wrote the range since the last copy. */
 static void nm_m1_sync_host_token(uint64_t token) {
     struct NmM1ResEntry e;
     if (!token || !g_nm_rwa.ok || !g_nm_rwa.buffer_map) return;
     if (!nm_m1_find_entry(token, &e) || !e.host_import || !e.rwa) return;
+    if (!e.host_import_dirty) return;
     uint8_t *dst = (uint8_t *)g_nm_rwa.buffer_map(e.rwa);
     if (!dst) return;
     size_t n = (size_t)(e.host_import_bytes < e.size ? e.host_import_bytes : e.size);
@@ -630,6 +673,7 @@ static void nm_m1_sync_host_token(uint64_t token) {
                 e.host_import_ro);
     }
     if (n) memcpy(dst, e.host_import, n);
+    nm_m1_res_set_dirty_flag(token, 1, 0);
 }
 
 int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t parent_gen, uint16_t parent_kind,
@@ -756,19 +800,22 @@ int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t t
 }
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                         uint16_t token_kind, uint16_t token_flags) {
-    (void)dev; (void)token_id; (void)token_generation; (void)token_kind; (void)token_flags; return NM_V2_OK;
+    (void)dev; (void)token_generation; (void)token_kind; (void)token_flags;
+    /* gl1074: only record dirtiness here; the next texture bind / draw uploads or syncs it. */
+    nm_m1_mark_cpu_written_token(token_id);
+    return NM_V2_OK;
 }
 int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                               uint16_t token_kind, uint16_t token_flags, uint64_t byte_offset,
                                               uint64_t byte_len) {
     (void)dev; (void)token_generation; (void)token_kind; (void)token_flags; (void)byte_offset; (void)byte_len;
-    if (token_id) nm_m1_sync_host_token(token_id);
+    nm_m1_mark_cpu_written_token(token_id);
     return NM_V2_OK;
 }
 int32_t nm_v2_resources_mark_cpu_written_batch(NmV2Device *dev, const NmV2ResourceInfo *infos, size_t count) {
     (void)dev;
     for (size_t i = 0; infos && i < count; i++)
-        if (infos[i].token_id) nm_m1_sync_host_token(infos[i].token_id);
+        nm_m1_mark_cpu_written_token(infos[i].token_id);
     return NM_V2_OK;
 }
 int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
@@ -1606,6 +1653,11 @@ static void nm_m1_upload_attachment_raw(struct NmM1ResEntry *e) {
 
 static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     if (!e || !e->tex || !e->ptr) return;
+    /* gl1074: ordinary 2D textures are uploaded only when created or CPU-written. IOSurface
+     * and view textures keep the old upload-every-bind path so external updates and parent/
+     * view sharing cannot be missed. */
+    const int dirty_tracked = (e->kind == NM_RES_TEXTURE_2D && e->iosurf_ref == 0);
+    if (dirty_tracked && e->tex_dirty == 0) return;
     void *surf = (void *)(uintptr_t)e->iosurf_ref;
     int locked = 0;
     if (surf) {
@@ -1614,6 +1666,7 @@ static void nm_m1_upload_attachment(struct NmM1ResEntry *e) {
     }
     nm_m1_upload_attachment_raw(e);
     if (locked) g_nm_iosurf.unlock(surf, NM_IOSURF_LOCK_READONLY, NULL);
+    if (dirty_tracked) nm_m1_res_set_dirty_flag(e->token, 0, 0);
 }
 
 static void nm_m1_readback_attachment_raw(struct NmM1ResEntry *e) {
@@ -1790,6 +1843,8 @@ static void nm_m1_readback_attachment(struct NmM1ResEntry *e) {
         }
     }
     nm_m1_readback_attachment_raw(e);
+    /* gl1074: the shadow now mirrors the GPU result, so no upload is pending. */
+    nm_m1_res_set_dirty_flag(e->token, 0, 0);
     if (locked) {
         if (g_nm_iosurf.unlock(surf, NM_IOSURF_LOCK_WRITE, &seed_after) != 0)
             seed_after = 0u;
@@ -2965,6 +3020,8 @@ static struct rwa_render *nm_g1070_pso_get_or_create(
     }
     struct rwa_render_info rinfo;
     memset(&rinfo, 0, sizeof(rinfo));
+    struct timespec nm1074_ps0, nm1074_ps1;
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_ps0);
     struct rwa_render *render = g_nm_rwa.render_create_fc
         ? g_nm_rwa.render_create_fc(rwa, vs_bc, vs_len, vs_entry, fs_bc, fs_len, fs_entry,
                                     shape, vfcs, nvfcs, ffcs, nffcs, &rinfo, why, why_size)
@@ -2972,6 +3029,10 @@ static struct rwa_render *nm_g1070_pso_get_or_create(
               ? g_nm_rwa.render_create(rwa, vs_bc, vs_len, vs_entry, fs_bc, fs_len, fs_entry,
                                        shape, &rinfo, why, why_size)
               : NULL);
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_ps1);
+    const unsigned long long nm1074_create_us =
+        (unsigned long long)(nm1074_ps1.tv_sec - nm1074_ps0.tv_sec) * 1000000ull +
+        (unsigned long long)(nm1074_ps1.tv_nsec - nm1074_ps0.tv_nsec) / 1000ull;
     g_nm1070_pso_misses++;
     if (render) {
         struct NmG1070PsoEntry *e = &g_nm1070_pso[slot];
@@ -2985,11 +3046,12 @@ static struct rwa_render *nm_g1070_pso_get_or_create(
         e->render = render;
         e->stamp = ++g_nm1070_pso_clock;
     }
-    if (g_nm1070_pso_misses <= 24u || (g_nm1070_pso_misses % 64u) == 0u) {
-        fprintf(stderr, "nm-g1070: pso miss#%u %s vs=%s fs=%s hits=%u misses=%u evicted=%u\n",
+    if (g_nm1070_pso_misses <= 48u || (g_nm1070_pso_misses % 32u) == 0u) {
+        fprintf(stderr, "nm-g1070: pso miss#%u %s vs=%s fs=%s hits=%u misses=%u evicted=%u create_us=%llu\n",
                 g_nm1070_pso_misses, render ? "created" : "FAILED",
                 vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?",
-                g_nm1070_pso_hits, g_nm1070_pso_misses, g_nm1070_pso_evicted);
+                g_nm1070_pso_hits, g_nm1070_pso_misses, g_nm1070_pso_evicted,
+                nm1074_create_us);
     }
     pthread_mutex_unlock(&g_nm1070_pso_lock);
     if (victim && g_nm_rwa.render_destroy)
@@ -2999,6 +3061,11 @@ static struct rwa_render *nm_g1070_pso_get_or_create(
 
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
+    struct timespec nm1074_t0, nm1074_tex0, nm1074_tex1, nm1074_pso0, nm1074_pso1;
+    struct timespec nm1074_sync0, nm1074_sync1, nm1074_render0, nm1074_render1;
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_t0);
+    nm1074_tex0 = nm1074_tex1 = nm1074_pso0 = nm1074_pso1 = nm1074_sync0 = nm1074_sync1 =
+        nm1074_render0 = nm1074_render1 = nm1074_t0;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
     static unsigned nm1058_seq;
     nm1058_seq++;
@@ -3139,6 +3206,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     uint32_t nfstex = 0u, nvstex = 0u;
     const int has_fs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_FS_TEXTURES) != 0;
     const int has_vs_tex = (bundle->flags & NM_V2_DRAW_BUNDLE_VS_TEXTURES) != 0;
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_tex0);
     for (int stage = 0; stage < 2; stage++) {
         if (stage == 0 && !has_fs_tex) continue;
         if (stage == 1 && !has_vs_tex) continue;
@@ -3167,6 +3235,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             if (slot + 1u > *ndst) *ndst = slot + 1u;
         }
     }
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_tex1);
     if (!has_fs_tex && !has_vs_tex &&
         (bundle->flags & (NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1))) {
         /* Legacy fallback when the frontend only carries bindless ref lists. gl1056: the
@@ -3700,11 +3769,13 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     char why[256] = {};
     /* gl1070: no per-draw UBO snapshot is passed to air_metal any more; the fold is
      * function-constant-only and the compiled pipeline is cached by (tokens, FC, shape). */
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_pso0);
     struct rwa_render *render = nm_g1070_pso_get_or_create(
         di->rwa, vs_tok, fs_tok,
         vs_bc, vs_len, vs_entry && vs_entry[0] ? vs_entry : NULL,
         fs_bc, fs_len, fs_entry && fs_entry[0] ? fs_entry : NULL,
         &shape, vfcs, nvfcs, ffcs, nffcs, why, sizeof(why));
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_pso1);
     if (!render) {
         nm_mali_error(di, "rwa_render_create(vs=%s fs=%s, %u colours): %s",
                       vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?", ncol,
@@ -4122,7 +4193,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.vertex.sampler_count = nvsamp;
     }
     /* gl1071: refresh host-import (newBufferWithBytesNoCopy) mirrors of every buffer
-     * token this draw binds, so the GPU sees the CPU's latest writes. */
+     * token this draw binds, so the GPU sees the CPU's latest writes.
+     * gl1074: nm_m1_sync_host_token only copies entries marked dirty by mark_cpu_written. */
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_sync0);
     if (g_nm_rwa.ok && g_nm_rwa.buffer_map) {
         for (uint32_t k = 0; k < 32u; k++) {
             if (fubuf_tok[k]) nm_m1_sync_host_token(fubuf_tok[k]);
@@ -4144,7 +4217,25 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 if (vsync[k].token_id) nm_m1_sync_host_token(vsync[k].token_id);
         }
     }
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_sync1);
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_render0);
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
+    clock_gettime(CLOCK_MONOTONIC, &nm1074_render1);
+    {
+        static unsigned nm1074_draw_n;
+        nm1074_draw_n++;
+        if (nm1074_draw_n <= 32u || (nm1074_draw_n % 64u) == 0u) {
+            #define NM1074_US(a, b) ((unsigned long long)((b).tv_sec - (a).tv_sec) * 1000000ull + \
+                                     (unsigned long long)((b).tv_nsec - (a).tv_nsec) / 1000ull)
+            fprintf(stderr, "nm-g1074: draw#%u rc=%d total=%llu us texup=%llu us pso=%llu us sync=%llu us render=%llu us fstex=%u vstex=%u\n",
+                    nm1074_draw_n, rc, NM1074_US(nm1074_t0, nm1074_render1),
+                    NM1074_US(nm1074_tex0, nm1074_tex1),
+                    NM1074_US(nm1074_pso0, nm1074_pso1),
+                    NM1074_US(nm1074_sync0, nm1074_sync1),
+                    NM1074_US(nm1074_render0, nm1074_render1), nfstex, nvstex);
+            #undef NM1074_US
+        }
+    }
     /* gl1070: render belongs to the PSO cache; do not destroy it here. */
     if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
     nm_m1_destroy_samplers(ssamp, nsamp);
