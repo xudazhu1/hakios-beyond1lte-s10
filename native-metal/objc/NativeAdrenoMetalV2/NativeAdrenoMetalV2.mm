@@ -13923,6 +13923,17 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
             }
         }
     }
+    if (_length >= 65536u) {
+        static std::atomic<uint32_t> sNm1060Contents{0};
+        const uint32_t k = sNm1060Contents.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u) {
+            const uint32_t *d = (const uint32_t *)res.cpu_ptr;
+            fprintf(stderr, "nm-g1060: contents#%u tok=%llu len=%lu ptr=%p d=%08x,%08x,%08x,%08x\n",
+                    k, (unsigned long long)res.token_id, (unsigned long)_length, res.cpu_ptr,
+                    (d && _length >= 16u) ? d[0] : 0u, (d && _length >= 16u) ? d[1] : 0u,
+                    (d && _length >= 16u) ? d[2] : 0u, (d && _length >= 16u) ? d[3] : 0u);
+        }
+    }
     return res.cpu_ptr;
 }
 - (uint64_t)gpuAddress {
@@ -14752,6 +14763,18 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
 - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
 - (int)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 46 /* KERN_NOT_SUPPORTED */; }
 - (void)didModifyRange:(NSRange)range {
+    if (_length >= 65536u) {
+        static std::atomic<uint32_t> sNm1060DidMod{0};
+        const uint32_t k = sNm1060DidMod.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u) {
+            const uint32_t *d = (const uint32_t *)_res.cpu_ptr;
+            fprintf(stderr, "nm-g1060: didMod#%u tok=%llu len=%lu range=(%lu,%lu) d=%08x,%08x,%08x,%08x\n",
+                    k, (unsigned long long)_res.token_id, (unsigned long)_length,
+                    (unsigned long)range.location, (unsigned long)range.length,
+                    (d && _length >= 16u) ? d[0] : 0u, (d && _length >= 16u) ? d[1] : 0u,
+                    (d && _length >= 16u) ? d[2] : 0u, (d && _length >= 16u) ? d[3] : 0u);
+        }
+    }
     // R14-3 fast-path: owned buffers (_physRange.byteExtent == 0) AND unaliased Managed NoCopy
     // buffers that have never been GPU-written (with zero live shadow roots / faulted direct ranges
     // on this device) need zero weak-device loads, zero shadow scans, and zero prepare_cpu_read locks.
@@ -17773,6 +17796,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     buf->_heapAllocSize = alignedSize;
     if (NMV2DeviceState *hst = nm_v2_state(_device)) {
         [hst _registerBufferVa:info.gpu_va length:length res:info owner:buf];
+    }
+    if (length >= 65536u) {
+        static std::atomic<uint32_t> sNm1060HeapBuf{0};
+        const uint32_t k = sNm1060HeapBuf.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u)
+            fprintf(stderr, "nm-g1060: heapbuf#%u len=%lu tok=%llu ptr=%p off=%lu\n", k,
+                    (unsigned long)length, (unsigned long long)info.token_id, info.cpu_ptr,
+                    (unsigned long)off);
     }
     return buf;
 }
@@ -36475,6 +36506,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t bit = 1u << (uint32_t)index;
     if (!buffer) {
         if (!_slots->fragmentBuffers[index] && !_slots->fragmentTransientBuffers[index]) return;
+        {
+            static std::atomic<uint32_t> sNm1060SetFBufNil{0};
+            const uint32_t k = sNm1060SetFBufNil.fetch_add(1u, std::memory_order_relaxed);
+            if (k < 16u && index <= 3u)
+                fprintf(stderr, "nm-g1060: setFBuf#%u idx=%lu nil\n", k, (unsigned long)index);
+        }
         _slots->fragmentTransientBuffers[index] = nil;
         _slots->fragmentBuffers[index] = nil;
         _slots->fragmentOffsets[index] = 0;
@@ -36487,6 +36524,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(buffer);
     if (!b) return;
     if (offset > b->_length) return;
+    {
+        static std::atomic<uint32_t> sNm1060SetFBuf{0};
+        const uint32_t k = sNm1060SetFBuf.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 32u && index <= 3u) {
+            const uint32_t *d = (const uint32_t *)b->_res.cpu_ptr;
+            fprintf(stderr, "nm-g1060: setFBuf#%u idx=%lu tok=%llu len=%lu off=%lu d=%08x,%08x,%08x,%08x\n",
+                    k, (unsigned long)index, (unsigned long long)b->_res.token_id,
+                    (unsigned long)b->_length, (unsigned long)offset,
+                    (d && b->_length >= 16u) ? d[0] : 0u, (d && b->_length >= 16u) ? d[1] : 0u,
+                    (d && b->_length >= 16u) ? d[2] : 0u, (d && b->_length >= 16u) ? d[3] : 0u);
+        }
+    }
     const uint64_t newSize = (uint64_t)(b->_length - offset);
     if (_slots->fragmentBuffers[index] == b && !_slots->fragmentTransientBuffers[index] &&
         _slots->fragmentOffsets[index] == (uint64_t)offset && _slots->fragmentSizes[index] == newSize) {
@@ -36506,6 +36555,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
     __unsafe_unretained NMV2Buffer *b = _slots->fragmentBuffers[index];
+    if (index <= 3u) {
+        static std::atomic<uint32_t> sNm1060SetFBufOff{0};
+        const uint32_t k = sNm1060SetFBufOff.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u)
+            fprintf(stderr, "nm-g1060: setFBufOff#%u idx=%lu off=%lu tok=%llu len=%lu\n", k,
+                    (unsigned long)index, (unsigned long)offset,
+                    (unsigned long long)(b ? b->_res.token_id : 0ull),
+                    (unsigned long)(b ? b->_length : 0ul));
+    }
     if (b && offset <= b->_length) {
         const uint64_t newSize = (uint64_t)(b->_length - offset);
         if (_slots->fragmentOffsets[index] == (uint64_t)offset && _slots->fragmentSizes[index] == newSize) return;
@@ -36529,6 +36587,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     NM_CPUPROF_SCOPE(kNmProfSetBytes);
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+    if (index <= 3u) {
+        static std::atomic<uint32_t> sNm1060SetFBytes{0};
+        const uint32_t k = sNm1060SetFBytes.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u)
+            fprintf(stderr, "nm-g1060: setFBytes#%u idx=%lu len=%lu ptr=%p\n", k,
+                    (unsigned long)index, (unsigned long)length, bytes);
+    }
     const uint32_t bit = 1u << (uint32_t)index;
     if (bytes && length > 0 && length <= 4096 &&
         !_slots->fragmentBuffers[index] && _slots->fragmentTransientBuffers[index] &&
@@ -40731,13 +40796,35 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    return [self _newOwnedBufferWithLength:length initialBytes:nullptr options:options];
+    id<MTLBuffer> nb = [self _newOwnedBufferWithLength:length initialBytes:nullptr options:options];
+    if (nb) {
+        static std::atomic<uint32_t> sNm1060NewBuf{0};
+        const uint32_t k = sNm1060NewBuf.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 24u || length == 262144u) {
+            NMV2Buffer *b = (NMV2Buffer *)nb;
+            fprintf(stderr, "nm-g1060: newbuf#%u len=%lu tok=%llu ptr=%p\n", k,
+                    (unsigned long)length, (unsigned long long)b->_res.token_id,
+                    b->_res.cpu_ptr);
+        }
+    }
+    return nb;
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
                              length:(NSUInteger)length
                             options:(MTLResourceOptions)options {
-    return [self _newOwnedBufferWithLength:length initialBytes:pointer options:options];
+    id<MTLBuffer> nb = [self _newOwnedBufferWithLength:length initialBytes:pointer options:options];
+    if (nb) {
+        static std::atomic<uint32_t> sNm1060NewBufB{0};
+        const uint32_t k = sNm1060NewBufB.fetch_add(1u, std::memory_order_relaxed);
+        if (k < 16u || length >= 65536u) {
+            NMV2Buffer *b = (NMV2Buffer *)nb;
+            fprintf(stderr, "nm-g1060: newbufB#%u len=%lu tok=%llu ptr=%p\n", k,
+                    (unsigned long)length, (unsigned long long)b->_res.token_id,
+                    b->_res.cpu_ptr);
+        }
+    }
+    return nb;
 }
 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer

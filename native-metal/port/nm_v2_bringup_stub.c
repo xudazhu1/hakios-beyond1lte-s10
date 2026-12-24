@@ -2667,6 +2667,38 @@ static void nm_dbg_buf_dwords(uint64_t tok, size_t off, char *out, size_t n) {
     if (pos == 0) snprintf(out, n, "-");
 }
 
+/* gl1060 diagnostic: list non-zero dword runs in the first 2 MiB of a token's CPU map,
+ * to see where (if anywhere) a bound UBO's data actually landed. */
+static void nm1060_scan_nonzero(uint64_t tok, char *out, size_t n) {
+    if (!out || !n) return;
+    out[0] = 0;
+    struct NmM1ResEntry e;
+    if (!tok || !nm_m1_find_entry(tok, &e) || !e.ptr) { snprintf(out, n, "-"); return; }
+    const size_t lim = e.size < (size_t)(2u << 20) ? (size_t)e.size : (size_t)(2u << 20);
+    const uint32_t *d = (const uint32_t *)e.ptr;
+    const size_t ndw = lim / 4u;
+    size_t pos = 0;
+    unsigned runs = 0;
+    for (size_t i = 0; i < ndw; ) {
+        if (d[i] == 0) { i++; continue; }
+        size_t j = i;
+        while (j < ndw && d[j] != 0 && (j - i) < 64u) j++;
+        if (runs < 16u) {
+            char seg[112];
+            snprintf(seg, sizeof(seg), "%soff=0x%zx n=%zu v=%08x,%08x,%08x,%08x",
+                     runs ? " | " : "", i * 4u, j - i, d[i],
+                     (i + 1u < j) ? d[i + 1u] : 0u, (i + 2u < j) ? d[i + 2u] : 0u,
+                     (i + 3u < j) ? d[i + 3u] : 0u);
+            const size_t sl = strlen(seg);
+            if (pos + sl + 40u < n) { memcpy(out + pos, seg, sl); pos += sl; out[pos] = 0; }
+        }
+        runs++;
+        i = j;
+    }
+    if (runs == 0) snprintf(out, n, "allzero(%zu)", lim);
+    else if (pos + 32u < n) snprintf(out + pos, n - pos, " | runs=%u", runs);
+}
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
@@ -3025,6 +3057,31 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                             (unsigned long long)vb_src[i].offset, vb_src[i].stride,
                             vb_src[i].per_instance);
                 fprintf(stderr, "\n");
+                if (nm1058_this <= 3u && nvstreams > 0u && vstreams[0].buffer &&
+                    g_nm_rwa.buffer_map && vb_src && vb_src[0].token_id) {
+                    struct NmM1ResEntry ve;
+                    const size_t vstride = shape.vertex_layout[0].stride;
+                    if (vstride >= 40u && nm_m1_find_entry(vb_src[0].token_id, &ve) &&
+                        ve.ptr && vstreams[0].offset + 4u * vstride <= ve.size) {
+                        const uint8_t *vb =
+                            (const uint8_t *)g_nm_rwa.buffer_map(vstreams[0].buffer) +
+                            vstreams[0].offset;
+                        for (uint32_t v = 0; v < 4u; v++) {
+                            const uint8_t *pv = vb + (size_t)v * vstride;
+                            float pos[4], uv0[2], uv1[2];
+                            uint16_t hc[4];
+                            memcpy(pos, pv, 16u);
+                            memcpy(uv0, pv + 16u, 8u);
+                            memcpy(uv1, pv + 24u, 8u);
+                            memcpy(hc, pv + 32u, 8u);
+                            fprintf(stderr,
+                                    "nm-g1060: vtx draw#%u v%u pos=(%g,%g,%g,%g) uv0=(%g,%g) uv1=(%g,%g) h4=%04x,%04x,%04x,%04x\n",
+                                    nm1058_this, v, pos[0], pos[1], pos[2], pos[3],
+                                    uv0[0], uv0[1], uv1[0], uv1[1],
+                                    hc[0], hc[1], hc[2], hc[3]);
+                        }
+                    }
+                }
             }
         }
         }
@@ -3576,9 +3633,13 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 nm_dbg_buf_dwords(fubuf_tok[us], futab[us].offset, words, sizeof(words));
                 struct NmM1ResEntry ue;
                 const size_t bsz = nm_m1_find_entry(fubuf_tok[us], &ue) ? (size_t)ue.size : 0u;
-                fprintf(stderr, "nm-g1058: ubo draw#%u slot%u src=%s tok=%llu off=%zu size=%zu words=%s\n",
+                struct rwa_buffer *urb = NULL;
+                (void)nm_m1_find_res_info(fubuf_tok[us], NULL, &urb);
+                void *rmap = (urb && g_nm_rwa.buffer_map) ? g_nm_rwa.buffer_map(urb) : NULL;
+                fprintf(stderr, "nm-g1058: ubo draw#%u slot%u src=%s tok=%llu off=%zu size=%zu same=%d words=%s\n",
                         nm1058_this, us, fubuf_src[us] ? fubuf_src[us] : "-",
-                        (unsigned long long)fubuf_tok[us], futab[us].offset, bsz, words);
+                        (unsigned long long)fubuf_tok[us], futab[us].offset, bsz,
+                        (rmap && ue.ptr && rmap == ue.ptr) ? 1 : 0, words);
             }
             for (uint32_t us = 0u; us < 4u && us < 16u; us++) {
                 if (!vubufs[us]) continue;
@@ -3587,6 +3648,48 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 fprintf(stderr, "nm-g1059: vubo draw#%u slot%u src=%s tok=%llu off=%zu words=%s\n",
                         nm1058_this, us, vubuf_src[us] ? vubuf_src[us] : "-",
                         (unsigned long long)vubuf_tok[us], vutab[us].offset, words);
+            }
+            if (nm1058_ubo_dbg <= 2u) {
+                for (uint32_t us = 0u; us < 4u; us++) {
+                    if (!fubufs[us]) continue;
+                    struct NmM1ResEntry e0;
+                    if (!nm_m1_find_entry(fubuf_tok[us], &e0) || !e0.ptr ||
+                        futab[us].offset >= e0.size) continue;
+                    const uint8_t *p0 = (const uint8_t *)e0.ptr + futab[us].offset;
+                    size_t lim = (size_t)(e0.size - futab[us].offset);
+                    if (lim > 192u) lim = 192u;
+                    int any = 0;
+                    for (size_t q = 0; q + 4u <= lim; q += 4u) {
+                        uint32_t v; memcpy(&v, p0 + q, 4u);
+                        if (v) { any = 1; break; }
+                    }
+                    if (!any) {
+                        char s[768];
+                        nm1060_scan_nonzero(fubuf_tok[us], s, sizeof(s));
+                        fprintf(stderr, "nm-g1060: scan draw#%u fslot%u off=%zu zero192: %s\n",
+                                nm1058_this, us, futab[us].offset, s);
+                    }
+                }
+                for (uint32_t us = 0u; us < 4u; us++) {
+                    if (!vubufs[us]) continue;
+                    struct NmM1ResEntry e0;
+                    if (!nm_m1_find_entry(vubuf_tok[us], &e0) || !e0.ptr ||
+                        vutab[us].offset >= e0.size) continue;
+                    const uint8_t *p0 = (const uint8_t *)e0.ptr + vutab[us].offset;
+                    size_t lim = (size_t)(e0.size - vutab[us].offset);
+                    if (lim > 192u) lim = 192u;
+                    int any = 0;
+                    for (size_t q = 0; q + 4u <= lim; q += 4u) {
+                        uint32_t v; memcpy(&v, p0 + q, 4u);
+                        if (v) { any = 1; break; }
+                    }
+                    if (!any) {
+                        char s[768];
+                        nm1060_scan_nonzero(vubuf_tok[us], s, sizeof(s));
+                        fprintf(stderr, "nm-g1060: scan draw#%u vslot%u off=%zu zero192: %s\n",
+                                nm1058_this, us, vutab[us].offset, s);
+                    }
+                }
             }
         }
     }

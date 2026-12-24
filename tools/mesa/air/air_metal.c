@@ -4251,6 +4251,22 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS - device->ubo_base);
             return -1;
          }
+         {
+            /* gl1060 diagnostic: which constant-buffer binding/offset reaches bind_stage. */
+            static unsigned nm1060_ubdbg;
+            if (nm1060_ubdbg < 48u && r->index <= 4u) {
+               nm1060_ubdbg++;
+               const struct rwa_buffer_bind *tb =
+                  (table && table_count && r->index < table_count) ? &table[r->index] : NULL;
+               fprintf(stderr, "air-g1060: bind %s idx=%u rsize=%llu boff=%zu bsize=%zu bptr=%p tbuf=%p toff=%zu\n",
+                       stage == PIPE_SHADER_FRAGMENT ? "fs" :
+                       stage == PIPE_SHADER_VERTEX ? "vs" : "??",
+                       r->index, (unsigned long long)r->size, boffset,
+                       b ? (size_t)b->size : (size_t)0, (void *)b,
+                       tb ? (void *)tb->buffer : NULL,
+                       tb ? (size_t)tb->offset : (size_t)0);
+            }
+         }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
           * AN OFFSET THIS GPU CANNOT FETCH FROM, served rather than refused.
