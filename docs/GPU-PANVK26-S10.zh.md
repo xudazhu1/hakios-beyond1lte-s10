@@ -271,7 +271,33 @@
   - `HakiosMetal`：14 MB，SHA-256 `5d8be89b73a35fede898bb494bd698242614f5b366a6b2813fb61e558a986c28`
   - `gl1090-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1090-base.tar`，SHA-256 `8938ca4ab3f43fa7a78a8602ce33893b4ae3d918fa83db91a245ac7be5c6d66f`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1090.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `bac29d28a7f506a2eb9b7d57e65622b4769ff48deaeb7e7fed899dddcba7ce36`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1090 CHECKS PASSED`），待实机验证未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1090 CHECKS PASSED`）。
+- **实机验证（未打 tag，止损封存路线 B）**：
+  - 表现与 `gl1088` 类似：流畅度再次大幅飙升，但仍大面积拖影/黑底。证实问题位于 `mapple_gpu_mali` 在 Valhall v9 (`PAN_ARCH=9`) 与 Bifrost v7 (`PAN_ARCH=7`) 的深层渲染路径差异，继续逐项修渲染 bug 投入产出比过低。
+  - **决策**：止损封存路线 A（`bootable-gl1083`）与路线 B（`bootable-gl1089`），切回仓库本地成熟的 **AIR + 原生 Metal**（`bootable-gl1077`）作为基底，将路线 B 验证出的高帧率优化经验直接移植过来。
+
+---
+
+## 15. 路线 A / 路线 B 实战总结与可复用 60 FPS 优化笔记
+
+本次调研虽然未直接采用路线 A/B 成品，但在实机（Galaxy S10 / Exynos 9820 / Mali-G76 MP12 / Bifrost v7 / iOS 16.5）上沉淀出 **5 条直接可复用到本地 AIR + 原生 Metal（Mesa Gallium Panfrost）的高价值经验**：
+
+1. **Bifrost v7 (`PAN_ARCH <= 7`) 索引缓冲 `u_vbuf_get_minmax_index()` 隐式 flush 是最大帧率杀手（22 fps → 60 fps）**：
+   - Valhall v9 (`PAN_ARCH >= 9`) 硬件支持 IDVS，完全不走 `panfrost_get_index_buffer_bounded()`；
+   - Bifrost v7 每次索引绘制都会调 `u_vbuf_get_minmax_index()` → `pipe->buffer_map()` → `panfrost_flush_writer()`，把正在组装的 render pass 强行切碎成大量小 batch，直接把桌面帧率压死在 20–36 fps；
+   - **解法**：对持久映射（CPU 写入、未被 GPU 写入）的索引缓冲，在 `prepare_draw()` 之前直接从 `bo->ptr.cpu` 扫描 `(min_index, max_index)`（跳过 `primitive_restart` 索引）并置 `index_bounds_valid = true`，零 `buffer_map` / 零 flush，帧率实测直接从 22–43 fps 飙升至 **43–60 FPS**，且 `backboardd` CPU 降至 23%–43%。
+2. **Bifrost v7 `panfrost_upload_ssbo_sysval()` 误把所有只读 SSBO 标进 `ctx->writers`**：
+   - Mesa 原生 `panfrost_set_shader_buffers()` 忽略了 `writable_bitmask`，`panfrost_upload_ssbo_sysval()` 对所有 SSBO 无脑调 `panfrost_batch_write_rsrc()`；
+   - 当 CoreAnimation 的大 ring buffer 同时作为顶点 SSBO 和索引缓冲时，只读顶点缓冲被误标进 `ctx->writers`，导致后续读索引时疯狂触发 `panfrost_flush_writer()`；
+   - **解法**（见 `0018-panfrost-ssbo-readonly-tracking.patch`）：保存 `ctx->ssbo_writable[shader]`，只读 SSBO 调 `panfrost_batch_read_rsrc()`，仅真正可写 SSBO 调 `panfrost_batch_write_rsrc()`。
+3. **Bifrost v7 持久映射索引缓冲不可用 `pan_minmax_cache`**：
+   - CPU 直接通过持久映射指针改写动态环缓冲内容时，不会走 `pipe->buffer_map`/`buffer_subdata`，`pan_minmax_cache_invalidate()` 永远不会触发，必须对 `PIPE_RESOURCE_FLAG_MAP_PERSISTENT` 禁用 `pan_minmax_cache`（否则命中旧范围导致顶点截断）。
+4. **`HakiosMali` 零内核改动下的三项关键同步语义**：
+   - `kMaliSubmitWritten (1u << 31)` 与 `kMaliSubmitSampled (1u << 30)` 必须准确标记在 `bo_handles` 高位，否则要么跨进程 IOSurface seed 不更新、要么只读采样误更新 `maliSeq` 拖慢显示；
+   - `userptr`（`kHakiosMaliUserMemory`）在非一致性 Mali-G76 上被 `HakiosMali::submit()`/`waitBO()` 跳过，必须由用户态在提交前/等待后调 `kHakiosMaliSync` 维护 CPU D-cache；
+   - `fb_rt=1` 将渲染线程设为 XNU real-time，与 `kern.hakios.bind_cpu` 互斥（`sched_prim.c:4647`），只能绑非 real-time 的后台编码线程。
+5. **驱动轻量化与冷启收益**：
+   - 去掉 Vulkan/SPIR-V/LLVM 运行时转译层，直接 `AIR → NIR → Gallium Panfrost` 可将 `backboardd` GPU 初始化从 ~1950 ms 压缩至 ~100 ms，驱动体积从 40 MB 压缩至 ~14 MB。
 
 
 
@@ -279,3 +305,14 @@
 
 
 
+
+## 16. gl1091：切回本地 AIR + 原生 Metal 基底的首版优化
+
+- 基底：ootable-gl1077（ir_metal.c + hakiosmetal_air.m + Mesa 25.0.7 libhakiosair.dylib），路线 A/B 封存。
+- 改动 1：	ools/mesa/panfrost-ssbo-readonly.patch——panfrost_set_shader_buffers() 保存 writable_bitmask，panfrost_upload_ssbo_sysval() 只对真正可写 SSBO 调 panfrost_batch_write_rsrc()，只读改 panfrost_batch_read_rsrc()，避免只读缓冲进入 ctx->writers 触发 panfrost_flush_writer()。
+- 改动 2：cmdline 把 metal_profile=1 换为 b_zc=1（零拷贝扫描输出池），520 B，cp=6 仅 1 次。
+- 打包脚本：scripts/pack-gl1091.sh。
+- libhakiosair.dylib 11,001,848 B，SHA-256 cf63b8a3d5032da5297e762eddd9fe91ee4ef5704c5a4fd9536b97ed7a718061。
+- base：oot-beyond1lte-batt-c8-gpu-gl1091-base.tar，SHA-256 541020d07645e34eb4acb97f77d1b539b97ab71fd171fccd7a1e2f0761dd6f27（614 条目仅替换 libhakiosair）。
+- 镜像：oot-beyond1lte-batt-c8-gpu-gl1091.tar，SHA-256 97ec005befb9e26d57d4b5538b7baa92f1dd94224d63a07f3daf35479bf83ace；内核沿用 gl1077，SHA-256 1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4。
+- 状态：待实机验证（渲染完整性、流畅度、fb_zc 是否正常）；确认可开机前不打 tag。
