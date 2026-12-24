@@ -395,6 +395,13 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
             snprintf(di->last_error, sizeof(di->last_error),
                      "rwa_texture_create(%ux%u fmt=%u): %s", (unsigned)width,
                      (unsigned)height, (unsigned)pixel_format, e);
+            static unsigned nm1072_texfail;
+            if (nm1072_texfail < 16u) {
+                nm1072_texfail++;
+                fprintf(stderr, "nm-g1072: texture_create FAIL kind=%u %ux%u fmt=%u stride=%u layout=%u: %s\n",
+                        (unsigned)kind, (unsigned)width, (unsigned)height,
+                        (unsigned)pixel_format, (unsigned)stride_bytes, (unsigned)layout, e);
+            }
         }
     }
     if (!tex) {

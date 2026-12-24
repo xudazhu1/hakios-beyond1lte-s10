@@ -41083,6 +41083,29 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                               NmV2Device *dev = nullptr) {
     char errBuf[384];
     const char *detail = nm_v2_fetch_dev_err(dev, errBuf, sizeof(errBuf));
+    /* gl1072: put the first 16 texture-allocation refusals into the serial log too;
+     * nm_v2_oslog_err alone does not reach the UART. The pso/texture failures seen as
+     * backboardd "[Metal] Failed to allocate MTLTexture" were invisible until then. */
+    {
+        static unsigned nm1072_nil_n;
+        if (nm1072_nil_n < 16u) {
+            nm1072_nil_n++;
+            fprintf(stderr, "nm-g1072: %s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx%s%s)\n",
+                    method, reason, rc,
+                    (unsigned long)(desc ? desc.pixelFormat : 0),
+                    (unsigned)nmFmt,
+                    (unsigned long)(desc ? desc.textureType : 0),
+                    (unsigned long)(desc ? desc.width : 0),
+                    (unsigned long)(desc ? desc.height : 0),
+                    (unsigned long)(desc ? desc.mipmapLevelCount : 0),
+                    (unsigned long)(desc ? desc.arrayLength : 0),
+                    (unsigned long)(desc ? desc.sampleCount : 0),
+                    (unsigned long)(desc ? desc.storageMode : 0),
+                    (unsigned long)(desc ? desc.usage : 0),
+                    detail[0] ? " detail=" : "",
+                    detail);
+        }
+    }
     nm_v2_oslog_err("%s -> nil (%s rc=%d mtlFmt=%lu nmFmt=%u type=%lu %lux%lu mips=%lu arr=%lu samp=%lu storage=%lu usage=0x%lx%s%s)",
                     method, reason, rc,
                     (unsigned long)(desc ? desc.pixelFormat : 0),

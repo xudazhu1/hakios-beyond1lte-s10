@@ -1,3 +1,7 @@
 # gl1047: NativeMetal only for the window server and the settings probe
+# gl1072: PosterBoard and its wallpaper extensions (AegirPoster) need the device to
+# render the lock-screen wallpaper without hanging/aborting every 10 seconds.
 backboardd
 metal_test
+PosterBoard
+AegirPoster
