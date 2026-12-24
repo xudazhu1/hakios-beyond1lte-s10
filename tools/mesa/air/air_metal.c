@@ -5068,6 +5068,84 @@ simple_fullscreen_vertex_shader(const struct nir_shader_compiler_options *option
    return b.shader;
 }
 
+/* gl1063 probes: a texture-only FS (no varying inputs) and a varying-only
+ * VS/FS pair, to separate "FS samples a texture" from "VS/FS link varyings". */
+static nir_shader *
+texonly_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texonly");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 3;
+   tex->sampler_index = 0;
+   tex->coord_components = 2;
+   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
+                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&nb, &tex->instr);
+   nir_store_var(&nb, out,
+                 nir_vec4(&nb, nir_channel(&nb, &tex->def, 0), nir_channel(&nb, &tex->def, 1),
+                          nir_channel(&nb, &tex->def, 2), nir_imm_float(&nb, 1.0f)),
+                 0xf);
+   nb.shader->num_inputs = 0;
+   nb.shader->num_outputs = 1;
+   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
+   return nb.shader;
+}
+
+static nir_shader *
+fullscreen_varying_vertex_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsvarvs");
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "v0");
+   pos->data.location = VARYING_SLOT_POS; pos->data.driver_location = 0;
+   var->data.location = VARYING_SLOT_VAR0; var->data.driver_location = 1;
+   var->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
+   nir_def_init(&vin->instr, &vin->def, 1, 32);
+   nir_builder_instr_insert(&b, &vin->instr);
+   nir_def *vid = &vin->def;
+   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
+   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
+   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_store_var(&b, pos,
+                 nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   nir_store_var(&b, var,
+                 nir_vec4(&b, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f),
+                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   b.shader->num_inputs = 0;
+   b.shader->num_outputs = 2;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+varying_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "varonly");
+   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec4_type(), "v0");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.driver_location = 0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+   nir_store_var(&nb, out, nir_load_var(&nb, in), 0xf);
+   nb.shader->num_inputs = 1;
+   nb.shader->num_outputs = 1;
+   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
+   return nb.shader;
+}
+
 /* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
 static bool
 mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size)
@@ -7682,24 +7760,34 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1062 probe: replace both stages of the fixed pipeline with the simplest
-    * shaders that must draw something: a gl_VertexID full-screen square and a
-    * constant magenta fragment. render->vinfo/render->finfo (bindings and the
-    * vertex elements already built above) are kept untouched. */
+   /* gl1063 probe ladder on the fixed pipeline only. In the recorded run the
+    * 2nd fixed_frag creation is drawn as bundle draw#2, the 4th as draw#5 and
+    * the 6th as draw#8, the three draws the stub reads back before luma_boost:
+    *   #2 -> original VS + solid magenta FS  (does the original VS rasterise?)
+    *   #4 -> gl_VertexID fullscreen VS + texonly FS (tex3@(0.5,0.5), no varying)
+    *   #6 -> gl_VertexID varying VS VAR0=(0,1,0,1) + varying-only FS
+    * every other fixed_frag creation -> fullscreen VS + solid magenta FS. */
    if (render->finfo.entry_point != NULL &&
        strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-      bool replaced_vs = false;
-      fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
-      if (vs != NULL && render->vinfo.entry_point != NULL &&
-          strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc") == 0) {
+      static unsigned nm1063_seq;
+      nm1063_seq++;
+      if (nm1063_seq == 2u) {
+         fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
+         fprintf(stderr, "air-g1063: fixed#2 test1 original VS + solid magenta FS\n");
+      } else if (nm1063_seq == 4u) {
+         fs = texonly_fragment_shader(device->nir_options);
          vs = simple_fullscreen_vertex_shader(device->nir_options);
-         replaced_vs = true;
-      }
-      static unsigned nm1062_told;
-      if (nm1062_told < 8u) {
-         nm1062_told++;
-         fprintf(stderr, "air-g1062: fixed_frag_lph_cph -> solid magenta FS%s\n",
-                 replaced_vs ? "; fixed_vert_lph_spc -> constant fullscreen VS (vinfo/vstate kept)" : "");
+         fprintf(stderr, "air-g1063: fixed#4 test2 gl_VertexID fullscreen VS + texonly FS (tex3@(0.5,0.5) f32)\n");
+      } else if (nm1063_seq == 6u) {
+         fs = varying_fragment_shader(device->nir_options);
+         vs = fullscreen_varying_vertex_shader(device->nir_options);
+         fprintf(stderr, "air-g1063: fixed#6 test3 gl_VertexID VARYING VS (VAR0=0,1,0,1) + varying-only FS\n");
+      } else {
+         fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
+         if (vs != NULL && render->vinfo.entry_point != NULL &&
+             strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc") == 0)
+            vs = simple_fullscreen_vertex_shader(device->nir_options);
+         fprintf(stderr, "air-g1063: fixed#%u default solid magenta + fullscreen VS\n", nm1063_seq);
       }
    }
 
@@ -9055,35 +9143,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          }
          if (!keep)
             hide_big = true;
-      }
-      /* gl1062 diagnostic: fixed_frag#1 clears the bound framebuffer green and is
-       * skipped (tests clear + framebuffer + readback); fixed_frag#2 clears blue and
-       * still draws the constant magenta full-screen probe (tests rasterisation /
-       * FS output / blend into the attachment). Pre-luma then reads magenta, blue or
-       * zero and tells which stage is broken. */
-      {
-         static unsigned nm1062_fixed_n;
-         if (render->finfo.entry_point != NULL &&
-             strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-            nm1062_fixed_n++;
-            union pipe_color_union cc;
-            memset(&cc, 0, sizeof(cc));
-            if (nm1062_fixed_n == 1u) {
-               cc.f[0] = 0.0f; cc.f[1] = 1.0f; cc.f[2] = 0.0f; cc.f[3] = 1.0f;
-               pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &cc, 0.0, 0u);
-               hide_big = true;
-               fprintf(stderr, "air-g1062: fixed#1 pass %ux%u vp=(%g,%g,%g,%g): clear GREEN + skip draw\n",
-                       w, h, vp_x, vp_y, vp_w, vp_h);
-            } else if (nm1062_fixed_n == 2u) {
-               cc.f[0] = 0.0f; cc.f[1] = 0.0f; cc.f[2] = 1.0f; cc.f[3] = 1.0f;
-               pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &cc, 0.0, 0u);
-               fprintf(stderr, "air-g1062: fixed#2 pass %ux%u vp=(%g,%g,%g,%g) prim=%d verts=%u: clear BLUE + draw magenta solid fullscreen\n",
-                       w, h, vp_x, vp_y, vp_w, vp_h, (int)prim, draw->vertex_count);
-            } else if (nm1062_fixed_n <= 4u) {
-               fprintf(stderr, "air-g1062: fixed#%u pass %ux%u vp=(%g,%g,%g,%g) prim=%d verts=%u: normal draw\n",
-                       nm1062_fixed_n, w, h, vp_x, vp_y, vp_w, vp_h, (int)prim, draw->vertex_count);
-            }
-         }
       }
       if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);

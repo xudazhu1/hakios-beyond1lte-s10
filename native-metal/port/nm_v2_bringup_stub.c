@@ -3853,7 +3853,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
      * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
      * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
-    if ((nm1058_this == 2u || nm1058_this == 5u || nm1058_this == 8u) &&
+    if ((nm1058_this <= 6u || nm1058_this == 8u) &&
         ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
         struct NmM1ResEntry ce;
         if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&
