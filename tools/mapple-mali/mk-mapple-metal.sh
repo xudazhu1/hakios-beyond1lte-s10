@@ -78,6 +78,7 @@ done < "$OUT/lib/mesa-libs.txt"
 	-framework IOKit -framework QuartzCore -framework CoreGraphics \
 	-o "$OUT/HakiosMetal"
 
+cp "$OUT/HakiosMetal" "$OUT/HakiosMetal.unstripped"
 "$STRIP" -x "$OUT/HakiosMetal"
 
 echo "=== [4/4] Verify HakiosMetal bundle ==="
