@@ -56,6 +56,7 @@ struct hk_mali_surface {
 };
 struct hk_mali_user_memory { uint64_t address, size; uint32_t handle, flags; };
 struct hk_mali_sync { uint32_t handle, flags; uint64_t offset, size; };
+struct hk_mali_written { uint32_t handle, surface; };
 struct hk_mali_wait { uint64_t seq; int64_t timeout_ns; };
 
 #define HK_MAX_BOS      4096
@@ -64,8 +65,12 @@ struct hk_mali_wait { uint64_t seq; int64_t timeout_ns; };
 struct hk_bo_info {
     bool active;
     bool imported;
+    bool is_userptr;
     uint32_t create_flags;
+    uint32_t surface_id;
     uint64_t gpu_va;
+    uint64_t size;
+    uint64_t last_seq;
     uint32_t plane_offset;
 };
 
@@ -304,8 +309,12 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
             c->bos[req.handle] = (struct hk_bo_info){
                 .active = true,
                 .imported = true,
+                .is_userptr = false,
                 .create_flags = VGPU_BO_NOEXEC,
+                .surface_id = imp->surface_id,
                 .gpu_va = off.offset,
+                .size = sz,
+                .last_seq = 0,
                 .plane_offset = plane_off,
             };
             pthread_mutex_unlock(&c->lock);
@@ -338,8 +347,12 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
             c->bos[req.handle] = (struct hk_bo_info){
                 .active = true,
                 .imported = true,
+                .is_userptr = true,
                 .create_flags = VGPU_BO_NOEXEC,
+                .surface_id = 0,
                 .gpu_va = off.offset,
+                .size = u->size,
+                .last_seq = 0,
                 .plane_offset = 0,
             };
             pthread_mutex_unlock(&c->lock);
@@ -365,6 +378,35 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
 
     case VGPU_SEL_SUBMIT: {
         struct vgpu_submit *s = arg;
+        /* HakiosMali::submit() skips userptr BOs (cached user memory); clean their
+         * CPU D-cache lines to DRAM before the non-coherent Mali-G76 reads them. */
+        const uint32_t *hs = (const uint32_t *)(uintptr_t)s->bo_handles;
+        uint32_t up_handles[64];
+        uint64_t up_sizes[64];
+        uint32_t up_count = 0;
+        if (hs && s->bo_handle_count > 0) {
+            pthread_mutex_lock(&c->lock);
+            for (uint32_t i = 0; i < s->bo_handle_count; i++) {
+                uint32_t h = hs[i];
+                if (h > 0 && h <= HK_MAX_BOS && c->bos[h].active && c->bos[h].is_userptr && c->bos[h].size > 0) {
+                    if (up_count < 64) {
+                        up_handles[up_count] = h;
+                        up_sizes[up_count] = c->bos[h].size;
+                        up_count++;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&c->lock);
+            for (uint32_t i = 0; i < up_count; i++) {
+                struct hk_mali_sync sy = {
+                    .handle = up_handles[i],
+                    .flags = 0,
+                    .offset = 0,
+                    .size = up_sizes[i],
+                };
+                (void)hk_call(c->conn, HK_MALI_SYNC, &sy, sizeof sy);
+            }
+        }
         struct hk_drm_panfrost_submit req;
         memset(&req, 0, sizeof req);
         req.jc = s->jc;
@@ -375,6 +417,15 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
         if (r != 0) return r;
         uint64_t seq = req.jc;
         s->seq = (uint32_t)seq;
+        if (up_count > 0 && seq != 0) {
+            pthread_mutex_lock(&c->lock);
+            for (uint32_t i = 0; i < up_count; i++) {
+                uint32_t h = up_handles[i];
+                if (c->bos[h].active && c->bos[h].is_userptr)
+                    c->bos[h].last_seq = seq;
+            }
+            pthread_mutex_unlock(&c->lock);
+        }
         if (s->out_sync > 0 && s->out_sync <= HK_MAX_SYNCOBJS) {
             pthread_mutex_lock(&c->lock);
             if (c->syncs[s->out_sync].active) {
@@ -393,7 +444,21 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
             .pad = 0,
             .timeout_ns = abs_mono_to_rel_ns(w->timeout_ns),
         };
-        return hk_call(c->conn, HK_PANFROST_WAIT_BO, &req, sizeof req);
+        int r = hk_call(c->conn, HK_PANFROST_WAIT_BO, &req, sizeof req);
+        if (r == 0 && w->handle > 0 && w->handle <= HK_MAX_BOS) {
+            uint64_t up_sz = 0;
+            pthread_mutex_lock(&c->lock);
+            if (c->bos[w->handle].active && c->bos[w->handle].is_userptr && c->bos[w->handle].last_seq != 0) {
+                up_sz = c->bos[w->handle].size;
+                c->bos[w->handle].last_seq = 0;
+            }
+            pthread_mutex_unlock(&c->lock);
+            if (up_sz > 0) {
+                struct hk_mali_sync sy = { .handle = w->handle, .flags = 0, .offset = 0, .size = up_sz };
+                (void)hk_call(c->conn, HK_MALI_SYNC, &sy, sizeof sy);
+            }
+        }
+        return r;
     }
 
     case VGPU_SEL_MADVISE: {
@@ -504,6 +569,9 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
             };
             int r = hk_call(c->conn, HK_MALI_WAIT, &w, sizeof w);
             if (r != 0) return r;
+            uint32_t inv_h[64];
+            uint64_t inv_sz[64];
+            uint32_t inv_n = 0;
             pthread_mutex_lock(&c->lock);
             for (uint32_t i = 0; i < sw->count_handles; i++) {
                 uint32_t h = hs[i];
@@ -513,7 +581,20 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
                     c->syncs[h].seq = 0;
                 }
             }
+            for (uint32_t h = 1; h <= HK_MAX_BOS && inv_n < 64; h++) {
+                if (c->bos[h].active && c->bos[h].is_userptr &&
+                    c->bos[h].last_seq != 0 && c->bos[h].last_seq <= max_seq) {
+                    inv_h[inv_n] = h;
+                    inv_sz[inv_n] = c->bos[h].size;
+                    c->bos[h].last_seq = 0;
+                    inv_n++;
+                }
+            }
             pthread_mutex_unlock(&c->lock);
+            for (uint32_t i = 0; i < inv_n; i++) {
+                struct hk_mali_sync sy = { .handle = inv_h[i], .flags = 0, .offset = 0, .size = inv_sz[i] };
+                (void)hk_call(c->conn, HK_MALI_SYNC, &sy, sizeof sy);
+            }
             sw->first_signaled = 0;
             return 0;
         }
@@ -548,9 +629,36 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
     case VGPU_SEL_JM_CTX_DESTROY:
         return 0;
 
+    case VGPU_SEL_SURFACE_DAMAGE: {
+        struct vgpu_surface_damage *sd = arg;
+        const struct vgpu_damage_rect *rects = (const struct vgpu_damage_rect *)(uintptr_t)sd->rects;
+        if (!rects || sd->count == 0) return 0;
+        uint32_t n = sd->count > 16 ? 16 : sd->count;
+        uint32_t hs[16], sids[16];
+        uint32_t matched = 0;
+        pthread_mutex_lock(&c->lock);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t sid = rects[i].surface_id;
+            if (!sid) continue;
+            for (uint32_t h = 1; h <= HK_MAX_BOS; h++) {
+                if (c->bos[h].active && c->bos[h].imported && !c->bos[h].is_userptr && c->bos[h].surface_id == sid) {
+                    hs[matched] = h;
+                    sids[matched] = sid;
+                    matched++;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&c->lock);
+        for (uint32_t i = 0; i < matched; i++) {
+            struct hk_mali_written wr = { .handle = hs[i], .surface = sids[i] };
+            (void)hk_call(c->conn, HK_MALI_WRITTEN, &wr, sizeof wr);
+        }
+        return 0;
+    }
+
     case VGPU_SEL_SUBMIT_BATCH:
     case VGPU_SEL_SURFACE_PROMISE:
-    case VGPU_SEL_SURFACE_DAMAGE:
     default:
         return -ENOTSUP;
     }

@@ -192,7 +192,28 @@
   - `HakiosMetal`：14 MB，SHA-256 `4f12fe2ae6becd834b3fd3c9f687469c159ceeec98afa55a35ebe9feb9f9d3f6`
   - `gl1086-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1086-base.tar`，SHA-256 `e6c027e0963488a79d8906d210e270d092bbd57acc5e51ebe131214586719087`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1086.tar`（44,574,720 字节），SHA-256 `5ad2e34223121e3076068d2120e0f68fbce7a95bffa095b54dfddb8f311f8d6a`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1086 CHECKS PASSED`），待实机确认未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1086 CHECKS PASSED`）。
+- **实机验证（`logs/usb-console-bl0001086.txt` 第 9563–21401 行，已打双仓 `bootable-gl1086` 标签：`4d2b9f5` / `27be4b5`）**：
+  - 首次成功进入桌面，全程 **0 次崩溃、0 次 GPU/MMU fault**，滑动帧率 22–44 fps（峰值 52 fps）。
+  - 问题：桌面渲染大面积元素缺失（“缺斤少两”）。源码定位为两个根因：
+    1. `vmg_screen.c:629` 将页对齐 `newBufferWithBytesNoCopy:` 导入为 `userptr` BO 并假设内核维护缓存一致性，而 `HakiosMali::submit()` / `waitBO()` 明确跳过 `b->user`（`hakios.mali.cpp:743,876,1061`），导致 `vgpu_hakios.c` 提交前未调 `kHakiosMaliSync` 刷 CPU D-cache，非一致性 Mali-G76 从 DRAM 读到旧/零数据；
+    2. `VGPU_SEL_SURFACE_DAMAGE` 返回 `-ENOTSUP`，导致跨进程写入 IOSurface 时未调 `kHakiosMaliWritten` 更新 seed，`vmg_exec.c:657` 误判内容未变而跳过拷贝。
+
+---
+
+## 11. `gl1087`：修复 `vgpu_hakios.c` 的 `userptr` D-cache 双向同步与 `SURFACE_DAMAGE` → `HK_MALI_WRITTEN`
+
+- 改动：
+  - 修改 `tools/mapple-mali/vgpu_hakios.c`：
+    - `hk_bo_info` 记录 `is_userptr`、`size`、`surface_id`、`last_seq`；
+    - `VGPU_SEL_SUBMIT` 在调用 `HK_PANFROST_SUBMIT` 前对 `bo_handles` 中所有 `is_userptr` BO 调用 `HK_MALI_SYNC`（clean + invalidate 到 DRAM），并在 `VGPU_SEL_WAIT_BO` / `VGPU_SEL_SYNCOBJ_WAIT` 完成后对对应 `is_userptr` BO 再次 `HK_MALI_SYNC` invalidate CPU cache；
+    - 实现 `VGPU_SEL_SURFACE_DAMAGE`：按 `surface_id` 查表调用 `HK_MALI_WRITTEN (0x79)` 触发 `MiniIOSurfaceWritten()` 更新 seed。
+  - 新增打包脚本 `scripts/pack-gl1087.sh`。
+- 产物与校验：
+  - `HakiosMetal`：14 MB，SHA-256 `a3375689ca73eb5f86506b9145acc983938608e630580248127bab9e491d9d12`
+  - `gl1087-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1087-base.tar`，SHA-256 `c076a898cb5d9b74946225074572a7e1ee7204b06fcc9e729bf84b39a9fd5e7e`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1087.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `a397ddd5ab839f43cf975164df4a89047946b87c138d0c91ef2c5e18fee11d23`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1087 CHECKS PASSED`），待实机验证未打 tag。
 
 
 
