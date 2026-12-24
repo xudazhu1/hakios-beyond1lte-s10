@@ -5204,6 +5204,75 @@ texcoord_fragment_shader(const struct nir_shader_compiler_options *options)
    return nb.shader;
 }
 
+/* gl1066 diagnostic: fullscreen VS providing the five varyings the original
+ * fixed_frag_lph_cph FS declares (texcoord0A/1A/0B/1B vec2 at VAR0..3, color
+ * vec4 at VAR4), all constant, so the original FS can be tested without the
+ * original VS's attribute/varying delivery in the chain. */
+static nir_shader *
+fullscreen_orig_varyings_vertex_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsorigvs");
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS; pos->data.driver_location = 0;
+   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
+   nir_def_init(&vin->instr, &vin->def, 1, 32);
+   nir_builder_instr_insert(&b, &vin->instr);
+   nir_def *vid = &vin->def;
+   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
+   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
+   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
+   nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   for (unsigned i = 0; i < 4u; i++) {
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "vt");
+      v->data.location = VARYING_SLOT_VAR0 + i;
+      v->data.driver_location = 1u + i;
+      v->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_store_var(&b, v, nir_vec2(&b, nir_imm_float(&b, 0.5f), nir_imm_float(&b, 0.5f)), 0x3);
+   }
+   nir_variable *col = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "vcol");
+   col->data.location = VARYING_SLOT_VAR4;
+   col->data.driver_location = 5;
+   col->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_store_var(&b, col, nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f), 0xf);
+   b.shader->num_inputs = 0;
+   b.shader->num_outputs = 6;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* gl1066 diagnostic: same sample as directtex but with a 16-bit NIR tex result
+ * (dest_type float16) converted by f2f32, mirroring the original AIR FS. */
+static nir_shader *
+texf16_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texf16");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float16;
+   tex->texture_index = 3;
+   tex->sampler_index = 0;
+   tex->coord_components = 2;
+   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
+                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
+   nir_def_init(&tex->instr, &tex->def, 4, 16);
+   nir_builder_instr_insert(&nb, &tex->instr);
+   nir_def *f = nir_f2f32(&nb, &tex->def);
+   nir_store_var(&nb, out,
+                 nir_vec4(&nb, nir_channel(&nb, f, 0), nir_channel(&nb, f, 1),
+                          nir_channel(&nb, f, 2), nir_imm_float(&nb, 1.0f)),
+                 0xf);
+   nb.shader->num_inputs = 0;
+   nb.shader->num_outputs = 1;
+   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
+   mark_tex3_used(nb.shader);
+   return nb.shader;
+}
+
 static nir_shader *
 fullscreen_varying_vertex_shader(const struct nir_shader_compiler_options *options)
 {
@@ -7871,40 +7940,40 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1065 probe matrix on the fixed pipeline only; every fixed_frag draw is
+   /* gl1066 probe matrix on the fixed pipeline only; every fixed_frag draw is
     * cleared to BLUE right before draw_vbo so a probe output never mixes with the
     * previous content. Creation #2 is bundle draw#2, #4 is draw#5, #6 is draw#8:
     *   #2 -> ORIGINAL fixed_vert_lph_spc VS + ORIGINAL fixed_frag_lph_cph FS
-    *         (the real app pipeline, textures_used kept from AIR interface)
-    *   #4 -> gl_VertexID fullscreen VS + direct store of tex3 sample; the probe FS
-    *         now sets textures_used bit 3 (Panfrost reads texture_count from it)
-    *   #6 -> gl_VertexID fullscreen VS VAR0=(0.5,0.5) + varying-coordinate tex3 FS
+    *         (runtime NIR printed once to confirm the FC-specialised shader)
+    *   #4 -> gl_VertexID fullscreen VS + 16-bit tex result sample (float16 -> f2f32)
+    *   #6 -> synthetic fullscreen VS (VAR0..3=(0.5,0.5) vec2, VAR4=(1,1,1,1) vec4)
+    *         + ORIGINAL fixed_frag_lph_cph FS (isolates original FS from original VS)
     * every other fixed_frag creation -> fullscreen VS + solid magenta FS. */
    render->gl1064_probe = 0u;
    if (render->finfo.entry_point != NULL &&
        strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-      static unsigned nm1065_seq;
-      nm1065_seq++;
-      render->gl1064_probe = nm1065_seq;
-      if (nm1065_seq == 2u) {
+      static unsigned nm1066_seq;
+      nm1066_seq++;
+      render->gl1064_probe = nm1066_seq;
+      if (nm1066_seq == 2u) {
          fs = orig_fs;
-         fprintf(stderr, "air-g1065: fixed#2 test1 ORIGINAL fixed_vert_lph_spc VS + ORIGINAL fixed_frag_lph_cph FS (no replacement)\n");
-      } else if (nm1065_seq == 4u) {
-         fs = direct_tex_fragment_shader(device->nir_options);
+         fprintf(stderr, "air-g1066: fixed#2 test1 ORIGINAL fixed_vert_lph_spc VS + ORIGINAL fixed_frag_lph_cph FS (runtime NIR follows)\n");
+         { nir_shader *pfs = fs; nir_print_shader(pfs, stderr); }
+      } else if (nm1066_seq == 4u) {
+         fs = texf16_fragment_shader(device->nir_options);
          vs = simple_fullscreen_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1065: fixed#4 test2 fullscreen VS + direct tex3 sample (textures_used bit3 set)\n");
+         fprintf(stderr, "air-g1066: fixed#4 test2 fullscreen VS + f16 tex3 sample -> f2f32 FS\n");
          { nir_shader *pfs = fs; nir_print_shader(pfs, stderr); }
-      } else if (nm1065_seq == 6u) {
-         fs = texcoord_fragment_shader(device->nir_options);
-         vs = fullscreen_texcoord_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1065: fixed#6 test3 fullscreen VS VAR0=(0.5,0.5) + texcoord sample FS\n");
-         { nir_shader *pfs = fs; nir_print_shader(pfs, stderr); }
+      } else if (nm1066_seq == 6u) {
+         fs = orig_fs;
+         vs = fullscreen_orig_varyings_vertex_shader(device->nir_options);
+         fprintf(stderr, "air-g1066: fixed#6 test3 synthetic varying VS (VAR0..3=0.5,0.5 VAR4=1) + ORIGINAL fixed_frag_lph_cph FS\n");
       } else {
          fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
          if (vs != NULL && render->vinfo.entry_point != NULL &&
              strcmp(render->vinfo.entry_point, "fixed_vert_lph_spc") == 0)
             vs = simple_fullscreen_vertex_shader(device->nir_options);
-         fprintf(stderr, "air-g1065: fixed#%u default solid magenta + fullscreen VS\n", nm1065_seq);
+         fprintf(stderr, "air-g1066: fixed#%u default solid magenta + fullscreen VS\n", nm1066_seq);
       }
    }
 
@@ -9261,19 +9330,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          if (!keep)
             hide_big = true;
       }
-      /* gl1065 diagnostic: clear every fixed_frag_lph_cph draw's target to BLUE
+      /* gl1066 diagnostic: clear every fixed_frag_lph_cph draw's target to BLUE
        * immediately before drawing so the probe output is unambiguous. */
       if (render->finfo.entry_point != NULL &&
           strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-         static unsigned nm1065_clears;
+         static unsigned nm1066_clears;
          union pipe_color_union blue;
          memset(&blue, 0, sizeof(blue));
          blue.f[0] = 0.0f; blue.f[1] = 0.0f; blue.f[2] = 1.0f; blue.f[3] = 1.0f;
          pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &blue, 0.0, 0);
-         nm1065_clears++;
-         if (nm1065_clears <= 16u)
-            fprintf(stderr, "air-g1065: clear BLUE before fixed draw#%u probe#%u %ux%u\n",
-                    nm1065_clears, render->gl1064_probe, w, h);
+         nm1066_clears++;
+         if (nm1066_clears <= 16u)
+            fprintf(stderr, "air-g1066: clear BLUE before fixed draw#%u probe#%u %ux%u\n",
+                    nm1066_clears, render->gl1064_probe, w, h);
       }
       if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);

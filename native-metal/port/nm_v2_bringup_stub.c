@@ -3877,11 +3877,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                         }
                     }
                     const uint8_t *c = tmp + (size_t)(h / 2u) * pitch + (size_t)(w / 2u) * 4u;
-                    fprintf(stderr, "nm-g1058: pre-luma draw#%u fs=%s rb mean=%llu,%llu,%llu,%llu maxA=%llu nz=%llu/%llu centre=%u,%u,%u,%u\n",
+                    const uint8_t *c00 = tmp + (size_t)4u * pitch + (size_t)4u * 4u;
+                    const uint8_t *c10 = tmp + (size_t)4u * pitch + (size_t)(w - 5u) * 4u;
+                    const uint8_t *c01 = tmp + (size_t)(h - 5u) * pitch + (size_t)4u * 4u;
+                    const uint8_t *c11 = tmp + (size_t)(h - 5u) * pitch + (size_t)(w - 5u) * 4u;
+                    fprintf(stderr, "nm-g1058: pre-luma draw#%u fs=%s rb mean=%llu,%llu,%llu,%llu maxA=%llu nz=%llu/%llu centre=%u,%u,%u,%u corners=%u,%u,%u,%u|%u,%u,%u,%u|%u,%u,%u,%u|%u,%u,%u,%u\n",
                             nm1058_this, fs_entry ? fs_entry : "?",
                             nn ? sum[0] / nn : 0ull, nn ? sum[1] / nn : 0ull,
                             nn ? sum[2] / nn : 0ull, nn ? sum[3] / nn : 0ull,
-                            maxa, nz, nn, c[0], c[1], c[2], c[3]);
+                            maxa, nz, nn, c[0], c[1], c[2], c[3],
+                            c00[0], c00[1], c00[2], c00[3], c10[0], c10[1], c10[2], c10[3],
+                            c01[0], c01[1], c01[2], c01[3], c11[0], c11[1], c11[2], c11[3]);
                 } else {
                     fprintf(stderr, "nm-g1058: pre-luma draw#%u rb failed: %s\n",
                             nm1058_this, rwhy[0] ? rwhy : "?");
