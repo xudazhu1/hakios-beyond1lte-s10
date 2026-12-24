@@ -68,6 +68,7 @@ found = False
 rebuilt = []
 shub = __import__('os').environ.get('SHUB', '').strip()
 extra_cmd = __import__('os').environ.get('EXTRA_CMDLINE', '').strip()
+override_cmd = __import__('os').environ.get('CMDLINE_OVERRIDE', '').strip()
 loader_path = __import__('os').environ.get('LOADER', '').strip()
 new_loader = open(loader_path, 'rb').read() if loader_path else None
 for name, data in entries:
@@ -79,7 +80,13 @@ for name, data in entries:
             sys.exit('新 loader.efi %d 字节，与基底条目 %d 字节不同：偏移会移动，拒绝打包' % (len(new_loader), len(data)))
         data = new_loader
         print('loader.efi: 替换为 %s（%d 字节，与原条目等长）' % (loader_path, len(data)))
-    if name == b'cmdline':
+    if name == b'cmdline' and override_cmd:
+        orig_len = len(data)
+        if len(override_cmd) > 527:
+            sys.exit('CMDLINE_OVERRIDE exceeds 527 characters (607 boot line less the loader prefix): %d' % len(override_cmd))
+        data = override_cmd.encode('ascii') + b'\0'
+        print('cmdline: override (%d chars)' % len(override_cmd))
+    elif name == b'cmdline':
         orig_len = len(data)
         if b'autounlock=' in data:
             toks = [t for t in data.rstrip(b'\0').decode('ascii').split() if not t.startswith('autounlock=')]
