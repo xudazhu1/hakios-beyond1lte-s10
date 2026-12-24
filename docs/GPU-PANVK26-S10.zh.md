@@ -134,7 +134,29 @@
   - `HakiosMetalVK.dylib`：706,608 字节，SHA-256 `654545c850d0c4e43c205ce846b621aef99b657fed5b68ff0bd97f030c56aa87`
   - `gl1081-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1081-base.tar`，SHA-256 `a9a8748db1553e2c237c14997226d6a7053d19183a7775941d42072e24860412`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1081.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `21b651a759433614a4be355860a1807d7ceffdde786991a5a3e1e7f61130603f`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 528 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1081 CHECKS PASSED`），未打 tag 待实机确认。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 528 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1081 CHECKS PASSED`）。
+- **`gl1081` 实机结果（`logs/usb-console-bl0001081.txt`）**：
+  - **已成功开机进入桌面且动画闪屏彻底消失**，已打双仓基线标签 **`bootable-gl1081`**（主仓 `cf1dd3c` / XNU `a69f504`）。
+  - 实测帧率偏低：桌面滑动 22–38 fps，打开设置/抖音后 9–18 fps；`backboardd` 渲染线程吃满 88%–91% CPU，8 核满载。
+  - 瓶颈：未开 `fb_zc=1`（每帧 11 MB CPU 拷贝 + ≥22 MB EL1 D-cache flush）且编码线程未绑大核。
+
+---
+
+## 8. `gl1082`（已回退）与 `gl1083`：路线 A 提速验证（`fb_zc=1` + 仅编码线程绑大核）
+
+- **`gl1082` 实机失败与回退（`logs/usb-console-bl0001082.txt`）**：
+  - `fb_zc=1` 正常生效（L169），但将 `backboardd` 渲染线程用 `kern.hakios.bind_cpu` 绑定到 `cpu 7` 后，与 `fb_rt=1` 将同一线程设为 XNU real-time 冲突，触发 `sched_prim.c:4647 Assertion failed: thread->bound_processor == PROCESSOR_NULL` panic（L2971–2974）。
+  - 按回退规则双仓 `git reset --hard bootable-gl1081`，未打 tag。
+- **`gl1083` 修复与改动**：
+  - `userland/src/metalvk26/NativeBridgeMetalFrontend.mm`：**仅**在非 real-time 的 `backboardd` 异步编码线程（`native-metal-encode`）入口绑定 M4 大核 `cpu 6`，不再绑定渲染线程（留给 `fb_rt=1` real-time 调度）。
+  - cmdline 将 `metal_profile=1` 替换为 `fb_zc=1`（520 字节 ≤ 528 字节，`cp=6` 仅 1 次），启用 Exynos DPU 零拷贝 write-combined scanout 池。
+  - 新增打包脚本 `scripts/pack-gl1083.sh`。
+- 产物与校验：
+  - `HakiosMetalVK.dylib`：706,608 字节，SHA-256 `70229ae72d93f2fd6132244f7f08a1bbc1d0604288d2f6efac2547a86fc7a3e9`
+  - `gl1083-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1083-base.tar`，SHA-256 `68f65027551a70211a4f13f3b91eb5dc4035f0c8fa073e6f7cb19321a19ecbf1`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1083.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `a6d742d1050748c2afb1507b4f290ccebaa5a965ccd92a6a56612f4ccf273efe`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1083 CHECKS PASSED`），待实机确认未打 tag。
+
 
 
 

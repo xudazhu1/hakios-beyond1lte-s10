@@ -2694,6 +2694,12 @@ static void encodeAdoptReference() {
  if(pthread_getschedparam(reference,&policy,&param) || policy==SCHED_OTHER)return;
  (void)pthread_setschedparam(pthread_self(),policy,&param);
 }
+static void bindBigCoreOnce(int cpu) {
+ thread_local bool bound=false;
+ if(bound)return;
+ bound=true;
+ (void)sysctlbyname("kern.hakios.bind_cpu",nullptr,nullptr,&cpu,sizeof(cpu));
+}
 static EncodeThread &encodeThread() {
  static EncodeThread *thread=[]{
   EncodeThread *t=new EncodeThread;
@@ -2702,6 +2708,7 @@ static EncodeThread &encodeThread() {
   pthread_create(&id,&attr,[](void *arg)->void * {
    EncodeThread &t=*(EncodeThread *)arg;tOnEncodeThread=true;
    pthread_setname_np("native-metal-encode");traceThread(2);
+   if(isRenderServer())bindBigCoreOnce(6);
    std::unique_lock<std::mutex> lock(t.lock);
    for(;;) {
     t.work.wait(lock,[&]{return !t.batches.empty();});
