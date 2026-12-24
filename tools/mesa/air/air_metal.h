@@ -606,6 +606,13 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings 
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
 
+/* Split the wait in two for a caller that overlaps the GPU with its next frame:
+ * rwa_submit flushes what is recorded and keeps the fence without waiting;
+ * rwa_fence_wait waits for that fence (nothing to wait for is success).
+ * rwa_finish stays submit+wait. */
+int rwa_submit(struct rwa_device *device, char *why, size_t why_size);
+int rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size);
+
 /*
  * ---------------------------------------------------------------------------------------
  * Drawing.

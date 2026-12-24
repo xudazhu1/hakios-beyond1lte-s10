@@ -599,6 +599,8 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	int (*submit)(struct rwa_device *, char *, size_t);
+	int (*fence_wait)(struct rwa_device *, char *, size_t);
 } mesa;
 
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
@@ -676,6 +678,9 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_create = dlsym(mesa.handle, "rwa_depth_stencil_create");
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
+	/* optional: a library without them keeps the old synchronous -commit */
+	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
+	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
 		/* rwa_dispatch's arguments changed when textures were added to the contract, so
@@ -959,6 +964,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	 * buffer a draw: one arena, sliced until the next commit's finish, then reused. */
 	id _arena;
 	NSUInteger _arenaUsed, _arenaSize;
+	/* (hakios, async) the arena of the frame in flight (swapped with _arena on submit),
+	 * and the one submitted command buffer whose fence has not been waited for yet. */
+	id _arenaOther;
+	NSUInteger _arenaOtherSize;
+	id _pending;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
@@ -970,6 +980,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 /* (hakios, metal 324) transient storage for -setVertexBytes:/-setFragmentBytes: */
 - (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosArenaReset;
+- (void)hakiosArenaFlip;
+- (BOOL)hakiosAsync;
+- (id)hakiosPending;
+- (void)hakiosSetPending:(id)cb;
+- (BOOL)hakiosWaitFenceForPending:(const char *)why size:(size_t)size;
 @end
 
 /* Declaring the protocol is the gate both assertions in MTLAddDevice read. Done at +load
@@ -1064,6 +1079,8 @@ struct gem_close { uint32_t handle, pad; };
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)recordWork:(HakiosMetalWork *)work;
 - (id)device;
+- (void)hakiosDeliverScheduledOnly;
+- (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why;
 @end
 
 @interface HakiosMetalComputeEncoder : _MTLCommandEncoder
@@ -1492,8 +1509,49 @@ struct gem_close { uint32_t handle, pad; };
 	return _mesa;
 }
 
+/* (hakios, async) submit without waiting and wait later, when the library offers it */
+- (BOOL)hakiosAsync
+{
+	return mesa.submit != NULL && mesa.fence_wait != NULL && getenv("RW_SYNC") == NULL;
+}
+
+- (id)hakiosPending
+{
+	return _pending;
+}
+
+- (void)hakiosSetPending:(id)cb
+{
+	if (cb == _pending)
+		return;
+	[cb retain];
+	[_pending release];
+	_pending = cb;
+}
+
+- (BOOL)hakiosWaitFenceForPending:(const char *)why size:(size_t)size
+{
+	char line[512] = { 0 };
+
+	if (_mesa == NULL || mesa.fence_wait == NULL)
+		return YES;
+	if (mesa.fence_wait(_mesa, line, sizeof(line)) != 0) {
+		if (why != NULL && size > 0)
+			snprintf((char *) why, size, "%s", line);
+		return NO;
+	}
+	return YES;
+}
+
 - (void)dealloc
 {
+	if (_pending != nil) {
+		char why[512] = { 0 };
+
+		(void) [self hakiosWaitFenceForPending:why size:sizeof(why)];
+		[_pending release];
+		_pending = nil;
+	}
 	if (_mesa != NULL) {
 		mesa.device_close(_mesa);
 	}
@@ -3827,6 +3885,20 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	_arenaUsed = 0;
 }
 
+/* (hakios, async) after a submit: the arena just filled belongs to the GPU while it runs;
+ * the next frame fills the other one, so the CPU can encode ahead of the GPU. */
+- (void)hakiosArenaFlip
+{
+	id t = _arena;
+	NSUInteger s = _arenaSize;
+
+	_arena = _arenaOther;
+	_arenaOther = t;
+	_arenaSize = _arenaOtherSize;
+	_arenaOtherSize = s;
+	_arenaUsed = 0;
+}
+
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
  * not supported, and saying otherwise would be a lie Metal would act on. */
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count
@@ -5196,6 +5268,10 @@ enum {
 - (void)commit
 {
 	char why[512] = { 0 };
+	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+	HakiosMetalCommandBuffer *finished = nil;
+	BOOL finishedOK = YES;
+	BOOL deferred = NO;
 
 	_status = RW_CB_COMMITTED;
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
@@ -5406,10 +5482,31 @@ enum {
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
 	 * per draw and made this slower than the CPU renderer.
 	 */
-	if (mesa.finish != NULL) {
+	if ([dev hakiosAsync] && mesa.submit != NULL && mesa.fence_wait != NULL) {
+		/* (hakios, async) One frame in flight: the previous frame's GPU work ran while
+		 * this frame was encoded. Pay its fence, submit this frame without waiting, and
+		 * let the next frame encode into the other arena meanwhile. Its handlers are
+		 * delivered at the end, after this frame is submitted and the arena swapped. */
+		finished = (HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
+		if (finished != nil) {
+			finishedOK = [dev hakiosWaitFenceForPending:why size:sizeof(why)];
+			[dev hakiosSetPending:nil];
+			if (!finishedOK) {
+				[self failWith:why];
+				goto done;
+			}
+		}
+		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
+			goto done;
+		}
+		_status = RW_CB_SCHEDULED;
+		[dev hakiosSetPending:self];
+		deferred = YES;
+	} else if (mesa.finish != NULL) {
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
 		static unsigned long long finish_ns;
-		static unsigned long finished;
+		static unsigned long finish_count;
 		static time_t last_finish;
 		struct timespec f0, f1;
 
@@ -5420,17 +5517,17 @@ enum {
 		rw_trace("commit: finish done");
 		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
 			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
-		finished++;
+		finish_count++;
 		{
 			time_t now = time(NULL);
 
 			if (now != last_finish) {
-				if (last_finish != 0 && finished != 0)
+				if (last_finish != 0 && finish_count != 0)
 					rw_print("commit finish: %lu commits, %llu us each, %llu us total\n",
-					         finished, finish_ns / finished / 1000, finish_ns / 1000);
+					         finish_count, finish_ns / finish_count / 1000, finish_ns / 1000);
 				last_finish = now;
 				finish_ns = 0;
-				finished = 0;
+				finish_count = 0;
 			}
 		}
 	}
@@ -5623,11 +5720,36 @@ done:
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
 	[self hakiosReturnSlot];
-	[((HakiosMetalDevice *) [_queue device]) hakiosArenaReset];
+	if (deferred) {
+		[dev hakiosArenaFlip];
+	} else if ([dev hakiosPending] != nil) {
+		/* an error before this frame was submitted: pay the frame in flight first */
+		char pwhy[512] = { 0 };
+		HakiosMetalCommandBuffer *p =
+			(HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
+		BOOL ok = [dev hakiosWaitFenceForPending:pwhy size:sizeof(pwhy)];
+
+		[dev hakiosSetPending:nil];
+		[p hakiosFinishWithOK:ok why:pwhy];
+		[p release];
+		[dev hakiosArenaFlip];
+	} else {
+		[dev hakiosArenaReset];
+	}
 	rw_trace("commit: slot returned");
-	/* and only then the handlers, so that a handler which makes the next command buffer
-	 * is not waiting for a slot this one still holds */
-	[self hakiosDeliverHandlers];
+	/* (hakios, async) the previous frame is complete; its handlers may make the next
+	 * command buffer, which is safe now: the arena was swapped and the slot returned. */
+	if (finished != nil) {
+		[finished hakiosFinishWithOK:finishedOK why:finishedOK ? "" : why];
+		[finished release];
+	}
+	/* and only then this frame's handlers, so that a handler which makes the next command
+	 * buffer is not waiting for a slot this one still holds */
+	if (deferred) {
+		[self hakiosDeliverScheduledOnly];
+	} else {
+		[self hakiosDeliverHandlers];
+	}
 	rw_trace("commit: handlers delivered");
 }
 
@@ -6747,19 +6869,55 @@ done:
 - (void)waitUntilCompleted
 {
 	char why[512] = { 0 };
+	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 
 	if (_status == RW_CB_ERROR) {
 		return;
 	}
-	if (mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-		rw_print("THE GPU DID NOT FINISH: %s\n", why);
-		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-					  userInfo:@{ NSLocalizedDescriptionKey:
-						      [NSString stringWithUTF8String:why] }] retain];
-		_status = RW_CB_ERROR;
+	if (![dev hakiosAsync]) {
+		if (mesa.finish == NULL) {
+			_status = RW_CB_COMPLETED;
+			return;
+		}
+		if (mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			rw_print("THE GPU DID NOT FINISH: %s\n", why);
+			[_error release];
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						  userInfo:@{ NSLocalizedDescriptionKey:
+							      [NSString stringWithUTF8String:why] }] retain];
+			_status = RW_CB_ERROR;
+			return;
+		}
+		_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
 		return;
 	}
-	_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
+	/* (hakios, async) pay the fence of the submitted frame, whichever one it is */
+	{
+		HakiosMetalCommandBuffer *pending =
+			(HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
+
+		if (pending != nil) {
+			BOOL ok = [dev hakiosWaitFenceForPending:why size:sizeof(why)];
+
+			[dev hakiosSetPending:nil];
+			[pending hakiosFinishWithOK:ok why:why];
+			[pending release];
+			if (!ok) {
+				if (_status != RW_CB_ERROR) {
+					[_error release];
+					_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+								  userInfo:@{ NSLocalizedDescriptionKey:
+									      [NSString stringWithUTF8String:why] }] retain];
+					_status = RW_CB_ERROR;
+				}
+				return;
+			}
+		}
+		if (_status != RW_CB_ERROR && _status < RW_CB_COMPLETED) {
+			_status = RW_CB_COMPLETED;
+		}
+		[self hakiosDeliverCompletedOnly];
+	}
 }
 
 - (void)waitUntilScheduled { }
@@ -6832,6 +6990,10 @@ done:
 	if (handler == NULL) {
 		return;
 	}
+	if (_status >= RW_CB_COMPLETED) {
+		[self hakiosDeliver:(void (^)(id))handler];
+		return;
+	}
 	if (_presented == nil) {
 		_presented = [[NSMutableArray alloc] init];
 	}
@@ -6860,7 +7022,7 @@ done:
 	if (handler == NULL) {
 		return;
 	}
-	if (_status >= RW_CB_SCHEDULED) {
+	if (_status >= RW_CB_COMPLETED) {
 		[self hakiosDeliver:handler];
 		return;
 	}
@@ -6868,6 +7030,61 @@ done:
 		_completed = [[NSMutableArray alloc] init];
 	}
 	[_completed addObject:[[handler copy] autorelease]];
+}
+
+/* (hakios, async) commit delivers scheduled handlers as soon as the work is submitted; the
+ * completed and presented ones wait for the fence and are delivered by hakiosFinishWithOK. */
+- (void)hakiosDeliverScheduledOnly
+{
+	NSArray *scheduled = _scheduled;
+
+	_scheduled = nil;
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[scheduled release];
+}
+
+- (void)hakiosDeliverCompletedOnly
+{
+	NSArray *scheduled = _scheduled;
+	NSArray *completed = _completed;
+	NSArray *presented = _presented;
+
+	_scheduled = nil;
+	_completed = nil;
+	_presented = nil;
+	for (id handler in scheduled) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[scheduled release];
+	for (id handler in completed) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[completed release];
+	for (id handler in presented) {
+		[self hakiosDeliver:(void (^)(id))handler];
+	}
+	[presented release];
+}
+
+- (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why
+{
+	if (_status != RW_CB_ERROR) {
+		if (!ok) {
+			const char *text = why != NULL && why[0] != '\0' ? why : "the GPU did not finish";
+
+			[_error release];
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						     userInfo:@{ NSLocalizedDescriptionKey:
+								 [NSString stringWithUTF8String:text] }] retain];
+			_status = RW_CB_ERROR;
+		} else if (_status < RW_CB_COMPLETED) {
+			_status = RW_CB_COMPLETED;
+		}
+	}
+	[self hakiosDeliverCompletedOnly];
+	[_work removeAllObjects];
 }
 
 /* Called from the one place the work is done. The order is Metal's: scheduled first, then

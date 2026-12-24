@@ -270,6 +270,8 @@ struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
    pthread_mutex_t lock;
+   /* the fence of the last rwa_submit, paid by rwa_fence_wait */
+   struct pipe_fence_handle *pending_fence;
 
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
@@ -867,6 +869,8 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   if (device->pending_fence != NULL)
+      device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    device->pipe->destroy(device->pipe);
@@ -4758,7 +4762,48 @@ int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
    RWA_LOCK(device);
+   if (device->pending_fence != NULL)
+      device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    return finish_or_say_why(device, false, "work", why, why_size);
+}
+
+int
+rwa_submit(struct rwa_device *device, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence = NULL;
+
+   RWA_LOCK(device);
+   device->pipe->flush(device->pipe, &fence, 0);
+   if (device->pending_fence != NULL)
+      device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
+   device->pending_fence = fence;
+   rwa_trace("submit: fence %p", (void *) fence);
+   (void) why;
+   (void) why_size;
+   return 0;
+}
+
+int
+rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence;
+   bool done;
+
+   RWA_LOCK(device);
+   fence = device->pending_fence;
+   if (fence == NULL)
+      return 0;
+   device->pending_fence = NULL;
+   rwa_trace("fence_wait: fence %p", (void *) fence);
+   done = device->screen->fence_finish(device->screen, NULL, fence,
+                                       RWA_FENCE_TIMEOUT_NS);
+   device->screen->fence_reference(device->screen, &fence, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the submitted work within two "
+                         "seconds; a timeout wedges this GPU for the rest of the boot");
+      return -1;
+   }
+   return 0;
 }
 
 /*
