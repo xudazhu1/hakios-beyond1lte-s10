@@ -4789,11 +4789,17 @@ rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size)
    struct pipe_fence_handle *fence;
    bool done;
 
-   RWA_LOCK(device);
+   if (device == NULL)
+      return 0;
+   /* Take the fence under the device lock, but do not hold the lock while waiting: the
+    * next frame's draws run on another thread meanwhile. No submit can replace the fence
+    * before this wait returns: the caller keeps one frame in flight. */
+   pthread_mutex_lock(&device->lock);
    fence = device->pending_fence;
+   device->pending_fence = NULL;
+   pthread_mutex_unlock(&device->lock);
    if (fence == NULL)
       return 0;
-   device->pending_fence = NULL;
    rwa_trace("fence_wait: fence %p", (void *) fence);
    done = device->screen->fence_finish(device->screen, NULL, fence,
                                        RWA_FENCE_TIMEOUT_NS);

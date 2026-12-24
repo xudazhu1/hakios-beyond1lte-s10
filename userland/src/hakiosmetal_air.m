@@ -964,8 +964,14 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	id _arenaCache[4];
 	NSUInteger _arenaCacheSize[4];
 	unsigned _arenaCacheCount;
-	/* the one submitted command buffer whose fence has not been waited for yet */
-	id _pending;
+	pthread_mutex_t _poolLock;
+	/* (hakios, async) the completion thread: it waits for the fence of the one command
+	 * buffer in flight and delivers its handlers as soon as the GPU is done. */
+	pthread_mutex_t _fenceLock;
+	pthread_cond_t _fenceCond;
+	pthread_t _fenceThread;
+	BOOL _fenceInit, _fenceStop, _fenceThreadStarted;
+	id _fenceCB;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
@@ -978,8 +984,10 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 - (id)hakiosTakeArena:(NSUInteger *)size;
 - (void)hakiosReturnArena:(id)arena size:(NSUInteger)size;
 - (BOOL)hakiosAsync;
-- (id)hakiosPending;
-- (void)hakiosSetPending:(id)cb;
+- (BOOL)hakiosStartFenceFor:(id)cb;
+- (id)hakiosCurrentFenceCB;
+- (void)hakiosWaitFenceIdle;
+- (void)hakiosFenceThreadMain;
 - (BOOL)hakiosWaitFenceForPending:(const char *)why size:(size_t)size;
 @end
 
@@ -1078,6 +1086,7 @@ struct gem_close { uint32_t handle, pad; };
 - (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosDeliverScheduledOnly;
 - (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why;
+- (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why;
 @end
 
 @interface HakiosMetalComputeEncoder : _MTLCommandEncoder
@@ -1261,6 +1270,13 @@ struct gem_close { uint32_t handle, pad; };
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
 @end
+
+static void *
+hakiosFenceThreadStart(void *arg)
+{
+	[(HakiosMetalDevice *) arg hakiosFenceThreadMain];
+	return NULL;
+}
 
 @implementation HakiosMetalDevice
 
@@ -1498,6 +1514,10 @@ struct gem_close { uint32_t handle, pad; };
 	rw_print("targetDeviceInfo answers {0, 0, \"%s\"} -- _MTLDevice's own entry "
 	         "answers NULL and Metal reads it without looking, so the precompiled pipelines "
 	         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
+	pthread_mutex_init(&_poolLock, NULL);
+	pthread_mutex_init(&_fenceLock, NULL);
+	pthread_cond_init(&_fenceCond, NULL);
+	_fenceInit = YES;
 	return self;
 }
 
@@ -1512,18 +1532,91 @@ struct gem_close { uint32_t handle, pad; };
 	return mesa.submit != NULL && mesa.fence_wait != NULL && getenv("RW_SYNC") == NULL;
 }
 
-- (id)hakiosPending
+/* (hakios, async) the completion thread: one command buffer in flight; its fence is waited
+ * for here (not on the application's render thread) and its handlers are delivered as soon
+ * as the GPU is done. */
+- (BOOL)hakiosEnsureFenceThread
 {
-	return _pending;
+	BOOL ok = YES;
+
+	if (!_fenceInit)
+		return NO;
+	pthread_mutex_lock(&_fenceLock);
+	if (!_fenceThreadStarted && !_fenceStop) {
+		if (pthread_create(&_fenceThread, NULL, hakiosFenceThreadStart, (void *) self) != 0)
+			ok = NO;
+		else
+			_fenceThreadStarted = YES;
+	}
+	pthread_mutex_unlock(&_fenceLock);
+	return ok;
 }
 
-- (void)hakiosSetPending:(id)cb
+- (void)hakiosFenceThreadMain
 {
-	if (cb == _pending)
+	for (;;) {
+		id cb;
+		char why[512] = { 0 };
+		BOOL ok;
+
+		pthread_mutex_lock(&_fenceLock);
+		while (_fenceCB == nil && !_fenceStop)
+			pthread_cond_wait(&_fenceCond, &_fenceLock);
+		if (_fenceCB == nil && _fenceStop) {
+			pthread_mutex_unlock(&_fenceLock);
+			break;
+		}
+		cb = _fenceCB;   /* the device's reference */
+		pthread_mutex_unlock(&_fenceLock);
+
+		ok = [self hakiosWaitFenceForPending:why size:sizeof(why)];
+
+		/* deliver and clean under the lock, then wake the render thread, so that the next
+		 * submit cannot replace the fence before this one has been waited for */
+		pthread_mutex_lock(&_fenceLock);
+		[(HakiosMetalCommandBuffer *) cb hakiosFenceDoneWithOK:ok why:why];
+		_fenceCB = nil;
+		pthread_cond_broadcast(&_fenceCond);
+		pthread_mutex_unlock(&_fenceLock);
+		[cb release];
+	}
+}
+
+- (BOOL)hakiosStartFenceFor:(id)cb
+{
+	if (cb == nil || ![self hakiosEnsureFenceThread])
+		return NO;
+	pthread_mutex_lock(&_fenceLock);
+	if (_fenceCB != nil || _fenceStop) {
+		pthread_mutex_unlock(&_fenceLock);
+		return NO;
+	}
+	_fenceCB = [cb retain];
+	pthread_cond_broadcast(&_fenceCond);
+	pthread_mutex_unlock(&_fenceLock);
+	return YES;
+}
+
+- (id)hakiosCurrentFenceCB
+{
+	id cb;
+
+	if (!_fenceInit)
+		return nil;
+	pthread_mutex_lock(&_fenceLock);
+	cb = _fenceCB != nil ? [_fenceCB retain] : nil;
+	pthread_mutex_unlock(&_fenceLock);
+	return cb;   /* retained for the caller */
+}
+
+- (void)hakiosWaitFenceIdle
+{
+	if (!_fenceInit)
 		return;
-	[cb retain];
-	[_pending release];
-	_pending = cb;
+	pthread_mutex_lock(&_fenceLock);
+	while (_fenceCB != nil)
+		pthread_cond_wait(&_fenceCond, &_fenceLock);
+	pthread_mutex_unlock(&_fenceLock);
 }
 
 - (BOOL)hakiosWaitFenceForPending:(const char *)why size:(size_t)size
@@ -1542,18 +1635,28 @@ struct gem_close { uint32_t handle, pad; };
 
 - (void)dealloc
 {
-	if (_pending != nil) {
-		char why[512] = { 0 };
+	if (_fenceInit) {
+		BOOL started;
 
-		(void) [self hakiosWaitFenceForPending:why size:sizeof(why)];
-		[_pending release];
-		_pending = nil;
+		pthread_mutex_lock(&_fenceLock);
+		_fenceStop = YES;
+		pthread_cond_broadcast(&_fenceCond);
+		started = _fenceThreadStarted;
+		pthread_mutex_unlock(&_fenceLock);
+		if (started)
+			pthread_join(_fenceThread, NULL);
+		pthread_mutex_lock(&_poolLock);
+		for (unsigned i = 0; i < _arenaCacheCount; i++) {
+			[_arenaCache[i] release];
+			_arenaCache[i] = nil;
+		}
+		_arenaCacheCount = 0;
+		pthread_mutex_unlock(&_poolLock);
+		pthread_mutex_destroy(&_poolLock);
+		pthread_mutex_destroy(&_fenceLock);
+		pthread_cond_destroy(&_fenceCond);
+		_fenceInit = NO;
 	}
-	for (unsigned i = 0; i < _arenaCacheCount; i++) {
-		[_arenaCache[i] release];
-		_arenaCache[i] = nil;
-	}
-	_arenaCacheCount = 0;
 	if (_mesa != NULL) {
 		mesa.device_close(_mesa);
 	}
@@ -3851,29 +3954,34 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)hakiosTakeArena:(NSUInteger *)size
 {
-	id arena;
+	id arena = nil;
 
-	if (_arenaCacheCount == 0) {
+	if (!_fenceInit)
 		return nil;
+	pthread_mutex_lock(&_poolLock);
+	if (_arenaCacheCount > 0) {
+		_arenaCacheCount--;
+		arena = _arenaCache[_arenaCacheCount];
+		if (size != NULL)
+			*size = _arenaCacheSize[_arenaCacheCount];
+		_arenaCache[_arenaCacheCount] = nil;
+		_arenaCacheSize[_arenaCacheCount] = 0;
 	}
-	_arenaCacheCount--;
-	arena = _arenaCache[_arenaCacheCount];
-	if (size != NULL) {
-		*size = _arenaCacheSize[_arenaCacheCount];
-	}
-	_arenaCache[_arenaCacheCount] = nil;
-	_arenaCacheSize[_arenaCacheCount] = 0;
+	pthread_mutex_unlock(&_poolLock);
 	return arena;   /* ownership passes to the caller */
 }
 
 - (void)hakiosReturnArena:(id)arena size:(NSUInteger)size
 {
-	if (arena == nil || _arenaCacheCount >= 4) {
+	if (arena == nil || !_fenceInit)
 		return;
+	pthread_mutex_lock(&_poolLock);
+	if (_arenaCacheCount < 4) {
+		_arenaCache[_arenaCacheCount] = [arena retain];
+		_arenaCacheSize[_arenaCacheCount] = size;
+		_arenaCacheCount++;
 	}
-	_arenaCache[_arenaCacheCount] = [arena retain];
-	_arenaCacheSize[_arenaCacheCount] = size;
-	_arenaCacheCount++;
+	pthread_mutex_unlock(&_poolLock);
 }
 
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
@@ -5252,7 +5360,6 @@ enum {
 	char why[512] = { 0 };
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	HakiosMetalCommandBuffer *finished = nil;
-	BOOL finishedOK = YES;
 	BOOL deferred = NO;
 
 	_status = RW_CB_COMMITTED;
@@ -5465,25 +5572,26 @@ enum {
 	 * per draw and made this slower than the CPU renderer.
 	 */
 	if ([dev hakiosAsync] && mesa.submit != NULL && mesa.fence_wait != NULL) {
-		/* (hakios, async) One frame in flight: the previous frame's GPU work ran while
-		 * this frame was encoded. Pay its fence, submit this frame without waiting, and
-		 * let the next frame encode into the other arena meanwhile. Its handlers are
-		 * delivered at the end, after this frame is submitted and the arena swapped. */
-		finished = (HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
-		if (finished != nil) {
-			finishedOK = [dev hakiosWaitFenceForPending:why size:sizeof(why)];
-			[dev hakiosSetPending:nil];
-			if (!finishedOK) {
-				[self failWith:why];
-				goto done;
-			}
+		/* (hakios, async) One frame in flight. While this frame was encoded, the
+		 * previous frame's GPU work ran and the device's completion thread waited for its
+		 * fence, then delivered its handlers as soon as the GPU was done. Wait only until
+		 * that previous frame has left the completion thread, then hand this one to the
+		 * GPU without waiting for it; the completion thread waits for it next. */
+		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
+		[dev hakiosWaitFenceIdle];
+		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
+			[self failWith:"the GPU did not finish the previous frame"];
+			goto done;
 		}
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			goto done;
 		}
 		_status = RW_CB_SCHEDULED;
-		[dev hakiosSetPending:self];
+		if (![dev hakiosStartFenceFor:self]) {
+			[self failWith:"the completion thread could not be started"];
+			goto done;
+		}
 		deferred = YES;
 	} else if (mesa.finish != NULL) {
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
@@ -5706,7 +5814,10 @@ done:
 	/* (hakios, async) the previous frame is complete; its handlers may make the next
 	 * command buffer, which is safe now: its own arena was returned and the slot given back. */
 	if (finished != nil) {
-		[finished hakiosFinishWithOK:finishedOK why:finishedOK ? "" : why];
+		/* idempotent: the completion thread already paid the fence, cleaned the work and
+		 * delivered the handlers when there is a completion queue; this delivers the ones
+		 * kept for an application's own thread */
+		[finished hakiosFinishWithOK:YES why:""];
 		[finished release];
 	}
 	/* and only then this frame's handlers, so that a handler which makes the next command
@@ -6838,6 +6949,9 @@ done:
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 
 	if (_status == RW_CB_ERROR) {
+		/* (hakios, async) a fence timeout set the error on the completion thread; any
+		 * completed or presented handler kept for this thread is still owed a call */
+		[self hakiosDeliverCompletedOnly];
 		return;
 	}
 	if (![dev hakiosAsync]) {
@@ -6857,33 +6971,12 @@ done:
 		_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
 		return;
 	}
-	/* (hakios, async) pay the fence of the submitted frame, whichever one it is */
-	{
-		HakiosMetalCommandBuffer *pending =
-			(HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
-
-		if (pending != nil) {
-			BOOL ok = [dev hakiosWaitFenceForPending:why size:sizeof(why)];
-
-			[dev hakiosSetPending:nil];
-			[pending hakiosFinishWithOK:ok why:why];
-			[pending release];
-			if (!ok) {
-				if (_status != RW_CB_ERROR) {
-					[_error release];
-					_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
-								  userInfo:@{ NSLocalizedDescriptionKey:
-									      [NSString stringWithUTF8String:why] }] retain];
-					_status = RW_CB_ERROR;
-				}
-				return;
-			}
-		}
-		if (_status != RW_CB_ERROR && _status < RW_CB_COMPLETED) {
-			_status = RW_CB_COMPLETED;
-		}
-		[self hakiosDeliverCompletedOnly];
+	/* (hakios, async) wait for the frame in flight to leave the completion thread */
+	[dev hakiosWaitFenceIdle];
+	if (_status != RW_CB_ERROR && _status < RW_CB_COMPLETED) {
+		_status = RW_CB_COMPLETED;
 	}
+	[self hakiosDeliverCompletedOnly];
 }
 
 - (void)waitUntilScheduled { }
@@ -7053,6 +7146,40 @@ done:
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
 	[scheduled release];
+}
+
+/* (hakios, async) called on the device's completion thread once the fence has been paid.
+ * The handlers are dispatched at once when the queue has a completion queue (the window
+ * server sets one); without one they remain for the application's own thread, which
+ * hakiosFinishWithOK at the next commit or waitUntilCompleted delivers. */
+- (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why
+{
+	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+
+	if (_status != RW_CB_ERROR) {
+		if (!ok) {
+			const char *text = why != NULL && why[0] != '\0' ? why : "the GPU did not finish";
+
+			[_error release];
+			_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
+						     userInfo:@{ NSLocalizedDescriptionKey:
+								 [NSString stringWithUTF8String:text] }] retain];
+			_status = RW_CB_ERROR;
+		} else if (_status < RW_CB_COMPLETED) {
+			_status = RW_CB_COMPLETED;
+		}
+	}
+	[_work removeAllObjects];
+	if (_arena != nil) {
+		[dev hakiosReturnArena:_arena size:_arenaSize];
+		[_arena release];
+		_arena = nil;
+		_arenaSize = 0;
+		_arenaUsed = 0;
+	}
+	if ([_queue hakiosCompletionQueue] != nil) {
+		[self hakiosDeliverCompletedOnly];
+	}
 }
 
 - (void)hakiosDeliverCompletedOnly
