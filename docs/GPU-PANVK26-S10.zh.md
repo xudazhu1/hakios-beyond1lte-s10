@@ -78,5 +78,19 @@
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1078.tar`（40,192,000 字节），SHA-256 `0a0b9e95459c8efc4655afe6565f7e0e66144f9edccfdd31c73d5e95f2b8b015`
   - 内核（沿用 `gl1077`）：16,972,488 字节，SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`
   - 校验：`VERIFY gl1078 ALL PASS`
-- **实机验证状态**：待刷机确认（开机稳定性、0 Respring、桌面/App 库帧率、第三方 App 与游戏表现），暂未打 `bootable-gl1078` tag。
+- **`gl1078` 实机结果（`logs/usb-console-bl0001078.txt`）**：
+  - 进展显著：内核与 launchd 正常（38 checks, 0 failed）；`HakiosMetal` → `HakiosMetalVK.dylib` → `libmetal2vulkan.dylib` → `libvulkan_panfrost.dylib` → `native_mali_kmod_hakios` → `HakiosMali` 全链路加载 0 崩溃，并成功枚举出 S10 Mali-G76。
+  - 卡白苹果根因（L2538–2541）：`runtime floor: BelowFloor { missing: [Version(4202859)] }`（`1.2.363`）。`metal2vulkan-runtime v2`（`floor.rs:891`）要求 Vulkan 1.3，而 `HakiosMetalVKOpen.mm` 沿用旧版 `MESA_VK_VERSION_OVERRIDE=1.2` 主动把 PanVK 26.3.1 降级为 1.2，导致 `backboardd` 拿不到设备。未打 tag，直接修复并入 `gl1079`。
+
+---
+
+## 5. `gl1079`：修正 `MESA_VK_VERSION_OVERRIDE=1.3`
+
+- 改动：`userland/src/metalvk26/HakiosMetalVKOpen.mm` 将 `MESA_VK_VERSION_OVERRIDE` 由 `"1.2"` 改为 `"1.3"`；新增打包脚本 `scripts/pack-gl1079.sh`。
+- 打包与校验：基于 `gl1078-base` 仅替换 `/lib/HakiosMetal.bundle/HakiosMetalVK.dylib`（746,608 字节，SHA-256 `7ee6271618dae0713ea4d5511499f990f389effcfb3d6c9e062b4b6346af6364`），其余 617 条目逐字节一致；cmdline 528 字节（`gl=0 ... metal=4 camtl=1 metal_profile=1`，`cp=6` 1 次）；内核沿用 `gl1077`（`1dd1a3c3...`）。
+- 产物：
+  - `gl1079-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1079-base.tar`，SHA-256 `83e5740a1e13211d62ccbf5e6fb5e15e77d47b748e5c78601d6e2724c3c76ab9`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1079.tar`（40,192,000 字节），SHA-256 `9507c7f865f9adb5b56c4739b22493c8cec2904a1ac50703bb5ccf5262bad8b6`
+  - 校验：`VERIFY gl1079 ALL PASS`，待实机确认未打 tag。
+
 

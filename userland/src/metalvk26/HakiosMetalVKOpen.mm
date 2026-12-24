@@ -146,7 +146,7 @@ hakios_metal_vk_open(id device, uint64_t registryID, void (*logger)(const char *
 	if (hakios_metal_vk_driver_is_panvk(driver)) {
 		setenv("MALIMETAL_NATIVE", "1", 0);
 		setenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
-		setenv("MESA_VK_VERSION_OVERRIDE", "1.2", 0);
+		setenv("MESA_VK_VERSION_OVERRIDE", "1.3", 0);
 	}
 	@try {
 		made = native_bridge_metal_adopt(device, driver, cache, registryID, missing);
