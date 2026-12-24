@@ -1125,49 +1125,6 @@ struct rwa_render *rwa_render_create(struct rwa_device *device,
 				     const char *fragment_entry,
 				     const struct rwa_render_shape *shape,
 				     struct rwa_render_info *info, char *why, size_t why_size);
-
-/*
- * One Metal function constant value supplied by the pipeline. `bits` is the
- * little-endian value, up to 64 bits (boolean, integer, half, float, or packed
- * vector components), the same encoding air_to_nir's air_constant_value uses.
- *
- * CoreAnimation's fixed-function shaders declare dozens of function constants
- * (fixed_frag_lph_cph alone declares 58) that select their resources and control
- * flow. Compiling them with every constant taken as zero folds them into the
- * wrong specialization -- all image textures become the null texture, which
- * samples as zero, and the draw leaves black -- so a runtime has to pass the
- * values its function was specialised with. The older rwa_render_create keeps
- * its signature and behaves as "none supplied".
- */
-struct rwa_function_constant {
-	uint32_t index;
-	uint64_t bits;
-};
-
-struct rwa_render *rwa_render_create_fc(struct rwa_device *device,
-					const void *vertex_bitcode, size_t vertex_size,
-					const char *vertex_entry,
-					const void *fragment_bitcode, size_t fragment_size,
-					const char *fragment_entry,
-					const struct rwa_render_shape *shape,
-					const struct rwa_function_constant *vs_constants,
-					unsigned vs_constant_count,
-					const struct rwa_function_constant *fs_constants,
-					unsigned fs_constant_count,
-					struct rwa_render_info *info, char *why, size_t why_size);
-
-/* (hakios, gl1068) Per-draw constant-buffer snapshot for runtime NIR folding. The
- * caller (nm_v2_bringup_stub.c) fills this from the buffers it is about to bind;
- * rwa_render_create_fc folds scratch constants and constant-offset UBO loads with
- * these values before compiling. stage is 0 (vertex) or 4 (fragment), index is the
- * Metal constant-buffer index, data points at the bound bytes (already offset). */
-struct rwa_fold_ubo {
-	unsigned stage;
-	unsigned index;
-	const void *data;
-	size_t size;
-};
-void rwa_render_set_fold_ubos(const struct rwa_fold_ubo *ubos, unsigned count);
 void rwa_render_destroy(struct rwa_render *render);
 
 /*
@@ -1390,14 +1347,6 @@ struct rwa_draw {
 	 * field of this struct is, so a driver built against the older shape keeps its offsets.
 	 */
 	const int32_t *scissor;
-
-	/* (hakios, metal 1041) THE VIEWPORT: MTLViewport as -setViewport: gave it --
-	 * { originX, originY, width, height } in fragments -- or NULL for the whole
-	 * attachment. Appended for the same reason as the scissor: panfrost does the
-	 * viewport transform in the vertex shader and intersects this rectangle with
-	 * the scissor, so a smaller viewport both scales into it and clips to it.
-	 */
-	const float *viewport;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

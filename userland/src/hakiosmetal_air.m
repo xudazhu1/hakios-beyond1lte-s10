@@ -314,8 +314,6 @@ struct rwa_draw {
 	unsigned fragment_buffer_table_count;
 	/* (hakios) MTLScissorRect as x, y, width, height, or NULL for the whole attachment. */
 	const int32_t *scissor;
-	/* (hakios, metal 1041) MTLViewport as originX, originY, width, height, or NULL. */
-	const float *viewport;
 };
 
 /*

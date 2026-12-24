@@ -628,39 +628,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				-o obj/HakiosMetal obj/NativeMetalFrontend.o obj/NativeMetalIOS165Compat.o \
 				obj/NativeMetalBringupStub.o obj/NativeMetalA740Stub.o obj/native_metal_shown.o \
 				obj/NativeMetalAirMtlb.o obj/NativeMetalAirBridge.o
-			$NMCXXPLAIN -I $NMN/cpp/air-to-nir/include \
-				-c src/native_metal_probe_bitcode.cpp -o obj/native_metal_probe_bitcode.o
-			# gl1023/gl1024: vertex-buffer + constant-buffer test shaders (hand-written AIR) compiled to a metallib and embedded in the probe
-			${LLVM_AS:-llvm-as} -o obj/hk_attr_vert.bc src/airtest/hk_attr_vert.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_attr_frag.bc src/airtest/hk_attr_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_ubo_frag.bc src/airtest/hk_ubo_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_ubo_only_frag.bc src/airtest/hk_ubo_only_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_tex_frag.bc src/airtest/hk_tex_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_texsample_frag.bc src/airtest/hk_texsample_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_multi_frag.bc src/airtest/hk_multi_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_texlod_frag.bc src/airtest/hk_texlod_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_mrt_frag.bc src/airtest/hk_mrt_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_tex2da_frag.bc src/airtest/hk_tex2da_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_cube_frag.bc src/airtest/hk_cube_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_tex3d_frag.bc src/airtest/hk_tex3d_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_depth_frag.bc src/airtest/hk_depth_frag.ll
-			${LLVM_AS:-llvm-as} -o obj/hk_fbfetch_frag.bc src/airtest/hk_fbfetch_frag.ll
-			python3 ../tools/metal/mkmetallib.py obj/hk_attr.metallib \
-				hk_attr_vert:vertex:obj/hk_attr_vert.bc hk_attr_frag:fragment:obj/hk_attr_frag.bc \
-				hk_ubo_frag:fragment:obj/hk_ubo_frag.bc hk_ubo_only_frag:fragment:obj/hk_ubo_only_frag.bc \
-				hk_tex_frag:fragment:obj/hk_tex_frag.bc hk_texsample_frag:fragment:obj/hk_texsample_frag.bc \
-				hk_multi_frag:fragment:obj/hk_multi_frag.bc hk_texlod_frag:fragment:obj/hk_texlod_frag.bc \
-				hk_mrt_frag:fragment:obj/hk_mrt_frag.bc hk_tex2da_frag:fragment:obj/hk_tex2da_frag.bc \
-				hk_cube_frag:fragment:obj/hk_cube_frag.bc hk_tex3d_frag:fragment:obj/hk_tex3d_frag.bc \
-				hk_depth_frag:fragment:obj/hk_depth_frag.bc hk_fbfetch_frag:fragment:obj/hk_fbfetch_frag.bc
-			python3 ../tools/metal/mk-air-blob.py obj/hk_attr.metallib obj/hk_attr_metallib.inc kHkAttrMetallib
-			xnu-clang++ -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1 -fobjc-arc -fuse-cxa-atexit -stdlib=libc++ \
-				-I obj -I ../tools/mesa/air -I $NMN/cpp/air-to-nir/include \
-				-dynamiclib -install_name /redwood/lib/libhakios.metalprobe.dylib \
-				-framework Foundation -framework UIKit -framework QuartzCore -framework Metal -framework IOSurface -lobjc \
-				-o obj/libhakios.metalprobe.dylib src/native_metal_probe.m \
-				obj/native_metal_probe_bitcode.o obj/NativeMetalAirMtlb.o
-			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/); UI probe in obj/libhakios.metalprobe.dylib"
+			echo "build.sh: HakiosMetal is NativeMetal's frontend over the M1 bring-up stub (native-metal/)"
 		elif [ "$METAL" = vk ]; then
 			# METAL=vk: Metal on Vulkan instead (src/metalvk/HakiosMetalVK.mm says how its device is made). The library is built
 			# again when it is missing or tools/metal/ has changed since (its pins, the bridge, the shaders: the same hash

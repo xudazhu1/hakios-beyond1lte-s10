@@ -31,17 +31,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "air_metal.h"
-#include "air_bifrost.h"
-#include "air_bifrost_priv.h"
 
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_air.h"
-#include "util/bitset.h"
 #include "air_module.h"
 
 #include "pipe/p_context.h"
@@ -1192,12 +1188,11 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     * util_format's own unpackers, because the one thing worse than declining a depth
     * format is returning a depth that is nearly right.
     */
-   /* gl1075 (was 500, window-server wide colour): NM_FMT_YCBCR_420V (500) and
-     * NM_FMT_YCBCR_420F (501) are the 8-bit Y plane of a bi-planar surface, whose
-     * bytes the frontend sizes at 1 bpp; the old B10G10R10A2 entry made a 1105x1160
-     * plane (stride 1536, 1,781,760 bytes) ask for 4 bpp and fail its shadow check. */
-   { 500, "MTLPixelFormatYCbCr_420v (500)", PIPE_FORMAT_R8_UNORM },
-   { 501, "MTLPixelFormatYCbCr_420f (501)", PIPE_FORMAT_R8_UNORM },
+   /* (hakios) The window server's wide-colour framebuffer: format 500, which the iOS 16.5 SDK's header does not name
+    * (its XR formats are 552-555) and whose memory the surface reports as 10:10:10:2. Both numberings are here, in the
+    * layout Apple's packed 30-bit types have (alpha high, then R G B from the top), which Gallium calls B10G10R10A2. */
+   { 500, "window server's BGRA10_XR (500)", PIPE_FORMAT_B10G10R10A2_UNORM },
+   { 501, "window server's BGRA10_XR_sRGB (501)", PIPE_FORMAT_B10G10R10A2_UNORM },
    { 552, "MTLPixelFormatBGRA10_XR",       PIPE_FORMAT_B10G10R10A2_UNORM },
    { 553, "MTLPixelFormatBGRA10_XR_sRGB",  PIPE_FORMAT_B10G10R10A2_UNORM },
    { 250, "MTLPixelFormatDepth16Unorm",    PIPE_FORMAT_Z16_UNORM },
@@ -4254,22 +4249,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS - device->ubo_base);
             return -1;
          }
-         {
-            /* gl1060 diagnostic: which constant-buffer binding/offset reaches bind_stage. */
-            static unsigned nm1060_ubdbg;
-            if (nm1060_ubdbg < 48u && r->index <= 4u) {
-               nm1060_ubdbg++;
-               const struct rwa_buffer_bind *tb =
-                  (table && table_count && r->index < table_count) ? &table[r->index] : NULL;
-               fprintf(stderr, "air-g1060: bind %s idx=%u rsize=%llu boff=%zu bsize=%zu bptr=%p tbuf=%p toff=%zu\n",
-                       stage == PIPE_SHADER_FRAGMENT ? "fs" :
-                       stage == PIPE_SHADER_VERTEX ? "vs" : "??",
-                       r->index, (unsigned long long)r->size, boffset,
-                       b ? (size_t)b->size : (size_t)0, (void *)b,
-                       tb ? (void *)tb->buffer : NULL,
-                       tb ? (size_t)tb->offset : (size_t)0);
-            }
-         }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
           * AN OFFSET THIS GPU CANNOT FETCH FROM, served rather than refused.
@@ -4537,24 +4516,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          }
          views[r->index] = t->view;
          num_views = MAX2(num_views, r->index + 1);
-         if (stage == PIPE_SHADER_FRAGMENT) {
-            static unsigned nm1061_txb;
-            if (nm1061_txb < 16u) {
-               nm1061_txb++;
-               fprintf(stderr, "air-g1061: bind fs tex idx=%u %p %ux%u fmt=%u view=%p\n",
-                       r->index, (void *)t, t->shape.width, t->shape.height,
-                       (unsigned)t->shape.pixel_format, (void *)t->view);
-            }
-         }
-         if (stage == PIPE_SHADER_FRAGMENT && r->index == 3u && t->shape.width > 1u) {
-            static unsigned nm1062_tx3;
-            if (nm1062_tx3 < 12u) {
-               nm1062_tx3++;
-               fprintf(stderr, "air-g1062: bind fs tex3 %p %ux%u fmt=%u view=%p\n",
-                       (void *)t, t->shape.width, t->shape.height,
-                       (unsigned)t->shape.pixel_format, (void *)t->view);
-            }
-         }
          break;
 
       case AIR_RESOURCE_IMAGE:
@@ -4630,14 +4591,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                                     ? sm->cso_compare : sm->cso;
          }
          num_samplers = MAX2(num_samplers, r->index + 1);
-         if (stage == PIPE_SHADER_FRAGMENT) {
-            static unsigned nm1061_smb;
-            if (nm1061_smb < 16u) {
-               nm1061_smb++;
-               fprintf(stderr, "air-g1061: bind fs samp idx=%u cso=%p inline=%d\n",
-                       r->index, (void *)samplers[r->index], r->inline_sampler ? 1 : 0);
-            }
-         }
          break;
 
       case AIR_RESOURCE_THREADGROUP_BUFFER:
@@ -4998,361 +4951,6 @@ uv_fragment_shader(const struct nir_shader_compiler_options *options)
                  0xf);
    nb.shader->num_inputs = 1;
    nb.shader->num_outputs = 1;
-   return nb.shader;
-}
-
-/* gl1065: nir_shader_gather_info does not fill textures_used (only AIR's interface
- * pass does, air_to_nir.c), and Panfrost derives texture_count/sampler_count from
- * BITSET_LAST_BIT(textures_used) (pan_shader.c). Without bit 3 the RSD has no
- * texture descriptors for the tex3 sample and the whole fragment job is discarded. */
-static void
-mark_tex3_used(nir_shader *s)
-{
-   s->info.num_textures = 4;
-   BITSET_SET(s->info.textures_used, 3);
-}
-
-/* (hakios, gl1061 diagnostic) Texture-3 / varying probe:
- * color0 = (texcoord0A.x, texcoord0A.y, texture3(0.5,0.5).r, 1.0).
- * The pre-luma readback then tells in one draw whether the VS->FS varying
- * interpolates (R,G), whether texture 3 on the GPU holds non-zero texels (B),
- * and whether the attachment receives writes (A=255). dest_type float32, to
- * separate an f16-tex codegen fault from a binding fault. */
-static nir_shader *
-texprobe_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texprobe");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "vtex");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   nir_def *uv = nir_load_var(&nb, in);
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
-                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_def *tr = nir_channel(&nb, &tex->def, 0);
-
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, uv, 0), nir_channel(&nb, uv, 1),
-                          tr, nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-/* (hakios, gl1062 diagnostic) A vertex shader that reads no attributes and no UBO:
- * gl_VertexID picks the four corners (-1,-1),(3,-1),(-1,3),(3,3) of a square that
- * covers the whole viewport under index order 0,1,2,2,3,0. */
-static nir_shader *
-simple_fullscreen_vertex_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsfullvs");
-   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
-   out->data.location = VARYING_SLOT_POS;
-   out->data.driver_location = 0;
-
-   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
-   nir_def_init(&vin->instr, &vin->def, 1, 32);
-   nir_builder_instr_insert(&b, &vin->instr);
-   nir_def *vid = &vin->def;
-
-   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
-   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
-   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_store_var(&b, out,
-                 nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
-                 0xf);
-   b.shader->num_inputs = 0;
-   b.shader->num_outputs = 1;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-   return b.shader;
-}
-
-/* gl1063 probes: a texture-only FS (no varying inputs) and a varying-only
- * VS/FS pair, to separate "FS samples a texture" from "VS/FS link varyings". */
-static nir_shader *
-texonly_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texonly");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
-                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, &tex->def, 0), nir_channel(&nb, &tex->def, 1),
-                          nir_channel(&nb, &tex->def, 2), nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 0;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-/* gl1064 diagnostic: direct store of the texture 3 sample (no nir_vec4 compose). */
-static nir_shader *
-direct_tex_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "directtex");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
-                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_store_var(&nb, out, &tex->def, 0xf);
-   nb.shader->num_inputs = 0;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-/* gl1065 diagnostic: fullscreen VS hands VAR0=(0.5,0.5) to a texture-coordinate
- * sampling FS, so the VS->FS varying -> tex3 sample -> color0 chain is one draw. */
-static nir_shader *
-fullscreen_texcoord_vertex_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fstexcsvs");
-   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
-   nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "vtex");
-   pos->data.location = VARYING_SLOT_POS; pos->data.driver_location = 0;
-   var->data.location = VARYING_SLOT_VAR0; var->data.driver_location = 1;
-   var->data.interpolation = INTERP_MODE_SMOOTH;
-
-   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
-   nir_def_init(&vin->instr, &vin->def, 1, 32);
-   nir_builder_instr_insert(&b, &vin->instr);
-   nir_def *vid = &vin->def;
-   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
-   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
-   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_store_var(&b, pos,
-                 nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
-   nir_store_var(&b, var, nir_vec2(&b, nir_imm_float(&b, 0.5f), nir_imm_float(&b, 0.5f)), 0x3);
-   b.shader->num_inputs = 0;
-   b.shader->num_outputs = 2;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-   return b.shader;
-}
-
-static nir_shader *
-texcoord_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texcoordfs");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "vtex");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.driver_location = 0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   nir_def *uv = nir_load_var(&nb, in);
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(uv) };
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, &tex->def, 0), nir_channel(&nb, &tex->def, 1),
-                          nir_channel(&nb, &tex->def, 2), nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-/* gl1066 diagnostic: fullscreen VS providing the five varyings the original
- * fixed_frag_lph_cph FS declares (texcoord0A/1A/0B/1B vec2 at VAR0..3, color
- * vec4 at VAR4), all constant, so the original FS can be tested without the
- * original VS's attribute/varying delivery in the chain. */
-static nir_shader *
-fullscreen_orig_varyings_vertex_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsorigvs");
-   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
-   pos->data.location = VARYING_SLOT_POS; pos->data.driver_location = 0;
-   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
-   nir_def_init(&vin->instr, &vin->def, 1, 32);
-   nir_builder_instr_insert(&b, &vin->instr);
-   nir_def *vid = &vin->def;
-   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
-   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
-   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
-   for (unsigned i = 0; i < 4u; i++) {
-      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "vt");
-      v->data.location = VARYING_SLOT_VAR0 + i;
-      v->data.driver_location = 1u + i;
-      v->data.interpolation = INTERP_MODE_SMOOTH;
-      nir_store_var(&b, v, nir_vec2(&b, nir_imm_float(&b, 0.5f), nir_imm_float(&b, 0.5f)), 0x3);
-   }
-   nir_variable *col = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "vcol");
-   col->data.location = VARYING_SLOT_VAR4;
-   col->data.driver_location = 5;
-   col->data.interpolation = INTERP_MODE_SMOOTH;
-   nir_store_var(&b, col, nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f), 0xf);
-   b.shader->num_inputs = 0;
-   b.shader->num_outputs = 6;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-   return b.shader;
-}
-
-/* gl1066 diagnostic: same sample as directtex but with a 16-bit NIR tex result
- * (dest_type float16) converted by f2f32, mirroring the original AIR FS. */
-static nir_shader *
-texf16_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texf16");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float16;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
-                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
-   nir_def_init(&tex->instr, &tex->def, 4, 16);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_def *f = nir_f2f32(&nb, &tex->def);
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, f, 0), nir_channel(&nb, f, 1),
-                          nir_channel(&nb, f, 2), nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 0;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-/* gl1067: folded equivalent of the host-specialised draw#2 fixed_frag_lph_cph NIR:
- * color0 = f2f32(16-bit sample of texture 3 at varying texcoord0A (VAR0.xy)),
- * RGBA alpha preserved from the sample. */
-static nir_shader *
-folded_lph_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "foldedlph");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "texcoord0A");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.driver_location = 0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-   nir_def *uv = nir_load_var(&nb, in);
-   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
-   tex->op = nir_texop_tex;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float16;
-   tex->texture_index = 3;
-   tex->sampler_index = 0;
-   tex->coord_components = 2;
-   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(uv) };
-   nir_def_init(&tex->instr, &tex->def, 4, 16);
-   nir_builder_instr_insert(&nb, &tex->instr);
-   nir_def *f = nir_f2f32(&nb, &tex->def);
-   nir_store_var(&nb, out, f, 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
-   mark_tex3_used(nb.shader);
-   return nb.shader;
-}
-
-static nir_shader *
-fullscreen_varying_vertex_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "fsvarvs");
-   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
-   nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "v0");
-   pos->data.location = VARYING_SLOT_POS; pos->data.driver_location = 0;
-   var->data.location = VARYING_SLOT_VAR0; var->data.driver_location = 1;
-   var->data.interpolation = INTERP_MODE_SMOOTH;
-
-   nir_intrinsic_instr *vin = nir_intrinsic_instr_create(b.shader, nir_intrinsic_load_vertex_id);
-   nir_def_init(&vin->instr, &vin->def, 1, 32);
-   nir_builder_instr_insert(&b, &vin->instr);
-   nir_def *vid = &vin->def;
-   nir_def *even = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 1)), nir_imm_int(&b, 0));
-   nir_def *low = nir_ieq(&b, nir_iand(&b, vid, nir_imm_int(&b, 2)), nir_imm_int(&b, 0));
-   nir_def *x = nir_bcsel(&b, even, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_def *y = nir_bcsel(&b, low, nir_imm_float(&b, -1.0f), nir_imm_float(&b, 3.0f));
-   nir_store_var(&b, pos,
-                 nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
-   nir_store_var(&b, var,
-                 nir_vec4(&b, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f),
-                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
-   b.shader->num_inputs = 0;
-   b.shader->num_outputs = 2;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-   return b.shader;
-}
-
-static nir_shader *
-varying_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "varonly");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec4_type(), "v0");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.driver_location = 0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-   nir_store_var(&nb, out, nir_load_var(&nb, in), 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
    return nb.shader;
 }
 
@@ -6287,32 +5885,6 @@ build_vertex_state(const struct air_shader_info *vinfo,
 {
    memset(out, 0, sizeof(*out));
 
-   {
-      /* gl1059 diagnostics: what the AIR reflection says about each vertex input and
-       * what the frontend descriptor wrote into shape->vertex_attribute[]. */
-      static unsigned nm1059_vdbg;
-      if (nm1059_vdbg < 8u) {
-         nm1059_vdbg++;
-         fprintf(stderr, "air-g1059: %s vattrs=%u read=0x%llx:", vname,
-                 vinfo->num_vertex_attributes,
-                 (unsigned long long)vinfo->vertex_attributes_read);
-         for (unsigned i = 0; i < vinfo->num_vertex_attributes; i++) {
-            const struct air_vertex_attribute *a = &vinfo->vertex_attributes[i];
-            fprintf(stderr, " [%u]idx=%u drv=%u used=%d comps=%u bits=%u name=%s fc=%s", i,
-                    a->index, a->driver_location, (int)a->used, a->components, a->bit_size,
-                    a->name ? a->name : "-",
-                    a->function_constant ? a->function_constant : "-");
-         }
-         fprintf(stderr, "\nair-g1059: %s shape_attr:", vname);
-         for (unsigned k = 0; k < 8u; k++) {
-            const struct rwa_vertex_attribute *d = &shape->vertex_attribute[k];
-            fprintf(stderr, " [%u]fmt=%u buf=%u off=%u", k, d->format, d->buffer_index,
-                    d->offset);
-         }
-         fprintf(stderr, "\n");
-      }
-   }
-
    for (unsigned i = 0; i < vinfo->num_vertex_attributes; i++) {
       const struct air_vertex_attribute *a = &vinfo->vertex_attributes[i];
 
@@ -6568,58 +6140,7 @@ struct rwa_render {
     * the draw binds the streams it names instead of the quad.
     */
    struct rwa_vertex_state vstate;
-
-   /* gl1064 diagnostic: sequence number of this fixed_frag_lph_cph creation. */
-   unsigned gl1064_probe;
 };
-
-/* (hakios, M3b) Fill the nir->info fields Panfrost reads that air_to_nir leaves zero.
- *
- * air_to_nir never runs nir_shader_gather_info: it sets the few fields its consumers
- * needed (num_ubos, num_textures/images and their used bitsets, framebuffer fetch) by
- * hand. Panfrost reads more, and on the render path two of those zero fields stop the
- * draw before any shader output is visible:
- *
- *   - pan_jm.c's cfg.render_target_mask is
- *       (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask,
- *     so outputs_written == 0 masks off every colour render target in the Bifrost
- *     renderer state (gl1020 still read "clear only" for that reason).
- *   - panfrost's VS attribute_count/attributes_read come from s->info.inputs_read, so
- *     the generated quad fetched no vertex attributes at all.
- *
- * The gather runs on a clone and its fields are OR-ed into the real shader, so every
- * field air_to_nir fills by hand (num_textures, textures_used, fbfetch_coherent, ...)
- * stays exactly as it set it.
- */
-static void
-gather_used_io(nir_shader *nir)
-{
-   nir_shader *tmp = nir_shader_clone(NULL, nir);
-   if (!tmp)
-      return;
-   nir_shader_gather_info(tmp, nir_shader_get_entrypoint(tmp));
-
-   nir->info.inputs_read |= tmp->info.inputs_read;
-   nir->info.outputs_written |= tmp->info.outputs_written;
-   nir->info.outputs_read |= tmp->info.outputs_read;
-   BITSET_OR(nir->info.system_values_read, nir->info.system_values_read,
-             tmp->info.system_values_read);
-   nir->info.writes_memory |= tmp->info.writes_memory;
-   nir->info.uses_memory_barrier |= tmp->info.uses_memory_barrier;
-   nir->info.uses_control_barrier |= tmp->info.uses_control_barrier;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      nir->info.fs.uses_discard |= tmp->info.fs.uses_discard;
-      nir->info.fs.early_fragment_tests |= tmp->info.fs.early_fragment_tests;
-      nir->info.fs.uses_fbfetch_output |= tmp->info.fs.uses_fbfetch_output;
-      nir->info.fs.fbfetch_coherent |= tmp->info.fs.fbfetch_coherent;
-      nir->info.fs.needs_quad_helper_invocations |=
-         tmp->info.fs.needs_quad_helper_invocations;
-      nir->info.fs.uses_sample_qualifier |= tmp->info.fs.uses_sample_qualifier;
-      nir->info.fs.uses_sample_shading |= tmp->info.fs.uses_sample_shading;
-      nir->info.fs.untyped_color_outputs |= tmp->info.fs.untyped_color_outputs;
-   }
-   ralloc_free(tmp);
-}
 
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
  * clone is not freed on failure, for compute_state_for's reason: a driver that refused
@@ -6656,7 +6177,6 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    }
    rwa_trace("stage %s: finalize", stage_name);
    finalize_for_gallium(clone, device->screen, device->ubo_base);
-   gather_used_io(clone);
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
@@ -7156,13 +6676,7 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       /* The state every draw before now used, and the mask reported for it is the
        * PIPE_MASK_RGBA actually programmed on render target 0 -- which governs them all
        * with independent blending off.
-       *
-       * max_rt still has to cover every attachment: panfrost sizes its per-target blend
-       * state by max_rt + 1 (panfrost_create_blend_state), and an attachment left out of
-       * that list is emitted with its Bifrost BLEND descriptor disabled -- so a fragment
-       * shader writing render target 2 never reached it and the clear colour stayed.
        */
-      out->max_rt = shape->color_count ? shape->color_count - 1 : 0;
       for (unsigned i = 0; i < shape->color_count && i < 8; i++)
          *write_masks |= PIPE_MASK_RGBA << (4 * i);
       return true;
@@ -7423,473 +6937,16 @@ air_pick_entry(void *mem_ctx, const void *bitcode, size_t size, const char *entr
    return entry;
 }
 
-/* Copy the caller's Metal function constant values (from MTLFunctionConstantValues)
- * into the module's declared constants. Only an index the module declares is set;
- * any other is ignored here because the caller can hand the same list to both
- * stages and each module declares its own subset. `bits` uses the same packing
- * air_to_nir already consumes (little-endian bytes, vectors packed per component).
- */
-static void
-apply_supplied_constants(struct air_constant_value *fc, unsigned num_fc,
-                         const struct rwa_function_constant *supplied, unsigned count,
-                         unsigned *out_applied)
-{
-   unsigned applied = 0;
-   for (unsigned i = 0; supplied && i < count; i++) {
-      for (unsigned j = 0; j < num_fc; j++) {
-         if (fc[j].index == supplied[i].index) {
-            fc[j].bits = supplied[i].bits;
-            fc[j].supplied = true;
-            applied++;
-            break;
-         }
-      }
-   }
-   if (out_applied)
-      *out_applied = applied;
-}
-
-/* gl1058 diagnostics: the whole function-constant set a pipeline was specialised with,
- * and what texture slots the resulting NIR really samples. The old full NIR dump was
- * 50k lines for the first fixed_frag_lph_cph specialisation only (draw#1, which has no
- * textures); these two lines per stage cover every draw, including draw#2's. */
-static void
-nm1058_print_fc(const char *stage, const char *name,
-                const struct air_constant_value *fc, unsigned num_fc)
-{
-   fprintf(stderr, "air fcvals: %s %s:", stage, name ? name : "?");
-   for (unsigned i = 0; i < num_fc; i++) {
-      if (!fc[i].supplied)
-         continue;
-      fprintf(stderr, " %u=0x%llx", fc[i].index, (unsigned long long)fc[i].bits);
-   }
-   fprintf(stderr, "\n");
-}
-
-static void
-nm1058_tex_summary(const char *stage, const char *name, nir_shader *s)
-{
-   struct {
-      unsigned tex, samp, count;
-   } pairs[16];
-   unsigned npairs = 0, tex_n = 0, load_out = 0, store_out = 0;
-
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *t = nir_instr_as_tex(instr);
-               unsigned ti = (unsigned)(t->texture_index & 0xffff);
-               unsigned si = (unsigned)(t->sampler_index & 0xffff);
-               unsigned k;
-
-               tex_n++;
-               for (k = 0; k < npairs; k++)
-                  if (pairs[k].tex == ti && pairs[k].samp == si) {
-                     pairs[k].count++;
-                     break;
-                  }
-               if (k == npairs && npairs < 16u) {
-                  pairs[npairs].tex = ti;
-                  pairs[npairs].samp = si;
-                  pairs[npairs].count = 1;
-                  npairs++;
-               }
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-               if (in->intrinsic == nir_intrinsic_load_output)
-                  load_out++;
-               else if (in->intrinsic == nir_intrinsic_store_output)
-                  store_out++;
-            }
-         }
-      }
-   }
-   {
-      char buf[512];
-      size_t pos = 0;
-      for (unsigned k = 0; k < npairs && pos + 28 < sizeof(buf); k++)
-         pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%s%u/%u:%u",
-                                 k ? " " : "", pairs[k].tex, pairs[k].samp,
-                                 pairs[k].count);
-      buf[pos] = 0;
-      fprintf(stderr, "air texuse: %s %s tex=%u load_output=%u store_output=%u fbfetch=%d "
-                      "pairs=[%s] ntex=%u nubo=%u in=0x%llx out=0x%llx\n",
-              stage, name ? name : "?", tex_n, load_out, store_out,
-              (int)s->info.fs.uses_fbfetch_output, buf, s->info.num_textures,
-              s->info.num_ubos, (unsigned long long)s->info.inputs_read,
-              (unsigned long long)s->info.outputs_read);
-   }
-}
-
-/* (hakios, gl1068) RUNTIME SPECIALISATION of AIR shaders with the values this draw
- * really uses.
- *
- * AIR emits one general shader per entry point: fixed_frag_lph_cph is 49,581 NIR
- * lines with 16 textures, 6 UBOs, 9 SSBOs, three colour outputs, framebuffer-fetch
- * loads and scratch 120, and the path it logically takes is selected by function
- * constants (stored into scratch) and constant-buffer fields. On Panfrost/Bifrost
- * that giant program produced no pixels for every draw; the host-side experiment
- * (fold_scratch + fold_zero_ubos + nir_opt_dead_cf) reduced the real draw#2 NIR to
- * 219 lines: color0 = f2f32(tex3(texcoord0A)). The function constants are already
- * applied by air_to_nir, and the stub now hands us the actual constant-buffer bytes
- * bound for this draw (rwa_render_set_fold_ubos), so the same folding can run at
- * pipeline creation for every stage and every shader. */
-static struct rwa_fold_ubo g_fold_ubos[64];
-static unsigned g_fold_ubo_count;
-
-void
-rwa_render_set_fold_ubos(const struct rwa_fold_ubo *ubos, unsigned count)
-{
-   if (count > 64u)
-      count = 64u;
-   g_fold_ubo_count = count;
-   for (unsigned i = 0; i < count; i++)
-      g_fold_ubos[i] = ubos[i];
-}
-
-static uint64_t
-nm_mask_bits(uint64_t v, unsigned bits)
-{
-   if (bits >= 64u)
-      return v;
-   return v & ((1ull << bits) - 1ull);
-}
-
-struct nm_eval_val {
-   bool known;
-   unsigned bit_size;
-   unsigned comps;
-   uint64_t c[4];
-};
-
-struct nm_memo_ent { nir_def *d; struct nm_eval_val v; };
-static struct nm_memo_ent g_nm_memo[16384];
-static unsigned g_nm_nmemo;
-
-static struct nm_eval_val nm_eval_def(nir_def *d);
-
-static bool
-nm_eval_src_comp(nir_alu_instr *alu, unsigned si, unsigned out_comp,
-                 uint64_t *out_val, unsigned *out_bits)
-{
-   nir_src *s = &alu->src[si].src;
-   if (!s->ssa)
-      return false;
-   struct nm_eval_val v = nm_eval_def(s->ssa);
-   if (!v.known)
-      return false;
-   unsigned c = alu->src[si].swizzle[out_comp < 4 ? out_comp : 0];
-   if (c >= v.comps)
-      c = v.comps - 1;
-   *out_val = v.c[c];
-   *out_bits = v.bit_size;
-   return true;
-}
-
-static void
-nm_memo_put(nir_def *d, struct nm_eval_val v)
-{
-   if (g_nm_nmemo < sizeof(g_nm_memo) / sizeof(g_nm_memo[0])) {
-      g_nm_memo[g_nm_nmemo].d = d;
-      g_nm_memo[g_nm_nmemo].v = v;
-      g_nm_nmemo++;
-   }
-}
-
-static struct nm_eval_val
-nm_eval_def(nir_def *d)
-{
-   struct nm_eval_val res;
-   memset(&res, 0, sizeof(res));
-   if (!d)
-      return res;
-   for (unsigned i = 0; i < g_nm_nmemo; i++)
-      if (g_nm_memo[i].d == d)
-         return g_nm_memo[i].v;
-   res.bit_size = d->bit_size;
-   res.comps = d->num_components;
-   nir_instr *instr = d->parent_instr;
-   if (!instr) {
-      nm_memo_put(d, res);
-      return res;
-   }
-   if (instr->type == nir_instr_type_load_const) {
-      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-      res.known = true;
-      for (unsigned c = 0; c < res.comps && c < 4; c++)
-         res.c[c] = nm_mask_bits(nir_const_value_as_uint(lc->value[c], res.bit_size),
-                                 res.bit_size);
-      nm_memo_put(d, res);
-      return res;
-   }
-   if (instr->type != nir_instr_type_alu) {
-      nm_memo_put(d, res);
-      return res;
-   }
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   bool ok = true;
-   switch (alu->op) {
-   case nir_op_mov:
-      for (unsigned c = 0; c < res.comps && c < 4; c++) {
-         uint64_t x; unsigned b;
-         if (!nm_eval_src_comp(alu, 0, c, &x, &b)) { ok = false; break; }
-         res.c[c] = nm_mask_bits(x, res.bit_size);
-      }
-      break;
-   case nir_op_vec2:
-   case nir_op_vec3:
-   case nir_op_vec4:
-      for (unsigned c = 0; c < res.comps && c < 4; c++) {
-         uint64_t x; unsigned b;
-         if (!nm_eval_src_comp(alu, c, 0, &x, &b)) { ok = false; break; }
-         res.c[c] = nm_mask_bits(x, res.bit_size);
-      }
-      break;
-   case nir_op_b2i8:
-   case nir_op_b2i16:
-   case nir_op_b2i32: {
-      uint64_t x; unsigned b;
-      if (!nm_eval_src_comp(alu, 0, 0, &x, &b)) { ok = false; break; }
-      res.c[0] = (nm_mask_bits(x, b) != 0) ? 1 : 0;
-      break;
-   }
-   case nir_op_bcsel:
-      for (unsigned c = 0; c < res.comps && c < 4; c++) {
-         uint64_t cond, a, b; unsigned cb, ab, bb;
-         if (!nm_eval_src_comp(alu, 0, c, &cond, &cb) ||
-             !nm_eval_src_comp(alu, 1, c, &a, &ab) ||
-             !nm_eval_src_comp(alu, 2, c, &b, &bb)) { ok = false; break; }
-         res.c[c] = nm_mask_bits((nm_mask_bits(cond, cb) & 1) ? a : b, res.bit_size);
-      }
-      break;
-   case nir_op_ine:
-   case nir_op_ieq:
-   case nir_op_ult:
-   case nir_op_ilt:
-   case nir_op_uge:
-   case nir_op_ige:
-      for (unsigned c = 0; c < res.comps && c < 4; c++) {
-         uint64_t a, b; unsigned ab, bb;
-         if (!nm_eval_src_comp(alu, 0, c, &a, &ab) ||
-             !nm_eval_src_comp(alu, 1, c, &b, &bb)) { ok = false; break; }
-         unsigned w = ab > bb ? ab : bb;
-         a = nm_mask_bits(a, ab); b = nm_mask_bits(b, bb);
-         bool r = false;
-         if (alu->op == nir_op_ult) r = a < b;
-         else if (alu->op == nir_op_uge) r = a >= b;
-         else if (alu->op == nir_op_ilt) {
-            int64_t sa = (int64_t)(nm_mask_bits(a, w) << (64 - w)) >> (64 - w);
-            int64_t sb = (int64_t)(nm_mask_bits(b, w) << (64 - w)) >> (64 - w);
-            r = sa < sb;
-         } else if (alu->op == nir_op_ige) {
-            int64_t sa = (int64_t)(nm_mask_bits(a, w) << (64 - w)) >> (64 - w);
-            int64_t sb = (int64_t)(nm_mask_bits(b, w) << (64 - w)) >> (64 - w);
-            r = sa >= sb;
-         } else if (alu->op == nir_op_ieq) r = (a == b);
-         else if (alu->op == nir_op_ine) r = (a != b);
-         res.c[c] = r ? 1 : 0;
-      }
-      break;
-   case nir_op_iand:
-   case nir_op_ior:
-   case nir_op_ixor:
-   case nir_op_iadd:
-      for (unsigned c = 0; c < res.comps && c < 4; c++) {
-         uint64_t a, b; unsigned ab, bb;
-         if (!nm_eval_src_comp(alu, 0, c, &a, &ab) ||
-             !nm_eval_src_comp(alu, 1, c, &b, &bb)) { ok = false; break; }
-         uint64_t r = alu->op == nir_op_iand ? (a & b) :
-                      alu->op == nir_op_ior ? (a | b) :
-                      alu->op == nir_op_ixor ? (a ^ b) : (a + b);
-         res.c[c] = nm_mask_bits(r, res.bit_size);
-      }
-      break;
-   default:
-      ok = false;
-      break;
-   }
-   res.known = ok;
-   nm_memo_put(d, res);
-   return res;
-}
-
-static unsigned
-nm_fold_scratch(nir_shader *s)
-{
-   uint8_t scratch[4096];
-   memset(scratch, 0, sizeof(scratch));
-   nir_intrinsic_instr *stores[512];
-   unsigned nstores = 0;
-
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_store_scratch)
-               continue;
-            if (nstores < sizeof(stores) / sizeof(stores[0]))
-               stores[nstores++] = in;
-         }
-      }
-   }
-   for (unsigned i = 0; i < nstores; i++) {
-      nir_intrinsic_instr *in = stores[i];
-      if (!nir_src_is_const(in->src[1]))
-         continue;
-      uint64_t off = nir_src_as_uint(in->src[1]);
-      nir_def *val = in->src[0].ssa;
-      if (!val)
-         continue;
-      struct nm_eval_val ev = nm_eval_def(val);
-      if (!ev.known)
-         continue;
-      unsigned bytes = ev.bit_size / 8;
-      unsigned comps = in->num_components ? in->num_components : ev.comps;
-      if (bytes == 0)
-         bytes = 1;
-      for (unsigned c = 0; c < comps && c < 4; c++)
-         for (unsigned k = 0; k < bytes; k++) {
-            uint64_t pos = off + (uint64_t)c * bytes + k;
-            if (pos < sizeof(scratch))
-               scratch[pos] = (uint8_t)((ev.c[c] >> (8 * k)) & 0xff);
-         }
-   }
-
-   unsigned replaced = 0;
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_scratch)
-               continue;
-            if (!nir_src_is_const(in->src[0]))
-               continue;
-            uint64_t off = nir_src_as_uint(in->src[0]);
-            unsigned bits = in->def.bit_size;
-            unsigned comps = in->def.num_components;
-            unsigned bytes = bits / 8;
-            if (bytes == 0 || comps == 0 || comps > 4)
-               continue;
-            nir_const_value cv[4];
-            memset(cv, 0, sizeof(cv));
-            for (unsigned c = 0; c < comps; c++) {
-               uint64_t v = 0;
-               for (unsigned k = 0; k < bytes; k++) {
-                  uint64_t pos = off + (uint64_t)c * bytes + k;
-                  if (pos < sizeof(scratch))
-                     v |= (uint64_t)scratch[pos] << (8 * k);
-               }
-               cv[c] = nir_const_value_for_raw_uint(nm_mask_bits(v, bits), bits);
-            }
-            nir_builder b = nir_builder_at(nir_before_instr(instr));
-            nir_def *imm = nir_build_imm(&b, comps, bits, cv);
-            if (!imm)
-               continue;
-            nir_def_replace(&in->def, imm);
-            replaced++;
-         }
-      }
-   }
-   for (unsigned i = 0; i < nstores; i++)
-      nir_instr_remove_v(&stores[i]->instr);
-   return replaced;
-}
-
-static unsigned
-nm_count_instrs(nir_shader *s)
-{
-   unsigned n = 0;
-   nir_foreach_function_impl(impl, s)
-      nir_foreach_block(block, impl)
-         nir_foreach_instr(instr, block) {
-            (void)instr;
-            n++;
-         }
-   return n;
-}
-
-static void
-nm_fold_shader_runtime(nir_shader *s, unsigned stage, const char *entry, bool print_nir)
-{
-   if (!s)
-      return;
-   unsigned before = nm_count_instrs(s);
-   g_nm_nmemo = 0;
-   unsigned scr = nm_fold_scratch(s);
-   /* gl1070: do NOT fold load_ubo to constants any more. The host benchmark on the
-    * real fixed_frag_lph_cph AIR (scratch-only, same FC values) collapses the 36,958
-    * instruction uber-shader to 15 instructions with one surviving load_ubo and one
-    * tex op, exactly as the UBO-folded variant did (12 instrs) for control flow.
-    * Folding only the FC scratch values makes the result depend on the function
-    * constants alone, so the stub can cache one compiled pipeline per FC set instead
-    * of rebuilding/folding/recompiling the 36,958-line NIR on every single draw. */
-   int iters = 0;
-   bool converged = false;
-   for (int iter = 0; iter < 40; iter++) {
-      bool p = false;
-      p |= nir_opt_constant_folding(s);
-      p |= nir_opt_algebraic(s);
-      p |= nir_opt_if(s, nir_opt_if_optimize_phi_true_false);
-      p |= nir_opt_dead_cf(s);
-      p |= nir_opt_dce(s);
-      p |= nir_copy_prop(s);
-      iters = iter + 1;
-      if (!p) {
-         converged = true;
-         break;
-      }
-   }
-   unsigned after = nm_count_instrs(s);
-   static unsigned nm1070_told;
-   if (nm1070_told < 64u) {
-      nm1070_told++;
-      fprintf(stderr, "air-g1070: fold %s %s %u -> %u instrs (scratch=%u opt_iters=%d%s)\n",
-              stage == MESA_SHADER_FRAGMENT ? "frag" : "vert",
-              entry ? entry : "?", before, after, scr, iters,
-              converged ? "" : "+");
-   }
-   if (print_nir && after <= 800u) {
-      nir_print_shader(s, stderr);
-   }
-}
-
-/* gl1075: elapsed microseconds with nanosecond borrow handled. */
-static unsigned long long
-nm1075_us(const struct timespec *a, const struct timespec *b)
-{
-   long long sec = (long long)b->tv_sec - (long long)a->tv_sec;
-   long long nsec = (long long)b->tv_nsec - (long long)a->tv_nsec;
-   if (nsec < 0) {
-      nsec += 1000000000LL;
-      sec -= 1;
-   }
-   if (sec < 0)
-      return 0ull;
-   return (unsigned long long)sec * 1000000ull + (unsigned long long)nsec / 1000ull;
-}
-
-static struct rwa_render *
-render_create_fc(struct rwa_device *device,
-                 const void *vertex_bitcode, size_t vertex_size,
-                 const char *vertex_entry,
-                 const void *fragment_bitcode, size_t fragment_size,
-                 const char *fragment_entry,
-                 const struct rwa_render_shape *shape,
-                 const struct rwa_function_constant *vs_constants,
-                 unsigned vs_constant_count,
-                 const struct rwa_function_constant *fs_constants,
-                 unsigned fs_constant_count,
-                 struct rwa_render_info *info, char *why, size_t why_size)
+struct rwa_render *
+rwa_render_create(struct rwa_device *device,
+                  const void *vertex_bitcode, size_t vertex_size,
+                  const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size,
+                  const char *fragment_entry,
+                  const struct rwa_render_shape *shape,
+                  struct rwa_render_info *info, char *why, size_t why_size)
 {
    RWA_LOCK(device);
-   struct timespec nm1074_t0, nm1074_tair, nm1074_tfold, nm1074_tcso, nm1074_tend;
-   clock_gettime(CLOCK_MONOTONIC, &nm1074_t0);
-   nm1074_tair = nm1074_tfold = nm1074_tcso = nm1074_tend = nm1074_t0;
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
       return NULL;
@@ -8076,19 +7133,6 @@ render_create_fc(struct rwa_device *device,
       struct air_constant_value *ffc;
       unsigned num_ffc =
          air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
-      unsigned nffc_applied = 0;
-      apply_supplied_constants(ffc, num_ffc, fs_constants, fs_constant_count,
-                               &nffc_applied);
-      if (fs_constant_count) {
-         static unsigned told;
-         if (told < 8u) {
-            told++;
-            fprintf(stderr, "air fc: fragment %s supplied=%u applied=%u declared=%u\n",
-                    fragment_entry ? fragment_entry : "?",
-                    fs_constant_count, nffc_applied, num_ffc);
-            nm1058_print_fc("fragment", fragment_entry, ffc, num_ffc);
-         }
-      }
       const struct air_to_nir_options fopts = {
          .constants = ffc,
          .num_constants = num_ffc,
@@ -8126,9 +7170,6 @@ render_create_fc(struct rwa_device *device,
       render->finfo.stage = MESA_SHADER_FRAGMENT;
       render->finfo.entry_point = "solid";
    }
-   /* gl1068: no probe replacement here — the original AIR fragment shader is kept
-    * and specialised at the end of this function with its function constants and
-    * the actual per-draw UBO bytes (nm_fold_shader_runtime). */
    /*
     * (hakios, metal 262) What the fragment stage's varyings really are. metal 260 declared
     * a vec4 at VARYING_SLOT_VAR0 for fixed_frag_lph_cph and the screen showed texture
@@ -8178,11 +7219,25 @@ render_create_fc(struct rwa_device *device,
       goto fail;
    }
 
+   /* (hakios, air drill) CoreAnimation's own fragment stage as NIR, once a process: what it writes and from what.
+    * Gated on the entry point carrying "lph", QuartzCore's uber shaders (fixed_frag_lph_cpf/_cph), because the first
+    * pipeline a process makes is usually something else. */
+   bool dump_lph = false;
    {
-      static unsigned told;
-      if (told < 16u) {
-         told++;
-         nm1058_tex_summary("fragment", render->finfo.entry_point, fs);
+      static bool dumped;
+      const char *fe = render->finfo.entry_point;
+
+      unsigned textures_declared = 0;
+
+      for (unsigned r = 0; r < render->finfo.num_resources; r++) {
+         if (render->finfo.resources[r].kind == AIR_RESOURCE_TEXTURE)
+            textures_declared++;
+      }
+      if (!dumped && fe != NULL && textures_declared > 0 && strstr(fe, "fixed_frag") != NULL) {
+         dumped = true;
+         dump_lph = true;
+         fprintf(stderr, "air nir: fragment %s (declares %u textures):\n", fe, textures_declared);
+         nir_print_shader(fs, stderr);
       }
    }
    /* The vertex stage: translated when a module was supplied, generated otherwise. The
@@ -8202,19 +7257,6 @@ render_create_fc(struct rwa_device *device,
       struct air_constant_value *vfc;
       unsigned num_vfc =
          air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
-      unsigned nvfc_applied = 0;
-      apply_supplied_constants(vfc, num_vfc, vs_constants, vs_constant_count,
-                               &nvfc_applied);
-      if (vs_constant_count) {
-         static unsigned told;
-         if (told < 8u) {
-            told++;
-            fprintf(stderr, "air fc: vertex %s supplied=%u applied=%u declared=%u\n",
-                    vertex_entry ? vertex_entry : "?",
-                    vs_constant_count, nvfc_applied, num_vfc);
-            nm1058_print_fc("vertex", vertex_entry, vfc, num_vfc);
-         }
-      }
       const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc };
       vs = air_to_nir(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                       device->nir_options, &render->vinfo, &error);
@@ -8249,12 +7291,10 @@ render_create_fc(struct rwa_device *device,
       unsigned fetched = 0;
       for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++)
          fetched += render->vinfo.vertex_attributes[i].used ? 1 : 0;
-      {
-         static unsigned told;
-         if (told < 16u) {
-            told++;
-            nm1058_tex_summary("vertex", vn, vs);
-         }
+      /* (hakios, air drill) and the vertex stage of that same pipeline */
+      if (dump_lph) {
+         fprintf(stderr, "air nir: vertex %s:\n", vn);
+         nir_print_shader(vs, stderr);
       }
       /* (hakios) the uniform windows of both stages, after folding. */
       ubo_window_scan(fs, render->finfo.ubo_max);
@@ -8314,16 +7354,6 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1070: specialise the original AIR NIR with the function constants (folded
-    * into scratch stores), constant-fold and delete dead control flow. UBO values are
-    * left as runtime load_ubo, so the result depends on the FC set only and the stub's
-    * PSO cache can reuse it across draws. No NIR dump here any more. */
-   clock_gettime(CLOCK_MONOTONIC, &nm1074_tair);
-   nm_fold_shader_runtime(fs, MESA_SHADER_FRAGMENT, render->finfo.entry_point, false);
-   if (vs != NULL)
-      nm_fold_shader_runtime(vs, MESA_SHADER_VERTEX, render->vinfo.entry_point, false);
-   clock_gettime(CLOCK_MONOTONIC, &nm1074_tfold);
-
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
     */
@@ -8341,7 +7371,6 @@ render_create_fc(struct rwa_device *device,
       ralloc_free(vs);
    if (!render->vs_cso)
       goto fail;
-   clock_gettime(CLOCK_MONOTONIC, &nm1074_tcso);
 
    /*
     * THE BLEND STATE, which until now was the fixed one air_run draws with -- colormask
@@ -8525,17 +7554,6 @@ render_create_fc(struct rwa_device *device,
 
    if (info)
       *info = out;
-   {
-      clock_gettime(CLOCK_MONOTONIC, &nm1074_tend);
-      static unsigned nm1074_told;
-      if (nm1074_told < 64u) {
-         nm1074_told++;
-         fprintf(stderr, "air-g1075: create_fc %s/%s air_to_nir=%llu us fold=%llu us cso=%llu us other=%llu us total=%llu us\n",
-                 fn, vn, nm1075_us(&nm1074_t0, &nm1074_tair), nm1075_us(&nm1074_tair, &nm1074_tfold),
-                 nm1075_us(&nm1074_tfold, &nm1074_tcso), nm1075_us(&nm1074_tcso, &nm1074_tend),
-                 nm1075_us(&nm1074_t0, &nm1074_tend));
-      }
-   }
    rwa_trace("render create: done %s/%s", fn, vn);
    return render;
 
@@ -8543,39 +7561,6 @@ fail:
    rwa_trace("render create: failed: %s", why ? why : "(no reason)");
    rwa_render_destroy(render);
    return NULL;
-}
-
-struct rwa_render *
-rwa_render_create(struct rwa_device *device,
-                  const void *vertex_bitcode, size_t vertex_size,
-                  const char *vertex_entry,
-                  const void *fragment_bitcode, size_t fragment_size,
-                  const char *fragment_entry,
-                  const struct rwa_render_shape *shape,
-                  struct rwa_render_info *info, char *why, size_t why_size)
-{
-   return render_create_fc(device, vertex_bitcode, vertex_size, vertex_entry,
-                           fragment_bitcode, fragment_size, fragment_entry, shape,
-                           NULL, 0u, NULL, 0u, info, why, why_size);
-}
-
-struct rwa_render *
-rwa_render_create_fc(struct rwa_device *device,
-                     const void *vertex_bitcode, size_t vertex_size,
-                     const char *vertex_entry,
-                     const void *fragment_bitcode, size_t fragment_size,
-                     const char *fragment_entry,
-                     const struct rwa_render_shape *shape,
-                     const struct rwa_function_constant *vs_constants,
-                     unsigned vs_constant_count,
-                     const struct rwa_function_constant *fs_constants,
-                     unsigned fs_constant_count,
-                     struct rwa_render_info *info, char *why, size_t why_size)
-{
-   return render_create_fc(device, vertex_bitcode, vertex_size, vertex_entry,
-                           fragment_bitcode, fragment_size, fragment_entry, shape,
-                           vs_constants, vs_constant_count, fs_constants,
-                           fs_constant_count, info, why, why_size);
 }
 
 void
@@ -9138,10 +8123,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             } else {
                fprintf(stderr, "air draw vertices: stream %u has no mapping\n", k);
             }
-            for (unsigned e = 0; e < vst->count && e < RWA_MAX_VERTEX_ATTRIBUTES; e++) {
-               fprintf(stderr, "air draw element %u: buffer %u offset %u format %u stride %u of %u\n", e,
+            for (unsigned e = 0; e < vst->count && e < 4; e++) {
+               fprintf(stderr, "air draw element %u: buffer %u offset %u format %u\n", e,
                        vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
-                       vst->element[e].src_format, vst->element[e].src_stride, vst->count);
+                       vst->element[e].src_format);
             }
             /* (hakios, air drill) the buffer ARGUMENTS: the uniform block the vertex stage reads its viewport out
              * of. Zero here, or a non-zero offset read from 0, is every vertex at NDC (-1,+1) -- pixel (0,0). */
@@ -9251,19 +8236,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  draw->vertex_count, draw->color_count);
       }
    }
-   /* (hakios, metal 1041) THE VIEWPORT: MTLViewport as -setViewport: gave it, in
-    * pixels, or NULL for the whole attachment. panfrost does the transform in the
-    * vertex shader and computes the rasterizer's rectangle as translate +/- |scale|,
-    * intersecting it with the scissor -- so this one state both scales a draw into
-    * the viewport and clips fragments outside it.
-    */
-   float vp_x = 0.0f, vp_y = 0.0f, vp_w = (float)w, vp_h = (float)h;
-   if (draw->viewport != NULL) {
-      vp_x = draw->viewport[0];
-      vp_y = draw->viewport[1];
-      vp_w = draw->viewport[2];
-      vp_h = draw->viewport[3];
-   }
    pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
        * here. Metal's render-target origin is the top left and its NDC y points up, so clip
@@ -9284,9 +8256,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * landing between samples, a half-pixel phase moves them, and if they do not move
        * at all the gap is in the texture the triangles sample.
        */
-      .scale = { vp_w / 2.0f, -(vp_h / 2.0f), zfar - znear },
-      .translate = { vp_x + vp_w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
-                     vp_y + vp_h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+      .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
+      .translate = { w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+                     h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
                      znear } });
    /* (hakios, air drill) and the scissor. Metal's default is the whole attachment, and the encoder names a
     * rectangle with -setScissorRect: -- which CoreAnimation uses for every damage rectangle it redraws. Ignoring
@@ -10050,36 +9022,4 @@ unbind:
       }
    }
    return rc;
-}
-
-/* ---- HakiOS M2b: AIR -> NIR -> Bifrost compile-only API (air_bifrost.h) ---- */
-
-int
-rwa_air_compile(const void *bitcode, size_t size, const char *entry,
-                const uint32_t *fc_index, const uint64_t *fc_bits, uint32_t fc_count,
-                int compile_binary, struct rwa_air_result *out,
-                char *why, size_t why_size)
-{
-   return nair_bifrost_compile(bitcode, size, entry, fc_index, fc_bits, fc_count,
-                               compile_binary, out, why, why_size);
-}
-
-void
-rwa_air_result_free(struct rwa_air_result *out)
-{
-   nair_bifrost_result_free(out);
-}
-
-int
-rwa_air_list_function_constants(const void *bitcode, size_t size,
-                                struct rwa_air_fc **out, uint32_t *out_count,
-                                char *why, size_t why_size)
-{
-   return nair_bifrost_list_function_constants(bitcode, size, out, out_count, why, why_size);
-}
-
-void
-rwa_air_free_function_constants(struct rwa_air_fc *fcs)
-{
-   nair_bifrost_free_function_constants(fcs);
 }

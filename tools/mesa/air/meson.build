@@ -17,9 +17,6 @@ files_libair = files(
   'air_private.h',
   'air_to_nir.c',
   'air_intrinsics.c',
-  'air_bifrost.c',
-  'air_bifrost.h',
-  'air_bifrost_priv.h',
   'nir_air.h',
 )
 
