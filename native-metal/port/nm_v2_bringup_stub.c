@@ -241,6 +241,7 @@ struct NmM1ResEntry {
     uint32_t iosurf_id;     /* gl1054: IOSurfaceGetID snapshot for diagnostics */
     uint8_t *host_import;   /* gl1071: newBufferWithBytesNoCopy host pointer (root or view) */
     uint64_t host_import_bytes; /* gl1071: bytes mirrored to/from the rwa buffer at draw time */
+    int host_import_ro;     /* gl1073: 1 when frontend declared the host range read-only (wantRo) */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -554,13 +555,6 @@ int32_t nm_v2_resource_wait_idle(NmV2Device *dev, uint64_t timeout_ns, uint32_t 
 static int nm_m1_find_entry(uint64_t token, struct NmM1ResEntry *out);
 static void nm_m1_attach_iosurf(uint64_t token, uint64_t ref, uint32_t id);
 
-int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
-                                uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
-                                uint32_t stride_bytes, uint64_t host_import_addr, uint32_t gpu_access_mask,
-                                uint32_t *out_gpu_access_mask, NmV2ResourceInfo *out_res) {
-    if (out_gpu_access_mask) *out_gpu_access_mask = gpu_access_mask;
-    return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
-}
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
                              uint16_t pixel_format, uint32_t width, uint32_t height, uint32_t stride_bytes,
                              uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
@@ -571,6 +565,42 @@ int32_t nm_v2_resource_alloc_with_layout(NmV2Device *dev, uint16_t kind, uint64_
                                          uint32_t stride_bytes, uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
     return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
 }
+static void nm_m1_res_set_host_ro(uint64_t token, int ro) {
+    pthread_mutex_lock(&g_nm_m1_lock);
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token) {
+            g_nm_m1_res[i].host_import_ro = ro ? 1 : 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+}
+
+static void nm_m1_log_hostimport(uint64_t tok, const void *host, uint64_t bytes, int ro, int view) {
+    static unsigned nm1073_himp_n;
+    if (nm1073_himp_n < 64u) {
+        nm1073_himp_n++;
+        fprintf(stderr, "nm-g1073: hostimport#%u tok=%llu ptr=%p len=%llu ro=%d view=%d\n",
+                nm1073_himp_n, (unsigned long long)tok, host,
+                (unsigned long long)bytes, ro, view);
+    }
+}
+
+int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes, uint32_t align_bytes,
+                                uint16_t pixel_format, uint16_t layout, uint32_t width, uint32_t height,
+                                uint32_t stride_bytes, uint64_t host_import_addr, uint32_t gpu_access_mask,
+                                uint32_t *out_gpu_access_mask, NmV2ResourceInfo *out_res) {
+    if (out_gpu_access_mask) *out_gpu_access_mask = gpu_access_mask;
+    int32_t rv = nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
+    if (rv == NM_V2_OK && host_import_addr && out_res) {
+        int ro = ((gpu_access_mask & 2u) == 0u); /* bit1 = write access; absent means read-only import */
+        nm_m1_res_set_host_ro(out_res->token_id, ro);
+        nm_m1_log_hostimport(out_res->token_id, (const void *)(uintptr_t)host_import_addr,
+                             out_res->size_bytes, ro, 0);
+    }
+    return rv;
+}
+
 static void nm_m1_res_set_host_import(uint64_t token, const uint8_t *host, uint64_t bytes) {
     pthread_mutex_lock(&g_nm_m1_lock);
     for (unsigned i = 0; i < g_nm_m1_nres; i++) {
@@ -583,7 +613,8 @@ static void nm_m1_res_set_host_import(uint64_t token, const uint8_t *host, uint6
     pthread_mutex_unlock(&g_nm_m1_lock);
 }
 
-/* gl1071: copy a bound newBufferWithBytesNoCopy host range into its GPU mirror. */
+/* gl1071/gl1073: copy a bound newBufferWithBytesNoCopy host range into its GPU mirror;
+ * log the first 64 syncs and every 256th so a crash near one can be matched by address. */
 static void nm_m1_sync_host_token(uint64_t token) {
     struct NmM1ResEntry e;
     if (!token || !g_nm_rwa.ok || !g_nm_rwa.buffer_map) return;
@@ -591,6 +622,13 @@ static void nm_m1_sync_host_token(uint64_t token) {
     uint8_t *dst = (uint8_t *)g_nm_rwa.buffer_map(e.rwa);
     if (!dst) return;
     size_t n = (size_t)(e.host_import_bytes < e.size ? e.host_import_bytes : e.size);
+    static unsigned nm1073_sync_n;
+    nm1073_sync_n++;
+    if (nm1073_sync_n <= 64u || (nm1073_sync_n % 256u) == 0u) {
+        fprintf(stderr, "nm-g1073: sync#%u tok=%llu host=%p bytes=%zu ro=%d\n",
+                nm1073_sync_n, (unsigned long long)token, (void *)e.host_import, n,
+                e.host_import_ro);
+    }
     if (n) memcpy(dst, e.host_import, n);
 }
 
@@ -622,6 +660,8 @@ int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t
                 if (vm) memcpy(vm, pe.host_import + byte_offset, (size_t)view_size_bytes);
             }
             nm_m1_res_set_host_import(out_res->token_id, pe.host_import + byte_offset, view_size_bytes);
+            nm_m1_res_set_host_ro(out_res->token_id, pe.host_import_ro);
+            nm_m1_log_hostimport(out_res->token_id, pe.host_import + byte_offset, view_size_bytes, pe.host_import_ro, 1);
             out_res->cpu_ptr = NULL;
             return NM_V2_OK;
         }
@@ -660,6 +700,8 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev, uint64_t parent_
                 if (vm) memcpy(vm, pe.host_import + byte_offset, (size_t)view_size_bytes);
             }
             nm_m1_res_set_host_import(out_res->token_id, pe.host_import + byte_offset, view_size_bytes);
+            nm_m1_res_set_host_ro(out_res->token_id, pe.host_import_ro);
+            nm_m1_log_hostimport(out_res->token_id, pe.host_import + byte_offset, view_size_bytes, pe.host_import_ro, 1);
             out_res->cpu_ptr = NULL;
             return NM_V2_OK;
         }
@@ -733,13 +775,18 @@ int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id, uint
                                         uint16_t token_kind, uint16_t token_flags) {
     (void)dev; (void)token_generation; (void)token_kind; (void)token_flags;
     struct NmM1ResEntry e;
-    if (token_id && nm_m1_find_entry(token_id, &e) && e.host_import && e.rwa &&
-        g_nm_rwa.ok && g_nm_rwa.buffer_map) {
-        const uint8_t *src = (const uint8_t *)g_nm_rwa.buffer_map(e.rwa);
-        if (src) {
-            size_t n = (size_t)(e.host_import_bytes < e.size ? e.host_import_bytes : e.size);
-            if (n) memcpy(e.host_import, src, n);
+    if (token_id && nm_m1_find_entry(token_id, &e) && e.host_import) {
+        static unsigned nm1073_cpu_n;
+        if (nm1073_cpu_n < 16u) {
+            nm1073_cpu_n++;
+            fprintf(stderr, "nm-g1073: cpu_read skip tok=%llu host=%p bytes=%llu ro=%d\n",
+                    (unsigned long long)token_id, (void *)e.host_import,
+                    (unsigned long long)e.host_import_bytes, e.host_import_ro);
         }
+        /* gl1073: never write GPU data back into newBufferWithBytesNoCopy host memory.
+         * gl1072 backboardd died SIGBUS at 0x116800000 right after render_update; a
+         * readonly or torn-down host mapping written by this memcpy faults there. */
+        return NM_V2_OK;
     }
     return NM_V2_OK;
 }
