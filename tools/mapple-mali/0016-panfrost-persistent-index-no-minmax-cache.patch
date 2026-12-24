@@ -1,0 +1,146 @@
+diff -ruN a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:20:51.011080371 +0800
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:20:51.011345916 +0800
+@@ -3644,6 +3644,65 @@
+    batch->draw_count++;
+ }
+ 
++static bool
++panfrost_scan_index_minmax_cpu(const uint8_t *base, uint64_t bo_size,
++                               const struct pipe_draw_info *info,
++                               const struct pipe_draw_start_count_bias *draw,
++                               unsigned *min_out, unsigned *max_out)
++{
++   if (!base || !draw->count)
++      return false;
++
++   uint64_t byte_off = (uint64_t)draw->start * info->index_size;
++   uint64_t byte_len = (uint64_t)draw->count * info->index_size;
++   if (byte_off > bo_size || byte_len > bo_size - byte_off)
++      return false;
++
++   const uint8_t *p = base + byte_off;
++   bool restart = info->primitive_restart;
++   uint32_t restart_idx = info->restart_index;
++   uint32_t min_v = UINT32_MAX;
++   uint32_t max_v = 0;
++   bool any = false;
++
++   if (info->index_size == 2) {
++      const uint16_t *idx = (const uint16_t *)p;
++      for (unsigned i = 0; i < draw->count; i++) {
++         uint32_t v = idx[i];
++         if (restart && v == restart_idx)
++            continue;
++         if (v < min_v) min_v = v;
++         if (v > max_v) max_v = v;
++         any = true;
++      }
++   } else if (info->index_size == 4) {
++      const uint32_t *idx = (const uint32_t *)p;
++      for (unsigned i = 0; i < draw->count; i++) {
++         uint32_t v = idx[i];
++         if (restart && v == restart_idx)
++            continue;
++         if (v < min_v) min_v = v;
++         if (v > max_v) max_v = v;
++         any = true;
++      }
++   } else if (info->index_size == 1) {
++      for (unsigned i = 0; i < draw->count; i++) {
++         uint32_t v = p[i];
++         if (restart && v == restart_idx)
++            continue;
++         if (v < min_v) min_v = v;
++         if (v > max_v) max_v = v;
++         any = true;
++      }
++   } else {
++      return false;
++   }
++
++   *min_out = any ? min_v : 0;
++   *max_out = any ? max_v : 0;
++   return true;
++}
++
+ static void
+ panfrost_multi_draw_direct(struct pipe_context *pipe,
+                            const struct pipe_draw_info *info,
+@@ -3657,19 +3716,35 @@
+    if (tmp_info.index_size && !tmp_info.index_bounds_valid &&
+        !tmp_info.has_user_indices && tmp_info.index.resource) {
+       struct panfrost_resource *rsrc = pan_resource(tmp_info.index.resource);
++      bool persistent =
++         (rsrc->base.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) != 0;
+       for (unsigned i = 0; i < num_draws; i++) {
+          unsigned min_i = 0, max_i = 0;
+-         if (!pan_minmax_cache_get(rsrc->index_cache, tmp_info.index_size,
+-                                   draws[i].start, draws[i].count,
+-                                   &min_i, &max_i)) {
+-            u_vbuf_get_minmax_index(pipe, &tmp_info, &draws[i], &min_i, &max_i);
+-            pan_minmax_cache_add(rsrc->index_cache, tmp_info.index_size,
+-                                 draws[i].start, draws[i].count, min_i, max_i);
+-         }
+-         if (num_draws == 1) {
+-            tmp_info.index_bounds_valid = true;
+-            tmp_info.min_index = min_i;
+-            tmp_info.max_index = max_i;
++         if (persistent) {
++            if (num_draws == 1) {
++               if (!(rsrc->bo && rsrc->bo->ptr.cpu &&
++                     panfrost_scan_index_minmax_cpu(
++                        rsrc->bo->ptr.cpu, panfrost_bo_size(rsrc->bo),
++                        &tmp_info, &draws[i], &min_i, &max_i))) {
++                  u_vbuf_get_minmax_index(pipe, &tmp_info, &draws[i], &min_i, &max_i);
++               }
++               tmp_info.index_bounds_valid = true;
++               tmp_info.min_index = min_i;
++               tmp_info.max_index = max_i;
++            }
++         } else {
++            if (!pan_minmax_cache_get(rsrc->index_cache, tmp_info.index_size,
++                                      draws[i].start, draws[i].count,
++                                      &min_i, &max_i)) {
++               u_vbuf_get_minmax_index(pipe, &tmp_info, &draws[i], &min_i, &max_i);
++               pan_minmax_cache_add(rsrc->index_cache, tmp_info.index_size,
++                                    draws[i].start, draws[i].count, min_i, max_i);
++            }
++            if (num_draws == 1) {
++               tmp_info.index_bounds_valid = true;
++               tmp_info.min_index = min_i;
++               tmp_info.max_index = max_i;
++            }
+          }
+       }
+    }
+diff -ruN a/src/gallium/drivers/panfrost/pan_helpers.c b/src/gallium/drivers/panfrost/pan_helpers.c
+--- a/src/gallium/drivers/panfrost/pan_helpers.c	2026-12-25 01:20:51.011437168 +0800
++++ b/src/gallium/drivers/panfrost/pan_helpers.c	2026-12-25 01:20:51.011453872 +0800
+@@ -115,6 +115,8 @@
+    struct panfrost_resource *rsrc = pan_resource(info->index.resource);
+    struct panfrost_context *ctx = batch->ctx;
+    bool needs_indices = true;
++   bool cacheable = !info->has_user_indices &&
++                    !(rsrc->base.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT);
+ 
+    /* Note: if index_bounds_valid is set but the bounds are wrong, page faults
+     * (at least on Mali-G52) can be triggered an underflow reading varyings.
+@@ -126,7 +128,7 @@
+       *min_index = info->min_index;
+       *max_index = info->max_index;
+       needs_indices = false;
+-   } else if (!info->has_user_indices) {
++   } else if (cacheable) {
+       /* Check the cache */
+       needs_indices =
+          !pan_minmax_cache_get(rsrc->index_cache, info->index_size, draw->start,
+@@ -137,7 +139,7 @@
+       /* Fallback */
+       u_vbuf_get_minmax_index(&ctx->base, info, draw, min_index, max_index);
+ 
+-      if (!info->has_user_indices)
++      if (cacheable)
+          pan_minmax_cache_add(rsrc->index_cache, info->index_size, draw->start,
+                               draw->count, *min_index, *max_index);
+    }

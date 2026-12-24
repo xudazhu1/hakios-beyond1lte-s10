@@ -213,7 +213,27 @@
   - `HakiosMetal`：14 MB，SHA-256 `a3375689ca73eb5f86506b9145acc983938608e630580248127bab9e491d9d12`
   - `gl1087-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1087-base.tar`，SHA-256 `c076a898cb5d9b74946225074572a7e1ee7204b06fcc9e729bf84b39a9fd5e7e`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1087.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `a397ddd5ab839f43cf975164df4a89047946b87c138d0c91ef2c5e18fee11d23`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1087 CHECKS PASSED`），待实机验证未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1087 CHECKS PASSED`）。
+- **实机验证（`logs/usb-console-bl0001087.txt`，已打双仓 `bootable-gl1087` 标签：`00592f7` / `2d07142`）**：
+  - 0 崩溃、0 GPU/MMU fault，但画面“缺斤少两”基本无改善。
+  - 进一步比对 Valhall v9 (`PAN_ARCH >= 9`) 与 Bifrost v7 (`PAN_ARCH == 7`) 差异后定位到真正主因：
+    - `vmg_buffer_create()` 将所有 `MTLBuffer`（含 CoreAnimation/RenderBox 动态索引环缓冲）映射为 `PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT`，CPU 直接写指针，从不触发 `pan_minmax_cache_invalidate()`；
+    - Valhall v9 不走 `panfrost_get_index_buffer_bounded()` 与 `pan_minmax_cache`，而 Bifrost v7 每次索引绘制都会命中 `rsrc->index_cache` 的过期 `(min_index, max_index)`，导致后续复用同一缓冲偏移的绘制按旧范围截断顶点着色器调度。
+
+---
+
+## 12. `gl1088`：Bifrost v7 禁用持久映射 `MTLBuffer` 的 `pan_minmax_cache` 过期缓存
+
+- 改动：
+  - 新增 Mesa 补丁 `tools/mapple-mali/0016-panfrost-persistent-index-no-minmax-cache.patch`（`mk-mesa262.sh` 改为自动按序应用所有本地补丁）：
+    - 在 `pan_cmdstream.c` 的 `panfrost_multi_draw_direct()` 中，对 `PIPE_RESOURCE_FLAG_MAP_PERSISTENT` 索引缓冲彻底跳过 `rsrc->index_cache`，直接从 `rsrc->bo->ptr.cpu` 实时扫描 `[start, start + count)` 的 `uint8_t`/`uint16_t`/`uint32_t`（跳过 `primitive_restart` 的 `restart_index`）计算精确 `(min_index, max_index)` 并置 `index_bounds_valid = true`（未映射时回退 `u_vbuf_get_minmax_index()`）；
+    - 在 `pan_helpers.c` 的 `panfrost_get_index_buffer_bounded()` 中同样对 `PIPE_RESOURCE_FLAG_MAP_PERSISTENT` 禁用 `pan_minmax_cache` 作为双保险。
+  - 新增打包脚本 `scripts/pack-gl1088.sh`。
+- 产物与校验：
+  - `HakiosMetal`：14 MB，SHA-256 `fe44a608a0ba83edfc1db17f2a3cae64a53d34b4c0f9183fbfda6659b265bd7c`
+  - `gl1088-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1088-base.tar`，SHA-256 `4691d3f086bfb306584b0d4dc9510d41213ba27dcff3222d55a4f9d1c33bcc9f`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1088.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `49a331b67dbf5d7c7bd6db2cef05ed5f577faec683f3a6d278dc1668040b85af`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1088 CHECKS PASSED`），待实机验证未打 tag。
 
 
 
