@@ -844,6 +844,30 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			return kIOReturnBadArgument;
 		}
 	}
+	/* (gl1100) A surface the display is still waiting for or copying out is not overwritten by
+	 * the next frame: wait (bounded, as SWAP_GPU_MS) until the display drops its hold. */
+	if (count != 0) {
+		uint64_t started = mach_absolute_time(), waited_ns = 0;
+
+		while (waited_ns < 500ull * NSEC_PER_MSEC) {
+			bool displaying = false;
+
+			IOLockLock(gMaliLock);
+			for (uint32_t i = 0; i < count; i++) {
+				b = buffer(handles[i] & ~kMaliSubmitFlags);
+				if (b != NULL && b->surface != NULL && b->surface->displayRead > 0) {
+					displaying = true;
+					break;
+				}
+			}
+			IOLockUnlock(gMaliLock);
+			if (!displaying) {
+				break;
+			}
+			delay_for_interval(20, NSEC_PER_USEC);
+			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
+		}
+	}
 	/* first what the processors wrote into the surfaces it names, out to memory (flushSurface), a few at a time */
 	for (uint32_t i = 0; gMaliFlush && i < count;) {
 		IOLockLock(gMaliLock);
