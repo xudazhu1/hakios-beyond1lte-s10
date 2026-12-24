@@ -1,0 +1,46 @@
+panfrost: keep idle BOs in the cache for 30 s within a 64 MB budget
+
+Upstream drops cached BOs after 2 s; CoreAnimation's offscreen targets are
+made in bursts and live 1-4 s, so the cache is empty when the next burst
+arrives. Keep them for 30 s, bounded to 64 MB (oldest evicted first).
+
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -43,6 +43,12 @@
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
+ 
++/* Keep idle BOs for 30 s within a 64 MB budget (upstream drops after 2 s,
++ * unbounded). CoreAnimation's offscreen targets are made in bursts and live
++ * 1-4 s, so upstream's 2 s timeout empties the cache between bursts. */
++#define PAN_BO_CACHE_IDLE_SECONDS 30
++#define PAN_BO_CACHE_BUDGET (64ull << 20)
++
+ /* This file implements a userspace BO cache. Allocating and freeing
+  * GPU-visible buffers is very expensive, and even the extra kernel roundtrips
+  * adds more work than we would like at this point. So caching BOs in userspace
+@@ -295,6 +301,9 @@
+    struct timespec time;
+ 
+    clock_gettime(CLOCK_MONOTONIC, &time);
++   uint64_t cached = 0;
++   list_for_each_entry(struct panfrost_bo, entry, &dev->bo_cache.lru, lru_link)
++      cached += panfrost_bo_size(entry);
+    list_for_each_entry_safe(struct panfrost_bo, entry, &dev->bo_cache.lru,
+                             lru_link) {
+       /* We want all entries that have been used more than 1 sec
+@@ -305,9 +314,11 @@
+        * seconds old, but we don't really care, as long as unused BOs
+        * are dropped at some point.
+        */
+-      if (time.tv_sec - entry->last_used <= 2)
++      if (time.tv_sec - entry->last_used <= PAN_BO_CACHE_IDLE_SECONDS &&
++          cached <= PAN_BO_CACHE_BUDGET)
+          break;
+ 
++      cached -= panfrost_bo_size(entry);
+       list_del(&entry->bucket_link);
+       list_del(&entry->lru_link);
+       panfrost_bo_free(entry);

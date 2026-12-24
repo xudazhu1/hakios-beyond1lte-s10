@@ -619,6 +619,11 @@ mesa_available(void)
 	 * the directory cannot be made, which is the state before this line. */
 	setenv("MESA_SHADER_CACHE_DIR", "/private/var/mesa-cache", 1);
 	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+	/* Panfrost's BO cache: keep a cached BO's CPU mapping until the BO is freed
+	 * (tools/mesa/panfrost-mapping-cache.patch). CoreAnimation hands its offscreen
+	 * surfaces back through the cache many times a second; without this every reuse
+	 * maps the BO again. A boot environment HMC=0 still wins (overwrite = 0). */
+	setenv("HMC", "1", 0);
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
