@@ -2645,8 +2645,8 @@ static void nm_dbg_buf_text(uint64_t tok, size_t off, int is_zero, char *out, si
     }
 }
 
-/* gl1058 diagnostic: the first 32 dwords of a bound UBO block from its base offset,
- * where fixed_frag_lph_cph's NIR actually loads its config/uniforms (+0x40..+0x78). */
+/* gl1059 diagnostic: the first 48 dwords (192 bytes) of a bound UBO block from its base
+ * offset, covering fixed_frag_lph_cph's NIR loads through +0xa0 as well as +0x40..+0x78. */
 static void nm_dbg_buf_dwords(uint64_t tok, size_t off, char *out, size_t n) {
     if (!out || !n) { return; }
     out[0] = 0;
@@ -2657,7 +2657,7 @@ static void nm_dbg_buf_dwords(uint64_t tok, size_t off, char *out, size_t n) {
     }
     const size_t avail = (size_t)(e.size - off);
     size_t ndw = avail / 4u;
-    if (ndw > 32u) ndw = 32u;
+    if (ndw > 48u) ndw = 48u;
     size_t pos = 0;
     for (size_t i = 0; i < ndw && pos + 12u < n; i++) {
         uint32_t v;
@@ -2871,6 +2871,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1056 diagnostics: token per bound buffer slot and whether it is the zero placeholder */
     uint64_t vubuf_tok[32] = {0}, fubuf_tok[32] = {0};
     uint8_t vubuf_zero[32] = {0}, fubuf_zero[32] = {0};
+    /* gl1059: where each buffer slot's binding came from (fs_buffers/vs_buffers/extra/
+     * sticky/bundle/zero), so a slot's offset can be attributed to one binding path. */
+    const char *vubuf_src[32] = {0}, *fubuf_src[32] = {0};
     uint32_t vu_count = 0u, fu_count = 0u;
     const uint32_t ncol = b->rp.color_count;
     shape.color_count = ncol;
@@ -2992,6 +2995,38 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 at->buffer_index < 16u ? at->buffer_index : 0u;
         }
         nvstreams = nb;
+        {
+            /* gl1059 diagnostics: the vertex descriptor rows the frontend handed over,
+             * the shape.vertex_attribute[] slots build_vertex_state() will read by
+             * Metal attribute index, and the vertex layouts/streams. */
+            static unsigned nm1059_vattr_dbg;
+            if (nm1059_vattr_dbg < 8u) {
+                nm1059_vattr_dbg++;
+                fprintf(stderr, "nm-g1059: vbind draw#%u has_vb=%d vb_n=%u va_n=%u nvstreams=%u:",
+                        nm1058_this, has_vbuf, vb_n, va_n, nvstreams);
+                for (uint32_t i = 0; va_src && i < va_n && i < 8u; i++)
+                    fprintf(stderr, " at%u(m=%u,b=%u,o=%u,f=%u)", i, va_src[i].metal_index,
+                            va_src[i].buffer_index, va_src[i].offset, va_src[i].vertex_format);
+                fprintf(stderr, "\n");
+                fprintf(stderr, "nm-g1059: vshape draw#%u:", nm1058_this);
+                for (uint32_t k = 0; k < 8u; k++) {
+                    const struct rwa_vertex_attribute *sa = &shape.vertex_attribute[k];
+                    fprintf(stderr, " [%u]fmt=%u buf=%u off=%u", k, sa->format,
+                            sa->buffer_index, sa->offset);
+                }
+                fprintf(stderr, " layout:");
+                for (uint32_t k = 0; k < nvstreams && k < 8u; k++)
+                    fprintf(stderr, " [%u]stride=%u step=%u rate=%u", k,
+                            shape.vertex_layout[k].stride, shape.vertex_layout[k].step_function,
+                            shape.vertex_layout[k].step_rate);
+                for (uint32_t i = 0; vb_src && i < vb_n && i < 8u; i++)
+                    fprintf(stderr, " vb%u(tok=%llu,off=%llu,str=%u,pi=%u)", i,
+                            (unsigned long long)vb_src[i].token_id,
+                            (unsigned long long)vb_src[i].offset, vb_src[i].stride,
+                            vb_src[i].per_instance);
+                fprintf(stderr, "\n");
+            }
+        }
         }
     }
     /* M3b (gl1049): bind every Metal [[buffer(n)]] the encoder has bound (constant
@@ -3012,6 +3047,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             futab[bd->index].offset = (size_t)bd->offset;
             fubuf_tok[bd->index] = bd->token_id;
             fubuf_zero[bd->index] = 0;
+            fubuf_src[bd->index] = "fsbuf";
             if (bd->index + 1u > fu_count) fu_count = bd->index + 1u;
         }
     }
@@ -3028,6 +3064,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             vutab[bd->index].offset = (size_t)bd->offset;
             vubuf_tok[bd->index] = bd->token_id;
             vubuf_zero[bd->index] = 0;
+            vubuf_src[bd->index] = "vsbuf";
             if (bd->index + 1u > vu_count) vu_count = bd->index + 1u;
         }
     }
@@ -3055,8 +3092,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 dstb[free_slot] = te.rwa;
                 dstt[free_slot].buffer = te.rwa;
                 dstt[free_slot].offset = 0;
-                if (bi == 0u) { fubuf_tok[free_slot] = te.token; fubuf_zero[free_slot] = 0; }
-                else { vubuf_tok[free_slot] = te.token; vubuf_zero[free_slot] = 0; }
+                if (bi == 0u) { fubuf_tok[free_slot] = te.token; fubuf_zero[free_slot] = 0; fubuf_src[free_slot] = "bindless"; }
+                else { vubuf_tok[free_slot] = te.token; vubuf_zero[free_slot] = 0; vubuf_src[free_slot] = "bindless"; }
                 if (free_slot + 1u > *cnt) *cnt = free_slot + 1u;
             }
         }
@@ -3095,6 +3132,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                     vutab[idx].offset = (size_t)ub_offset;
                     vubuf_tok[idx] = ub_buf_id;
                     vubuf_zero[idx] = 0;
+                    vubuf_src[idx] = "extra";
                 }
                 if (idx + 1u > vu_count) vu_count = idx + 1u;
             } else if (ub->stage == 4u) {
@@ -3104,6 +3142,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                     futab[idx].offset = (size_t)ub_offset;
                     fubuf_tok[idx] = ub_buf_id;
                     fubuf_zero[idx] = 0;
+                    fubuf_src[idx] = "extra";
                 }
                 if (idx + 1u > fu_count) fu_count = idx + 1u;
             } else {
@@ -3129,6 +3168,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vutab[idx].offset = (size_t)ub->offset;
                 vubuf_tok[idx] = ub->buf_id;
                 vubuf_zero[idx] = 0;
+                vubuf_src[idx] = "sticky";
             }
             if (idx + 1u > vu_count) vu_count = idx + 1u;
         } else if (ub->stage == 4u) {
@@ -3138,6 +3178,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 futab[idx].offset = (size_t)ub->offset;
                 fubuf_tok[idx] = ub->buf_id;
                 fubuf_zero[idx] = 0;
+                fubuf_src[idx] = "sticky";
             }
             if (idx + 1u > fu_count) fu_count = idx + 1u;
         }
@@ -3154,6 +3195,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vutab[idx].offset = (size_t)bundle->vs_ubo_offset;
                 vubuf_tok[idx] = bundle->vs_ubo_id;
                 vubuf_zero[idx] = 0;
+                vubuf_src[idx] = "bundle";
             }
             if (rb && idx + 1u > vu_count) vu_count = idx + 1u;
         }
@@ -3170,6 +3212,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 futab[idx].offset = (size_t)bundle->fs_ubo_offset;
                 fubuf_tok[idx] = bundle->fs_ubo_id;
                 fubuf_zero[idx] = 0;
+                fubuf_src[idx] = "bundle";
             }
             if (rb && idx + 1u > fu_count) fu_count = idx + 1u;
         }
@@ -3193,7 +3236,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 vubufs[slot] = zb;
                 vutab[slot].buffer = zb;
                 vutab[slot].offset = 0;
-                vubuf_tok[slot] = 0; vubuf_zero[slot] = 1;
+                vubuf_tok[slot] = 0; vubuf_zero[slot] = 1; vubuf_src[slot] = "zero";
                 if (slot + 1u > vu_count) vu_count = slot + 1u;
             }
         }
@@ -3207,7 +3250,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 fubufs[slot] = zb;
                 futab[slot].buffer = zb;
                 futab[slot].offset = 0;
-                fubuf_tok[slot] = 0; fubuf_zero[slot] = 1;
+                fubuf_tok[slot] = 0; fubuf_zero[slot] = 1; fubuf_src[slot] = "zero";
                 if (slot + 1u > fu_count) fu_count = slot + 1u;
             }
         }
@@ -3486,13 +3529,46 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             fprintf(stderr, "%s\n", line);
         }
     }
-    /* gl1058: raw dwords of the fragment UBO slots the fixed_frag uber shader reads. */
+    /* gl1058/gl1059: raw dwords (first 192 bytes) and binding source of the UBO slots the
+     * fixed_frag_lph_cph/luma_boost shaders read, plus the raw binding descriptor lists. */
     {
         static unsigned nm1058_ubo_dbg;
-        if (nm1058_ubo_dbg < 4u) {
+        if (nm1058_ubo_dbg < 6u) {
             nm1058_ubo_dbg++;
-            for (uint32_t us = 0u; us < 3u && us < 16u; us++) {
-                char words[420];
+            fprintf(stderr, "nm-g1059: raw draw#%u flags=0x%x fsBufs=%u vsBufs=%u extraUbos=%u vbufs=%u vattrs=%u\n",
+                    nm1058_this, bundle->flags, bundle->fs_buffer_count,
+                    bundle->vs_buffer_count, bundle->extra_ubo_count,
+                    bundle->vertex_binding_count, bundle->vertex_attr_count);
+            if ((bundle->flags & NM_V2_DRAW_BUNDLE_FS_BUFFERS) && bundle->fs_buffers) {
+                const uint32_t nb = bundle->fs_buffer_count > 8u ? 8u : bundle->fs_buffer_count;
+                for (uint32_t i = 0; i < nb; i++) {
+                    const NmV2BufferBindingDesc *bd = &bundle->fs_buffers[i];
+                    fprintf(stderr, "nm-g1059: fsbuf[%u] idx=%u tok=%llu off=%llu size=%llu\n",
+                            i, bd->index, (unsigned long long)bd->token_id,
+                            (unsigned long long)bd->offset, (unsigned long long)bd->size_bytes);
+                }
+            }
+            if ((bundle->flags & NM_V2_DRAW_BUNDLE_VS_BUFFERS) && bundle->vs_buffers) {
+                const uint32_t nb = bundle->vs_buffer_count > 8u ? 8u : bundle->vs_buffer_count;
+                for (uint32_t i = 0; i < nb; i++) {
+                    const NmV2BufferBindingDesc *bd = &bundle->vs_buffers[i];
+                    fprintf(stderr, "nm-g1059: vsbuf[%u] idx=%u tok=%llu off=%llu size=%llu\n",
+                            i, bd->index, (unsigned long long)bd->token_id,
+                            (unsigned long long)bd->offset, (unsigned long long)bd->size_bytes);
+                }
+            }
+            if (bundle->extra_ubos) {
+                const uint32_t nb = bundle->extra_ubo_count > 8u ? 8u : bundle->extra_ubo_count;
+                for (uint32_t i = 0; i < nb; i++) {
+                    const NmV2ShaderUboBinding *ub = &bundle->extra_ubos[i];
+                    fprintf(stderr, "nm-g1059: xubo[%u] stage=%u idx=%u tok=%llu off=%llu size=%llu patch=%u\n",
+                            i, ub->stage, ub->ubo_idx, (unsigned long long)ub->buf_id,
+                            (unsigned long long)ub->offset, (unsigned long long)ub->size_bytes,
+                            ub->patch_id);
+                }
+            }
+            for (uint32_t us = 0u; us < 4u && us < 16u; us++) {
+                char words[560];
                 if (!fubufs[us]) {
                     fprintf(stderr, "nm-g1058: ubo draw#%u slot%u Z\n", nm1058_this, us);
                     continue;
@@ -3500,9 +3576,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                 nm_dbg_buf_dwords(fubuf_tok[us], futab[us].offset, words, sizeof(words));
                 struct NmM1ResEntry ue;
                 const size_t bsz = nm_m1_find_entry(fubuf_tok[us], &ue) ? (size_t)ue.size : 0u;
-                fprintf(stderr, "nm-g1058: ubo draw#%u slot%u tok=%llu off=%zu size=%zu words=%s\n",
-                        nm1058_this, us, (unsigned long long)fubuf_tok[us],
-                        futab[us].offset, bsz, words);
+                fprintf(stderr, "nm-g1058: ubo draw#%u slot%u src=%s tok=%llu off=%zu size=%zu words=%s\n",
+                        nm1058_this, us, fubuf_src[us] ? fubuf_src[us] : "-",
+                        (unsigned long long)fubuf_tok[us], futab[us].offset, bsz, words);
+            }
+            for (uint32_t us = 0u; us < 4u && us < 16u; us++) {
+                if (!vubufs[us]) continue;
+                char words[560];
+                nm_dbg_buf_dwords(vubuf_tok[us], vutab[us].offset, words, sizeof(words));
+                fprintf(stderr, "nm-g1059: vubo draw#%u slot%u src=%s tok=%llu off=%zu words=%s\n",
+                        nm1058_this, us, vubuf_src[us] ? vubuf_src[us] : "-",
+                        (unsigned long long)vubuf_tok[us], vutab[us].offset, words);
             }
         }
     }

@@ -5887,6 +5887,32 @@ build_vertex_state(const struct air_shader_info *vinfo,
 {
    memset(out, 0, sizeof(*out));
 
+   {
+      /* gl1059 diagnostics: what the AIR reflection says about each vertex input and
+       * what the frontend descriptor wrote into shape->vertex_attribute[]. */
+      static unsigned nm1059_vdbg;
+      if (nm1059_vdbg < 8u) {
+         nm1059_vdbg++;
+         fprintf(stderr, "air-g1059: %s vattrs=%u read=0x%llx:", vname,
+                 vinfo->num_vertex_attributes,
+                 (unsigned long long)vinfo->vertex_attributes_read);
+         for (unsigned i = 0; i < vinfo->num_vertex_attributes; i++) {
+            const struct air_vertex_attribute *a = &vinfo->vertex_attributes[i];
+            fprintf(stderr, " [%u]idx=%u drv=%u used=%d comps=%u bits=%u name=%s fc=%s", i,
+                    a->index, a->driver_location, (int)a->used, a->components, a->bit_size,
+                    a->name ? a->name : "-",
+                    a->function_constant ? a->function_constant : "-");
+         }
+         fprintf(stderr, "\nair-g1059: %s shape_attr:", vname);
+         for (unsigned k = 0; k < 8u; k++) {
+            const struct rwa_vertex_attribute *d = &shape->vertex_attribute[k];
+            fprintf(stderr, " [%u]fmt=%u buf=%u off=%u", k, d->format, d->buffer_index,
+                    d->offset);
+         }
+         fprintf(stderr, "\n");
+      }
+   }
+
    for (unsigned i = 0; i < vinfo->num_vertex_attributes; i++) {
       const struct air_vertex_attribute *a = &vinfo->vertex_attributes[i];
 
@@ -8330,10 +8356,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             } else {
                fprintf(stderr, "air draw vertices: stream %u has no mapping\n", k);
             }
-            for (unsigned e = 0; e < vst->count && e < 4; e++) {
-               fprintf(stderr, "air draw element %u: buffer %u offset %u format %u\n", e,
+            for (unsigned e = 0; e < vst->count && e < RWA_MAX_VERTEX_ATTRIBUTES; e++) {
+               fprintf(stderr, "air draw element %u: buffer %u offset %u format %u stride %u of %u\n", e,
                        vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
-                       vst->element[e].src_format);
+                       vst->element[e].src_format, vst->element[e].src_stride, vst->count);
             }
             /* (hakios, air drill) the buffer ARGUMENTS: the uniform block the vertex stage reads its viewport out
              * of. Zero here, or a non-zero offset read from 0, is every vertex at NDC (-1,+1) -- pixel (0,0). */

@@ -46745,6 +46745,36 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             attrCount += 1;
         }
     }
+#if NM_V2_HAS_AIR_COMPILER
+    {
+        /* gl1059 diagnostics: the parsed MTLVertexDescriptor rows (Metal attribute index,
+         * packed buffer binding, byte offset, mapped vertex format) beside the AIR
+         * reflection's input locations. */
+        static std::atomic<uint32_t> sNm1059DescDbg{0};
+        if (sNm1059DescDbg.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+            fprintf(stderr, "nm-g1059: desc vs=%s vdesc=%d bindings=%u attrs=%u layoutmap:",
+                    (vsFn && vsFn->_name) ? vsFn->_name.UTF8String : "?",
+                    (int)(vdesc != nil), bindingCount, attrCount);
+            for (uint32_t i = 0; i < bindingCount && i < 8u; i++)
+                fprintf(stderr, " [%u]slot=%u stride=%u pi=%u", i, bindingSlotMap[i],
+                        bindingStrides[i], bindingPerInstance[i]);
+            for (uint32_t i = 0; i < attrCount && i < 8u; i++) {
+                const NmV2VertexAttrDesc &ad = parsedAttrs[i];
+                fprintf(stderr, " a%u(m=%u,b=%u,o=%u,f=%u)", i, ad.metal_index,
+                        ad.buffer_index, ad.offset, ad.vertex_format);
+            }
+            if (vsFn && vsFn->_hasAirCompiled) {
+                const NmAirReflection &vr = vsFn->_airCompiled.reflection;
+                fprintf(stderr, " air_inputs=%u", vr.input_count);
+                for (uint32_t k = 0; k < vr.input_count && k < 8u && vr.inputs; k++)
+                    fprintf(stderr, " in%u(loc=%u,slot=%u,comp=0x%x,sys=%u)", k,
+                            vr.inputs[k].location, vr.inputs[k].slot,
+                            vr.inputs[k].compmask, vr.inputs[k].sysval);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+#endif
 
     // Phase 3 Layer 7 + #237.2: Extract Multi-MRT (0..8) formats, blend states, write masks, and FS output regids.
     NmV2RenderPipelineMrtExt mrtExt{};
