@@ -60,12 +60,19 @@ fi
 for LOCAL_PATCH in /mnt/d/project/hakios/src/scion-kernel/tools/mapple-mali/00[1-9][0-9]-*.patch; do
 	[ -f "$LOCAL_PATCH" ] || continue
 	pname="$(basename "$LOCAL_PATCH")"
+	stamp="$SRC/.local_patch_${pname}"
+	if [ -f "$stamp" ]; then
+		echo "  already applied $pname (.local_patch)"
+		continue
+	fi
 	tr -d '\r' < "$LOCAL_PATCH" > "/tmp/$pname"
 	if git -C "$SRC" apply --check "/tmp/$pname" 2>/dev/null; then
 		echo "  applying $pname"
 		git -C "$SRC" apply "/tmp/$pname"
+		touch "$stamp"
 	elif git -C "$SRC" apply --check -R "/tmp/$pname" 2>/dev/null; then
 		echo "  already applied $pname"
+		touch "$stamp"
 	else
 		echo "ERROR: patch $pname failed to apply" >&2
 		exit 1

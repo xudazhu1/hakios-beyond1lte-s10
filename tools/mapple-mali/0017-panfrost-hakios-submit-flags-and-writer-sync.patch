@@ -1,0 +1,51 @@
+diff -ruN a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:27:44.197319749 +0800
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:27:44.197621757 +0800
+@@ -3723,6 +3723,7 @@
+          if (persistent) {
+             if (num_draws == 1) {
+                if (!(rsrc->bo && rsrc->bo->ptr.cpu &&
++                     !_mesa_hash_table_search(ctx->writers, rsrc) &&
+                      panfrost_scan_index_minmax_cpu(
+                         rsrc->bo->ptr.cpu, panfrost_bo_size(rsrc->bo),
+                         &tmp_info, &draws[i], &min_i, &max_i))) {
+diff -ruN a/src/gallium/drivers/panfrost/pan_jm.c b/src/gallium/drivers/panfrost/pan_jm.c
+--- a/src/gallium/drivers/panfrost/pan_jm.c	2026-12-25 01:27:44.197732886 +0800
++++ b/src/gallium/drivers/panfrost/pan_jm.c	2026-12-25 01:27:44.197764935 +0800
+@@ -114,7 +114,6 @@
+          continue;
+ 
+       assert(submit.bo_handle_count < batch->num_bos);
+-      bo_handles[submit.bo_handle_count++] = i;
+ 
+       /* Update the BO access flags so that panfrost_bo_wait() knows
+        * about all pending accesses.
+@@ -126,6 +125,19 @@
+       struct panfrost_bo *bo = pan_lookup_bo(dev, i);
+ 
+       bo->gpu_access |= flags[i] & (PAN_BO_ACCESS_RW);
++#ifdef __APPLE__
++      /* HakiosMali submit handle flags: kMaliSubmitWritten (bit 31) updates
++       * IOSurface seed & maliSeq; kMaliSubmitSampled (bit 30) avoids stalling
++       * display scan-out on read-only sampled surfaces. */
++      uint32_t hk_flags = 0;
++      if (flags[i] & PAN_BO_ACCESS_WRITE)
++         hk_flags |= (1u << 31);
++      else if (bo && (bo->flags & PAN_BO_SHARED))
++         hk_flags |= (1u << 30);
++      bo_handles[submit.bo_handle_count++] = (uint32_t)i | hk_flags;
++#else
++      bo_handles[submit.bo_handle_count++] = i;
++#endif
+    }
+ 
+    panfrost_pool_get_bo_handles(&batch->pool,
+@@ -154,7 +166,7 @@
+    pthread_mutex_lock(&dev->xnu_seq_lock);
+    uint64_t seq = ++dev->xnu_submit_seq;
+    for (unsigned i = 0; i < submit.bo_handle_count; i++)
+-      pan_lookup_bo(dev, bo_handles[i])->xnu_seq = seq;
++      pan_lookup_bo(dev, bo_handles[i] & ~0xc0000000u)->xnu_seq = seq;
+    ctx->xnu_last_seq = seq;
+ #endif
+    if (ctx->is_noop)

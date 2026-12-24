@@ -387,7 +387,7 @@ static int hakios_ioctl(void *conn, enum vgpu_selector sel, void *arg, size_t si
         if (hs && s->bo_handle_count > 0) {
             pthread_mutex_lock(&c->lock);
             for (uint32_t i = 0; i < s->bo_handle_count; i++) {
-                uint32_t h = hs[i];
+                uint32_t h = hs[i] & ~0xc0000000u; /* strip kMaliSubmitWritten / kMaliSubmitSampled */
                 if (h > 0 && h <= HK_MAX_BOS && c->bos[h].active && c->bos[h].is_userptr && c->bos[h].size > 0) {
                     if (up_count < 64) {
                         up_handles[up_count] = h;

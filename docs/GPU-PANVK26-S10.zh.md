@@ -233,7 +233,27 @@
   - `HakiosMetal`：14 MB，SHA-256 `fe44a608a0ba83edfc1db17f2a3cae64a53d34b4c0f9183fbfda6659b265bd7c`
   - `gl1088-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1088-base.tar`，SHA-256 `4691d3f086bfb306584b0d4dc9510d41213ba27dcff3222d55a4f9d1c33bcc9f`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1088.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `49a331b67dbf5d7c7bd6db2cef05ed5f577faec683f3a6d278dc1668040b85af`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1088 CHECKS PASSED`），待实机验证未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1088 CHECKS PASSED`）。
+- **实机验证（`logs/usb-console-bl0001088.txt`，未打 tag）**：
+  - 帧率大幅飙升至 **43–60 FPS**（`t=34s 60fps`、`t=31s 53fps`、`t=36s/55s/74s 52fps`），`backboardd` CPU 仅 23%–43%，用户体感明显非常流畅（证明路线 B 性能天花板与 CPU 快速索引扫描方向正确）；
+  - 但出现屏幕拖影、乱闪：一是 `0016` 直接读 `rsrc->bo->ptr.cpu` 未检查 `ctx->writers`（未同步 GPU 刚写过的索引缓冲）；二是 `pan_jm.c` 未向 `HakiosMali::submit()` 传递 `kMaliSubmitWritten`/`kMaliSubmitSampled`；三是 Bifrost v7 仍启用了 AFBC。
+
+---
+
+## 13. `gl1089`：保留 60 FPS 流畅度 + `ctx->writers` 同步 + `PAN_MESA_DEBUG=noafbc` + `kMaliSubmitWritten/Sampled`
+
+- 改动：
+  - 新增 Mesa 补丁 `tools/mapple-mali/0017-panfrost-hakios-submit-flags-and-writer-sync.patch`：
+    - `pan_cmdstream.c`：`panfrost_multi_draw_direct()` 仅在 `!_mesa_hash_table_search(ctx->writers, rsrc)` 时走 CPU 快速索引扫描，否则回退 `u_vbuf_get_minmax_index()` 安全同步；
+    - `pan_jm.c`：提交 `bo_handles` 时对 `PAN_BO_ACCESS_WRITE` 置 `kMaliSubmitWritten (1u << 31)`、对只读 `PAN_BO_SHARED` 置 `kMaliSubmitSampled (1u << 30)`，并在 `xnu_seq` 循环中掩码还原 `handle & ~0xc0000000u`。
+  - 修改 `tools/mapple-mali/HakiosMetalMapple.m`：默认设置 `setenv("PAN_MESA_DEBUG", "noafbc", 0)` 关闭 Bifrost v7 AFBC 路径。
+  - 修改 `tools/mapple-mali/vgpu_hakios.c`：`VGPU_SEL_SUBMIT` 查 `is_userptr` 时剥离高位标志 `hs[i] & ~0xc0000000u` 并将标志透传给 `HakiosMali::submit()`。
+  - 更新 `tools/mapple-mali/mk-mesa262.sh`（本地补丁标记文件）并新增 `scripts/pack-gl1089.sh`。
+- 产物与校验：
+  - `HakiosMetal`：14 MB，SHA-256 `2e1585f9204e60b1a50aad970e092e8e6686eeb228d60937f0ceb62bda7f52d3`
+  - `gl1089-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1089-base.tar`，SHA-256 `a50936817bc766f60fcd656bafccf3b3eb4df9ff2c6c036a5b9012d34c800a5a`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1089.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `91683cf987cadaed111965b33f08e806bdc25a2fa79c035a1c759e4c729fe82f`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1089 CHECKS PASSED`），待实机验证未打 tag。
 
 
 
