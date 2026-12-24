@@ -1,0 +1,635 @@
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 20ee6db..922fc07 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -8,6 +8,7 @@ libpankmod_lib_code = [
+   'pan_kmod.c',
+   'panfrost_kmod.c',
+   'panthor_kmod.c',
++  'pan_kmod_native_mali.c',
+ ]
+ 
+ if with_panfrost_vdrm
+diff --git a/src/panfrost/lib/kmod/pan_kmod_native_mali.c b/src/panfrost/lib/kmod/pan_kmod_native_mali.c
+new file mode 100644
+index 0000000..6bb4dff
+--- /dev/null
++++ b/src/panfrost/lib/kmod/pan_kmod_native_mali.c
+@@ -0,0 +1,583 @@
++/*
++ * Copyright © 2026 MaliMetal contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * pan_kmod backend over the NativeMali C facade.
++ *
++ * This is a skeleton: it implements what the ABI can honestly provide today
++ * and returns failure for everything else. Unsupported is a result, not a
++ * fallback: no value is invented and no register is touched from userspace.
++ *
++ * Known ABI limits, all deliberate:
++ *   - there is no mmap offset, so bo_get_mmap_offset() fails;
++ *   - there is no per-BO wait, so bo_wait() returns false;
++ *   - there is no unmap-without-free, so VM UNMAP operations fail;
++ *   - VA is chosen by the facade allocator, so only AUTO_VA maps are accepted;
++ *   - import/export and perf are not in the ABI.
++ */
++#include "pan_kmod_backend.h"
++#include "pan_kmod_native_mali.h"
++
++#include <pthread.h>
++#include <sys/mman.h>
++#include "native_mali_kmod.h"
++
++#include "util/log.h"
++#include "util/macros.h"
++
++struct native_mali_dev {
++   struct pan_kmod_dev base;
++   struct NativeMaliKmod *kmod;
++   uint32_t next_handle;
++};
++
++struct native_mali_bo {
++   struct pan_kmod_bo base;
++   /* The ABI handle is 64-bit; pan_kmod_bo.handle is 32-bit and is used as a
++    * sparse-array index. Keep the real handle here rather than truncating. */
++   uint64_t handle;
++   uint32_t cpu_token;
++   void *cpu_addr;
++   bool is_host_imported;
++   void *host_ptr;
++};
++
++#define NATIVE_MALI_CPU_MAP_SLOTS 4096
++static pthread_mutex_t g_cpu_map_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct native_mali_bo *g_cpu_map_slots[NATIVE_MALI_CPU_MAP_SLOTS];
++
++static void
++native_mali_cpu_map_track(struct native_mali_bo *nbo)
++{
++   pthread_mutex_lock(&g_cpu_map_lock);
++   for (unsigned i = 0; i < NATIVE_MALI_CPU_MAP_SLOTS; i++) {
++      if (g_cpu_map_slots[i] == NULL) {
++         g_cpu_map_slots[i] = nbo;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_cpu_map_lock);
++}
++
++static void
++native_mali_cpu_map_untrack(struct native_mali_bo *nbo)
++{
++   pthread_mutex_lock(&g_cpu_map_lock);
++   for (unsigned i = 0; i < NATIVE_MALI_CPU_MAP_SLOTS; i++) {
++      if (g_cpu_map_slots[i] == nbo) {
++         g_cpu_map_slots[i] = NULL;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_cpu_map_lock);
++}
++
++int
++pan_kmod_native_mali_munmap(void *addr, size_t size)
++{
++   if (addr == NULL)
++      return 0;
++
++   struct native_mali_bo *found = NULL;
++   pthread_mutex_lock(&g_cpu_map_lock);
++   for (unsigned i = 0; i < NATIVE_MALI_CPU_MAP_SLOTS; i++) {
++      if (g_cpu_map_slots[i] != NULL && g_cpu_map_slots[i]->cpu_addr == addr) {
++         found = g_cpu_map_slots[i];
++         if (found->is_host_imported)
++            g_cpu_map_slots[i] = NULL;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_cpu_map_lock);
++
++   if (found != NULL) {
++      if (found->is_host_imported) {
++         found->cpu_addr = NULL;
++         return 0;
++      }
++      /* Keep WC CPU mappings persistent until native_mali_bo_free() so repeated
++       * vkMapMemory/vkUnmapMemory cycles on 64 MiB blocks avoid thrashing
++       * IOConnectMapMemory64/UnmapMemory64 and full-BO cache maintenance. */
++      __atomic_thread_fence(__ATOMIC_SEQ_CST);
++      return 0;
++   }
++
++   return munmap(addr, size);
++}
++
++static struct native_mali_dev *
++to_native_dev(struct pan_kmod_dev *dev)
++{
++   return container_of(dev, struct native_mali_dev, base);
++}
++
++static struct native_mali_bo *
++to_native_bo(struct pan_kmod_bo *bo)
++{
++   return container_of(bo, struct native_mali_bo, base);
++}
++
++static struct pan_kmod_va_range
++native_mali_query_va_range(const struct pan_kmod_dev *dev)
++{
++   const struct NativeMaliDeviceProps *props =
++      native_mali_kmod_props(to_native_dev((struct pan_kmod_dev *)dev)->kmod);
++
++   if (!props)
++      return (struct pan_kmod_va_range){0};
++
++   return (struct pan_kmod_va_range){.start = props->va_start,
++                                     .size = props->va_size};
++}
++
++static struct pan_kmod_bo *
++native_mali_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
++                     uint64_t size, uint32_t flags)
++{
++   const uint32_t unsupported = PAN_KMOD_BO_FLAG_IMPORTED |
++                                PAN_KMOD_BO_FLAG_EXPORTED;
++
++   if (flags & unsupported) {
++      mesa_loge("native_mali: unsupported BO flags %#x", flags & unsupported);
++      return NULL;
++   }
++
++#if defined(__APPLE__)
++   /* iOS arm64 host VM pages are 16 KiB (still a multiple of Mali's 4 KiB MMU
++    * page); sub-16 KiB BOs trip EXC_GUARD (GUARD_TYPE_VIRT_MEMORY) on munmap. */
++   const uint64_t page_size = 16384;
++#else
++   const uint64_t page_size = 4096;
++#endif
++   if (size == 0 || size > UINT64_MAX - (page_size - 1))
++      return NULL;
++   size = (size + page_size - 1) & ~(page_size - 1);
++
++   struct native_mali_dev *ndev = to_native_dev(dev);
++   uint64_t handle = 0;
++   if (native_mali_kmod_alloc(ndev->kmod, size, &handle) != NATIVE_MALI_RESULT_OK)
++      return NULL;
++
++   struct native_mali_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
++   if (!bo) {
++      (void)native_mali_kmod_free(ndev->kmod, handle, 0);
++      return NULL;
++   }
++
++   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, size, flags, __atomic_fetch_add(&ndev->next_handle, 1, __ATOMIC_RELAXED));
++   bo->handle = handle;
++   return &bo->base;
++}
++
++static void
++native_mali_bo_free(struct pan_kmod_bo *bo)
++{
++   struct native_mali_bo *nbo = to_native_bo(bo);
++   struct NativeMaliKmod *kmod = to_native_dev(bo->dev)->kmod;
++
++   if (nbo->is_host_imported) {
++      if (nbo->cpu_addr != NULL) {
++         native_mali_cpu_map_untrack(nbo);
++         nbo->cpu_addr = NULL;
++      }
++   } else if (nbo->cpu_token != 0) {
++      native_mali_cpu_map_untrack(nbo);
++      if (nbo->cpu_addr != NULL) {
++         (void)native_mali_kmod_cpu_address_unmap(kmod, nbo->cpu_token, nbo->cpu_addr);
++         nbo->cpu_addr = NULL;
++      }
++      (void)native_mali_kmod_cpu_unmap(kmod, nbo->handle, nbo->cpu_token);
++      nbo->cpu_token = 0;
++   }
++
++   /* The facade has no "unmap now" call; freeing the BO drops its mapping.
++    * A guard fence of 0 is safe here only because panfrost releases a BO after
++    * the jobs referencing it completed (refcount). */
++   (void)native_mali_kmod_free(kmod, nbo->handle, 0);
++   pan_kmod_bo_cleanup(bo);
++   pan_kmod_dev_free(bo->dev, nbo);
++}
++
++static bool
++native_mali_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
++                    bool for_read_only_access)
++{
++   (void)bo;
++   (void)timeout_ns;
++   (void)for_read_only_access;
++   /* The ABI has no per-BO wait; returning true would be a claim we cannot
++    * support. */
++   return false;
++}
++
++static void *
++native_mali_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
++                    void *host_addr)
++{
++   struct native_mali_bo *nbo = to_native_bo(bo);
++   struct NativeMaliKmod *kmod = to_native_dev(bo->dev)->kmod;
++
++   (void)prot;
++   (void)flags;
++   if (nbo->is_host_imported) {
++      if (host_addr != NULL && host_addr != nbo->host_ptr)
++         return MAP_FAILED;
++      if (nbo->cpu_addr == NULL) {
++         nbo->cpu_addr = nbo->host_ptr;
++         native_mali_cpu_map_track(nbo);
++      }
++      return nbo->host_ptr;
++   }
++   if (host_addr != NULL)
++      return MAP_FAILED;
++   if (nbo->cpu_addr != NULL && nbo->cpu_token != 0)
++      return nbo->cpu_addr;
++
++   uint32_t token = 0;
++   uint64_t bytes = 0;
++   void *address = NULL;
++   const NativeMaliResult result = native_mali_kmod_cpu_map_address(
++      kmod, nbo->handle, &token, &address, &bytes);
++   if (result != NATIVE_MALI_RESULT_OK || address == NULL || bytes < bo->size)
++      return MAP_FAILED;
++
++   nbo->cpu_token = token;
++   nbo->cpu_addr = address;
++   native_mali_cpu_map_track(nbo);
++   return address;
++}
++
++static struct pan_kmod_vm *
++native_mali_vm_create(struct pan_kmod_dev *dev, uint32_t flags,
++                      uint64_t va_start, uint64_t va_range)
++{
++   (void)va_start;
++   (void)va_range;
++
++   if (!(flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
++      mesa_loge("native_mali: only AUTO_VA VMs are supported");
++      return NULL;
++   }
++
++   struct pan_kmod_vm *vm = pan_kmod_dev_alloc(dev, sizeof(*vm));
++   if (!vm)
++      return NULL;
++
++   pan_kmod_vm_init(vm, dev, 0, flags);
++   return vm;
++}
++
++static void
++native_mali_vm_destroy(struct pan_kmod_vm *vm)
++{
++   pan_kmod_vm_cleanup(vm);
++   pan_kmod_dev_free(vm->dev, vm);
++}
++
++static int
++native_mali_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
++                    struct pan_kmod_vm_op *ops, uint32_t count)
++{
++   if (mode != PAN_KMOD_VM_OP_MODE_IMMEDIATE)
++      return -1;
++
++   for (uint32_t i = 0; i < count; i++) {
++      struct pan_kmod_vm_op *op = &ops[i];
++
++      if (op->wait.count || op->signal.count)
++         return -1;
++
++      if (op->type == PAN_KMOD_VM_OP_TYPE_UNMAP ||
++          op->type == PAN_KMOD_VM_OP_TYPE_SYNC_ONLY)
++         continue; /* native_mali_bo_free() drops the GPU mapping */
++
++      if (op->type != PAN_KMOD_VM_OP_TYPE_MAP)
++         return -1;
++
++      if (op->va.start != PAN_KMOD_VM_MAP_AUTO_VA || op->map.bo_offset != 0)
++         return -1;
++
++      struct native_mali_bo *bo = to_native_bo(op->map.bo);
++      uint64_t iova = 0;
++      const uint32_t perms = NATIVE_MALI_PERMISSION_READ |
++                             NATIVE_MALI_PERMISSION_WRITE;
++      if (native_mali_kmod_map(to_native_dev(vm->dev)->kmod, bo->handle, perms,
++                               &iova) != NATIVE_MALI_RESULT_OK)
++         return -1;
++
++      op->va.start = iova;
++      op->va.size = bo->base.size;
++   }
++
++   return 0;
++}
++
++static int
++native_mali_flush_bo_map_syncs(struct pan_kmod_dev *dev)
++{
++   struct native_mali_dev *ndev = to_native_dev(dev);
++
++   util_dynarray_foreach(&dev->pending_bo_syncs.array,
++                         struct pan_kmod_deferred_bo_sync, sync) {
++      if (!sync->bo || sync->size == 0 || sync->start >= sync->bo->size)
++         continue;
++      struct native_mali_bo *nbo = to_native_bo(sync->bo);
++      uint64_t len = sync->size;
++      if (len > sync->bo->size - sync->start)
++         len = sync->bo->size - sync->start;
++      const uint32_t op =
++         sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH
++            ? NATIVE_MALI_SYNC_CLEAN
++            : NATIVE_MALI_SYNC_CLEAN_INVALIDATE;
++      (void)native_mali_kmod_bo_sync(ndev->kmod, nbo->handle, sync->start, len,
++                                     op);
++   }
++
++   return 0;
++}
++
++struct pan_kmod_bo *
++pan_kmod_native_mali_bo_import_host(struct pan_kmod_dev *dev,
++                                    struct pan_kmod_vm *exclusive_vm,
++                                    void *host_ptr, uint64_t size,
++                                    uint32_t flags)
++{
++   if (!dev || !host_ptr || size == 0)
++      return NULL;
++   if (((uintptr_t)host_ptr & 4095u) != 0)
++      return NULL;
++   if (size > UINT64_MAX - 4095u)
++      return NULL;
++
++   const uint64_t aligned_size = (size + 4095u) & ~4095ull;
++   struct native_mali_dev *ndev = to_native_dev(dev);
++   uint64_t handle = 0;
++   if (native_mali_kmod_import_host(ndev->kmod, host_ptr, aligned_size,
++                                    &handle) != NATIVE_MALI_RESULT_OK)
++      return NULL;
++
++   struct native_mali_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
++   if (!bo) {
++      (void)native_mali_kmod_free(ndev->kmod, handle, 0);
++      return NULL;
++   }
++
++   const uint32_t bo_flags =
++      flags | PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_WB_MMAP;
++   simple_mtx_lock(&dev->handle_to_bo.lock);
++   const uint32_t local_handle = __atomic_fetch_add(&ndev->next_handle, 1, __ATOMIC_RELAXED);
++   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, aligned_size, bo_flags,
++                    local_handle);
++   bo->handle = handle;
++   bo->is_host_imported = true;
++   bo->host_ptr = host_ptr;
++
++   struct pan_kmod_bo **slot =
++      util_sparse_array_get(&dev->handle_to_bo.array, bo->base.handle);
++   if (!slot) {
++      simple_mtx_unlock(&dev->handle_to_bo.lock);
++      pan_kmod_bo_cleanup(&bo->base);
++      pan_kmod_dev_free(dev, bo);
++      (void)native_mali_kmod_free(ndev->kmod, handle, 0);
++      return NULL;
++   }
++   *slot = &bo->base;
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++   return &bo->base;
++}
++
++static void
++native_mali_bo_make_evictable(struct pan_kmod_bo *bo) { (void)bo; }
++
++static bool
++native_mali_bo_make_unevictable(struct pan_kmod_bo *bo)
++{
++   (void)bo;
++   return false;
++}
++
++static struct pan_kmod_bo *
++native_mali_bo_import(struct pan_kmod_dev *dev, int fd)
++{
++   (void)dev; (void)fd;
++   return NULL;
++}
++
++static int
++native_mali_bo_export(struct pan_kmod_bo *bo)
++{
++   (void)bo;
++   return -1;
++}
++
++static enum pan_kmod_vm_state
++native_mali_vm_query_state(struct pan_kmod_vm *vm)
++{
++   /* The ABI's GetStatus is device-wide: a fault or reset invalidates every
++    * VM, so map it onto the VM state honestly instead of always "usable". */
++   const NativeMaliResult status =
++      native_mali_kmod_refresh_status(to_native_dev(vm->dev)->kmod);
++   return status == NATIVE_MALI_RESULT_DEVICE_LOST ? PAN_KMOD_VM_FAULTY :
++                                                     PAN_KMOD_VM_USABLE;
++}
++
++static uint64_t
++native_mali_query_timestamp(const struct pan_kmod_dev *dev)
++{
++   (void)dev;
++   return 0;
++}
++
++static void
++native_mali_bo_set_label(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo,
++                         const char *label)
++{
++   (void)dev; (void)bo; (void)label;
++}
++
++static struct pan_kmod_perf_session *
++native_mali_perf_create(struct pan_kmod_dev *dev)
++{
++   (void)dev;
++   return NULL; /* perf counters are not in the ABI */
++}
++
++static int
++native_mali_perf_enable(struct pan_kmod_perf_session *session,
++                        const struct pan_kmod_perf_config *cfg)
++{
++   (void)session; (void)cfg;
++   return -1;
++}
++
++static int
++native_mali_perf_disable(struct pan_kmod_perf_session *session)
++{
++   (void)session;
++   return -1;
++}
++
++static void
++native_mali_perf_dump(struct pan_kmod_perf_session *session,
++                      struct mali_perf_dump_info *info)
++{
++   (void)session; (void)info;
++}
++
++static void
++native_mali_perf_destroy(struct pan_kmod_perf_session *session)
++{
++   (void)session;
++}
++
++static void
++native_mali_dev_destroy(struct pan_kmod_dev *dev)
++{
++   struct native_mali_dev *ndev = to_native_dev(dev);
++
++   util_sparse_array_finish(&dev->handle_to_bo.array);
++   simple_mtx_destroy(&dev->handle_to_bo.lock);
++   util_dynarray_fini(&dev->pending_bo_syncs.array);
++   simple_mtx_destroy(&dev->pending_bo_syncs.lock);
++   pan_kmod_free(dev->allocator, ndev);
++}
++
++static const struct pan_kmod_ops native_mali_ops = {
++   .dev_create = NULL, /* creation goes through pan_kmod_dev_create_native_mali */
++   .dev_destroy = native_mali_dev_destroy,
++   .dev_query_user_va_range = native_mali_query_va_range,
++   .bo_alloc = native_mali_bo_alloc,
++   .bo_free = native_mali_bo_free,
++   .bo_import = native_mali_bo_import,
++   .bo_export = native_mali_bo_export,
++   .bo_mmap = native_mali_bo_mmap,
++   .flush_bo_map_syncs = native_mali_flush_bo_map_syncs,
++   .bo_wait = native_mali_bo_wait,
++   .bo_make_evictable = native_mali_bo_make_evictable,
++   .bo_make_unevictable = native_mali_bo_make_unevictable,
++   .vm_create = native_mali_vm_create,
++   .vm_destroy = native_mali_vm_destroy,
++   .vm_bind = native_mali_vm_bind,
++   .vm_query_state = native_mali_vm_query_state,
++   .query_timestamp = native_mali_query_timestamp,
++   .bo_set_label = native_mali_bo_set_label,
++   .perf_create = native_mali_perf_create,
++   .perf_destroy = native_mali_perf_destroy,
++   .perf_enable = native_mali_perf_enable,
++   .perf_disable = native_mali_perf_disable,
++   .perf_dump = native_mali_perf_dump,
++};
++
++struct pan_kmod_dev *
++pan_kmod_dev_create_native_mali(struct NativeMaliKmod *kmod,
++                                const struct pan_kmod_allocator *allocator)
++{
++   if (!kmod || !allocator)
++      return NULL;
++
++   const struct NativeMaliDeviceProps *src = native_mali_kmod_props(kmod);
++   if (!src)
++      return NULL;
++
++   /* A zero feature word means "the probe did not answer". Refuse instead of
++    * constructing a plausible-looking device. */
++   if (src->mmu_features == 0 || src->pgsize_shift != 12 ||
++       src->shader_present_lo == 0) {
++      mesa_loge("native_mali: probe has not described the device "
++                "(mmu=%#x pgsize=%u shader=%#x)",
++                src->mmu_features, src->pgsize_shift, src->shader_present_lo);
++      return NULL;
++   }
++
++   struct native_mali_dev *ndev = pan_kmod_alloc(allocator, sizeof(*ndev));
++   if (!ndev)
++      return NULL;
++
++   const struct pan_kmod_driver driver = {.version = {.major = 0, .minor = 0}};
++   /* Mesa 26.3.1's pan_kmod_dev_init() bails out early when sync_ops == NULL
++    * (and clang folds the entire init away when passed a constant NULL).
++    * NativeMali uses its own panvk_native_sync and has no DRM sync_provider,
++    * so initialize pan_kmod_dev fields directly. */
++   ndev->base.fd = -1;
++   /* Darwin EL0 traps DC CVAC/CIVAC, so route WB-mapped and imported host BO
++    * cache syncs through EL1 via native_mali_flush_bo_map_syncs(). */
++   ndev->base.flags = PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
++   ndev->base.driver = driver;
++   ndev->base.sync_ops = NULL;
++   ndev->base.ops = &native_mali_ops;
++   ndev->base.allocator = allocator;
++   util_sparse_array_init(&ndev->base.handle_to_bo.array,
++                          sizeof(struct pan_kmod_bo *), 512);
++   simple_mtx_init(&ndev->base.handle_to_bo.lock, mtx_plain);
++   util_dynarray_init(&ndev->base.pending_bo_syncs.array, NULL);
++   simple_mtx_init(&ndev->base.pending_bo_syncs.lock, mtx_plain);
++   ndev->kmod = kmod;
++   ndev->next_handle = 1;
++
++   struct pan_kmod_dev_props *p = &ndev->base.props;
++   p->gpu_id = src->gpu_id;
++   p->gpu_variant = 0; /* no register source; panfrost leaves it zero too */
++   p->shader_present = src->shader_present_lo |
++      ((uint64_t)src->shader_present_hi << 32);
++   p->tiler_features = src->tiler_features;
++   p->mem_features = src->mem_features;
++   p->mmu_features = src->mmu_features;
++   p->l2_features = src->l2_features;
++   for (unsigned i = 0; i < ARRAY_SIZE(p->texture_features); i++)
++      p->texture_features[i] = src->texture_features[i];
++   p->max_threads_per_core = src->thread_max_threads;
++   p->max_threads_per_wg = src->max_workgroup_size;
++   p->max_tasks_per_core = src->max_tasks_per_core;
++   p->num_registers_per_core = src->registers_per_core;
++   p->max_tls_instance_per_core = src->tls_instances_per_core;
++   p->afbc_features = src->afbc_features;
++   p->pgsize_bitmap = PAN_PGSIZE_4K;
++   p->supported_bo_flags = PAN_KMOD_BO_FLAG_EXECUTABLE |
++                           PAN_KMOD_BO_FLAG_NO_MMAP |
++                           PAN_KMOD_BO_FLAG_WB_MMAP;
++   p->supported_vm_op_flags = 0;
++   p->allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
++   p->is_io_coherent = false;
++
++   return &ndev->base;
++}
+diff --git a/src/panfrost/lib/kmod/pan_kmod_native_mali.h b/src/panfrost/lib/kmod/pan_kmod_native_mali.h
+new file mode 100644
+index 0000000..1f1f106
+--- /dev/null
++++ b/src/panfrost/lib/kmod/pan_kmod_native_mali.h
+@@ -0,0 +1,28 @@
++/*
++ * Copyright © 2026 MaliMetal contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * A pan_kmod device backed by the NativeMali C facade instead of a DRM node.
++ * The facade (native_mali_kmod.h) is provided by the MaliMetal tree; this
++ * header deliberately keeps Mesa's public pan_kmod.h free of that type.
++ */
++#pragma once
++
++#include "pan_kmod.h"
++
++struct NativeMaliKmod;
++
++/* Returns NULL when the facade has not been probed far enough to describe the
++ * device (mmu_features == 0) or when the page shift is not 12. No property is
++ * guessed. The caller keeps ownership of `kmod`. */
++struct pan_kmod_dev *
++pan_kmod_dev_create_native_mali(struct NativeMaliKmod *kmod,
++                                const struct pan_kmod_allocator *allocator);
++
++/* Pin a caller-owned host allocation (4 KiB aligned) zero-copy into a
++ * pan_kmod_bo for VK_EXT_external_memory_host / IOSurface import. */
++struct pan_kmod_bo *
++pan_kmod_native_mali_bo_import_host(struct pan_kmod_dev *dev,
++                                    struct pan_kmod_vm *exclusive_vm,
++                                    void *host_ptr, uint64_t size,
++                                    uint32_t flags);

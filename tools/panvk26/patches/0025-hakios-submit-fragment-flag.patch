@@ -1,0 +1,42 @@
+# HakiOS patch 0025: pass is_fragment flag through pan_kmod_submit so HakiosMali
+# routes frag_jc to JS0 (PANFROST_JD_REQ_FS) and vtc_jc to JS1.
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -372,6 +372,9 @@ struct pan_kmod_submit {
+ 
+    /* Used only when wait_fence is nonzero. 0 polls once. */
+    uint64_t wait_timeout_ns;
++
++   /* True for fragment job chain (JS0), false for vertex/tiler/compute (JS1). */
++   bool is_fragment;
+ };
+ 
+ struct pan_kmod_vm_op {
+diff --git a/src/panfrost/lib/kmod/pan_kmod_native_mali.c b/src/panfrost/lib/kmod/pan_kmod_native_mali.c
+--- a/src/panfrost/lib/kmod/pan_kmod_native_mali.c
++++ b/src/panfrost/lib/kmod/pan_kmod_native_mali.c
+@@ -429,9 +429,9 @@ native_mali_submit(struct pan_kmod_dev *dev, const struct pan_kmod_submit *submit,
+       return -1;
+ 
+    const NativeMaliResult result =
+-      native_mali_kmod_submit(to_native_dev(dev)->kmod, submit->job_chain,
+-                              submit->wait_fence, submit->wait_timeout_ns,
+-                              out_fence);
++      native_mali_kmod_submit_ex(to_native_dev(dev)->kmod, submit->job_chain,
++                                 submit->is_fragment, submit->wait_fence,
++                                 submit->wait_timeout_ns, out_fence);
+    return result == NATIVE_MALI_RESULT_OK ? 0 : -1;
+ }
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -276,6 +276,7 @@ panvk_queue_submit_batch_native(struct panvk_gpu_queue *queue,
+          .job_chain = batch->frag_jc.first_job,
+          .wait_fence = frag_wait,
+          .wait_timeout_ns = frag_wait ? INT64_MAX : 0,
++         .is_fragment = true,
+       };
+       if (ops->submit(dev->kmod.dev, &frag, &fence))
+          return panvk_error(dev, VK_ERROR_DEVICE_LOST);

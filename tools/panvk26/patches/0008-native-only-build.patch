@@ -1,0 +1,254 @@
+# MaliMetal patch 0008: a native-only PanVK build without libdrm.
+#
+# Base: Mesa tag mesa-26.3.1, commit fec8830e9c94b1d67f3d8469467d5529fb2978cd.
+# Depends on 0001-0007.
+#
+# The target has no libdrm and no DRM render node. This option omits the
+# panfrost/panthor DRM backends, the libdrm dependency, the DRM display WSI,
+# the CSF/Valhall DRM architectures, and every DRM-only branch that would
+# otherwise require a Linux ioctl or syncobj implementation. The native backend
+# remains the only creation path. DRM code that still has a public declaration
+# is compiled only where the option is off.
+#
+# This is the build configuration for the target PanVK artifact; it is not a
+# hardware claim and it does not make the Linux `mesa-panvk` job target-native.
+diff --git a/meson.build b/meson.build
+index 59d30c8..f59b6f7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -816,6 +816,10 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
++if get_option('panfrost-native-only')
++  dep_libdrm = null_dep
++  pre_args += '-DPAN_KMOD_NATIVE_ONLY'
++endif
+ if dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+diff --git a/meson.options b/meson.options
+index beb2837..4774b08 100644
+--- a/meson.options
++++ b/meson.options
+@@ -923,3 +923,10 @@ option(
+   value : true,
+   description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
+ )
++
++option(
++  'panfrost-native-only',
++  type : 'boolean',
++  value : false,
++  description : 'Build PanVK only through the native pan_kmod backend; omit DRM backends and libdrm.',
++)
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+index 922fc07..5ba6c48 100644
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -6,10 +6,11 @@ libpankmod_lib_link_with = []
+ libpankmod_lib_inc = []
+ libpankmod_lib_code = [
+   'pan_kmod.c',
+-  'panfrost_kmod.c',
+-  'panthor_kmod.c',
+   'pan_kmod_native_mali.c',
+ ]
++if not get_option('panfrost-native-only')
++  libpankmod_lib_code += ['panfrost_kmod.c', 'panthor_kmod.c']
++endif
+ 
+ if with_panfrost_vdrm
+   libpankmod_lib_inc += [inc_virtio_gpu, inc_virtio_vdrm, include_directories('virtio')]
+@@ -25,12 +26,12 @@ libpankmod_lib = static_library(
+   include_directories : [inc_include, inc_src, inc_panfrost, libpankmod_lib_inc],
+   c_args : libpankmod_lib_args,
+   gnu_symbol_visibility : 'hidden',
+-  dependencies: [dep_libdrm, idep_mesautil, idep_pan_packers, libpanfrost_model_dep],
++  dependencies: [idep_mesautil, idep_pan_packers, libpanfrost_model_dep],
+   build_by_default : false,
+   link_with: libpankmod_lib_link_with
+ )
+ 
+ libpankmod_dep = declare_dependency(
+   include_directories: [inc_include, libpankmod_lib_inc],
+-  dependencies: [dep_libdrm],
++  dependencies: [],
+ )
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 9862108..e33769e 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -4,7 +4,9 @@
+  */
+ 
+ #include <string.h>
++#ifndef PAN_KMOD_NATIVE_ONLY
+ #include <xf86drm.h>
++#endif
+ 
+ #include "util/cache_ops.h"
+ #include "util/u_memory.h"
+@@ -12,6 +14,7 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
++#ifndef PAN_KMOD_NATIVE_ONLY
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ #ifdef HAVE_PANFROST_VDRM
+@@ -51,6 +54,7 @@ pan_kmod_backend_is_enabled(const char *enabled_backends, const char *backend)
+    return !strcmp(enabled_backends, "all") ||
+           comma_separated_list_contains(enabled_backends, backend);
+ }
++#endif
+ 
+ static void *
+ default_zalloc(const struct pan_kmod_allocator *allocator, size_t size,
+@@ -70,6 +74,7 @@ static const struct pan_kmod_allocator default_allocator = {
+    .free = default_free,
+ };
+ 
++#ifndef PAN_KMOD_NATIVE_ONLY
+ struct pan_kmod_dev *
+ pan_kmod_dev_create(int fd, uint32_t flags,
+                     const struct pan_kmod_allocator *allocator)
+@@ -92,6 +97,7 @@ pan_kmod_dev_create(int fd, uint32_t flags,
+ 
+    return dev;
+ }
++#endif
+ 
+ struct pan_kmod_dev *
+ pan_kmod_dev_create_native(const struct pan_kmod_ops *ops, uint32_t flags,
+@@ -180,6 +186,10 @@ pan_kmod_bo_put(struct pan_kmod_bo *bo)
+ struct pan_kmod_bo *
+ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ {
++#ifdef PAN_KMOD_NATIVE_ONLY
++   (void)dev; (void)fd;
++   return NULL;
++#else
+    struct pan_kmod_bo *bo;
+ 
+    simple_mtx_lock(&dev->handle_to_bo.lock);
+@@ -190,6 +200,7 @@ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+ 
+ 
+    return bo;
++#endif
+ }
+ 
+ void
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index d35b456..6b9e844 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -22,7 +22,29 @@
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <unistd.h>
++#ifndef PAN_KMOD_NATIVE_ONLY
+ #include <xf86drm.h>
++#else
++#include <stddef.h>
++typedef struct _pan_native_drm_version {
++   int version_major;
++   int version_minor;
++   char *name;
++} *drmVersionPtr;
++
++static inline drmVersionPtr
++drmGetVersion(int fd)
++{
++   (void)fd;
++   return NULL;
++}
++
++static inline void
++drmFreeVersion(drmVersionPtr version)
++{
++   (void)version;
++}
++#endif
+ 
+ #include "drm-uapi/drm.h"
+ 
+@@ -648,11 +670,19 @@ struct pan_kmod_dev {
+    void *user_priv;
+ };
+ 
++#ifndef PAN_KMOD_NATIVE_ONLY
+ #define pan_kmod_ioctl(fd, op, arg)                                          \
+    ({                                                                        \
+       PAN_TRACE_SCOPE(PAN_TRACE_LIB_KMOD, "pan_kmod_ioctl op=" #op);         \
+       drmIoctl(fd, op, arg);                                                 \
+    })
++#else
++#define pan_kmod_ioctl(fd, op, arg) (-1)
++#include "util/os_mman.h"
++int pan_kmod_native_mali_munmap(void *addr, size_t size);
++#undef os_munmap
++#define os_munmap(addr, size) pan_kmod_native_mali_munmap((addr), (size))
++#endif
+ 
+ struct pan_kmod_dev *
+ pan_kmod_dev_create(int fd, uint32_t flags,
+@@ -740,7 +770,12 @@ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
++#ifdef PAN_KMOD_NATIVE_ONLY
++   (void)bo;
++   return -1;
++#else
+    return bo->dev->ops->bo_export(bo);
++#endif
+ }
+ 
+ static inline bool
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index e50815f..aceb0fb 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -215,6 +215,7 @@ libvulkan_panfrost = shared_library(
+   link_whole : [panvk_per_arch_libs],
+   link_with : [
+     libpanfrost_shared,
++    (get_option('panfrost-native-only') ? [libvulkan_wsi] : []),
+     libpanfrost_decode,
+     libpanfrost_lib,
+     libpanfrost_compiler,
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 2bcd5b0..23ad87b 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -780,11 +780,13 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+                                                 pImage);
+    }
+ 
++#ifndef PAN_KMOD_NATIVE_ONLY
+    if (wsi_common_is_swapchain_image(pCreateInfo)) {
+       return wsi_common_create_swapchain_image(&phys_dev->wsi_device,
+                                                pCreateInfo,
+                                                pImage);
+    }
++#endif
+ 
+    struct panvk_image *image =
+       vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*image));
+@@ -1392,12 +1394,14 @@ panvk_image_bind(struct panvk_device *dev,
+       if (result != VK_SUCCESS)
+          return result;
+ #else
++#ifndef PAN_KMOD_NATIVE_ONLY
+       const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
+          vk_find_struct_const(bind_info->pNext,
+                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+       assert(swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE);
+       mem_handle = wsi_common_get_memory(swapchain_info->swapchain,
+                                          swapchain_info->imageIndex);
++#endif
+ #endif
+       mem = panvk_device_memory_from_handle(mem_handle);
+       offset = 0;

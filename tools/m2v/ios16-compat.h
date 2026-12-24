@@ -8,5 +8,15 @@
 #if !defined(__IPHONE_17_0) || __IPHONE_OS_VERSION_MAX_ALLOWED < 170000
 typedef MTLArgumentAccess MTLBindingAccess;     /* iOS 17's name for the same values */
 #define MTLLanguageVersion3_1 ((MTLLanguageVersion)((3 << 16) + 1))
+#define MTLTextureUsageShaderAtomic ((MTLTextureUsage)0x0040)
+typedef NS_ENUM(NSInteger, MTLMathMode) {
+    MTLMathModeSafe = 0,
+    MTLMathModeRelaxed = 1,
+    MTLMathModeFast = 2,
+};
+typedef NS_ENUM(NSInteger, MTLMathFloatingPointFunctions) {
+    MTLMathFloatingPointFunctionsFast = 0,
+    MTLMathFloatingPointFunctionsPrecise = 1,
+};
 #endif
 #endif

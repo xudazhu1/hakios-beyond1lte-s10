@@ -1,0 +1,28 @@
+[package]
+name = "hakios-metal2vulkan-v2"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "metal2vulkan_bridge"
+path = "NativeMetalBridge.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+metal2vulkan = { path = "../src/crates/metal2vulkan", features = ["ash"] }
+metal2vulkan-runtime = { path = "../src/crates/metal2vulkan-runtime" }
+libc = "0.2"
+sha2 = { version = "0.10", features = ["asm"] }
+ash = { version = "0.38", default-features = false, features = ["std"] }
+
+[workspace]
+
+[profile.release]
+panic = "unwind"
+opt-level = 2
+debug = false
+codegen-units = 16
+incremental = false

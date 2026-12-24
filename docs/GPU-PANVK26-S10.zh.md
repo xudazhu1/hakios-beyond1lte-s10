@@ -1,0 +1,82 @@
+# S10 路线 A：Mesa 26.3.1 PanVK + AdrenoMetal@bfb49d4e + metal2vulkan runtime v2 移植全程记录
+
+- 目标设备：Samsung Galaxy S10（`beyond1lte` / Exynos 9820 / **Mali-G76 MP12，Bifrost v7，Job Manager**）/ iOS 16.5（`20F66`）
+- 起始基线：`bootable-gl1077`（主仓 `2eba04e`，基底 `boot-beyond1lte-batt-c8-gpu-gl1077-base.tar`）
+- 开始时间：2026-12-24
+- 目标：验证“克隆/对齐上游高完成度 Metal-over-Vulkan 栈”能否在 S10（Mali-G76）上同时实现**高 UI 流畅度、0 Respring 稳定性与更好的第三方 App/游戏兼容性**；若实机性能不达预期，再切至路线 B（`UniXNU/NativeMetal` 前端 + 自研 Mali Bifrost 异步后端）。
+
+---
+
+## 0. 选型与上游版本锁定
+
+| 组件 | 仓库 / 版本 | 用途 |
+|---|---|---|
+| **MaliMetal**（参考与 Mesa 补丁来源） | `Dracen-W/MaliMetal` @ `2c5840d`（本地 `refs/MaliMetal`） | 提供 Mesa 26.3.1 DRM-free PanVK Bifrost v7 18 个补丁、iOS 16 踩坑修复（`shadow_splice` 禁用、`IOSurface` pin、XPC 沙盒等） |
+| **Mesa PanVK** | `mesa-26.3.1`（`fec8830e9c94`） | 相比本地旧 `mk-panvk.sh` 的 `25.0.7` 跨越一个大代：含 Bifrost JM `prepare_draw` / atom 缩减优化、原生 `VK_EXT_rasterization_order_attachment_access`（`0022`）与零拷贝 `VK_EXT_external_memory_host`（`0023`） |
+| **Metal 前端** | `UniXNU/AdrenoMetal` @ `bfb49d4e`（本地 `refs/AdrenoMetal`） | 较 `MaliMetal` 当前钉住的 `cc0a4e8e` 领先 76 个提交：含 PR `#72`（runtime v2 + 零拷贝 in-place host-import 纹理 + 双平面 YCbCr）、PR `#74/#77`（64B 对齐）、PR `#78`（同 CB **Pass Fusion** 合并 render pass + Phase 2 wired memory reclaim）、PR `#84`（交互式合成器大核调度） |
+| **metal2vulkan** | `UniXNU/metal2vulkan` @ `87a869f7fc4b`（基于 `steelbrain/metal2vulkan@0c9db497`） | `AdrenoMetal@bfb49d4e` 锁定的 runtime v2 版本 |
+
+---
+
+## 1. 阶段 1：内核接口核对与 `native_mali_kmod` 适配层
+
+### 1.1 内核 `HakiosMali` 核对结论（无需改内核！）
+对照 `refs/MaliMetal/docs/NATIVE_MALI_ABI.md`、`patches/mesa/0002..0024` 与本地 `drivers/gpu/mali/hakios.mali.c` / `hakios.mali.cpp`：
+- **硬件参数**：`hakios_mali_parameter()`（`hakios.mali.c:1703`）已通过 `kPanfrostGetParam (0x44)` 完整导出 `gpu_id`（param 0/1）、`SHADER_PRESENT`/`TILER_PRESENT`（2/3）、`L2/CORE/TILER/MEM/MMU_FEATURES`（8..12）、`THREAD_FEATURES`（13，可解 `registers_per_core` 与 `max_tasks_per_core`）、`THREAD_MAX_THREADS/WORKGROUP/BARRIER`（14..16）、`TEXTURE_FEATURES_0..3`（18..21）、`THREAD_TLS_ALLOC`（39）、`AFBC_FEATURES`（40）。
+- **BO 与内存**：`kPanfrostCreateBO (0x42)`、`kPanfrostGetBOOffset (0x45)`、`kDrmGemClose (0x09)`、`IOConnectMapMemory64/UnmapMemory64`。注意：<= 16 MiB BO 不置 `PANFROST_BO_NOEXEC`（保证 shader/blend shader 不跨 16 MB 线），> 16 MiB BO 置 `PANFROST_BO_NOEXEC`。
+- **零拷贝 host memory 导入**：`kHakiosMaliUserMemory (0x7b)` 要求 16 KiB（`PAGE_SIZE`）对齐；在 `native_mali_kmod_hakios.c` 中对任意 4 KiB 对齐的 `host_ptr` 自动向下对齐到 16 KiB 边界、向上补齐 size 到 16 KiB，记录 `subpage_offset`，`map()` 时返回 `gpu_va + subpage_offset`、`bo_sync()` 时自动加回 `subpage_offset`。
+- **EL1 D-cache 维护**：`kHakiosMaliSync (0x7a)` 直接在 EL1 物理映射调用 `FlushPoC_DcacheRegion`（clean + invalidate）。
+- **JS0/JS1 提交与 fence**：新增极简补丁 `tools/panvk26/patches/0025-hakios-submit-fragment-flag.patch`，把 `panvk_queue_submit_batch_native` 的 `is_fragment` 透传到 `native_mali_kmod_submit_ex()`，对应设置 `drm_panfrost_submit.requirements = is_fragment ? PANFROST_JD_REQ_FS : 0`，并通过 `kHakiosMaliWait (0x7d)` 实现 fence 等待。
+
+### 1.2 阶段 1 新增文件
+- `tools/panvk26/native_mali_kmod.h`
+- `tools/panvk26/native_mali_kmod_hakios.c`
+- `tools/panvk26/patches/0025-hakios-submit-fragment-flag.patch`
+
+---
+
+## 2. 阶段 2：Mesa 26.3.1 PanVK 交叉编译（已完成）
+
+- 构建脚本：`tools/mk-panvk26.sh`（独立构建目录 `/root/hakios-build/scion-kernel/xnu-deps/build/panvk26`）。
+- 补丁集：`tools/panvk26/patches/0001..0025`（`Dracen-W/MaliMetal` 全部 18 个 Mesa 26.3.1 原生补丁 + HakiOS `0025-hakios-submit-fragment-flag.patch`），全部零冲突应用。
+- 踩坑与解决：
+  1. Mesa 26.3.1 PanVK 交叉编译需先用 host 编出 `mesa_clc`、`vtn_bindgen2`、`panfrost_compile`（WSL 安装 `llvm-21-dev`、`libclang-21-dev`、`libclc-21-dev`、`libclc-21`、`libllvmspirvlib-21-dev`、`spirv-tools`、`spirv-tools-dev`、`spirv-tools-headers`、`libdrm-dev`），再交叉编译时设 `-Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system`。
+  2. `meson setup` 阶段绝不能把 `-Wl,-undefined,dynamic_lookup` 放进 `c_link_args`，否则所有 `has_function` 探测被误判为 YES（导致 `__builtin_aarch64_get_fpcr` 报错）；改为仅在 `ninja` 阶段通过 `CCC_OVERRIDE_OPTIONS='# +-Wl,-undefined,dynamic_lookup'` 传入。
+  3. cctools `ld64 609` 产出传统 dyld info（无 chained fixups），未解析非 weak 符号为 0。
+- 产物：
+  - `libvulkan_panfrost.dylib`：14,710,120 字节，SHA-256 `a4f562fc1ab3912dc5068f46c208426b9fe72f854a922e4d0f3cb7e54762ac83`（3 个 `vk_icd*` 导出，0 个缺失非 weak 符号）
+  - `vk_smoke`：66,760 字节，SHA-256 `94280f4b9e8942b486aa68e7eb5a2d41a0e7c1b0288b69e48298d38bf2a144c9`
+
+---
+
+## 3. 阶段 3：`AdrenoMetal@bfb49d4e` + `metal2vulkan` runtime v2 交叉编译（已完成）
+
+- Rust 桥接库：`tools/mk-m2v-v2.sh` + `tools/m2v-v2/bridge/`（融合 `AdrenoMetal@bfb49d4e/bridge` + Scion `icd.rs`/`coherence.rs`/`incoherent.rs` + `UniXNU/metal2vulkan@87a869f7fc4b` + `scanout_convert.ll`/`ycbcr_convert.ll` 内嵌 AIR）。
+  - 踩坑与解决：
+    1. `xnu-deps/rust` 的旧 cargo 1.98.1 在 Ubuntu 26.04 glibc 2.43 下 segfault，改为直调 host `/root/.rustup/toolchains/*/bin/cargo`（1.100.1）配合 `RUSTC=<xnu-deps/rust 1.98.1 rustc>` 离线编译。
+    2. `AdrenoMetal@bfb49d4e` 中 18 处 Turnip/Phase1 专属观测钩子（`phase1_*`、`set_turnip_*`、`worker_start`、`release_kept_memory`、`set_surface_seed*`）在公开版 `metal2vulkan@87a869f7` 中不存在，全部裁剪为干净的 no-op / `false`，核心 runtime v2、零拷贝 host-import、双平面 YCbCr、Pass Fusion 完整保留。
+- ObjC++ 前端：`tools/mk-metalvk26.sh` + `userland/src/metalvk26/`（基于 `AdrenoMetal@bfb49d4e/NativeBridgeMetalFrontend.mm`）。
+  - 改动：`HakiosMetalVKOpen.mm` 对 PanVK 自动设置 `MALIMETAL_NATIVE=1`；`NativeBridgeMetalFrontend.mm` 放行 iOS 16.5 `_MTLDevice` 类大小检查、新增 `native_bridge_metal_adopt()`、`installAnswers` 改为 `class_replaceMethod`；`tools/m2v/ios16-compat.h` 补齐 `MTLMathMode*`、`MTLMathFloatingPointFunctions*`、`MTLTextureUsageShaderAtomic`。
+- 产物：
+  - `libmetal2vulkan.dylib`：12,275,976 字节，SHA-256 `55036b31fe1fc9d1bb01ccd5da9202699ce144ee04e6cca625a02968596baa2e`
+  - `HakiosMetalVK.dylib`：746,608 字节，SHA-256 `6c1e4b0231ff6f7f408ad3f50976a88680cc6a3053c8636fb06651c9f16625e1`
+  - `HakiosMetal`：87,808 字节，SHA-256 `e58e20b48f78ac42f5a590202b0ecb118333deb2841f147eb572f04f8e0d2889`
+
+---
+
+## 4. 阶段 4：打包 `gl1078` 与实机验证
+
+- 打包脚本：`scripts/pack-gl1078.sh`（基于 `bootable-gl1077` 的 `gl1077-base` 与 `gl1077` 内核，无内核改动）。
+- ramdisk 变化（614 → 618 条目，其余 610 条目逐字节一致）：
+  - 删除 `/lib/libhakiosair.dylib`
+  - 替换 `/lib/HakiosMetal.bundle/HakiosMetal`、`/bin/vk_smoke`、`/lib/HakiosMetal.clients`（`*`）、`/extensions/HakiosMetal.clients`（`*`）
+  - 新增 `/lib/HakiosMetal.bundle/HakiosMetalVK.dylib`、`/lib/libmetal2vulkan.dylib`、`/lib/libvulkan_panfrost.dylib`、`/lib/HakiosMetal.icd`、`/extensions/HakiosMetal.icd`
+- cmdline（528 字节 / 527 字符，`cp=6` 仅 1 次，无 `gl=1`）：`gl=0 ... metal=4 camtl=1 metal_profile=1`
+- 体积与校验：
+  - `boot.img` payload：40,177,776 字节（**38.32 MiB** ≤ 64 MiB）
+  - `gl1078-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1078-base.tar`，SHA-256 `41f27d1cd2b3ceae012cd70b0671964d35eb2511198f6bc76108918665573596`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1078.tar`（40,192,000 字节），SHA-256 `0a0b9e95459c8efc4655afe6565f7e0e66144f9edccfdd31c73d5e95f2b8b015`
+  - 内核（沿用 `gl1077`）：16,972,488 字节，SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`
+  - 校验：`VERIFY gl1078 ALL PASS`
+- **实机验证状态**：待刷机确认（开机稳定性、0 Respring、桌面/App 库帧率、第三方 App 与游戏表现），暂未打 `bootable-gl1078` tag。
+

@@ -1,0 +1,23 @@
+# MaliMetal patch 0018: skip Panfrost perf in the native target.
+#
+# Base: Mesa tag mesa-26.3.1, commit fec8830e9c94b1d67f3d8469467d5529fb2978cd.
+# Depends on 0001-0017.
+#
+# Panfrost perf is a DRM-only optional tool and includes xf86drm.h. The host
+# Mesa tools needed by the cross build do not use it, so do not configure it in
+# the native configuration.
+diff --git a/src/panfrost/meson.build b/src/panfrost/meson.build
+index 1e6f8b5..107f720 100644
+--- a/src/panfrost/meson.build
++++ b/src/panfrost/meson.build
+@@ -47,7 +47,9 @@ endif
+ 
+ if with_gallium_panfrost or with_panfrost_vk
+    subdir('libpan')
+-   subdir('perf')
++   if not get_option('panfrost-native-only')
++      subdir('perf')
++   endif
+ endif
+ 
+ if with_panfrost_disassemble

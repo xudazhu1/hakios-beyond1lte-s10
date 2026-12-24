@@ -1,0 +1,62 @@
+# MaliMetal patch 0009: keep the native target link self-contained.
+#
+# Base: Mesa tag mesa-26.3.1, commit fec8830e9c94b1d67f3d8469467d5529fb2978cd.
+# Depends on 0001-0008.
+#
+# Native PanVK does not use the DRM queue, WSI image paths, or swapchain helpers,
+# so compile the DRM submit entrypoint out and explicitly retain the runtime and
+# WSI archives needed by the remaining image/runtime code. This is a build and
+# link correction for the target; it does not claim hardware validation.
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index 6743d3e..01ee69e 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -321,6 +321,7 @@ panvk_per_arch(gpu_queue_submit_native)(struct vk_queue *vk_queue,
+    return VK_SUCCESS;
+ }
+ 
++#ifndef PAN_KMOD_NATIVE_ONLY
+ VkResult
+ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+@@ -415,6 +416,8 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+ 
+    return VK_SUCCESS;
+ }
++#endif
++
+ 
+ VkResult
+ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+@@ -450,6 +453,10 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+       return VK_SUCCESS;
+    }
+ 
++#ifdef PAN_KMOD_NATIVE_ONLY
++   result = panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++   goto err_finish_queue;
++#else
+    int ret = pan_kmod_sync_create(device->kmod.dev, DRM_SYNCOBJ_CREATE_SIGNALED,
+                                   &queue->sync);
+    if (ret) {
+@@ -460,6 +467,7 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
+    *out_queue = &queue->vk;
+    return VK_SUCCESS;
++#endif
+ 
+ err_finish_queue:
+    vk_queue_finish(&queue->vk);
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+index aceb0fb..2a4ec03 100644
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -215,7 +215,7 @@ libvulkan_panfrost = shared_library(
+   link_whole : [panvk_per_arch_libs],
+   link_with : [
+     libpanfrost_shared,
+-    (get_option('panfrost-native-only') ? [libvulkan_wsi] : []),
++    (get_option('panfrost-native-only') ? [libvulkan_wsi, libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance] : []),
+     libpanfrost_decode,
+     libpanfrost_lib,
+     libpanfrost_compiler,
