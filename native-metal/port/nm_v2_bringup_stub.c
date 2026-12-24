@@ -2756,22 +2756,36 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             return NM_V2_ERR_UNSUPPORTED;
         }
     }
-    /* gl1055: the frontend's cached-PSO path (v448) only initialises the few header
-     * fields (flags, extra_ubo_count, cached_pso) and cached_*; it leaves pipe_desc and
-     * mrt_ext as stack garbage because the adrene Rust backend does not read them when
-     * cached_pso is set.  Never touch those uninitialised pointers on the cached path:
-     * use our deep-copied descriptor instead. */
-    const NmV2CachedRenderPipeline *cps = bundle->cached_pso;
-    const NmV2RenderPipelineDesc *pd = cps ? &cps->desc : bundle->pipe_desc;
-    if (pd) {
+    /* gl1055/gl1069: the frontend's cached-PSO path (v448) only initialises the few
+     * header fields (flags, extra_ubo_count, cached_pso) and cached_*; it leaves
+     * pipe_desc and mrt_ext as stack garbage because the adrene Rust backend does not
+     * read them when cached_pso is set.  gl1068 showed the same garbage is read on
+     * sticky-pipeline draws: the frontend only sets NM_V2_DRAW_BUNDLE_BIND_PIPELINE
+     * when _pipelineStateDirty, so a following draw with flags bit0 clear has
+     * pipe_desc/mrt_ext uninitialised, while cached_pso is explicitly nullptr.  Only
+     * touch the descriptors when the bundle asks to bind a pipeline; otherwise keep
+     * the tokens/MRT already saved in b (that is what the previous draw bound). */
+    const int bind_pipe = (bundle->flags & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0u;
+    const NmV2CachedRenderPipeline *cps = bind_pipe ? bundle->cached_pso : NULL;
+    if (bind_pipe) {
+        const NmV2RenderPipelineDesc *pd = cps ? &cps->desc : bundle->pipe_desc;
+        if (!pd) {
+            nm_mali_error(di, "bind pipeline draw bundle without descriptor (flags=0x%x)",
+                          bundle->flags);
+            return NM_V2_ERR_INVALID_ARG;
+        }
         b->pipe_vs_token = pd->vs_token_id;
         b->pipe_fs_token = pd->fs_token_id;
         b->has_pipe = 1;
+        if (cps) {
+            if (cps->has_mrt) b->pipe_mrt = cps->mrt;
+        } else if (bundle->mrt_ext) {
+            b->pipe_mrt = *bundle->mrt_ext;
+        }
     }
-    if (cps) {
-        if (cps->has_mrt) b->pipe_mrt = cps->mrt;
-    } else if (bundle->mrt_ext) {
-        b->pipe_mrt = *bundle->mrt_ext;
+    if (!b->has_pipe) {
+        nm_mali_error(di, "draw bundle without a bound pipeline (flags=0x%x)", bundle->flags);
+        return NM_V2_ERR_INVALID_ARG;
     }
     if (bundle->flags & NM_V2_DRAW_BUNDLE_BLEND_COLOR) {
         for (unsigned k = 0; k < 4u; k++) b->blend_color[k] = bundle->blend_color[k];
@@ -2798,8 +2812,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         b->stencil_front_ref = bundle->stencil_front_ref;
         b->stencil_back_ref = bundle->stencil_back_ref;
     }
-    const uint64_t vs_tok = pd ? pd->vs_token_id : (b->has_pipe ? b->pipe_vs_token : 0ull);
-    const uint64_t fs_tok = pd ? pd->fs_token_id : (b->has_pipe ? b->pipe_fs_token : 0ull);
+    const uint64_t vs_tok = b->pipe_vs_token;
+    const uint64_t fs_tok = b->pipe_fs_token;
     struct NmM1ResEntry vse, fse;
     if (!vs_tok || !fs_tok || !nm_m1_find_entry(vs_tok, &vse) || !vse.ptr ||
         !nm_m1_find_entry(fs_tok, &fse) || !fse.ptr) {
@@ -2923,9 +2937,13 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         shape.color_format[i] = ce.pixel_format ? ce.pixel_format : 70u;
     }
     {
-        const NmV2RenderPipelineMrtExt *me = cps ? (cps->has_mrt ? &cps->mrt : NULL)
-                                                 : bundle->mrt_ext;
-        if (!me && !cps && b->has_pipe) me = &b->pipe_mrt;
+        const NmV2RenderPipelineMrtExt *me = NULL;
+        if (bind_pipe) {
+            me = cps ? (cps->has_mrt ? &cps->mrt : NULL) : bundle->mrt_ext;
+            if (!me && b->has_pipe) me = &b->pipe_mrt;
+        } else if (b->has_pipe) {
+            me = &b->pipe_mrt;
+        }
         if (me) {
             for (uint32_t i = 0; i < ncol; i++) {
                 struct rwa_color_blend *cb = &shape.color_blend[i];
@@ -3489,7 +3507,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     }
     {
         static unsigned dbg6_n;
-        if (dbg6_n < 32u) {
+        if (dbg6_n < 64u) {
             dbg6_n++;
             char line[1800];
             size_t pos = 0;
@@ -3627,7 +3645,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
      * fixed_frag_lph_cph/luma_boost shaders read, plus the raw binding descriptor lists. */
     {
         static unsigned nm1058_ubo_dbg;
-        if (nm1058_ubo_dbg < 24u) {
+        if (nm1058_ubo_dbg < 48u) {
             nm1058_ubo_dbg++;
             fprintf(stderr, "nm-g1059: raw draw#%u flags=0x%x fsBufs=%u vsBufs=%u extraUbos=%u vbufs=%u vattrs=%u\n",
                     nm1058_this, bundle->flags, bundle->fs_buffer_count,
@@ -3734,7 +3752,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     memset(&d, 0, sizeof(d));
     {
         static unsigned dbg_n;
-        if (dbg_n < 32u) {
+        if (dbg_n < 64u) {
             dbg_n++;
             float cv[4] = {0, 0, 0, 0};
             if (!b->rp_drawn && b->rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR)
@@ -3890,7 +3908,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
      * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
      * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
-    if ((nm1058_this <= 20u) &&
+    if ((nm1058_this <= 40u) &&
         ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
         struct NmM1ResEntry ce;
         if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&

@@ -38194,9 +38194,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 static std::atomic<uint32_t> sNm1050Diag{0};
                 if (sNm1050Diag.fetch_add(1u, std::memory_order_relaxed) < 3u) {
                     const char *nmWhy0 = nm_v2_mali_last_error();
-                    fprintf(stderr, "nm-g1050: commit_draw_bundle rc=%d why=%s pipe_dirty=%d fs_du=%u vs_du=%u fs_bufs=%u fs_mask=0x%x fs_dirty=0x%x\n",
+                    fprintf(stderr, "nm-g1050: commit_draw_bundle rc=%d why=%s pipe_dirty=%d flags=0x%x bind=%d bnd_cached=%p pso_cached=%p fs_du=%u vs_du=%u fs_bufs=%u fs_mask=0x%x fs_dirty=0x%x\n",
                             (int)rc, (nmWhy0 && nmWhy0[0]) ? nmWhy0 : "(none)",
-                            (int)pipelineJustChanged, (unsigned)_pipeline->_fsDirectUboCount,
+                            (int)pipelineJustChanged, (unsigned)bnd.flags,
+                            (int)((bnd.flags & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0u),
+                            (const void *)bnd.cached_pso, (const void *)_pipeline->_rustCachedPso,
+                            (unsigned)_pipeline->_fsDirectUboCount,
                             (unsigned)_pipeline->_vsDirectUboCount, (unsigned)fsBufDescCount,
                             (unsigned)_fsBufMask, (unsigned)_fsDirectUboDirtyBufMask);
                     for (uint32_t di = 0u; di < _pipeline->_fsDirectUboCount && di < kNMV2MaxDirectUbos; ++di) {
