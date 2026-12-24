@@ -155,7 +155,29 @@
   - `HakiosMetalVK.dylib`：706,608 字节，SHA-256 `70229ae72d93f2fd6132244f7f08a1bbc1d0604288d2f6efac2547a86fc7a3e9`
   - `gl1083-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1083-base.tar`，SHA-256 `68f65027551a70211a4f13f3b91eb5dc4035f0c8fa073e6f7cb19321a19ecbf1`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1083.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `a6d742d1050748c2afb1507b4f290ccebaa5a965ccd92a6a56612f4ccf273efe`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1083 CHECKS PASSED`），待实机确认未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；618 条目校验全过（`ALL GL1083 CHECKS PASSED`）。
+- **`gl1083` 实机结果（`logs/usb-console-bl0001083.txt`）**：
+  - **已开机并打上双仓路线 A 基线标签 `bootable-gl1083`**（主仓 `61836f6` / XNU `0015ae9`）。
+  - `fb_zc=1` 生效（L3436：`surface 3 at 0xdec00000`），桌面峰值达 55 fps，`backboardd` CPU 降至 39%–70%；但日常滑动仍 21–36 fps、抖音冷启 8–10 秒、稳态播放 10 fps。路线 A 两层转换开销已触及上限，决定转入路线 B。
+
+---
+
+## 9. 路线 B（`gl1084`）：移植 `open-mapple/mapple_gpu_mali` 原生 Metal（零 Vulkan / 零 `metal2vulkan` / 零 `libLLVM`）
+
+> 署名声明（GPL-3.0-or-later 第 7(b) 条）：本路线移植自修改版 `open-mapple/mapple_gpu_mali`（上游源自 **viva-gpu by Nicola Leone Ciardi - https://github.com/Nik300/viva-gpu**）。
+
+- **架构**：`Metal 前端 (driver/metal/*.m) → AIR-to-NIR (vmg_air.c) → Mesa 26.2.6 Gallium Panfrost (Bifrost v7 Mali-G76) → libdrm-xnu → vgpu_hakios.c → HakiosMali (XNU)`。
+- **核心新增文件**：
+  - `tools/mapple-mali/mk-mesa262.sh`：拉取 `mesa-26.2.6` 并应用 `mapple_gpu_mali` 全部 14 个 XNU/Panfrost 补丁，编译 host 工具（`mesa_clc`/`vtn_bindgen2`/`panfrost_compile`）并交叉编译 iOS 16.5 arm64 无 LLVM 的 Gallium Panfrost 静态库（976/976 一次通过）。
+  - `tools/mapple-mali/vgpu_hakios.c`：实现 `struct vgpu_backend`，零内核改动直接对接现有 `HakiosMali` IOUserClient（`kPanfrost*`、`kHakiosMaliSurface (0x7e)`、`kHakiosMaliUserMemory (0x7b)`、`kHakiosMaliSync (0x7a)` + 用户态 syncobj 映射 `kHakiosMaliWait (0x7d)`）。
+  - `tools/mapple-mali/HakiosMetalMapple.m`：将 `VMDevice` 暴露为 `HakiosMetalDevice` 并关闭 IOSurface/framebuffer 压缩。
+  - `tools/mapple-mali/mk-mapple-metal.sh` + `scripts/pack-gl1084.sh`：产出单文件自包含原生 `HakiosMetal` bundle（14 MB，仅依赖 iOS 系统框架，彻底移除 `PanVK`/`metal2vulkan` 运行时加载）。
+- **产物与校验**：
+  - `HakiosMetal`：14 MB，SHA-256 `0235d25032775b87feaa26dc1f5153934de087cbb9f4d6d21c517b440941d69c`
+  - `gl1084-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1084-base.tar`，SHA-256 `449e5ca6ce0ce12e30b21e7a0eff937956885af8729ccb887eb52225c837eedf`（新 root.apfs 瘦身至 14.77 MB）
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1084.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `97899e8439912bcf9b1543380a2b1efebb49a4401525c926d212ee6c693e77d3`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`gl=0 metal=4 camtl=1 fb_zc=1`，`cp=6` 1 次）；618 条目校验全过（`ALL GL1084 CHECKS PASSED`），待实机确认未打 tag。
+
 
 
 
