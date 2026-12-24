@@ -960,14 +960,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	BOOL _assertions;                   /* Metal's own assertion switch, stored for it */
 	struct MTLTargetDeviceArch _target;     /* answered by pointer; see -targetDeviceInfo */
 	char _targetName[96];               /* the bytes _target.name points at, inside the object */
-	/* (hakios, metal 324) setVertexBytes/setFragmentBytes write here instead of allocating a
-	 * buffer a draw: one arena, sliced until the next commit's finish, then reused. */
-	id _arena;
-	NSUInteger _arenaUsed, _arenaSize;
-	/* (hakios, async) the arena of the frame in flight (swapped with _arena on submit),
-	 * and the one submitted command buffer whose fence has not been waited for yet. */
-	id _arenaOther;
-	NSUInteger _arenaOtherSize;
+	/* (hakios, async) arena buffers returned by completed command buffers, for reuse */
+	id _arenaCache[4];
+	NSUInteger _arenaCacheSize[4];
+	unsigned _arenaCacheCount;
+	/* the one submitted command buffer whose fence has not been waited for yet */
 	id _pending;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
@@ -977,10 +974,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
  * why it has to): the layout is read out of the function's own bitcode, which is the one
  * thing Metal has here and its reflection has not. */
 - (id)hakiosArgumentEncoderForFunction:(id)function bufferIndex:(NSUInteger)index;
-/* (hakios, metal 324) transient storage for -setVertexBytes:/-setFragmentBytes: */
-- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
-- (void)hakiosArenaReset;
-- (void)hakiosArenaFlip;
+/* (hakios, async) arena buffers of completed command buffers, kept for reuse */
+- (id)hakiosTakeArena:(NSUInteger *)size;
+- (void)hakiosReturnArena:(id)arena size:(NSUInteger)size;
 - (BOOL)hakiosAsync;
 - (id)hakiosPending;
 - (void)hakiosSetPending:(id)cb;
@@ -1079,6 +1075,7 @@ struct gem_close { uint32_t handle, pad; };
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)recordWork:(HakiosMetalWork *)work;
 - (id)device;
+- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosDeliverScheduledOnly;
 - (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why;
 @end
@@ -1552,6 +1549,11 @@ struct gem_close { uint32_t handle, pad; };
 		[_pending release];
 		_pending = nil;
 	}
+	for (unsigned i = 0; i < _arenaCacheCount; i++) {
+		[_arenaCache[i] release];
+		_arenaCache[i] = nil;
+	}
+	_arenaCacheCount = 0;
 	if (_mesa != NULL) {
 		mesa.device_close(_mesa);
 	}
@@ -3847,56 +3849,31 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * resets it: no draw is still reading the arena when the next frame writes it. The size only
  * grows (to what the busiest frame needs), so after a few frames nothing is allocated.
  */
-- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
+- (id)hakiosTakeArena:(NSUInteger *)size
 {
-	NSUInteger need, size;
-	id fresh;
+	id arena;
 
-	if (length == 0 || bytes == NULL)
+	if (_arenaCacheCount == 0) {
 		return nil;
-	need = (length + 255) & ~(NSUInteger) 255;
-	if (_arena != nil && _arenaUsed + need <= _arenaSize) {
-		*offset = _arenaUsed;
-		_arenaUsed += need;
-		memcpy((uint8_t *) [_arena contents] + *offset, bytes, length);
-		return _arena;
 	}
-	size = _arenaSize != 0 ? _arenaSize : (1u << 20);
-	while (size < _arenaUsed + need && size < (32u << 20))
-		size <<= 1;
-	if (size < _arenaUsed + need)
-		size = _arenaUsed + need;
-	fresh = [self newBufferWithLength:size options:0];
-	if (fresh == nil)
-		return nil;
-	if (_arena != nil)
-		[_arena release];
-	_arena = fresh;
-	_arenaSize = size;
-	_arenaUsed = 0;
-	*offset = 0;
-	_arenaUsed = need;
-	memcpy((uint8_t *) [_arena contents], bytes, length);
-	return _arena;
+	_arenaCacheCount--;
+	arena = _arenaCache[_arenaCacheCount];
+	if (size != NULL) {
+		*size = _arenaCacheSize[_arenaCacheCount];
+	}
+	_arenaCache[_arenaCacheCount] = nil;
+	_arenaCacheSize[_arenaCacheCount] = 0;
+	return arena;   /* ownership passes to the caller */
 }
 
-- (void)hakiosArenaReset
+- (void)hakiosReturnArena:(id)arena size:(NSUInteger)size
 {
-	_arenaUsed = 0;
-}
-
-/* (hakios, async) after a submit: the arena just filled belongs to the GPU while it runs;
- * the next frame fills the other one, so the CPU can encode ahead of the GPU. */
-- (void)hakiosArenaFlip
-{
-	id t = _arena;
-	NSUInteger s = _arenaSize;
-
-	_arena = _arenaOther;
-	_arenaOther = t;
-	_arenaSize = _arenaOtherSize;
-	_arenaOtherSize = s;
-	_arenaUsed = 0;
+	if (arena == nil || _arenaCacheCount >= 4) {
+		return;
+	}
+	_arenaCache[_arenaCacheCount] = [arena retain];
+	_arenaCacheSize[_arenaCacheCount] = size;
+	_arenaCacheCount++;
 }
 
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
@@ -5099,6 +5076,10 @@ enum {
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_presented;                /* addPresentedHandler:, delivered after the fence */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
+	/* (hakios, async) the bytes setVertexBytes/setFragmentBytes/setBytes bind live here for
+	 * this command buffer alone, and go back to the device's arena pool once its fence is paid. */
+	id _arena;
+	NSUInteger _arenaUsed, _arenaSize;
 }
 
 /*
@@ -5192,6 +5173,7 @@ enum {
 {
 	[self hakiosReturnSlot];
 	[_work release];
+	[_arena release];
 	[_error release];
 	[_scheduled release];
 	[_completed release];
@@ -5720,25 +5702,9 @@ done:
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
 	[self hakiosReturnSlot];
-	if (deferred) {
-		[dev hakiosArenaFlip];
-	} else if ([dev hakiosPending] != nil) {
-		/* an error before this frame was submitted: pay the frame in flight first */
-		char pwhy[512] = { 0 };
-		HakiosMetalCommandBuffer *p =
-			(HakiosMetalCommandBuffer *) [[dev hakiosPending] retain];
-		BOOL ok = [dev hakiosWaitFenceForPending:pwhy size:sizeof(pwhy)];
-
-		[dev hakiosSetPending:nil];
-		[p hakiosFinishWithOK:ok why:pwhy];
-		[p release];
-		[dev hakiosArenaFlip];
-	} else {
-		[dev hakiosArenaReset];
-	}
 	rw_trace("commit: slot returned");
 	/* (hakios, async) the previous frame is complete; its handlers may make the next
-	 * command buffer, which is safe now: the arena was swapped and the slot returned. */
+	 * command buffer, which is safe now: its own arena was returned and the slot given back. */
 	if (finished != nil) {
 		[finished hakiosFinishWithOK:finishedOK why:finishedOK ? "" : why];
 		[finished release];
@@ -7032,6 +6998,50 @@ done:
 	[_completed addObject:[[handler copy] autorelease]];
 }
 
+/* (hakios, async) Per-command-buffer arena: two command buffers recorded before either is
+ * committed, or a frame submitted while the previous one is still on the GPU, must never
+ * write the bytes the GPU reads. A completed command buffer returns its arena to the
+ * device's small pool for the next frame to use. */
+- (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
+{
+	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+	NSUInteger need, size;
+	id fresh;
+
+	if (length == 0 || bytes == NULL)
+		return nil;
+	need = (length + 255) & ~(NSUInteger) 255;
+	if (_arena == nil) {
+		size = 0;
+		_arena = [dev hakiosTakeArena:&size];   /* ownership passes to the command buffer */
+		_arenaSize = size;
+		_arenaUsed = 0;
+	}
+	if (_arena != nil && _arenaUsed + need <= _arenaSize) {
+		*offset = _arenaUsed;
+		_arenaUsed += need;
+		memcpy((uint8_t *) [_arena contents] + *offset, bytes, length);
+		return _arena;
+	}
+	size = _arenaSize != 0 ? _arenaSize : (1u << 20);
+	while (size < _arenaUsed + need && size < (32u << 20))
+		size <<= 1;
+	if (size < _arenaUsed + need)
+		size = _arenaUsed + need;
+	fresh = [dev newBufferWithLength:size options:0];
+	if (fresh == nil)
+		return nil;
+	if (_arena != nil)
+		[_arena release];
+	_arena = fresh;
+	_arenaSize = size;
+	_arenaUsed = 0;
+	*offset = 0;
+	_arenaUsed = need;
+	memcpy((uint8_t *) [_arena contents], bytes, length);
+	return _arena;
+}
+
 /* (hakios, async) commit delivers scheduled handlers as soon as the work is submitted; the
  * completed and presented ones wait for the fence and are delivered by hakiosFinishWithOK. */
 - (void)hakiosDeliverScheduledOnly
@@ -7083,8 +7093,17 @@ done:
 			_status = RW_CB_COMPLETED;
 		}
 	}
-	[self hakiosDeliverCompletedOnly];
 	[_work removeAllObjects];
+	if (_arena != nil) {
+		HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+
+		[dev hakiosReturnArena:_arena size:_arenaSize];
+		[_arena release];
+		_arena = nil;
+		_arenaSize = 0;
+		_arenaUsed = 0;
+	}
+	[self hakiosDeliverCompletedOnly];
 }
 
 /* Called from the one place the work is done. The order is Metal's: scheduled first, then
@@ -7456,7 +7475,7 @@ done:
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger offset = 0;
-	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
+	id buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:offset atIndex:index];
@@ -7466,7 +7485,7 @@ done:
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger offset = 0;
-	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
+	id buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
 		[self setFragmentBuffer:buffer offset:offset atIndex:index];
@@ -8901,7 +8920,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
 	NSUInteger offset = 0;
-	id buffer = [[self device] hakiosArenaBytes:bytes length:length offset:&offset];
+	id buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
 		[self setBuffer:buffer offset:offset atIndex:index];
