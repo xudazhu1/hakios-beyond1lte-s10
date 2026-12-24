@@ -59,6 +59,11 @@ struct M2bBinaryCacheEntry {
     std::vector<NmAirM2bTextureSlot> texture_slots;
     /* gl1053: every declared API sampler slot (inline constexpr samplers excluded). */
     std::vector<uint32_t> sampler_slots;
+    /* gl1057: the function constants this binary was specialised with, so the Mali
+     * render backend can pass the same specialisation into air_to_nir instead of
+     * taking every constant as zero (which folds CoreAnimation's fixed-function
+     * fragment shaders onto the null texture). */
+    std::vector<NmAirFuncConstValue> func_constants;
 };
 std::mutex g_m2b_bin_cache_mu;
 std::vector<std::unique_ptr<M2bBinaryCacheEntry>> g_m2b_bin_cache;
@@ -161,6 +166,36 @@ extern "C" int nm_air_m2b_sampler_slots(const void *bin, size_t len,
             *inout_count = n;
             const uint32_t wr = n < cap ? n : cap;
             for (uint32_t i = 0; i < wr; i++) out_slots[i] = e->sampler_slots[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* gl1057: the function constants a compiled shader specialisation was built with,
+ * as (index, packed bits) pairs in the encoding air_to_nir consumes. Returns 1 when
+ * the binary is known (even if it has no constants), with the same count/capacity
+ * contract as nm_air_m2b_buffer_slots. */
+extern "C" int nm_air_m2b_function_constants(const void *bin, size_t len,
+                                             uint32_t *out_idx, uint64_t *out_bits,
+                                             uint32_t *inout_count) {
+    if (!bin || !len || !inout_count) return 0;
+    std::lock_guard<std::mutex> lk(g_m2b_bin_cache_mu);
+    for (const auto &e : g_m2b_bin_cache) {
+        if (!e->binary.empty() && len >= e->binary.size() &&
+            std::memcmp(bin, e->binary.data(), e->binary.size()) == 0) {
+            const uint32_t n = (uint32_t)e->func_constants.size();
+            const uint32_t cap = *inout_count;
+            *inout_count = n;
+            const uint32_t wr = n < cap ? n : cap;
+            for (uint32_t i = 0; i < wr; i++) {
+                const NmAirFuncConstValue &fc = e->func_constants[i];
+                if (out_idx) out_idx[i] = fc.index;
+                uint64_t bits = 0;
+                const uint32_t nb = fc.size > 8u ? 8u : fc.size;
+                if (nb) std::memcpy(&bits, fc.data, nb);
+                if (out_bits) out_bits[i] = bits;
+            }
             return 1;
         }
     }
@@ -837,9 +872,11 @@ nm_air_compile(NmAirCompiler *compiler,
 
     std::vector<uint32_t> idx;
     std::vector<uint64_t> bits;
+    std::vector<NmAirFuncConstValue> fc_vals;
     for (uint32_t i = 0; i < req->func_constant_count && req->func_constants; ++i) {
         idx.push_back(req->func_constants[i].index);
         bits.push_back(fc_bits(req->func_constants[i]));
+        fc_vals.push_back(req->func_constants[i]);
     }
 
     struct rwa_air_result res{};
@@ -937,6 +974,8 @@ nm_air_compile(NmAirCompiler *compiler,
                     e->texture_slots = tex_slots;
                 if (e->sampler_slots.empty() && !samp_slots.empty())
                     e->sampler_slots = samp_slots;
+                if (e->func_constants.empty() && !fc_vals.empty())
+                    e->func_constants = fc_vals;
                 break;
             }
         }
@@ -949,6 +988,7 @@ nm_air_compile(NmAirCompiler *compiler,
             e->buffer_slots = std::move(buf_slots);
             e->texture_slots = std::move(tex_slots);
             e->sampler_slots = std::move(samp_slots);
+            e->func_constants = std::move(fc_vals);
             g_m2b_bin_cache.push_back(std::move(e));
         }
     }

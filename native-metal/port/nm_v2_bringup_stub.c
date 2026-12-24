@@ -67,6 +67,12 @@ static struct {
                                         const void *, size_t, const char *,
                                         const struct rwa_render_shape *,
                                         struct rwa_render_info *, char *, size_t);
+    struct rwa_render *(*render_create_fc)(struct rwa_device *, const void *, size_t, const char *,
+                                           const void *, size_t, const char *,
+                                           const struct rwa_render_shape *,
+                                           const struct rwa_function_constant *, unsigned,
+                                           const struct rwa_function_constant *, unsigned,
+                                           struct rwa_render_info *, char *, size_t);
     void (*render_destroy)(struct rwa_render *);
     int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
     struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
@@ -120,6 +126,7 @@ static void nm_rwa_load(void) {
             *(void **)(&g_nm_rwa.texture_write) = dlsym(g_nm_rwa.h, "rwa_texture_write");
             *(void **)(&g_nm_rwa.texture_read) = dlsym(g_nm_rwa.h, "rwa_texture_read");
             *(void **)(&g_nm_rwa.render_create) = dlsym(g_nm_rwa.h, "rwa_render_create");
+            *(void **)(&g_nm_rwa.render_create_fc) = dlsym(g_nm_rwa.h, "rwa_render_create_fc");
             *(void **)(&g_nm_rwa.render_destroy) = dlsym(g_nm_rwa.h, "rwa_render_destroy");
             *(void **)(&g_nm_rwa.render_draw) = dlsym(g_nm_rwa.h, "rwa_render_draw");
             *(void **)(&g_nm_rwa.depth_stencil_create) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_create");
@@ -740,6 +747,10 @@ extern int nm_air_m2b_texture_slots(const void *bin, size_t len,
                                     uint32_t *inout_count);
 extern int nm_air_m2b_sampler_slots(const void *bin, size_t len,
                                     uint32_t *out_slots, uint32_t *inout_count);
+/* gl1057: function constants a compiled shader specialisation carries. */
+extern int nm_air_m2b_function_constants(const void *bin, size_t len,
+                                         uint32_t *out_idx, uint64_t *out_bits,
+                                         uint32_t *inout_count);
 
 /* NativeMetal's NmVertexFormat -> Metal's MTLVertexFormat (the two enums number
  * the same formats differently; rwa_vertex_attribute.format takes Metal's). */
@@ -3178,14 +3189,56 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             }
         }
     }
+    /* gl1057: the function constants each stage was specialised with. Zero for every
+     * constant folded fixed_frag_lph_cph onto its null texture (texture 15) even though
+     * CA bound the real image at texture 3, so the draw sampled an empty 1x1 and left
+     * black. Pass the same values into air_to_nir through rwa_render_create_fc. */
+    struct rwa_function_constant vfcs[64], ffcs[64];
+    uint32_t idx_fc[64];
+    uint64_t bits_fc[64];
+    uint32_t nvfcs = 0u, nffcs = 0u;
+    {
+        uint32_t cnt = 64u;
+        if (nm_air_m2b_function_constants(vse.ptr, (size_t)vse.size, idx_fc, bits_fc, &cnt)) {
+            if (cnt > 64u) cnt = 64u;
+            for (uint32_t fi = 0; fi < cnt; fi++) {
+                vfcs[fi].index = idx_fc[fi];
+                vfcs[fi].bits = bits_fc[fi];
+            }
+            nvfcs = cnt;
+        }
+        cnt = 64u;
+        if (nm_air_m2b_function_constants(fse.ptr, (size_t)fse.size, idx_fc, bits_fc, &cnt)) {
+            if (cnt > 64u) cnt = 64u;
+            for (uint32_t fi = 0; fi < cnt; fi++) {
+                ffcs[fi].index = idx_fc[fi];
+                ffcs[fi].bits = bits_fc[fi];
+            }
+            nffcs = cnt;
+        }
+        static unsigned nm1057_fc_dbg;
+        if (nm1057_fc_dbg < 8u) {
+            nm1057_fc_dbg++;
+            fprintf(stderr, "nm-g1057: fc vs=%u fs=%u fs0=%u:0x%llx\n",
+                    nvfcs, nffcs, nffcs ? ffcs[0].index : 0u,
+                    (unsigned long long)(nffcs ? ffcs[0].bits : 0ull));
+        }
+    }
     char why[256] = {};
     struct rwa_render_info rinfo;
     memset(&rinfo, 0, sizeof(rinfo));
-    struct rwa_render *render = g_nm_rwa.render_create(di->rwa, vs_bc, vs_len,
-                                                       vs_entry && vs_entry[0] ? vs_entry : NULL,
-                                                       fs_bc, fs_len,
-                                                       fs_entry && fs_entry[0] ? fs_entry : NULL,
-                                                       &shape, &rinfo, why, sizeof(why));
+    struct rwa_render *render = g_nm_rwa.render_create_fc
+        ? g_nm_rwa.render_create_fc(di->rwa, vs_bc, vs_len,
+                                    vs_entry && vs_entry[0] ? vs_entry : NULL,
+                                    fs_bc, fs_len,
+                                    fs_entry && fs_entry[0] ? fs_entry : NULL,
+                                    &shape, vfcs, nvfcs, ffcs, nffcs,
+                                    &rinfo, why, sizeof(why))
+        : g_nm_rwa.render_create(di->rwa, vs_bc, vs_len,
+                                 vs_entry && vs_entry[0] ? vs_entry : NULL,
+                                 fs_bc, fs_len,
+                                 fs_entry && fs_entry[0] ? fs_entry : NULL,
+                                 &shape, &rinfo, why, sizeof(why));
     if (!render) {
         nm_mali_error(di, "rwa_render_create(vs=%s fs=%s, %u colours): %s",
                       vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?", ncol,

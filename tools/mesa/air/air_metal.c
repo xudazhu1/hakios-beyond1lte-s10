@@ -6994,14 +6994,44 @@ air_pick_entry(void *mem_ctx, const void *bitcode, size_t size, const char *entr
    return entry;
 }
 
-struct rwa_render *
-rwa_render_create(struct rwa_device *device,
-                  const void *vertex_bitcode, size_t vertex_size,
-                  const char *vertex_entry,
-                  const void *fragment_bitcode, size_t fragment_size,
-                  const char *fragment_entry,
-                  const struct rwa_render_shape *shape,
-                  struct rwa_render_info *info, char *why, size_t why_size)
+/* Copy the caller's Metal function constant values (from MTLFunctionConstantValues)
+ * into the module's declared constants. Only an index the module declares is set;
+ * any other is ignored here because the caller can hand the same list to both
+ * stages and each module declares its own subset. `bits` uses the same packing
+ * air_to_nir already consumes (little-endian bytes, vectors packed per component).
+ */
+static void
+apply_supplied_constants(struct air_constant_value *fc, unsigned num_fc,
+                         const struct rwa_function_constant *supplied, unsigned count,
+                         unsigned *out_applied)
+{
+   unsigned applied = 0;
+   for (unsigned i = 0; supplied && i < count; i++) {
+      for (unsigned j = 0; j < num_fc; j++) {
+         if (fc[j].index == supplied[i].index) {
+            fc[j].bits = supplied[i].bits;
+            fc[j].supplied = true;
+            applied++;
+            break;
+         }
+      }
+   }
+   if (out_applied)
+      *out_applied = applied;
+}
+
+static struct rwa_render *
+render_create_fc(struct rwa_device *device,
+                 const void *vertex_bitcode, size_t vertex_size,
+                 const char *vertex_entry,
+                 const void *fragment_bitcode, size_t fragment_size,
+                 const char *fragment_entry,
+                 const struct rwa_render_shape *shape,
+                 const struct rwa_function_constant *vs_constants,
+                 unsigned vs_constant_count,
+                 const struct rwa_function_constant *fs_constants,
+                 unsigned fs_constant_count,
+                 struct rwa_render_info *info, char *why, size_t why_size)
 {
    RWA_LOCK(device);
    if (!shape) {
@@ -7190,6 +7220,18 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *ffc;
       unsigned num_ffc =
          air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+      unsigned nffc_applied = 0;
+      apply_supplied_constants(ffc, num_ffc, fs_constants, fs_constant_count,
+                               &nffc_applied);
+      if (fs_constant_count) {
+         static unsigned told;
+         if (told < 8u) {
+            told++;
+            fprintf(stderr, "air fc: fragment %s supplied=%u applied=%u declared=%u\n",
+                    fragment_entry ? fragment_entry : "?",
+                    fs_constant_count, nffc_applied, num_ffc);
+         }
+      }
       const struct air_to_nir_options fopts = {
          .constants = ffc,
          .num_constants = num_ffc,
@@ -7314,6 +7356,18 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *vfc;
       unsigned num_vfc =
          air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
+      unsigned nvfc_applied = 0;
+      apply_supplied_constants(vfc, num_vfc, vs_constants, vs_constant_count,
+                               &nvfc_applied);
+      if (vs_constant_count) {
+         static unsigned told;
+         if (told < 8u) {
+            told++;
+            fprintf(stderr, "air fc: vertex %s supplied=%u applied=%u declared=%u\n",
+                    vertex_entry ? vertex_entry : "?",
+                    vs_constant_count, nvfc_applied, num_vfc);
+         }
+      }
       const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc };
       vs = air_to_nir(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                       device->nir_options, &render->vinfo, &error);
@@ -7618,6 +7672,39 @@ fail:
    rwa_trace("render create: failed: %s", why ? why : "(no reason)");
    rwa_render_destroy(render);
    return NULL;
+}
+
+struct rwa_render *
+rwa_render_create(struct rwa_device *device,
+                  const void *vertex_bitcode, size_t vertex_size,
+                  const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size,
+                  const char *fragment_entry,
+                  const struct rwa_render_shape *shape,
+                  struct rwa_render_info *info, char *why, size_t why_size)
+{
+   return render_create_fc(device, vertex_bitcode, vertex_size, vertex_entry,
+                           fragment_bitcode, fragment_size, fragment_entry, shape,
+                           NULL, 0u, NULL, 0u, info, why, why_size);
+}
+
+struct rwa_render *
+rwa_render_create_fc(struct rwa_device *device,
+                     const void *vertex_bitcode, size_t vertex_size,
+                     const char *vertex_entry,
+                     const void *fragment_bitcode, size_t fragment_size,
+                     const char *fragment_entry,
+                     const struct rwa_render_shape *shape,
+                     const struct rwa_function_constant *vs_constants,
+                     unsigned vs_constant_count,
+                     const struct rwa_function_constant *fs_constants,
+                     unsigned fs_constant_count,
+                     struct rwa_render_info *info, char *why, size_t why_size)
+{
+   return render_create_fc(device, vertex_bitcode, vertex_size, vertex_entry,
+                           fragment_bitcode, fragment_size, fragment_entry, shape,
+                           vs_constants, vs_constant_count, fs_constants,
+                           fs_constant_count, info, why, why_size);
 }
 
 void
