@@ -14,6 +14,7 @@
 
 /* Values from schema/include/native_metal/{resource_contract,command_batch}.h; the FFI
  * header this stub includes does not pull them in. */
+#define NM_RES_BUFFER            1u
 #define NM_RES_TEXTURE_2D   2u
 #define NM_RES_TEXTURE_VIEW 3u
 #define NM_RES_EXTERNAL_IOSURFACE 5u
@@ -238,6 +239,8 @@ struct NmM1ResEntry {
     int owns_ptr;           /* 1 when ptr is our malloc (free it), 0 for rwa_buffer/IOSurface memory */
     uint64_t iosurf_ref;    /* gl1054: owning IOSurfaceRef (not retained), 0 for plain resources */
     uint32_t iosurf_id;     /* gl1054: IOSurfaceGetID snapshot for diagnostics */
+    uint8_t *host_import;   /* gl1071: newBufferWithBytesNoCopy host pointer (root or view) */
+    uint64_t host_import_bytes; /* gl1071: bytes mirrored to/from the rwa buffer at draw time */
 };
 static pthread_mutex_t g_nm_m1_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_nm_m1_token = 1;
@@ -340,6 +343,9 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
     int owns_ptr = 0;
     struct rwa_buffer *rb = NULL;
     struct rwa_texture *tex = NULL;
+    int host_import = 0;
+    uint8_t *host_import_ptr = NULL;
+    uint64_t host_import_bytes = 0;
     if ((kind == NM_RES_TEXTURE_2D || kind == NM_RES_TEXTURE_VIEW || is_external) &&
         pixel_format != 0 && width != 0 && height != 0 &&
         di && di->rwa && g_nm_rwa.ok && g_nm_rwa.texture_create) {
@@ -414,6 +420,18 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
             if (!p) return NM_V2_ERR_BACKEND;
             owns_ptr = 1;
         }
+        /* gl1071: newBufferWithBytesNoCopy host import. The frontend hands the page
+         * aligned host address as host_import_addr and accepts cpu_ptr == NULL (it then
+         * uses its own pageBase pointer). Keep an rwa_buffer mirror for the GPU, seed it
+         * from the host bytes, and record the host range so commit_draw_bundle can
+         * refresh the mirror before each draw and prepare_cpu_read can write it back. */
+        if (!is_external && kind == NM_RES_BUFFER && host_import_addr != 0) {
+            host_import = 1;
+            host_import_ptr = (uint8_t *)(uintptr_t)host_import_addr;
+            host_import_bytes = real_size;
+            if (p && p != (void *)host_import_ptr)
+                memcpy(p, host_import_ptr, (size_t)real_size);
+        }
     }
     pthread_mutex_lock(&g_nm_m1_lock);
     uint64_t tok = g_nm_m1_token++;
@@ -438,6 +456,8 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
         ent->depth = 1u;
         ent->array_layers = 1u;
         ent->owns_ptr = owns_ptr;
+        ent->host_import = host_import ? host_import_ptr : NULL;
+        ent->host_import_bytes = host_import ? host_import_bytes : 0ull;
     }
     uint64_t va = g_nm_m1_va;
     uint64_t sz = (real_size + 0xffffull) & ~0xffffull;
@@ -452,7 +472,7 @@ static int32_t nm_m1_alloc_resource(NmV2Device *dev, uint16_t kind, uint64_t siz
     out_res->token_flags = flags;
     out_res->gpu_va = va;
     out_res->size_bytes = real_size;
-    out_res->cpu_ptr = p;
+    out_res->cpu_ptr = host_import ? NULL : p;
     out_res->coherency_mode = 2u; /* HostImportExplicitMaint */
     out_res->stride_bytes = stride_bytes;
     return NM_V2_OK;
@@ -544,6 +564,29 @@ int32_t nm_v2_resource_alloc_with_layout(NmV2Device *dev, uint16_t kind, uint64_
                                          uint32_t stride_bytes, uint64_t host_import_addr, NmV2ResourceInfo *out_res) {
     return nm_m1_make_res(dev, kind, size_bytes, align_bytes, pixel_format, layout, width, height, stride_bytes, 0u, host_import_addr, out_res);
 }
+static void nm_m1_res_set_host_import(uint64_t token, const uint8_t *host, uint64_t bytes) {
+    pthread_mutex_lock(&g_nm_m1_lock);
+    for (unsigned i = 0; i < g_nm_m1_nres; i++) {
+        if (g_nm_m1_res[i].token == token) {
+            g_nm_m1_res[i].host_import = (uint8_t *)host;
+            g_nm_m1_res[i].host_import_bytes = bytes;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_nm_m1_lock);
+}
+
+/* gl1071: copy a bound newBufferWithBytesNoCopy host range into its GPU mirror. */
+static void nm_m1_sync_host_token(uint64_t token) {
+    struct NmM1ResEntry e;
+    if (!token || !g_nm_rwa.ok || !g_nm_rwa.buffer_map) return;
+    if (!nm_m1_find_entry(token, &e) || !e.host_import || !e.rwa) return;
+    uint8_t *dst = (uint8_t *)g_nm_rwa.buffer_map(e.rwa);
+    if (!dst) return;
+    size_t n = (size_t)(e.host_import_bytes < e.size ? e.host_import_bytes : e.size);
+    if (n) memcpy(dst, e.host_import, n);
+}
+
 int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t parent_gen, uint16_t parent_kind,
                                    uint16_t parent_flags, uint16_t view_kind, uint64_t byte_offset,
                                    uint64_t view_size_bytes, uint16_t pixel_format, uint32_t width,
@@ -557,6 +600,24 @@ int32_t nm_v2_resource_create_view(NmV2Device *dev, uint64_t parent_id, uint32_t
         host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
         parent_surf = pe.iosurf_ref;
         parent_sid = pe.iosurf_id;
+    }
+    {
+        struct NmM1ResEntry pe;
+        if (view_kind == NM_RES_BUFFER && nm_m1_find_entry(parent_id, &pe) &&
+            pe.host_import && pe.rwa && view_size_bytes &&
+            byte_offset + view_size_bytes <= pe.host_import_bytes) {
+            int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u,
+                                        width, height, stride_bytes, 0u, 0ull, out_res);
+            if (rv != NM_V2_OK) return rv;
+            struct NmM1ResEntry ve;
+            if (nm_m1_find_entry(out_res->token_id, &ve) && ve.rwa) {
+                uint8_t *vm = (uint8_t *)g_nm_rwa.buffer_map(ve.rwa);
+                if (vm) memcpy(vm, pe.host_import + byte_offset, (size_t)view_size_bytes);
+            }
+            nm_m1_res_set_host_import(out_res->token_id, pe.host_import + byte_offset, view_size_bytes);
+            out_res->cpu_ptr = NULL;
+            return NM_V2_OK;
+        }
     }
     int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, 0u, width, height, stride_bytes, 0u, host, out_res);
     if (rv == NM_V2_OK && parent_surf && out_res && out_res->token_id)
@@ -577,6 +638,24 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev, uint64_t parent_
         host = (uint64_t)(uintptr_t)((uint8_t *)pe.ptr + byte_offset);
         parent_surf = pe.iosurf_ref;
         parent_sid = pe.iosurf_id;
+    }
+    {
+        struct NmM1ResEntry pe;
+        if (view_kind == NM_RES_BUFFER && nm_m1_find_entry(parent_id, &pe) &&
+            pe.host_import && pe.rwa && view_size_bytes &&
+            byte_offset + view_size_bytes <= pe.host_import_bytes) {
+            int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout,
+                                        width, height, stride_bytes, 0u, 0ull, out_res);
+            if (rv != NM_V2_OK) return rv;
+            struct NmM1ResEntry ve;
+            if (nm_m1_find_entry(out_res->token_id, &ve) && ve.rwa) {
+                uint8_t *vm = (uint8_t *)g_nm_rwa.buffer_map(ve.rwa);
+                if (vm) memcpy(vm, pe.host_import + byte_offset, (size_t)view_size_bytes);
+            }
+            nm_m1_res_set_host_import(out_res->token_id, pe.host_import + byte_offset, view_size_bytes);
+            out_res->cpu_ptr = NULL;
+            return NM_V2_OK;
+        }
     }
     int32_t rv = nm_m1_make_res(dev, view_kind, view_size_bytes, 4096u, pixel_format, view_layout, width, height, stride_bytes, 0u, host, out_res);
     if (rv == NM_V2_OK && parent_surf && out_res && out_res->token_id)
@@ -633,14 +712,29 @@ int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id, uint
 int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                               uint16_t token_kind, uint16_t token_flags, uint64_t byte_offset,
                                               uint64_t byte_len) {
-    (void)dev; (void)token_id; (void)token_generation; (void)token_kind; (void)token_flags; (void)byte_offset; (void)byte_len; return NM_V2_OK;
+    (void)dev; (void)token_generation; (void)token_kind; (void)token_flags; (void)byte_offset; (void)byte_len;
+    if (token_id) nm_m1_sync_host_token(token_id);
+    return NM_V2_OK;
 }
 int32_t nm_v2_resources_mark_cpu_written_batch(NmV2Device *dev, const NmV2ResourceInfo *infos, size_t count) {
-    (void)dev; (void)infos; (void)count; return NM_V2_OK;
+    (void)dev;
+    for (size_t i = 0; infos && i < count; i++)
+        if (infos[i].token_id) nm_m1_sync_host_token(infos[i].token_id);
+    return NM_V2_OK;
 }
 int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                         uint16_t token_kind, uint16_t token_flags) {
-    (void)dev; (void)token_id; (void)token_generation; (void)token_kind; (void)token_flags; return NM_V2_OK;
+    (void)dev; (void)token_generation; (void)token_kind; (void)token_flags;
+    struct NmM1ResEntry e;
+    if (token_id && nm_m1_find_entry(token_id, &e) && e.host_import && e.rwa &&
+        g_nm_rwa.ok && g_nm_rwa.buffer_map) {
+        const uint8_t *src = (const uint8_t *)g_nm_rwa.buffer_map(e.rwa);
+        if (src) {
+            size_t n = (size_t)(e.host_import_bytes < e.size ? e.host_import_bytes : e.size);
+            if (n) memcpy(e.host_import, src, n);
+        }
+    }
+    return NM_V2_OK;
 }
 int32_t nm_v2_resource_is_gpu_dirty(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                    uint16_t token_kind, uint16_t token_flags) {
@@ -1962,7 +2056,51 @@ int32_t nm_v2_batch_present_drawable(NmV2CommandBatch *batch, uint64_t target_id
     b->has_present = 1;
     /* gl1054: all external IOSurface write-back happens synchronously in end_render_pass; finish
      * the shared Mali device so the scan-out consumer observes the completed frame. */
-    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+    int rc = nm_m1_flush_gpu();
+    /* gl1071: sample the presented target once per present so the log says what the
+     * submitted frame actually contains (without per-draw readbacks). */
+    if (rc == 0 && target_id && g_nm_rwa.ok && g_nm_rwa.texture_read) {
+        static unsigned nm1071_pres_n;
+        if (nm1071_pres_n < 24u) {
+            nm1071_pres_n++;
+            struct NmM1ResEntry pe;
+            if (nm_m1_find_entry(target_id, &pe) && pe.tex && pe.width >= 64u && pe.height >= 64u &&
+                nm_m1_fmt_bpp(pe.pixel_format) == 4u) {
+                const uint32_t w = pe.width, h = pe.height;
+                const size_t pitch = (size_t)w * 4u;
+                uint8_t *tmp = (uint8_t *)malloc(pitch * (size_t)h);
+                if (tmp) {
+                    char rwhy[160] = {};
+                    unsigned org[3] = {0u, 0u, 0u}, ext[3] = {w, h, 1u};
+                    if (g_nm_rwa.texture_read(pe.tex, 0u, 0u, org, ext, tmp, pitch, rwhy, sizeof(rwhy)) == 0) {
+                        unsigned long long sum[4] = {0, 0, 0, 0}, nn = 0, maxa = 0, nz = 0, nzrgb = 0;
+                        for (uint32_t y = 0; y < h; y += 8u) {
+                            const uint8_t *row = tmp + (size_t)y * pitch;
+                            for (uint32_t x = 0; x < w; x += 8u) {
+                                const uint8_t *q = row + (size_t)x * 4u;
+                                sum[0] += q[0]; sum[1] += q[1]; sum[2] += q[2]; sum[3] += q[3];
+                                if (q[3] > maxa) maxa = q[3];
+                                if (q[0] | q[1] | q[2] | q[3]) nz++;
+                                if (q[0] | q[1] | q[2]) nzrgb++;
+                                nn++;
+                            }
+                        }
+                        const uint8_t *c = tmp + (size_t)(h / 2u) * pitch + (size_t)(w / 2u) * 4u;
+                        fprintf(stderr, "nm-g1071: present#%u tok=%llu %ux%u mean=%llu,%llu,%llu,%llu maxA=%llu nz=%llu nzRGB=%llu centre=%u,%u,%u,%u\n",
+                                nm1071_pres_n, (unsigned long long)target_id, (unsigned)w, (unsigned)h,
+                                nn ? sum[0] / nn : 0ull, nn ? sum[1] / nn : 0ull,
+                                nn ? sum[2] / nn : 0ull, nn ? sum[3] / nn : 0ull,
+                                maxa, nz, nzrgb, c[0], c[1], c[2], c[3]);
+                    } else {
+                        fprintf(stderr, "nm-g1071: present#%u tok=%llu read failed: %s\n",
+                                nm1071_pres_n, (unsigned long long)target_id, rwhy[0] ? rwhy : "?");
+                    }
+                    free(tmp);
+                }
+            }
+        }
+    }
+    return rc == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
 }
 static int32_t nm_m1_set_vertex_buffers(NmV2CommandBatch *batch, const NmV2VertexBindingDesc *bindings, uint32_t binding_count) {
     NmM1Batch *b = (NmM1Batch *)batch;
@@ -3929,6 +4067,29 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.vertex.samplers = (struct rwa_sampler *const *)vsamp;
         d.vertex.sampler_count = nvsamp;
     }
+    /* gl1071: refresh host-import (newBufferWithBytesNoCopy) mirrors of every buffer
+     * token this draw binds, so the GPU sees the CPU's latest writes. */
+    if (g_nm_rwa.ok && g_nm_rwa.buffer_map) {
+        for (uint32_t k = 0; k < 32u; k++) {
+            if (fubuf_tok[k]) nm_m1_sync_host_token(fubuf_tok[k]);
+            if (vubuf_tok[k]) nm_m1_sync_host_token(vubuf_tok[k]);
+        }
+        if (bundle->draw_idx_id) nm_m1_sync_host_token(bundle->draw_idx_id);
+        {
+            const NmV2VertexBindingDesc *vsync = NULL;
+            uint32_t vsync_n = 0u;
+            if ((bundle->flags & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0 &&
+                bundle->vertex_binding_count && bundle->vertex_bindings) {
+                vsync = bundle->vertex_bindings;
+                vsync_n = bundle->vertex_binding_count;
+            } else if (b->vb_count && b->vbs) {
+                vsync = b->vbs;
+                vsync_n = b->vb_count;
+            }
+            for (uint32_t k = 0; vsync && k < vsync_n && k < 16u; k++)
+                if (vsync[k].token_id) nm_m1_sync_host_token(vsync[k].token_id);
+        }
+    }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
     /* gl1070: render belongs to the PSO cache; do not destroy it here. */
     if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
@@ -3970,7 +4131,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
      * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
      * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
-    if ((nm1058_this <= 5u) &&
+    if ((nm1058_this <= 12u) &&
         ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
         struct NmM1ResEntry ce;
         if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&
