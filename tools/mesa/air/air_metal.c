@@ -7020,6 +7020,79 @@ apply_supplied_constants(struct air_constant_value *fc, unsigned num_fc,
       *out_applied = applied;
 }
 
+/* gl1058 diagnostics: the whole function-constant set a pipeline was specialised with,
+ * and what texture slots the resulting NIR really samples. The old full NIR dump was
+ * 50k lines for the first fixed_frag_lph_cph specialisation only (draw#1, which has no
+ * textures); these two lines per stage cover every draw, including draw#2's. */
+static void
+nm1058_print_fc(const char *stage, const char *name,
+                const struct air_constant_value *fc, unsigned num_fc)
+{
+   fprintf(stderr, "air fcvals: %s %s:", stage, name ? name : "?");
+   for (unsigned i = 0; i < num_fc; i++) {
+      if (!fc[i].supplied)
+         continue;
+      fprintf(stderr, " %u=0x%llx", fc[i].index, (unsigned long long)fc[i].bits);
+   }
+   fprintf(stderr, "\n");
+}
+
+static void
+nm1058_tex_summary(const char *stage, const char *name, nir_shader *s)
+{
+   struct {
+      unsigned tex, samp, count;
+   } pairs[16];
+   unsigned npairs = 0, tex_n = 0, load_out = 0, store_out = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               unsigned ti = (unsigned)(t->texture_index & 0xffff);
+               unsigned si = (unsigned)(t->sampler_index & 0xffff);
+               unsigned k;
+
+               tex_n++;
+               for (k = 0; k < npairs; k++)
+                  if (pairs[k].tex == ti && pairs[k].samp == si) {
+                     pairs[k].count++;
+                     break;
+                  }
+               if (k == npairs && npairs < 16u) {
+                  pairs[npairs].tex = ti;
+                  pairs[npairs].samp = si;
+                  pairs[npairs].count = 1;
+                  npairs++;
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_output)
+                  load_out++;
+               else if (in->intrinsic == nir_intrinsic_store_output)
+                  store_out++;
+            }
+         }
+      }
+   }
+   {
+      char buf[512];
+      size_t pos = 0;
+      for (unsigned k = 0; k < npairs && pos + 28 < sizeof(buf); k++)
+         pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "%s%u/%u:%u",
+                                 k ? " " : "", pairs[k].tex, pairs[k].samp,
+                                 pairs[k].count);
+      buf[pos] = 0;
+      fprintf(stderr, "air texuse: %s %s tex=%u load_output=%u store_output=%u fbfetch=%d "
+                      "pairs=[%s] ntex=%u nubo=%u in=0x%llx out=0x%llx\n",
+              stage, name ? name : "?", tex_n, load_out, store_out,
+              (int)s->info.fs.uses_fbfetch_output, buf, s->info.num_textures,
+              s->info.num_ubos, (unsigned long long)s->info.inputs_read,
+              (unsigned long long)s->info.outputs_read);
+   }
+}
+
 static struct rwa_render *
 render_create_fc(struct rwa_device *device,
                  const void *vertex_bitcode, size_t vertex_size,
@@ -7230,6 +7303,7 @@ render_create_fc(struct rwa_device *device,
             fprintf(stderr, "air fc: fragment %s supplied=%u applied=%u declared=%u\n",
                     fragment_entry ? fragment_entry : "?",
                     fs_constant_count, nffc_applied, num_ffc);
+            nm1058_print_fc("fragment", fragment_entry, ffc, num_ffc);
          }
       }
       const struct air_to_nir_options fopts = {
@@ -7318,25 +7392,11 @@ render_create_fc(struct rwa_device *device,
       goto fail;
    }
 
-   /* (hakios, air drill) CoreAnimation's own fragment stage as NIR, once a process: what it writes and from what.
-    * Gated on the entry point carrying "lph", QuartzCore's uber shaders (fixed_frag_lph_cpf/_cph), because the first
-    * pipeline a process makes is usually something else. */
-   bool dump_lph = false;
    {
-      static bool dumped;
-      const char *fe = render->finfo.entry_point;
-
-      unsigned textures_declared = 0;
-
-      for (unsigned r = 0; r < render->finfo.num_resources; r++) {
-         if (render->finfo.resources[r].kind == AIR_RESOURCE_TEXTURE)
-            textures_declared++;
-      }
-      if (!dumped && fe != NULL && textures_declared > 0 && strstr(fe, "fixed_frag") != NULL) {
-         dumped = true;
-         dump_lph = true;
-         fprintf(stderr, "air nir: fragment %s (declares %u textures):\n", fe, textures_declared);
-         nir_print_shader(fs, stderr);
+      static unsigned told;
+      if (told < 16u) {
+         told++;
+         nm1058_tex_summary("fragment", render->finfo.entry_point, fs);
       }
    }
    /* The vertex stage: translated when a module was supplied, generated otherwise. The
@@ -7366,6 +7426,7 @@ render_create_fc(struct rwa_device *device,
             fprintf(stderr, "air fc: vertex %s supplied=%u applied=%u declared=%u\n",
                     vertex_entry ? vertex_entry : "?",
                     vs_constant_count, nvfc_applied, num_vfc);
+            nm1058_print_fc("vertex", vertex_entry, vfc, num_vfc);
          }
       }
       const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc };
@@ -7402,10 +7463,12 @@ render_create_fc(struct rwa_device *device,
       unsigned fetched = 0;
       for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++)
          fetched += render->vinfo.vertex_attributes[i].used ? 1 : 0;
-      /* (hakios, air drill) and the vertex stage of that same pipeline */
-      if (dump_lph) {
-         fprintf(stderr, "air nir: vertex %s:\n", vn);
-         nir_print_shader(vs, stderr);
+      {
+         static unsigned told;
+         if (told < 16u) {
+            told++;
+            nm1058_tex_summary("vertex", vn, vs);
+         }
       }
       /* (hakios) the uniform windows of both stages, after folding. */
       ubo_window_scan(fs, render->finfo.ubo_max);

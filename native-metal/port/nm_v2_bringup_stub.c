@@ -2562,6 +2562,36 @@ static void nm_dbg_tex_text(uint64_t tok, char *out, size_t n) {
         return;
     }
     const uint32_t bpp = nm_m1_fmt_bpp(e.pixel_format);
+    if (bpp == 1u || bpp == 2u) {
+        /* gl1058: 1/2-byte textures (R8 LUTs, RG8 masks) in the shadow: mean/max/nonzero + first bytes. */
+        const size_t tight = (size_t)e.width * (size_t)bpp;
+        size_t pitch = e.stride ? (size_t)e.stride : tight;
+        if (pitch < tight) pitch = tight;
+        uint32_t safe_h = e.height;
+        if (e.size && tight && (uint64_t)pitch * (uint64_t)(e.height - 1u) + (uint64_t)tight > e.size) {
+            if ((uint64_t)tight > e.size) { snprintf(out, n, "tok%llu(small)", (unsigned long long)tok); return; }
+            safe_h = (uint32_t)(((uint64_t)e.size - (uint64_t)tight) / (uint64_t)pitch + 1u);
+            if (safe_h == 0u) safe_h = 1u;
+        }
+        unsigned long long sum = 0, mx = 0, nz = 0, nn = 0;
+        for (uint32_t y = 0; y < safe_h; y++) {
+            const uint8_t *row = (const uint8_t *)e.ptr + (size_t)y * pitch;
+            for (uint32_t x = 0; x < e.width; x++) {
+                unsigned v = (bpp == 1u) ? row[x]
+                                         : ((unsigned)row[x * 2u] | ((unsigned)row[x * 2u + 1u] << 8));
+                sum += v; if (v > mx) mx = v; if (v) nz++; nn++;
+            }
+        }
+        const uint8_t *p8 = (const uint8_t *)e.ptr;
+        const size_t avail = (size_t)e.size;
+        snprintf(out, n, "tok%llu %ux%u f%u bpp%u mean=%llu max=%llu nz=%llu/%llu b=%02x,%02x,%02x,%02x",
+                 (unsigned long long)tok, (unsigned)e.width, (unsigned)e.height,
+                 (unsigned)e.pixel_format, (unsigned)bpp,
+                 nn ? sum / nn : 0ull, mx, nz, nn,
+                 avail > 0u ? p8[0] : 0u, avail > 1u ? p8[1] : 0u,
+                 avail > 2u ? p8[2] : 0u, avail > 3u ? p8[3] : 0u);
+        return;
+    }
     if (bpp != 4u) {
         snprintf(out, n, "tok%llu %ux%u f%u bpp%u", (unsigned long long)tok, (unsigned)e.width,
                  (unsigned)e.height, (unsigned)e.pixel_format, (unsigned)bpp);
@@ -2615,9 +2645,34 @@ static void nm_dbg_buf_text(uint64_t tok, size_t off, int is_zero, char *out, si
     }
 }
 
+/* gl1058 diagnostic: the first 32 dwords of a bound UBO block from its base offset,
+ * where fixed_frag_lph_cph's NIR actually loads its config/uniforms (+0x40..+0x78). */
+static void nm_dbg_buf_dwords(uint64_t tok, size_t off, char *out, size_t n) {
+    if (!out || !n) { return; }
+    out[0] = 0;
+    struct NmM1ResEntry e;
+    if (!tok || !nm_m1_find_entry(tok, &e) || !e.ptr || off >= e.size) {
+        snprintf(out, n, "-");
+        return;
+    }
+    const size_t avail = (size_t)(e.size - off);
+    size_t ndw = avail / 4u;
+    if (ndw > 32u) ndw = 32u;
+    size_t pos = 0;
+    for (size_t i = 0; i < ndw && pos + 12u < n; i++) {
+        uint32_t v;
+        memcpy(&v, (const uint8_t *)e.ptr + off + i * 4u, 4u);
+        pos += (size_t)snprintf(out + pos, n - pos, "%s%08x", i ? " " : "", v);
+    }
+    if (pos == 0) snprintf(out, n, "-");
+}
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
+    static unsigned nm1058_seq;
+    nm1058_seq++;
+    const unsigned nm1058_this = nm1058_seq;
     struct NmV2DeviceInternal *di = (struct NmV2DeviceInternal *)b->dev;
     g_nm_mali_last_error[0] = 0;
     if (di) di->last_error[0] = 0;
@@ -3431,6 +3486,26 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             fprintf(stderr, "%s\n", line);
         }
     }
+    /* gl1058: raw dwords of the fragment UBO slots the fixed_frag uber shader reads. */
+    {
+        static unsigned nm1058_ubo_dbg;
+        if (nm1058_ubo_dbg < 4u) {
+            nm1058_ubo_dbg++;
+            for (uint32_t us = 0u; us < 3u && us < 16u; us++) {
+                char words[420];
+                if (!fubufs[us]) {
+                    fprintf(stderr, "nm-g1058: ubo draw#%u slot%u Z\n", nm1058_this, us);
+                    continue;
+                }
+                nm_dbg_buf_dwords(fubuf_tok[us], futab[us].offset, words, sizeof(words));
+                struct NmM1ResEntry ue;
+                const size_t bsz = nm_m1_find_entry(fubuf_tok[us], &ue) ? (size_t)ue.size : 0u;
+                fprintf(stderr, "nm-g1058: ubo draw#%u slot%u tok=%llu off=%zu size=%zu words=%s\n",
+                        nm1058_this, us, (unsigned long long)fubuf_tok[us],
+                        futab[us].offset, bsz, words);
+            }
+        }
+    }
     struct rwa_draw d;
     memset(&d, 0, sizeof(d));
     {
@@ -3587,6 +3662,46 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         nm_mali_error(di, "rwa_render_draw(%u verts prim=%u): %s", bundle->draw_count,
                       bundle->draw_prim_type, why[0] ? why : "failed");
         return NM_V2_ERR_BACKEND;
+    }
+    /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
+     * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
+     * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
+    if ((nm1058_this == 2u || nm1058_this == 5u || nm1058_this == 8u) &&
+        ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
+        struct NmM1ResEntry ce;
+        if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&
+            ce.height >= 512u && nm_m1_fmt_bpp(ce.pixel_format) == 4u) {
+            const uint32_t w = ce.width, h = ce.height;
+            const size_t pitch = (size_t)w * 4u;
+            uint8_t *tmp = (uint8_t *)malloc(pitch * (size_t)h);
+            if (tmp) {
+                char rwhy[160] = {};
+                unsigned org[3] = {0u, 0u, 0u}, ext[3] = {w, h, 1u};
+                if (g_nm_rwa.texture_read(ctex[0], 0u, 0u, org, ext, tmp, pitch, rwhy, sizeof(rwhy)) == 0) {
+                    unsigned long long sum[4] = {0, 0, 0, 0}, nn = 0, maxa = 0, nz = 0;
+                    for (uint32_t y = 0; y < h; y += 8u) {
+                        const uint8_t *row = tmp + (size_t)y * pitch;
+                        for (uint32_t x = 0; x < w; x += 8u) {
+                            const uint8_t *q = row + (size_t)x * 4u;
+                            sum[0] += q[0]; sum[1] += q[1]; sum[2] += q[2]; sum[3] += q[3];
+                            if (q[3] > maxa) maxa = q[3];
+                            if (q[0] | q[1] | q[2] | q[3]) nz++;
+                            nn++;
+                        }
+                    }
+                    const uint8_t *c = tmp + (size_t)(h / 2u) * pitch + (size_t)(w / 2u) * 4u;
+                    fprintf(stderr, "nm-g1058: pre-luma draw#%u fs=%s rb mean=%llu,%llu,%llu,%llu maxA=%llu nz=%llu/%llu centre=%u,%u,%u,%u\n",
+                            nm1058_this, fs_entry ? fs_entry : "?",
+                            nn ? sum[0] / nn : 0ull, nn ? sum[1] / nn : 0ull,
+                            nn ? sum[2] / nn : 0ull, nn ? sum[3] / nn : 0ull,
+                            maxa, nz, nn, c[0], c[1], c[2], c[3]);
+                } else {
+                    fprintf(stderr, "nm-g1058: pre-luma draw#%u rb failed: %s\n",
+                            nm1058_this, rwhy[0] ? rwhy : "?");
+                }
+                free(tmp);
+            }
+        }
     }
     b->rp_drawn = 1;
     (void)++g_nm_m1_fence;
