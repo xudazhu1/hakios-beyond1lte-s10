@@ -1192,11 +1192,12 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
     * util_format's own unpackers, because the one thing worse than declining a depth
     * format is returning a depth that is nearly right.
     */
-   /* (hakios) The window server's wide-colour framebuffer: format 500, which the iOS 16.5 SDK's header does not name
-    * (its XR formats are 552-555) and whose memory the surface reports as 10:10:10:2. Both numberings are here, in the
-    * layout Apple's packed 30-bit types have (alpha high, then R G B from the top), which Gallium calls B10G10R10A2. */
-   { 500, "window server's BGRA10_XR (500)", PIPE_FORMAT_B10G10R10A2_UNORM },
-   { 501, "window server's BGRA10_XR_sRGB (501)", PIPE_FORMAT_B10G10R10A2_UNORM },
+   /* gl1075 (was 500, window-server wide colour): NM_FMT_YCBCR_420V (500) and
+     * NM_FMT_YCBCR_420F (501) are the 8-bit Y plane of a bi-planar surface, whose
+     * bytes the frontend sizes at 1 bpp; the old B10G10R10A2 entry made a 1105x1160
+     * plane (stride 1536, 1,781,760 bytes) ask for 4 bpp and fail its shadow check. */
+   { 500, "MTLPixelFormatYCbCr_420v (500)", PIPE_FORMAT_R8_UNORM },
+   { 501, "MTLPixelFormatYCbCr_420f (501)", PIPE_FORMAT_R8_UNORM },
    { 552, "MTLPixelFormatBGRA10_XR",       PIPE_FORMAT_B10G10R10A2_UNORM },
    { 553, "MTLPixelFormatBGRA10_XR_sRGB",  PIPE_FORMAT_B10G10R10A2_UNORM },
    { 250, "MTLPixelFormatDepth16Unorm",    PIPE_FORMAT_Z16_UNORM },
@@ -7857,6 +7858,21 @@ nm_fold_shader_runtime(nir_shader *s, unsigned stage, const char *entry, bool pr
    }
 }
 
+/* gl1075: elapsed microseconds with nanosecond borrow handled. */
+static unsigned long long
+nm1075_us(const struct timespec *a, const struct timespec *b)
+{
+   long long sec = (long long)b->tv_sec - (long long)a->tv_sec;
+   long long nsec = (long long)b->tv_nsec - (long long)a->tv_nsec;
+   if (nsec < 0) {
+      nsec += 1000000000LL;
+      sec -= 1;
+   }
+   if (sec < 0)
+      return 0ull;
+   return (unsigned long long)sec * 1000000ull + (unsigned long long)nsec / 1000ull;
+}
+
 static struct rwa_render *
 render_create_fc(struct rwa_device *device,
                  const void *vertex_bitcode, size_t vertex_size,
@@ -8514,13 +8530,10 @@ render_create_fc(struct rwa_device *device,
       static unsigned nm1074_told;
       if (nm1074_told < 64u) {
          nm1074_told++;
-         #define NM1074_US(a, b) ((unsigned long long)((b).tv_sec - (a).tv_sec) * 1000000ull + \
-                                  (unsigned long long)((b).tv_nsec - (a).tv_nsec) / 1000ull)
-         fprintf(stderr, "air-g1074: create_fc %s/%s air_to_nir=%llu us fold=%llu us cso=%llu us other=%llu us total=%llu us\n",
-                 fn, vn, NM1074_US(nm1074_t0, nm1074_tair), NM1074_US(nm1074_tair, nm1074_tfold),
-                 NM1074_US(nm1074_tfold, nm1074_tcso), NM1074_US(nm1074_tcso, nm1074_tend),
-                 NM1074_US(nm1074_t0, nm1074_tend));
-         #undef NM1074_US
+         fprintf(stderr, "air-g1075: create_fc %s/%s air_to_nir=%llu us fold=%llu us cso=%llu us other=%llu us total=%llu us\n",
+                 fn, vn, nm1075_us(&nm1074_t0, &nm1074_tair), nm1075_us(&nm1074_tair, &nm1074_tfold),
+                 nm1075_us(&nm1074_tfold, &nm1074_tcso), nm1075_us(&nm1074_tcso, &nm1074_tend),
+                 nm1075_us(&nm1074_t0, &nm1074_tend));
       }
    }
    rwa_trace("render create: done %s/%s", fn, vn);

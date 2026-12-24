@@ -262,6 +262,15 @@ static int nm_m1_flush_gpu(void) {
     }
     return 0;
 }
+/* gl1075: elapsed microseconds between two CLOCK_MONOTONIC samples, handling the
+ * nanosecond borrow so short spans never print as huge wrapped values. */
+static unsigned long long nm1075_us(const struct timespec *a, const struct timespec *b) {
+    long long sec = (long long)b->tv_sec - (long long)a->tv_sec;
+    long long nsec = (long long)b->tv_nsec - (long long)a->tv_nsec;
+    if (nsec < 0) { nsec += 1000000000LL; sec -= 1; }
+    if (sec < 0) return 0ull;
+    return (unsigned long long)sec * 1000000ull + (unsigned long long)nsec / 1000ull;
+}
 static uint64_t g_nm_m1_va = 0x100000000ull;
 #define NM_M1_MAX_RES 1024
 static struct NmM1ResEntry g_nm_m1_res[NM_M1_MAX_RES];
@@ -1055,6 +1064,8 @@ uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch) {
 }
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value) {
     (void)dev;
+    struct timespec nm1075_c0, nm1075_cf;
+    clock_gettime(CLOCK_MONOTONIC, &nm1075_c0);
     NmM1Batch *b = (NmM1Batch *)batch;
     unsigned done = 0;
     if (b && b->magic == NM_M1_BATCH_MAGIC) {
@@ -1076,8 +1087,24 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint64_t f = g_nm_m1_fence++;
     if (out_fence_value) *out_fence_value = f;
     (void)done;
-    if (b && b->magic == NM_M1_BATCH_MAGIC && nm_m1_flush_gpu() != 0)
-        return NM_V2_ERR_BACKEND;
+    clock_gettime(CLOCK_MONOTONIC, &nm1075_cf);
+    int32_t flush_rc = 0;
+    if (b && b->magic == NM_M1_BATCH_MAGIC) {
+        if (nm_m1_flush_gpu() != 0) flush_rc = NM_V2_ERR_BACKEND;
+    }
+    {
+        static unsigned nm1075_commit_n;
+        nm1075_commit_n++;
+        if (nm1075_commit_n <= 32u || (nm1075_commit_n % 32u) == 0u) {
+            struct timespec nm1075_ce;
+            clock_gettime(CLOCK_MONOTONIC, &nm1075_ce);
+            fprintf(stderr, "nm-g1075: commit#%u rc=%d total=%llu us flush=%llu us\n",
+                    nm1075_commit_n, flush_rc, nm1075_us(&nm1075_c0, &nm1075_ce),
+                    nm1075_us(&nm1075_cf, &nm1075_ce));
+        }
+    }
+    if (flush_rc != 0)
+        return flush_rc;
     return NM_V2_OK;
 }
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, const NmV2ImportSeed *import_seeds,
@@ -1087,24 +1114,38 @@ int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch, 
 }
 int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns) {
     (void)dev; (void)fence_value; (void)timeout_ns;
-    return nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+    struct timespec nm1075_w0, nm1075_w1;
+    clock_gettime(CLOCK_MONOTONIC, &nm1075_w0);
+    int32_t wrc = nm_m1_flush_gpu() == 0 ? NM_V2_OK : NM_V2_ERR_BACKEND;
+    clock_gettime(CLOCK_MONOTONIC, &nm1075_w1);
+    static unsigned nm1075_wait_n;
+    nm1075_wait_n++;
+    if (nm1075_wait_n <= 64u || (nm1075_wait_n % 64u) == 0u) {
+        fprintf(stderr, "nm-g1075: waitfence#%u rc=%d flush=%llu us\n",
+                nm1075_wait_n, wrc, nm1075_us(&nm1075_w0, &nm1075_w1));
+    }
+    return wrc;
 }
 static uint32_t nm_m1_fmt_bpp(uint16_t fmt) {
     switch (fmt) {
     case 1u: case 10u: case 11u: case 12u: case 13u: case 14u: case 253u:
-        return 1u; /* A8 / R8 / Stencil8 */
+    /* gl1075: NM_FMT_YCBCR_420V/420F (500/501) are the 1-byte Y plane of a
+     * bi-planar surface (the frontend computes size/stride at 1 bpp for plane 0). */
+    case 500u: case 501u:
+        return 1u; /* A8 / R8 / Stencil8 / YCbCr420 plane 0 */
     case 20u: case 22u: case 23u: case 24u: case 25u:         /* R16* */
     case 30u: case 31u: case 32u: case 33u: case 34u:         /* RG8* */
     case 40u: case 41u: case 42u: case 43u:                   /* packed 16-bit */
     case 60u: case 62u: case 63u: case 64u: case 65u:         /* RG16* */
     case 250u:                                                /* Depth16Unorm */
+    case 502u:                                                /* YCbCr P010 plane 0 (16-bit) */
         return 2u;
     case 53u: case 54u: case 55u:                             /* R32* */
     case 70u: case 71u: case 72u: case 73u: case 74u:         /* RGBA8* */
     case 80u: case 81u:                                       /* BGRA8* */
     case 103u: case 104u: case 105u:                          /* RG32* */
     case 252u:                                                /* Depth32Float */
-    case 500u: case 501u: case 550u: case 551u: case 552u: case 553u: case 554u: case 555u:
+    case 550u: case 551u: case 552u: case 553u: case 554u: case 555u:
         return 4u;
     case 110u: case 112u: case 113u: case 114u: case 115u:    /* RGBA16* */
     case 123u: case 124u: case 125u:                          /* RGBA32* */
@@ -3030,9 +3071,7 @@ static struct rwa_render *nm_g1070_pso_get_or_create(
                                        shape, &rinfo, why, why_size)
               : NULL);
     clock_gettime(CLOCK_MONOTONIC, &nm1074_ps1);
-    const unsigned long long nm1074_create_us =
-        (unsigned long long)(nm1074_ps1.tv_sec - nm1074_ps0.tv_sec) * 1000000ull +
-        (unsigned long long)(nm1074_ps1.tv_nsec - nm1074_ps0.tv_nsec) / 1000ull;
+    const unsigned long long nm1074_create_us = nm1075_us(&nm1074_ps0, &nm1074_ps1);
     g_nm1070_pso_misses++;
     if (render) {
         struct NmG1070PsoEntry *e = &g_nm1070_pso[slot];
@@ -4224,16 +4263,17 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     {
         static unsigned nm1074_draw_n;
         nm1074_draw_n++;
-        if (nm1074_draw_n <= 32u || (nm1074_draw_n % 64u) == 0u) {
-            #define NM1074_US(a, b) ((unsigned long long)((b).tv_sec - (a).tv_sec) * 1000000ull + \
-                                     (unsigned long long)((b).tv_nsec - (a).tv_nsec) / 1000ull)
-            fprintf(stderr, "nm-g1074: draw#%u rc=%d total=%llu us texup=%llu us pso=%llu us sync=%llu us render=%llu us fstex=%u vstex=%u\n",
-                    nm1074_draw_n, rc, NM1074_US(nm1074_t0, nm1074_render1),
-                    NM1074_US(nm1074_tex0, nm1074_tex1),
-                    NM1074_US(nm1074_pso0, nm1074_pso1),
-                    NM1074_US(nm1074_sync0, nm1074_sync1),
-                    NM1074_US(nm1074_render0, nm1074_render1), nfstex, nvstex);
-            #undef NM1074_US
+        if (nm1074_draw_n <= 64u || (nm1074_draw_n % 32u) == 0u) {
+            fprintf(stderr, "nm-g1075: draw#%u rc=%d total=%llu head=%llu tex=%llu pre=%llu pso=%llu mid=%llu sync=%llu prep=%llu render=%llu fstex=%u vstex=%u\n",
+                    nm1074_draw_n, rc, nm1075_us(&nm1074_t0, &nm1074_render1),
+                    nm1075_us(&nm1074_t0, &nm1074_tex0),
+                    nm1075_us(&nm1074_tex0, &nm1074_tex1),
+                    nm1075_us(&nm1074_tex1, &nm1074_pso0),
+                    nm1075_us(&nm1074_pso0, &nm1074_pso1),
+                    nm1075_us(&nm1074_pso1, &nm1074_sync0),
+                    nm1075_us(&nm1074_sync0, &nm1074_sync1),
+                    nm1075_us(&nm1074_sync1, &nm1074_render0),
+                    nm1075_us(&nm1074_render0, &nm1074_render1), nfstex, nvstex);
         }
     }
     /* gl1070: render belongs to the PSO cache; do not destroy it here. */
