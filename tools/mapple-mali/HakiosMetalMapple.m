@@ -80,9 +80,10 @@ static void installMappleCrashHandlerOnce(void) {
 @implementation HakiosMetalDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     installMappleCrashHandlerOnce();
-    /* Bifrost v7 (Mali-G76) AFBC path differs from upstream Valhall (Mali-G57);
-     * disable AFBC by default unless overridden by environment. */
-    setenv("PAN_MESA_DEBUG", "noafbc", 0);
+    /* Isolate Valhall-tuned vmg optimizations (SP_PUSH / draw bounds / clear draw) on Bifrost v7. */
+    setenv("VMG_NO_PUSH", "1", 0);
+    setenv("VMG_NO_DRAW_BOUNDS", "1", 0);
+    setenv("VMG_NO_CLEAR_DRAW", "1", 0);
     CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
     const char *prog = getprogname();
     if (prog && !strcmp(prog, "backboardd")) {

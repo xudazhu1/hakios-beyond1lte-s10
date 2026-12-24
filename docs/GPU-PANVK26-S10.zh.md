@@ -253,7 +253,25 @@
   - `HakiosMetal`：14 MB，SHA-256 `2e1585f9204e60b1a50aad970e092e8e6686eeb228d60937f0ceb62bda7f52d3`
   - `gl1089-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1089-base.tar`，SHA-256 `a50936817bc766f60fcd656bafccf3b3eb4df9ff2c6c036a5b9012d34c800a5a`
   - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1089.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `91683cf987cadaed111965b33f08e806bdc25a2fa79c035a1c759e4c729fe82f`
-  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1089 CHECKS PASSED`），待实机验证未打 tag。
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1089 CHECKS PASSED`）。
+- **实机验证（`logs/usb-console-bl0001089.txt` + 4 张实拍图，已打双仓 `bootable-gl1089` 标签：`089fd37` / `5039c6d`）**：
+  - 消除拖影与乱闪，0 崩溃、0 GPU fault，但帧率回落至 20–43 fps（因 `panfrost_upload_ssbo_sysval()` 对所有只读 SSBO 均调 `panfrost_batch_write_rsrc()` 标进 `ctx->writers`，导致 `ctx->writers` 几乎总命中而回退慢速路径 + `noafbc` 带宽开销）；
+  - 证实 AFBC 不是“缺斤少两”元凶；
+  - 4 张实拍图清晰揭示统一规律：壁纸、彩色图标、白字、日历小组件与圆角卡片**外圈 8–10 px 白色抗锯齿边缘**全部正常，但所有圆角卡片**内部纯色实心填充**、无圆角白底行、毛玻璃背景与大部分 App 浅色窗口背景全部变成纯黑（黑字配黑底看不见）。
+
+---
+
+## 14. `gl1090`：隔离 `VMG_NO_PUSH` / `NO_DRAW_BOUNDS` / `NO_CLEAR_DRAW` + 补丁 `0018` 只读 SSBO 跟踪 + 恢复 AFBC
+
+- 改动：
+  - 新增 Mesa 补丁 `tools/mapple-mali/0018-panfrost-ssbo-readonly-tracking.patch`：在 `panfrost_set_shader_buffers()` 中保存 `writable_bitmask` 到 `ctx->ssbo_writable[shader]`，`panfrost_upload_ssbo_sysval()` 仅对真正可写 SSBO 调 `panfrost_batch_write_rsrc()`，只读 SSBO 改调 `panfrost_batch_read_rsrc()`，消除误进 `ctx->writers` 导致的频繁 flush。
+  - 修改 `tools/mapple-mali/HakiosMetalMapple.m`：去掉 `PAN_MESA_DEBUG=noafbc` 恢复 AFBC；默认设置 `VMG_NO_PUSH=1`、`VMG_NO_DRAW_BOUNDS=1`、`VMG_NO_CLEAR_DRAW=1` 隔离三项面向 Valhall 的优化。
+  - 新增打包脚本 `scripts/pack-gl1090.sh`。
+- 产物与校验：
+  - `HakiosMetal`：14 MB，SHA-256 `5d8be89b73a35fede898bb494bd698242614f5b366a6b2813fb61e558a986c28`
+  - `gl1090-base`：`dist/boot-beyond1lte-batt-c8-gpu-gl1090-base.tar`，SHA-256 `8938ca4ab3f43fa7a78a8602ce33893b4ae3d918fa83db91a245ac7be5c6d66f`
+  - 最终镜像：`dist/boot-beyond1lte-batt-c8-gpu-gl1090.tar`（44,574,720 字节，payload 42.50 MiB ≤ 64 MiB），SHA-256 `bac29d28a7f506a2eb9b7d57e65622b4769ff48deaeb7e7fed899dddcba7ce36`
+  - 内核沿用 `gl1077`（SHA-256 `1dd1a3c30fdb38945c141062fc29cc5b3f5ebfb8f201bf978674807287a0b6d4`）；cmdline 520 字节（`cp=6` 1 次）；618 条目校验全过（`ALL GL1090 CHECKS PASSED`），待实机验证未打 tag。
 
 
 

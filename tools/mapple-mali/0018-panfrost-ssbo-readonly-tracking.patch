@@ -1,0 +1,47 @@
+diff -ruN a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:42:50.503130147 +0800
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c	2026-12-25 01:42:50.503346880 +0800
+@@ -1191,10 +1191,13 @@
+    struct panfrost_resource *rsrc = pan_resource(sb.buffer);
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+-   panfrost_batch_write_rsrc(batch, rsrc, st);
+-
+-   util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
+-                  sb.buffer_size);
++   if (ctx->ssbo_writable[st] & (1u << ssbo_id)) {
++      panfrost_batch_write_rsrc(batch, rsrc, st);
++      util_range_add(&rsrc->base, &rsrc->valid_buffer_range, sb.buffer_offset,
++                     sb.buffer_size);
++   } else {
++      panfrost_batch_read_rsrc(batch, rsrc, st);
++   }
+ 
+    /* Upload address and size as sysval */
+    uniform->du[0] = bo->ptr.gpu + sb.buffer_offset;
+diff -ruN a/src/gallium/drivers/panfrost/pan_context.c b/src/gallium/drivers/panfrost/pan_context.c
+--- a/src/gallium/drivers/panfrost/pan_context.c	2026-12-25 01:42:50.502956534 +0800
++++ b/src/gallium/drivers/panfrost/pan_context.c	2026-12-25 01:42:50.502988122 +0800
+@@ -461,6 +461,11 @@
+    util_set_shader_buffers_mask(ctx->ssbo[shader], &ctx->ssbo_mask[shader],
+                                 buffers, start, count);
+ 
++   uint32_t range_mask = count >= 32 ? ~0u : (((1u << count) - 1u) << start);
++   ctx->ssbo_writable[shader] &= ~range_mask;
++   if (buffers)
++      ctx->ssbo_writable[shader] |= ((writable_bitmask << start) & range_mask);
++
+    ctx->dirty_shader[shader] |= PAN_DIRTY_STAGE_SSBO;
+ }
+ 
+diff -ruN a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+--- a/src/gallium/drivers/panfrost/pan_context.h	2026-12-25 01:42:50.502899220 +0800
++++ b/src/gallium/drivers/panfrost/pan_context.h	2026-12-25 01:42:50.502926941 +0800
+@@ -192,6 +192,7 @@
+ 
+    struct pipe_shader_buffer ssbo[MESA_SHADER_STAGES][PIPE_MAX_SHADER_BUFFERS];
+    uint32_t ssbo_mask[MESA_SHADER_STAGES];
++   uint32_t ssbo_writable[MESA_SHADER_STAGES];
+ 
+    struct pipe_image_view images[MESA_SHADER_STAGES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t image_mask[MESA_SHADER_STAGES];
