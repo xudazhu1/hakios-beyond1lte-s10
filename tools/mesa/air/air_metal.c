@@ -4534,6 +4534,15 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          }
          views[r->index] = t->view;
          num_views = MAX2(num_views, r->index + 1);
+         if (stage == PIPE_SHADER_FRAGMENT) {
+            static unsigned nm1061_txb;
+            if (nm1061_txb < 16u) {
+               nm1061_txb++;
+               fprintf(stderr, "air-g1061: bind fs tex idx=%u %p %ux%u fmt=%u view=%p\n",
+                       r->index, (void *)t, t->shape.width, t->shape.height,
+                       (unsigned)t->shape.pixel_format, (void *)t->view);
+            }
+         }
          break;
 
       case AIR_RESOURCE_IMAGE:
@@ -4609,6 +4618,14 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                                     ? sm->cso_compare : sm->cso;
          }
          num_samplers = MAX2(num_samplers, r->index + 1);
+         if (stage == PIPE_SHADER_FRAGMENT) {
+            static unsigned nm1061_smb;
+            if (nm1061_smb < 16u) {
+               nm1061_smb++;
+               fprintf(stderr, "air-g1061: bind fs samp idx=%u cso=%p inline=%d\n",
+                       r->index, (void *)samplers[r->index], r->inline_sampler ? 1 : 0);
+            }
+         }
          break;
 
       case AIR_RESOURCE_THREADGROUP_BUFFER:
@@ -4969,6 +4986,47 @@ uv_fragment_shader(const struct nir_shader_compiler_options *options)
                  0xf);
    nb.shader->num_inputs = 1;
    nb.shader->num_outputs = 1;
+   return nb.shader;
+}
+
+/* (hakios, gl1061 diagnostic) Texture-3 / varying probe:
+ * color0 = (texcoord0A.x, texcoord0A.y, texture3(0.5,0.5).r, 1.0).
+ * The pre-luma readback then tells in one draw whether the VS->FS varying
+ * interpolates (R,G), whether texture 3 on the GPU holds non-zero texels (B),
+ * and whether the attachment receives writes (A=255). dest_type float32, to
+ * separate an f16-tex codegen fault from a binding fault. */
+static nir_shader *
+texprobe_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "texprobe");
+   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "vtex");
+   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   nir_def *uv = nir_load_var(&nb, in);
+   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 3;
+   tex->sampler_index = 0;
+   tex->coord_components = 2;
+   tex->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord,
+                                .src = nir_src_for_ssa(nir_imm_vec2(&nb, 0.5f, 0.5f)) };
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&nb, &tex->instr);
+   nir_def *tr = nir_channel(&nb, &tex->def, 0);
+
+   nir_store_var(&nb, out,
+                 nir_vec4(&nb, nir_channel(&nb, uv, 0), nir_channel(&nb, uv, 1),
+                          tr, nir_imm_float(&nb, 1.0f)),
+                 0xf);
+   nb.shader->num_inputs = 1;
+   nb.shader->num_outputs = 1;
+   nir_shader_gather_info(nb.shader, nir_shader_get_entrypoint(nb.shader));
    return nb.shader;
 }
 
@@ -7384,6 +7442,22 @@ render_create_fc(struct rwa_device *device,
       memset(&render->finfo, 0, sizeof(render->finfo));
       render->finfo.stage = MESA_SHADER_FRAGMENT;
       render->finfo.entry_point = "solid";
+   }
+   /* gl1061 probe: keep render->finfo (resources) from the AIR module, replace the
+    * fragment code so draw#2 reports varying interpolation, texture-3 sampling and
+    * output write in one pre-luma readback (R/G/B/A). */
+   if (render->finfo.entry_point != NULL &&
+       strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
+      static unsigned nm1061_probe_told;
+      if (nm1061_probe_told < 8u) {
+         nm1061_probe_told++;
+         fprintf(stderr, "air-g1061: %s replaced by texprobe (R=texcoord0A.x G=texcoord0A.y B=tex3(0.5,0.5).r A=1)\n",
+                 render->finfo.entry_point);
+      }
+      fs = texprobe_fragment_shader(device->nir_options);
+      /* keep render->finfo untouched: bind_stage uses it to bind the AIR-declared
+       * textures/samplers/UBOs (views[3], samplers[0]); the probe's NIR uses
+       * texture_index 3 / sampler_index 0. */
    }
    /*
     * (hakios, metal 262) What the fragment stage's varyings really are. metal 260 declared

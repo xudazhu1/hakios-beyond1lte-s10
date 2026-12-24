@@ -3890,6 +3890,35 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             }
         }
     }
+    /* gl1061 diagnostic: read the GPU texture 3 (not the CPU shadow) at three texels
+     * right after the textured fixed_frag draws, to separate an upload fault from a
+     * sampling/sampler fault. */
+    if ((nm1058_this == 2u || nm1058_this == 5u || nm1058_this == 8u) &&
+        fstex[3] && fstex_real[3] && g_nm_rwa.texture_read) {
+        static unsigned nm1061_tg;
+        if (nm1061_tg < 4u) {
+            nm1061_tg++;
+            struct NmM1ResEntry te;
+            (void)nm_m1_find_entry(fstex_tok[3], &te);
+            const uint32_t tw = te.width ? te.width : 194u;
+            const uint32_t th = te.height ? te.height : 237u;
+            const unsigned pts[3][2] = { {0u, 0u}, {tw / 2u, th / 2u}, {tw - 1u, th - 1u} };
+            for (unsigned pi = 0; pi < 3u; pi++) {
+                const unsigned org[3] = { pts[pi][0], pts[pi][1], 0u };
+                const unsigned sz[3] = { 1u, 1u, 1u };
+                uint8_t px[4] = { 0, 0, 0, 0 };
+                char twhy[128] = {};
+                if (g_nm_rwa.texture_read(fstex[3], 0u, 0u, org, sz, px, 4u,
+                                          twhy, sizeof(twhy)) == 0)
+                    fprintf(stderr, "nm-g1061: gputex3 draw#%u tok=%llu %ux%u pt=(%u,%u) px=%u,%u,%u,%u\n",
+                            nm1058_this, (unsigned long long)fstex_tok[3], tw, th,
+                            pts[pi][0], pts[pi][1], px[0], px[1], px[2], px[3]);
+                else
+                    fprintf(stderr, "nm-g1061: gputex3 draw#%u read failed: %s\n",
+                            nm1058_this, twhy[0] ? twhy : "?");
+            }
+        }
+    }
     b->rp_drawn = 1;
     (void)++g_nm_m1_fence;
     return NM_V2_OK;
