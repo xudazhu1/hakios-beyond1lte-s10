@@ -7520,6 +7520,389 @@ nm1058_tex_summary(const char *stage, const char *name, nir_shader *s)
    }
 }
 
+/* (hakios, gl1068) RUNTIME SPECIALISATION of AIR shaders with the values this draw
+ * really uses.
+ *
+ * AIR emits one general shader per entry point: fixed_frag_lph_cph is 49,581 NIR
+ * lines with 16 textures, 6 UBOs, 9 SSBOs, three colour outputs, framebuffer-fetch
+ * loads and scratch 120, and the path it logically takes is selected by function
+ * constants (stored into scratch) and constant-buffer fields. On Panfrost/Bifrost
+ * that giant program produced no pixels for every draw; the host-side experiment
+ * (fold_scratch + fold_zero_ubos + nir_opt_dead_cf) reduced the real draw#2 NIR to
+ * 219 lines: color0 = f2f32(tex3(texcoord0A)). The function constants are already
+ * applied by air_to_nir, and the stub now hands us the actual constant-buffer bytes
+ * bound for this draw (rwa_render_set_fold_ubos), so the same folding can run at
+ * pipeline creation for every stage and every shader. */
+static struct rwa_fold_ubo g_fold_ubos[64];
+static unsigned g_fold_ubo_count;
+
+void
+rwa_render_set_fold_ubos(const struct rwa_fold_ubo *ubos, unsigned count)
+{
+   if (count > 64u)
+      count = 64u;
+   g_fold_ubo_count = count;
+   for (unsigned i = 0; i < count; i++)
+      g_fold_ubos[i] = ubos[i];
+}
+
+static uint64_t
+nm_mask_bits(uint64_t v, unsigned bits)
+{
+   if (bits >= 64u)
+      return v;
+   return v & ((1ull << bits) - 1ull);
+}
+
+struct nm_eval_val {
+   bool known;
+   unsigned bit_size;
+   unsigned comps;
+   uint64_t c[4];
+};
+
+struct nm_memo_ent { nir_def *d; struct nm_eval_val v; };
+static struct nm_memo_ent g_nm_memo[16384];
+static unsigned g_nm_nmemo;
+
+static struct nm_eval_val nm_eval_def(nir_def *d);
+
+static bool
+nm_eval_src_comp(nir_alu_instr *alu, unsigned si, unsigned out_comp,
+                 uint64_t *out_val, unsigned *out_bits)
+{
+   nir_src *s = &alu->src[si].src;
+   if (!s->ssa)
+      return false;
+   struct nm_eval_val v = nm_eval_def(s->ssa);
+   if (!v.known)
+      return false;
+   unsigned c = alu->src[si].swizzle[out_comp < 4 ? out_comp : 0];
+   if (c >= v.comps)
+      c = v.comps - 1;
+   *out_val = v.c[c];
+   *out_bits = v.bit_size;
+   return true;
+}
+
+static void
+nm_memo_put(nir_def *d, struct nm_eval_val v)
+{
+   if (g_nm_nmemo < sizeof(g_nm_memo) / sizeof(g_nm_memo[0])) {
+      g_nm_memo[g_nm_nmemo].d = d;
+      g_nm_memo[g_nm_nmemo].v = v;
+      g_nm_nmemo++;
+   }
+}
+
+static struct nm_eval_val
+nm_eval_def(nir_def *d)
+{
+   struct nm_eval_val res;
+   memset(&res, 0, sizeof(res));
+   if (!d)
+      return res;
+   for (unsigned i = 0; i < g_nm_nmemo; i++)
+      if (g_nm_memo[i].d == d)
+         return g_nm_memo[i].v;
+   res.bit_size = d->bit_size;
+   res.comps = d->num_components;
+   nir_instr *instr = d->parent_instr;
+   if (!instr) {
+      nm_memo_put(d, res);
+      return res;
+   }
+   if (instr->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      res.known = true;
+      for (unsigned c = 0; c < res.comps && c < 4; c++)
+         res.c[c] = nm_mask_bits(nir_const_value_as_uint(lc->value[c], res.bit_size),
+                                 res.bit_size);
+      nm_memo_put(d, res);
+      return res;
+   }
+   if (instr->type != nir_instr_type_alu) {
+      nm_memo_put(d, res);
+      return res;
+   }
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   bool ok = true;
+   switch (alu->op) {
+   case nir_op_mov:
+      for (unsigned c = 0; c < res.comps && c < 4; c++) {
+         uint64_t x; unsigned b;
+         if (!nm_eval_src_comp(alu, 0, c, &x, &b)) { ok = false; break; }
+         res.c[c] = nm_mask_bits(x, res.bit_size);
+      }
+      break;
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      for (unsigned c = 0; c < res.comps && c < 4; c++) {
+         uint64_t x; unsigned b;
+         if (!nm_eval_src_comp(alu, c, 0, &x, &b)) { ok = false; break; }
+         res.c[c] = nm_mask_bits(x, res.bit_size);
+      }
+      break;
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_b2i32: {
+      uint64_t x; unsigned b;
+      if (!nm_eval_src_comp(alu, 0, 0, &x, &b)) { ok = false; break; }
+      res.c[0] = (nm_mask_bits(x, b) != 0) ? 1 : 0;
+      break;
+   }
+   case nir_op_bcsel:
+      for (unsigned c = 0; c < res.comps && c < 4; c++) {
+         uint64_t cond, a, b; unsigned cb, ab, bb;
+         if (!nm_eval_src_comp(alu, 0, c, &cond, &cb) ||
+             !nm_eval_src_comp(alu, 1, c, &a, &ab) ||
+             !nm_eval_src_comp(alu, 2, c, &b, &bb)) { ok = false; break; }
+         res.c[c] = nm_mask_bits((nm_mask_bits(cond, cb) & 1) ? a : b, res.bit_size);
+      }
+      break;
+   case nir_op_ine:
+   case nir_op_ieq:
+   case nir_op_ult:
+   case nir_op_ilt:
+   case nir_op_uge:
+   case nir_op_ige:
+      for (unsigned c = 0; c < res.comps && c < 4; c++) {
+         uint64_t a, b; unsigned ab, bb;
+         if (!nm_eval_src_comp(alu, 0, c, &a, &ab) ||
+             !nm_eval_src_comp(alu, 1, c, &b, &bb)) { ok = false; break; }
+         unsigned w = ab > bb ? ab : bb;
+         a = nm_mask_bits(a, ab); b = nm_mask_bits(b, bb);
+         bool r = false;
+         if (alu->op == nir_op_ult) r = a < b;
+         else if (alu->op == nir_op_uge) r = a >= b;
+         else if (alu->op == nir_op_ilt) {
+            int64_t sa = (int64_t)(nm_mask_bits(a, w) << (64 - w)) >> (64 - w);
+            int64_t sb = (int64_t)(nm_mask_bits(b, w) << (64 - w)) >> (64 - w);
+            r = sa < sb;
+         } else if (alu->op == nir_op_ige) {
+            int64_t sa = (int64_t)(nm_mask_bits(a, w) << (64 - w)) >> (64 - w);
+            int64_t sb = (int64_t)(nm_mask_bits(b, w) << (64 - w)) >> (64 - w);
+            r = sa >= sb;
+         } else if (alu->op == nir_op_ieq) r = (a == b);
+         else if (alu->op == nir_op_ine) r = (a != b);
+         res.c[c] = r ? 1 : 0;
+      }
+      break;
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_iadd:
+      for (unsigned c = 0; c < res.comps && c < 4; c++) {
+         uint64_t a, b; unsigned ab, bb;
+         if (!nm_eval_src_comp(alu, 0, c, &a, &ab) ||
+             !nm_eval_src_comp(alu, 1, c, &b, &bb)) { ok = false; break; }
+         uint64_t r = alu->op == nir_op_iand ? (a & b) :
+                      alu->op == nir_op_ior ? (a | b) :
+                      alu->op == nir_op_ixor ? (a ^ b) : (a + b);
+         res.c[c] = nm_mask_bits(r, res.bit_size);
+      }
+      break;
+   default:
+      ok = false;
+      break;
+   }
+   res.known = ok;
+   nm_memo_put(d, res);
+   return res;
+}
+
+static unsigned
+nm_fold_scratch(nir_shader *s)
+{
+   uint8_t scratch[4096];
+   memset(scratch, 0, sizeof(scratch));
+   nir_intrinsic_instr *stores[512];
+   unsigned nstores = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+            if (nstores < sizeof(stores) / sizeof(stores[0]))
+               stores[nstores++] = in;
+         }
+      }
+   }
+   for (unsigned i = 0; i < nstores; i++) {
+      nir_intrinsic_instr *in = stores[i];
+      if (!nir_src_is_const(in->src[1]))
+         continue;
+      uint64_t off = nir_src_as_uint(in->src[1]);
+      nir_def *val = in->src[0].ssa;
+      if (!val)
+         continue;
+      struct nm_eval_val ev = nm_eval_def(val);
+      if (!ev.known)
+         continue;
+      unsigned bytes = ev.bit_size / 8;
+      unsigned comps = in->num_components ? in->num_components : ev.comps;
+      if (bytes == 0)
+         bytes = 1;
+      for (unsigned c = 0; c < comps && c < 4; c++)
+         for (unsigned k = 0; k < bytes; k++) {
+            uint64_t pos = off + (uint64_t)c * bytes + k;
+            if (pos < sizeof(scratch))
+               scratch[pos] = (uint8_t)((ev.c[c] >> (8 * k)) & 0xff);
+         }
+   }
+
+   unsigned replaced = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_scratch)
+               continue;
+            if (!nir_src_is_const(in->src[0]))
+               continue;
+            uint64_t off = nir_src_as_uint(in->src[0]);
+            unsigned bits = in->def.bit_size;
+            unsigned comps = in->def.num_components;
+            unsigned bytes = bits / 8;
+            if (bytes == 0 || comps == 0 || comps > 4)
+               continue;
+            nir_const_value cv[4];
+            memset(cv, 0, sizeof(cv));
+            for (unsigned c = 0; c < comps; c++) {
+               uint64_t v = 0;
+               for (unsigned k = 0; k < bytes; k++) {
+                  uint64_t pos = off + (uint64_t)c * bytes + k;
+                  if (pos < sizeof(scratch))
+                     v |= (uint64_t)scratch[pos] << (8 * k);
+               }
+               cv[c] = nir_const_value_for_raw_uint(nm_mask_bits(v, bits), bits);
+            }
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def *imm = nir_build_imm(&b, comps, bits, cv);
+            if (!imm)
+               continue;
+            nir_def_replace(&in->def, imm);
+            replaced++;
+         }
+      }
+   }
+   for (unsigned i = 0; i < nstores; i++)
+      nir_instr_remove_v(&stores[i]->instr);
+   return replaced;
+}
+
+static unsigned
+nm_fold_ubos(nir_shader *s, unsigned stage)
+{
+   unsigned replaced = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            if (!nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[1]))
+               continue;
+            uint64_t idx = nir_src_as_uint(in->src[0]);
+            uint64_t off = nir_src_as_uint(in->src[1]);
+            const uint8_t *data = NULL;
+            size_t size = 0;
+            for (unsigned k = 0; k < g_fold_ubo_count; k++) {
+               if (g_fold_ubos[k].stage == stage && g_fold_ubos[k].index == idx) {
+                  data = (const uint8_t *)g_fold_ubos[k].data;
+                  size = g_fold_ubos[k].size;
+                  break;
+               }
+            }
+            if (!data)
+               continue;
+            unsigned bits = in->def.bit_size;
+            unsigned comps = in->def.num_components;
+            unsigned bytes = bits / 8;
+            if (bytes == 0 || comps == 0 || comps > 4 ||
+                off + (uint64_t)bytes * comps > (uint64_t)size)
+               continue;
+            nir_const_value cv[4];
+            memset(cv, 0, sizeof(cv));
+            for (unsigned c = 0; c < comps; c++) {
+               uint64_t v = 0;
+               for (unsigned k = 0; k < bytes; k++)
+                  v |= (uint64_t)data[off + (uint64_t)c * bytes + k] << (8 * k);
+               cv[c] = nir_const_value_for_raw_uint(nm_mask_bits(v, bits), bits);
+            }
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def *imm = nir_build_imm(&b, comps, bits, cv);
+            if (!imm)
+               continue;
+            nir_def_replace(&in->def, imm);
+            replaced++;
+         }
+      }
+   }
+   return replaced;
+}
+
+static unsigned
+nm_count_instrs(nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            (void)instr;
+            n++;
+         }
+   return n;
+}
+
+static void
+nm_fold_shader_runtime(nir_shader *s, unsigned stage, const char *entry, bool print_nir)
+{
+   if (!s)
+      return;
+   unsigned before = nm_count_instrs(s);
+   g_nm_nmemo = 0;
+   unsigned scr = nm_fold_scratch(s);
+   unsigned ubo = nm_fold_ubos(s, stage);
+   int iters = 0;
+   bool converged = false;
+   for (int iter = 0; iter < 40; iter++) {
+      bool p = false;
+      p |= nir_opt_constant_folding(s);
+      p |= nir_opt_algebraic(s);
+      p |= nir_opt_if(s, nir_opt_if_optimize_phi_true_false);
+      p |= nir_opt_dead_cf(s);
+      p |= nir_opt_dce(s);
+      p |= nir_copy_prop(s);
+      iters = iter + 1;
+      if (!p) {
+         converged = true;
+         break;
+      }
+   }
+   unsigned after = nm_count_instrs(s);
+   static unsigned nm1068_told;
+   if (nm1068_told < 48u) {
+      nm1068_told++;
+      fprintf(stderr, "air-g1068: fold %s %s %u -> %u instrs (scratch=%u ubo=%u opt_iters=%d%s, ubos=%u)\n",
+              stage == MESA_SHADER_FRAGMENT ? "frag" : "vert",
+              entry ? entry : "?", before, after, scr, ubo, iters,
+              converged ? "" : "+", g_fold_ubo_count);
+   }
+   if (print_nir && after <= 800u) {
+      nir_print_shader(s, stderr);
+   }
+}
+
 static struct rwa_render *
 render_create_fc(struct rwa_device *device,
                  const void *vertex_bitcode, size_t vertex_size,
@@ -7770,22 +8153,9 @@ render_create_fc(struct rwa_device *device,
       render->finfo.stage = MESA_SHADER_FRAGMENT;
       render->finfo.entry_point = "solid";
    }
-   /* gl1061 probe: keep render->finfo (resources) from the AIR module, replace the
-    * fragment code so draw#2 reports varying interpolation, texture-3 sampling and
-    * output write in one pre-luma readback (R/G/B/A). */
-   if (render->finfo.entry_point != NULL &&
-       strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-      static unsigned nm1061_probe_told;
-      if (nm1061_probe_told < 8u) {
-         nm1061_probe_told++;
-         fprintf(stderr, "air-g1061: %s replaced by texprobe (R=texcoord0A.x G=texcoord0A.y B=tex3(0.5,0.5).r A=1)\n",
-                 render->finfo.entry_point);
-      }
-      fs = texprobe_fragment_shader(device->nir_options);
-      /* keep render->finfo untouched: bind_stage uses it to bind the AIR-declared
-       * textures/samplers/UBOs (views[3], samplers[0]); the probe's NIR uses
-       * texture_index 3 / sampler_index 0. */
-   }
+   /* gl1068: no probe replacement here — the original AIR fragment shader is kept
+    * and specialised at the end of this function with its function constants and
+    * the actual per-draw UBO bytes (nm_fold_shader_runtime). */
    /*
     * (hakios, metal 262) What the fragment stage's varyings really are. metal 260 declared
     * a vec4 at VARYING_SLOT_VAR0 for fixed_frag_lph_cph and the screen showed texture
@@ -7971,21 +8341,20 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1067: the runtime fixed_frag_lph_cph NIR is 49,581 lines (unspecialised UBO/
-    * scratch branches, 3 outputs, fbfetch, scratch 120) and produces no pixels on
-    * Panfrost/Bifrost, while the host-folded 219-line equivalent (sample tex3 at
-    * varying texcoord0A, store RGBA including alpha) is what the draw logically does.
-    * Replace every fixed_frag_lph_cph FS with that folded equivalent; the original
-    * VS, vertex attributes, UBOs and texture bindings stay untouched. */
-   render->gl1064_probe = 0u;
-   if (render->finfo.entry_point != NULL &&
-       strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0) {
-      static unsigned nm1067_told;
-      fs = folded_lph_fragment_shader(device->nir_options);
-      nm1067_told++;
-      if (nm1067_told <= 12u)
-         fprintf(stderr, "air-g1067: fixed_frag_lph_cph replaced by folded VAR0-tex3-sample FS (RGBA incl alpha, #%u)\n",
-                 nm1067_told);
+   /* gl1068: specialise the original AIR NIR with the function constants (folded
+    * into scratch stores) and the actual per-draw UBO bytes, then constant-fold and
+    * delete dead control flow. The first two fixed_frag_lph_cph specialisations and
+    * the 9th (SpringBoard's post-boot draw) are printed if small enough. */
+   {
+      static unsigned nm1068_ff_seq;
+      unsigned ff_idx = 0;
+      if (render->finfo.entry_point != NULL &&
+          strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0)
+         ff_idx = ++nm1068_ff_seq;
+      nm_fold_shader_runtime(fs, MESA_SHADER_FRAGMENT, render->finfo.entry_point,
+                             ff_idx != 0 && (ff_idx <= 2u || ff_idx == 9u));
+      if (vs != NULL)
+         nm_fold_shader_runtime(vs, MESA_SHADER_VERTEX, render->vinfo.entry_point, false);
    }
 
    /* Compile both stages now. A failure here is a creation failure and says so; the

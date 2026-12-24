@@ -73,6 +73,7 @@ static struct {
                                            const struct rwa_function_constant *, unsigned,
                                            const struct rwa_function_constant *, unsigned,
                                            struct rwa_render_info *, char *, size_t);
+    void (*render_set_fold_ubos)(const struct rwa_fold_ubo *, unsigned);
     void (*render_destroy)(struct rwa_render *);
     int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
     struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
@@ -127,6 +128,7 @@ static void nm_rwa_load(void) {
             *(void **)(&g_nm_rwa.texture_read) = dlsym(g_nm_rwa.h, "rwa_texture_read");
             *(void **)(&g_nm_rwa.render_create) = dlsym(g_nm_rwa.h, "rwa_render_create");
             *(void **)(&g_nm_rwa.render_create_fc) = dlsym(g_nm_rwa.h, "rwa_render_create_fc");
+            *(void **)(&g_nm_rwa.render_set_fold_ubos) = dlsym(g_nm_rwa.h, "rwa_render_set_fold_ubos");
             *(void **)(&g_nm_rwa.render_destroy) = dlsym(g_nm_rwa.h, "rwa_render_destroy");
             *(void **)(&g_nm_rwa.render_draw) = dlsym(g_nm_rwa.h, "rwa_render_draw");
             *(void **)(&g_nm_rwa.depth_stencil_create) = dlsym(g_nm_rwa.h, "rwa_depth_stencil_create");
@@ -3379,6 +3381,39 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                     (unsigned long long)(nffcs ? ffcs[0].bits : 0ull));
         }
     }
+    /* gl1068: hand the per-draw constant-buffer bytes to air_metal so it can fold
+     * load_ubo -> constants before compiling the AIR NIR (see nm_fold_shader_runtime). */
+    if (g_nm_rwa.render_set_fold_ubos) {
+        struct rwa_fold_ubo ubos[64];
+        unsigned nu = 0u;
+        for (unsigned si = 0u; si < 2u; si++) {
+            struct rwa_buffer *const *barr = si ? fubufs : vubufs;
+            const struct rwa_buffer_bind *tab = si ? futab : vutab;
+            const uint64_t *toks = si ? fubuf_tok : vubuf_tok;
+            const uint8_t *zeros = si ? fubuf_zero : vubuf_zero;
+            for (unsigned idx = 0u; idx < 32u && nu < 64u; idx++) {
+                if (!barr[idx]) continue;
+                const uint8_t *map = (const uint8_t *)g_nm_rwa.buffer_map(barr[idx]);
+                if (!map) continue;
+                size_t off = tab[idx].offset;
+                size_t sz = 0u;
+                if (zeros[idx] || toks[idx] == 0u) {
+                    sz = (size_t)(1u << 20);
+                } else {
+                    struct NmM1ResEntry ue;
+                    if (nm_m1_find_entry(toks[idx], &ue) && ue.size > off)
+                        sz = (size_t)(ue.size - off);
+                }
+                if (off >= sz || sz == 0u) continue;
+                ubos[nu].stage = si ? 4u : 0u;
+                ubos[nu].index = idx;
+                ubos[nu].data = map + off;
+                ubos[nu].size = sz;
+                nu++;
+            }
+        }
+        g_nm_rwa.render_set_fold_ubos(ubos, nu);
+    }
     char why[256] = {};
     struct rwa_render_info rinfo;
     memset(&rinfo, 0, sizeof(rinfo));
@@ -3394,6 +3429,8 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                                  fs_bc, fs_len,
                                  fs_entry && fs_entry[0] ? fs_entry : NULL,
                                  &shape, &rinfo, why, sizeof(why));
+    if (g_nm_rwa.render_set_fold_ubos)
+        g_nm_rwa.render_set_fold_ubos(NULL, 0);
     if (!render) {
         nm_mali_error(di, "rwa_render_create(vs=%s fs=%s, %u colours): %s",
                       vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?", ncol,
@@ -3452,7 +3489,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     }
     {
         static unsigned dbg6_n;
-        if (dbg6_n < 8u) {
+        if (dbg6_n < 32u) {
             dbg6_n++;
             char line[1800];
             size_t pos = 0;
@@ -3590,7 +3627,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
      * fixed_frag_lph_cph/luma_boost shaders read, plus the raw binding descriptor lists. */
     {
         static unsigned nm1058_ubo_dbg;
-        if (nm1058_ubo_dbg < 6u) {
+        if (nm1058_ubo_dbg < 24u) {
             nm1058_ubo_dbg++;
             fprintf(stderr, "nm-g1059: raw draw#%u flags=0x%x fsBufs=%u vsBufs=%u extraUbos=%u vbufs=%u vattrs=%u\n",
                     nm1058_this, bundle->flags, bundle->fs_buffer_count,
@@ -3697,7 +3734,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     memset(&d, 0, sizeof(d));
     {
         static unsigned dbg_n;
-        if (dbg_n < 8u) {
+        if (dbg_n < 32u) {
             dbg_n++;
             float cv[4] = {0, 0, 0, 0};
             if (!b->rp_drawn && b->rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR)
@@ -3853,7 +3890,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
      * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
      * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
-    if ((nm1058_this <= 6u || nm1058_this == 8u) &&
+    if ((nm1058_this <= 20u) &&
         ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
         struct NmM1ResEntry ce;
         if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&

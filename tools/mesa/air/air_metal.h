@@ -1155,6 +1155,19 @@ struct rwa_render *rwa_render_create_fc(struct rwa_device *device,
 					const struct rwa_function_constant *fs_constants,
 					unsigned fs_constant_count,
 					struct rwa_render_info *info, char *why, size_t why_size);
+
+/* (hakios, gl1068) Per-draw constant-buffer snapshot for runtime NIR folding. The
+ * caller (nm_v2_bringup_stub.c) fills this from the buffers it is about to bind;
+ * rwa_render_create_fc folds scratch constants and constant-offset UBO loads with
+ * these values before compiling. stage is 0 (vertex) or 4 (fragment), index is the
+ * Metal constant-buffer index, data points at the bound bytes (already offset). */
+struct rwa_fold_ubo {
+	unsigned stage;
+	unsigned index;
+	const void *data;
+	size_t size;
+};
+void rwa_render_set_fold_ubos(const struct rwa_fold_ubo *ubos, unsigned count);
 void rwa_render_destroy(struct rwa_render *render);
 
 /*
