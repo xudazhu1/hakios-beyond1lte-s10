@@ -1375,7 +1375,7 @@ static void nm_m1_upload_attachment_raw(struct NmM1ResEntry *e) {
     if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
     {
         static unsigned up_said;
-        if (up_said < 120u) {
+        if (up_said < 24u) {
             up_said++;
             fprintf(stderr, "nm-m1-up #%u tok=%llu kind=%u fmt=%u type=%u %ux%u stride=%u size=%llu ptr=%p\n",
                     up_said, (unsigned long long)e->token, (unsigned)e->kind,
@@ -1473,7 +1473,7 @@ static void nm_m1_readback_attachment_raw(struct NmM1ResEntry *e) {
     if (nm_m1_fmt_is_depth_stencil(e->pixel_format)) return;
     {
         static unsigned rb_said;
-        if (rb_said < 120u) {
+        if (rb_said < 24u) {
             rb_said++;
             fprintf(stderr, "nm-m1-rb #%u tok=%llu kind=%u fmt=%u type=%u %ux%u stride=%u size=%llu ptr=%p\n",
                     rb_said, (unsigned long long)e->token, (unsigned)e->kind,
@@ -2701,6 +2701,110 @@ static void nm1060_scan_nonzero(uint64_t tok, char *out, size_t n) {
     else if (pos + 32u < n) snprintf(out + pos, n - pos, " | runs=%u", runs);
 }
 
+/* gl1070: compiled render pipeline cache.
+ *
+ * air_metal's runtime fold is now scratch-only (function constants), so vs/fs folded
+ * NIR depends only on the shader tokens, FC values and render shape -- never on the
+ * per-draw UBO bytes. That lets the same rwa_render (compiled Panfrost VS/FS CSOs and
+ * all derived state) serve every draw of that pipeline state; before this cache the
+ * stub called rwa_render_create_fc + render_destroy on every single draw, re-running
+ * air_to_nir on the 36,958-instruction fixed_frag uber-shader and recompiling it. */
+#define NM_G1070_PSO_MAX 64
+struct NmG1070PsoEntry {
+    int used;
+    uint64_t vs_tok, fs_tok;
+    uint32_t nvfcs, nffcs;
+    struct rwa_function_constant vfcs[64], ffcs[64];
+    struct rwa_render_shape shape;
+    struct rwa_render *render;
+    unsigned long long stamp;
+};
+static struct NmG1070PsoEntry g_nm1070_pso[NM_G1070_PSO_MAX];
+static pthread_mutex_t g_nm1070_pso_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long g_nm1070_pso_clock;
+static unsigned g_nm1070_pso_hits, g_nm1070_pso_misses, g_nm1070_pso_evicted;
+
+static int nm_g1070_pso_key_eq(const struct NmG1070PsoEntry *e, uint64_t vs_tok, uint64_t fs_tok,
+                               const struct rwa_function_constant *vfcs, uint32_t nvfcs,
+                               const struct rwa_function_constant *ffcs, uint32_t nffcs,
+                               const struct rwa_render_shape *shape) {
+    if (!e->used) return 0;
+    if (e->vs_tok != vs_tok || e->fs_tok != fs_tok || e->nvfcs != nvfcs || e->nffcs != nffcs) return 0;
+    if (nvfcs && memcmp(e->vfcs, vfcs, (size_t)nvfcs * sizeof(*vfcs)) != 0) return 0;
+    if (nffcs && memcmp(e->ffcs, ffcs, (size_t)nffcs * sizeof(*ffcs)) != 0) return 0;
+    return memcmp(&e->shape, shape, sizeof(*shape)) == 0;
+}
+
+static struct rwa_render *nm_g1070_pso_get_or_create(
+        struct rwa_device *rwa, uint64_t vs_tok, uint64_t fs_tok,
+        const void *vs_bc, size_t vs_len, const char *vs_entry,
+        const void *fs_bc, size_t fs_len, const char *fs_entry,
+        const struct rwa_render_shape *shape,
+        const struct rwa_function_constant *vfcs, uint32_t nvfcs,
+        const struct rwa_function_constant *ffcs, uint32_t nffcs,
+        char *why, size_t why_size) {
+    struct rwa_render *victim = NULL;
+    pthread_mutex_lock(&g_nm1070_pso_lock);
+    for (unsigned i = 0; i < NM_G1070_PSO_MAX; i++) {
+        struct NmG1070PsoEntry *e = &g_nm1070_pso[i];
+        if (nm_g1070_pso_key_eq(e, vs_tok, fs_tok, vfcs, nvfcs, ffcs, nffcs, shape)) {
+            e->stamp = ++g_nm1070_pso_clock;
+            g_nm1070_pso_hits++;
+            struct rwa_render *r = e->render;
+            pthread_mutex_unlock(&g_nm1070_pso_lock);
+            return r;
+        }
+    }
+    unsigned slot = 0;
+    unsigned long long oldest = ~0ull;
+    for (unsigned i = 0; i < NM_G1070_PSO_MAX; i++) {
+        struct NmG1070PsoEntry *e = &g_nm1070_pso[i];
+        if (!e->used) { slot = i; oldest = 0; break; }
+        if (e->stamp < oldest) { oldest = e->stamp; slot = i; }
+    }
+    {
+        struct NmG1070PsoEntry *e = &g_nm1070_pso[slot];
+        if (e->used) {
+            victim = e->render;
+            e->used = 0;
+            e->render = NULL;
+            g_nm1070_pso_evicted++;
+        }
+    }
+    struct rwa_render_info rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    struct rwa_render *render = g_nm_rwa.render_create_fc
+        ? g_nm_rwa.render_create_fc(rwa, vs_bc, vs_len, vs_entry, fs_bc, fs_len, fs_entry,
+                                    shape, vfcs, nvfcs, ffcs, nffcs, &rinfo, why, why_size)
+        : (g_nm_rwa.render_create
+              ? g_nm_rwa.render_create(rwa, vs_bc, vs_len, vs_entry, fs_bc, fs_len, fs_entry,
+                                       shape, &rinfo, why, why_size)
+              : NULL);
+    g_nm1070_pso_misses++;
+    if (render) {
+        struct NmG1070PsoEntry *e = &g_nm1070_pso[slot];
+        e->used = 1;
+        e->vs_tok = vs_tok; e->fs_tok = fs_tok;
+        e->nvfcs = nvfcs > 64u ? 64u : nvfcs;
+        e->nffcs = nffcs > 64u ? 64u : nffcs;
+        if (e->nvfcs) memcpy(e->vfcs, vfcs, (size_t)e->nvfcs * sizeof(*vfcs));
+        if (e->nffcs) memcpy(e->ffcs, ffcs, (size_t)e->nffcs * sizeof(*ffcs));
+        e->shape = *shape;
+        e->render = render;
+        e->stamp = ++g_nm1070_pso_clock;
+    }
+    if (g_nm1070_pso_misses <= 24u || (g_nm1070_pso_misses % 64u) == 0u) {
+        fprintf(stderr, "nm-g1070: pso miss#%u %s vs=%s fs=%s hits=%u misses=%u evicted=%u\n",
+                g_nm1070_pso_misses, render ? "created" : "FAILED",
+                vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?",
+                g_nm1070_pso_hits, g_nm1070_pso_misses, g_nm1070_pso_evicted);
+    }
+    pthread_mutex_unlock(&g_nm1070_pso_lock);
+    if (victim && g_nm_rwa.render_destroy)
+        g_nm_rwa.render_destroy(victim);
+    return render;
+}
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
     NmM1Batch *b = (NmM1Batch *)batch;
     if (!b || b->magic != NM_M1_BATCH_MAGIC || !bundle) return NM_V2_ERR_INVALID_ARG;
@@ -3052,7 +3156,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
              * the shape.vertex_attribute[] slots build_vertex_state() will read by
              * Metal attribute index, and the vertex layouts/streams. */
             static unsigned nm1059_vattr_dbg;
-            if (nm1059_vattr_dbg < 8u) {
+            if (nm1059_vattr_dbg < 4u) {
                 nm1059_vattr_dbg++;
                 fprintf(stderr, "nm-g1059: vbind draw#%u has_vb=%d vb_n=%u va_n=%u nvstreams=%u:",
                         nm1058_this, has_vbuf, vb_n, va_n, nvstreams);
@@ -3368,7 +3472,9 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
      * constant folded fixed_frag_lph_cph onto its null texture (texture 15) even though
      * CA bound the real image at texture 3, so the draw sampled an empty 1x1 and left
      * black. Pass the same values into air_to_nir through rwa_render_create_fc. */
-    struct rwa_function_constant vfcs[64], ffcs[64];
+    /* gl1070: FC values only; the runtime fold no longer depends on UBO bytes, so the
+     * vfcs/ffcs arrays are zero-initialised to make the cache key byte-stable. */
+    struct rwa_function_constant vfcs[64] = {0}, ffcs[64] = {0};
     uint32_t idx_fc[64];
     uint64_t bits_fc[64];
     uint32_t nvfcs = 0u, nffcs = 0u;
@@ -3392,63 +3498,21 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             nffcs = cnt;
         }
         static unsigned nm1057_fc_dbg;
-        if (nm1057_fc_dbg < 8u) {
+        if (nm1057_fc_dbg < 4u) {
             nm1057_fc_dbg++;
             fprintf(stderr, "nm-g1057: fc vs=%u fs=%u fs0=%u:0x%llx\n",
                     nvfcs, nffcs, nffcs ? ffcs[0].index : 0u,
                     (unsigned long long)(nffcs ? ffcs[0].bits : 0ull));
         }
     }
-    /* gl1068: hand the per-draw constant-buffer bytes to air_metal so it can fold
-     * load_ubo -> constants before compiling the AIR NIR (see nm_fold_shader_runtime). */
-    if (g_nm_rwa.render_set_fold_ubos) {
-        struct rwa_fold_ubo ubos[64];
-        unsigned nu = 0u;
-        for (unsigned si = 0u; si < 2u; si++) {
-            struct rwa_buffer *const *barr = si ? fubufs : vubufs;
-            const struct rwa_buffer_bind *tab = si ? futab : vutab;
-            const uint64_t *toks = si ? fubuf_tok : vubuf_tok;
-            const uint8_t *zeros = si ? fubuf_zero : vubuf_zero;
-            for (unsigned idx = 0u; idx < 32u && nu < 64u; idx++) {
-                if (!barr[idx]) continue;
-                const uint8_t *map = (const uint8_t *)g_nm_rwa.buffer_map(barr[idx]);
-                if (!map) continue;
-                size_t off = tab[idx].offset;
-                size_t sz = 0u;
-                if (zeros[idx] || toks[idx] == 0u) {
-                    sz = (size_t)(1u << 20);
-                } else {
-                    struct NmM1ResEntry ue;
-                    if (nm_m1_find_entry(toks[idx], &ue) && ue.size > off)
-                        sz = (size_t)(ue.size - off);
-                }
-                if (off >= sz || sz == 0u) continue;
-                ubos[nu].stage = si ? 4u : 0u;
-                ubos[nu].index = idx;
-                ubos[nu].data = map + off;
-                ubos[nu].size = sz;
-                nu++;
-            }
-        }
-        g_nm_rwa.render_set_fold_ubos(ubos, nu);
-    }
     char why[256] = {};
-    struct rwa_render_info rinfo;
-    memset(&rinfo, 0, sizeof(rinfo));
-    struct rwa_render *render = g_nm_rwa.render_create_fc
-        ? g_nm_rwa.render_create_fc(di->rwa, vs_bc, vs_len,
-                                    vs_entry && vs_entry[0] ? vs_entry : NULL,
-                                    fs_bc, fs_len,
-                                    fs_entry && fs_entry[0] ? fs_entry : NULL,
-                                    &shape, vfcs, nvfcs, ffcs, nffcs,
-                                    &rinfo, why, sizeof(why))
-        : g_nm_rwa.render_create(di->rwa, vs_bc, vs_len,
-                                 vs_entry && vs_entry[0] ? vs_entry : NULL,
-                                 fs_bc, fs_len,
-                                 fs_entry && fs_entry[0] ? fs_entry : NULL,
-                                 &shape, &rinfo, why, sizeof(why));
-    if (g_nm_rwa.render_set_fold_ubos)
-        g_nm_rwa.render_set_fold_ubos(NULL, 0);
+    /* gl1070: no per-draw UBO snapshot is passed to air_metal any more; the fold is
+     * function-constant-only and the compiled pipeline is cached by (tokens, FC, shape). */
+    struct rwa_render *render = nm_g1070_pso_get_or_create(
+        di->rwa, vs_tok, fs_tok,
+        vs_bc, vs_len, vs_entry && vs_entry[0] ? vs_entry : NULL,
+        fs_bc, fs_len, fs_entry && fs_entry[0] ? fs_entry : NULL,
+        &shape, vfcs, nvfcs, ffcs, nffcs, why, sizeof(why));
     if (!render) {
         nm_mali_error(di, "rwa_render_create(vs=%s fs=%s, %u colours): %s",
                       vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?", ncol,
@@ -3468,7 +3532,6 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         dsobj = g_nm_rwa.depth_stencil_create(di->rwa, &ds, why, sizeof(why));
         if (!dsobj) {
             nm_mali_error(di, "rwa_depth_stencil_create: %s", why[0] ? why : "failed");
-            g_nm_rwa.render_destroy(render);
             return NM_V2_ERR_BACKEND;
         }
     }
@@ -3485,7 +3548,6 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
                                       "vertex", vsamp, &nvsamp, why, sizeof(why));
     if (samp_rc != NM_V2_OK) {
         if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
-        g_nm_rwa.render_destroy(render);
         nm_m1_destroy_samplers(ssamp, nsamp);
         nm_m1_destroy_samplers(vsamp, nvsamp);
         return samp_rc;
@@ -3507,7 +3569,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     }
     {
         static unsigned dbg6_n;
-        if (dbg6_n < 64u) {
+        if (dbg6_n < 2u) {
             dbg6_n++;
             char line[1800];
             size_t pos = 0;
@@ -3645,7 +3707,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
      * fixed_frag_lph_cph/luma_boost shaders read, plus the raw binding descriptor lists. */
     {
         static unsigned nm1058_ubo_dbg;
-        if (nm1058_ubo_dbg < 48u) {
+        if (nm1058_ubo_dbg < 1u) {
             nm1058_ubo_dbg++;
             fprintf(stderr, "nm-g1059: raw draw#%u flags=0x%x fsBufs=%u vsBufs=%u extraUbos=%u vbufs=%u vattrs=%u\n",
                     nm1058_this, bundle->flags, bundle->fs_buffer_count,
@@ -3752,7 +3814,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     memset(&d, 0, sizeof(d));
     {
         static unsigned dbg_n;
-        if (dbg_n < 64u) {
+        if (dbg_n < 6u) {
             dbg_n++;
             float cv[4] = {0, 0, 0, 0};
             if (!b->rp_drawn && b->rp.colors[0].load_action == NM_LOAD_ACTION_CLEAR)
@@ -3868,7 +3930,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         d.vertex.sampler_count = nvsamp;
     }
     const int rc = g_nm_rwa.render_draw(render, &d, why, sizeof(why));
-    g_nm_rwa.render_destroy(render);
+    /* gl1070: render belongs to the PSO cache; do not destroy it here. */
     if (dsobj) g_nm_rwa.depth_stencil_destroy(dsobj);
     nm_m1_destroy_samplers(ssamp, nsamp);
     nm_m1_destroy_samplers(vsamp, nvsamp);
@@ -3908,7 +3970,7 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     /* gl1058 diagnostic: read the colour attachment after the textured fixed_frag draw
      * (per pass draw#2: sequence 2/5/8) BEFORE the full-screen luma_boost_lph draw, so a
      * zero final readback can be attributed to the earlier draws vs. the boost/fetch pass. */
-    if ((nm1058_this <= 40u) &&
+    if ((nm1058_this <= 5u) &&
         ncol > 0 && ctex[0] && g_nm_rwa.texture_read) {
         struct NmM1ResEntry ce;
         if (nm_m1_find_entry(b->rp.colors[0].token_id, &ce) && ce.tex && ce.width >= 512u &&

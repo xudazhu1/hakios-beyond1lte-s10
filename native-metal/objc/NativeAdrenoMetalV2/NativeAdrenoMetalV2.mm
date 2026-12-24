@@ -13926,7 +13926,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     if (_length >= 65536u) {
         static std::atomic<uint32_t> sNm1060Contents{0};
         const uint32_t k = sNm1060Contents.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u) {
+        if (k < 8u) {
             const uint32_t *d = (const uint32_t *)res.cpu_ptr;
             fprintf(stderr, "nm-g1060: contents#%u tok=%llu len=%lu ptr=%p d=%08x,%08x,%08x,%08x\n",
                     k, (unsigned long long)res.token_id, (unsigned long)_length, res.cpu_ptr,
@@ -14766,7 +14766,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     if (_length >= 65536u) {
         static std::atomic<uint32_t> sNm1060DidMod{0};
         const uint32_t k = sNm1060DidMod.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u) {
+        if (k < 8u) {
             const uint32_t *d = (const uint32_t *)_res.cpu_ptr;
             fprintf(stderr, "nm-g1060: didMod#%u tok=%llu len=%lu range=(%lu,%lu) d=%08x,%08x,%08x,%08x\n",
                     k, (unsigned long long)_res.token_id, (unsigned long)_length,
@@ -17800,7 +17800,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     if (length >= 65536u) {
         static std::atomic<uint32_t> sNm1060HeapBuf{0};
         const uint32_t k = sNm1060HeapBuf.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u)
+        if (k < 8u)
             fprintf(stderr, "nm-g1060: heapbuf#%u len=%lu tok=%llu ptr=%p off=%lu\n", k,
                     (unsigned long)length, (unsigned long long)info.token_id, info.cpu_ptr,
                     (unsigned long)off);
@@ -36509,7 +36509,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         {
             static std::atomic<uint32_t> sNm1060SetFBufNil{0};
             const uint32_t k = sNm1060SetFBufNil.fetch_add(1u, std::memory_order_relaxed);
-            if (k < 16u && index <= 3u)
+            if (k < 8u && index <= 3u)
                 fprintf(stderr, "nm-g1060: setFBuf#%u idx=%lu nil\n", k, (unsigned long)index);
         }
         _slots->fragmentTransientBuffers[index] = nil;
@@ -36527,7 +36527,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     {
         static std::atomic<uint32_t> sNm1060SetFBuf{0};
         const uint32_t k = sNm1060SetFBuf.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 32u && index <= 3u) {
+        if (k < 8u && index <= 3u) {
             const uint32_t *d = (const uint32_t *)b->_res.cpu_ptr;
             fprintf(stderr, "nm-g1060: setFBuf#%u idx=%lu tok=%llu len=%lu off=%lu d=%08x,%08x,%08x,%08x\n",
                     k, (unsigned long)index, (unsigned long long)b->_res.token_id,
@@ -36558,7 +36558,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (index <= 3u) {
         static std::atomic<uint32_t> sNm1060SetFBufOff{0};
         const uint32_t k = sNm1060SetFBufOff.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u)
+        if (k < 8u)
             fprintf(stderr, "nm-g1060: setFBufOff#%u idx=%lu off=%lu tok=%llu len=%lu\n", k,
                     (unsigned long)index, (unsigned long)offset,
                     (unsigned long long)(b ? b->_res.token_id : 0ull),
@@ -36590,7 +36590,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (index <= 3u) {
         static std::atomic<uint32_t> sNm1060SetFBytes{0};
         const uint32_t k = sNm1060SetFBytes.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u)
+        if (k < 8u)
             fprintf(stderr, "nm-g1060: setFBytes#%u idx=%lu len=%lu ptr=%p\n", k,
                     (unsigned long)index, (unsigned long)length, bytes);
     }
@@ -36647,7 +36647,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NM_CPUPROF_SCOPE(kNmProfSetTex);
     {
         static uint32_t sDbgSetFragTex;
-        if (sDbgSetFragTex < 80u) {
+        if (sDbgSetFragTex < 16u) {
             sDbgSetFragTex++;
             __unsafe_unretained NMV2Texture *dbgT = texture ? nm_v2_as_texture(texture) : nil;
             const BOOL dbgSame = (BOOL)(!_ended && _slots && index < kNMV2MaxTextureSlots && texture &&
@@ -36688,7 +36688,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NM_CPUPROF_SCOPE(kNmProfSetState);
     {
         static uint32_t sDbgSetFragSamp;
-        if (sDbgSetFragSamp < 48u) {
+        if (sDbgSetFragSamp < 16u) {
             sDbgSetFragSamp++;
             __unsafe_unretained NMV2SamplerState *dbgS = sampler ? nm_v2_as_sampler(sampler) : nil;
             fprintf(stderr, "nm-g1056: setFragSamp#%u idx=%lu nil=%d cls=%s same=%d ended=%d\n",
@@ -38145,7 +38145,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     {
         static uint32_t sDbgFrontDraws;
-        if (sDbgFrontDraws < 12u) {
+        if (sDbgFrontDraws < 8u) {
             sDbgFrontDraws++;
             char texlist[320] = "";
             size_t tp = 0;
@@ -40803,7 +40803,7 @@ static inline Class nm_v2_device_superclass(void) {
     if (nb) {
         static std::atomic<uint32_t> sNm1060NewBuf{0};
         const uint32_t k = sNm1060NewBuf.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 24u || length == 262144u) {
+        if (k < 8u || (length == 262144u && k < 16u)) {
             NMV2Buffer *b = (NMV2Buffer *)nb;
             fprintf(stderr, "nm-g1060: newbuf#%u len=%lu tok=%llu ptr=%p\n", k,
                     (unsigned long)length, (unsigned long long)b->_res.token_id,
@@ -40820,7 +40820,7 @@ static inline Class nm_v2_device_superclass(void) {
     if (nb) {
         static std::atomic<uint32_t> sNm1060NewBufB{0};
         const uint32_t k = sNm1060NewBufB.fetch_add(1u, std::memory_order_relaxed);
-        if (k < 16u || length >= 65536u) {
+        if (k < 8u || (length >= 65536u && k < 16u)) {
             NMV2Buffer *b = (NMV2Buffer *)nb;
             fprintf(stderr, "nm-g1060: newbufB#%u len=%lu tok=%llu ptr=%p\n", k,
                     (unsigned long)length, (unsigned long long)b->_res.token_id,

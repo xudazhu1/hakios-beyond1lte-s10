@@ -7799,59 +7799,6 @@ nm_fold_scratch(nir_shader *s)
 }
 
 static unsigned
-nm_fold_ubos(nir_shader *s, unsigned stage)
-{
-   unsigned replaced = 0;
-   nir_foreach_function_impl(impl, s) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_ubo)
-               continue;
-            if (!nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[1]))
-               continue;
-            uint64_t idx = nir_src_as_uint(in->src[0]);
-            uint64_t off = nir_src_as_uint(in->src[1]);
-            const uint8_t *data = NULL;
-            size_t size = 0;
-            for (unsigned k = 0; k < g_fold_ubo_count; k++) {
-               if (g_fold_ubos[k].stage == stage && g_fold_ubos[k].index == idx) {
-                  data = (const uint8_t *)g_fold_ubos[k].data;
-                  size = g_fold_ubos[k].size;
-                  break;
-               }
-            }
-            if (!data)
-               continue;
-            unsigned bits = in->def.bit_size;
-            unsigned comps = in->def.num_components;
-            unsigned bytes = bits / 8;
-            if (bytes == 0 || comps == 0 || comps > 4 ||
-                off + (uint64_t)bytes * comps > (uint64_t)size)
-               continue;
-            nir_const_value cv[4];
-            memset(cv, 0, sizeof(cv));
-            for (unsigned c = 0; c < comps; c++) {
-               uint64_t v = 0;
-               for (unsigned k = 0; k < bytes; k++)
-                  v |= (uint64_t)data[off + (uint64_t)c * bytes + k] << (8 * k);
-               cv[c] = nir_const_value_for_raw_uint(nm_mask_bits(v, bits), bits);
-            }
-            nir_builder b = nir_builder_at(nir_before_instr(instr));
-            nir_def *imm = nir_build_imm(&b, comps, bits, cv);
-            if (!imm)
-               continue;
-            nir_def_replace(&in->def, imm);
-            replaced++;
-         }
-      }
-   }
-   return replaced;
-}
-
-static unsigned
 nm_count_instrs(nir_shader *s)
 {
    unsigned n = 0;
@@ -7872,7 +7819,13 @@ nm_fold_shader_runtime(nir_shader *s, unsigned stage, const char *entry, bool pr
    unsigned before = nm_count_instrs(s);
    g_nm_nmemo = 0;
    unsigned scr = nm_fold_scratch(s);
-   unsigned ubo = nm_fold_ubos(s, stage);
+   /* gl1070: do NOT fold load_ubo to constants any more. The host benchmark on the
+    * real fixed_frag_lph_cph AIR (scratch-only, same FC values) collapses the 36,958
+    * instruction uber-shader to 15 instructions with one surviving load_ubo and one
+    * tex op, exactly as the UBO-folded variant did (12 instrs) for control flow.
+    * Folding only the FC scratch values makes the result depend on the function
+    * constants alone, so the stub can cache one compiled pipeline per FC set instead
+    * of rebuilding/folding/recompiling the 36,958-line NIR on every single draw. */
    int iters = 0;
    bool converged = false;
    for (int iter = 0; iter < 40; iter++) {
@@ -7890,13 +7843,13 @@ nm_fold_shader_runtime(nir_shader *s, unsigned stage, const char *entry, bool pr
       }
    }
    unsigned after = nm_count_instrs(s);
-   static unsigned nm1068_told;
-   if (nm1068_told < 48u) {
-      nm1068_told++;
-      fprintf(stderr, "air-g1068: fold %s %s %u -> %u instrs (scratch=%u ubo=%u opt_iters=%d%s, ubos=%u)\n",
+   static unsigned nm1070_told;
+   if (nm1070_told < 64u) {
+      nm1070_told++;
+      fprintf(stderr, "air-g1070: fold %s %s %u -> %u instrs (scratch=%u opt_iters=%d%s)\n",
               stage == MESA_SHADER_FRAGMENT ? "frag" : "vert",
-              entry ? entry : "?", before, after, scr, ubo, iters,
-              converged ? "" : "+", g_fold_ubo_count);
+              entry ? entry : "?", before, after, scr, iters,
+              converged ? "" : "+");
    }
    if (print_nir && after <= 800u) {
       nir_print_shader(s, stderr);
@@ -8341,21 +8294,13 @@ render_create_fc(struct rwa_device *device,
       out.generated_vertex_stage = 1;
    }
 
-   /* gl1068: specialise the original AIR NIR with the function constants (folded
-    * into scratch stores) and the actual per-draw UBO bytes, then constant-fold and
-    * delete dead control flow. The first two fixed_frag_lph_cph specialisations and
-    * the 9th (SpringBoard's post-boot draw) are printed if small enough. */
-   {
-      static unsigned nm1068_ff_seq;
-      unsigned ff_idx = 0;
-      if (render->finfo.entry_point != NULL &&
-          strcmp(render->finfo.entry_point, "fixed_frag_lph_cph") == 0)
-         ff_idx = ++nm1068_ff_seq;
-      nm_fold_shader_runtime(fs, MESA_SHADER_FRAGMENT, render->finfo.entry_point,
-                             ff_idx != 0 && (ff_idx <= 2u || ff_idx == 9u));
-      if (vs != NULL)
-         nm_fold_shader_runtime(vs, MESA_SHADER_VERTEX, render->vinfo.entry_point, false);
-   }
+   /* gl1070: specialise the original AIR NIR with the function constants (folded
+    * into scratch stores), constant-fold and delete dead control flow. UBO values are
+    * left as runtime load_ubo, so the result depends on the FC set only and the stub's
+    * PSO cache can reuse it across draws. No NIR dump here any more. */
+   nm_fold_shader_runtime(fs, MESA_SHADER_FRAGMENT, render->finfo.entry_point, false);
+   if (vs != NULL)
+      nm_fold_shader_runtime(vs, MESA_SHADER_VERTEX, render->vinfo.entry_point, false);
 
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
