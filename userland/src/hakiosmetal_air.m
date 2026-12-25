@@ -751,110 +751,6 @@ mesa_available(void)
 		}							\
 	} while (0)
 
-/*
- * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
- * the call site, which is the difference between this and RW_AGAIN above.
- *
- * These lines are the measurement this driver exists to make, and they repeat enormously:
- * the window server built 127 pipelines in logs/080121-run.log and printed 240 attachment
- * lines, and there were THIRTEEN DISTINCT ONES among them. One boot of Resident Evil 4
- * would be a different order of magnitude -- 7 879 modules in its library -- and the
- * loader keeps the first 256 KB of a log and the last megabyte and drops the middle, which
- * is how 862 identical drawable refusals once pushed out the lines saying whether the game
- * had launched at all.
- *
- * So a line is printed the first time its exact content is seen and then on powers of two
- * of that content's own count, carrying the count. RW_AGAIN cannot do this: its counter is
- * per call site, so it would have suppressed twelve of those thirteen as if they were
- * repetitions of the first.
- *
- * Returns whether it printed, so the caller can attach the pipeline's LABEL to a line that
- * is new -- the label is what names the blend mode, and one per distinct configuration is
- * the whole of what it has to say.
- *
- * 32 entries is more than twice the thirteen a whole boot of the compositor produced, and
- * past it every further distinct line shares one counter rather than being dropped: a table
- * that silently stopped reporting would be the same instrument failure as the flood.
- */
-static bool
-rw_blend_line(unsigned attachment, unsigned format, const struct rwa_color_blend *b)
-{
-	static struct {
-		unsigned attachment, format;
-		struct rwa_color_blend b;
-		unsigned long times;
-	} seen[32];
-	static unsigned nseen;
-	static unsigned long beyond;
-	unsigned long *times = NULL;
-
-	for (unsigned i = 0; i < nseen; i++) {
-		if (seen[i].attachment == attachment && seen[i].format == format &&
-		    memcmp(&seen[i].b, b, sizeof(*b)) == 0) {
-			times = &seen[i].times;
-			break;
-		}
-	}
-	if (times == NULL && nseen < sizeof(seen) / sizeof(seen[0])) {
-		seen[nseen].attachment = attachment;
-		seen[nseen].format = format;
-		seen[nseen].b = *b;
-		times = &seen[nseen].times;
-		nseen++;
-	}
-	if (times == NULL) {
-		times = &beyond;
-	}
-	if ((++*times & (*times - 1)) != 0) {
-		return false;
-	}
-	rw_print("blend: attachment %u format %u blend %u rgb %u/%u op %u alpha %u/%u op %u "
-	         "writeMask 0x%x\n", attachment, format, b->blending_enabled,
-	         b->source_rgb_blend_factor, b->destination_rgb_blend_factor,
-	         b->rgb_blend_operation, b->source_alpha_blend_factor,
-	         b->destination_alpha_blend_factor, b->alpha_blend_operation, b->write_mask);
-	if (*times > 1) {
-		rw_print("  ... and that is the %lu'th pipeline asking for exactly that%s\n",
-		         *times, times == &beyond ? ", counting every configuration past the "
-		                                    "thirty-two this keeps apart" : "");
-	}
-	return true;
-}
-
-/* The same, for what the LIBRARY made of it: four distinct lines in that whole boot. */
-static void
-rw_blend_result(unsigned enabled_mask, unsigned write_masks)
-{
-	static struct { unsigned enabled, masks; unsigned long times; } seen[16];
-	static unsigned nseen;
-	static unsigned long beyond;
-	unsigned long *times = NULL;
-
-	for (unsigned i = 0; i < nseen; i++) {
-		if (seen[i].enabled == enabled_mask && seen[i].masks == write_masks) {
-			times = &seen[i].times;
-			break;
-		}
-	}
-	if (times == NULL && nseen < sizeof(seen) / sizeof(seen[0])) {
-		seen[nseen].enabled = enabled_mask;
-		seen[nseen].masks = write_masks;
-		times = &seen[nseen].times;
-		nseen++;
-	}
-	if (times == NULL) {
-		times = &beyond;
-	}
-	if ((++*times & (*times - 1)) != 0) {
-		return;
-	}
-	rw_print("blend: the library blends attachments 0x%x and writes 0x%08x (four Gallium "
-	         "bits per attachment, R 0x1 .. A 0x8)\n", enabled_mask, write_masks);
-	if (*times > 1) {
-		rw_print("  ... and that is the %lu'th pipeline it made that of\n", *times);
-	}
-}
-
 /* The private base class. Only what is used of it is declared, and nothing of its layout.
  * -init is its own (its method list has it); -initWithAcceleratorPort: is abstract there,
  * which is precisely the invitation this file accepts. */
@@ -1446,8 +1342,6 @@ hakiosFenceThreadStart(void *arg)
 		setenv("RWA_CLAMP", "1", 1);
 	if (scion_boot_arg_set("mtl_shift"))
 		setenv("RWA_SHIFT", "1", 1);
-	if (scion_boot_arg_set("mtl_flat167"))
-		setenv("RWA_FLAT167", "1", 1);
 	if (scion_boot_arg_set("mtl_uvdebug"))
 		setenv("RWA_UVDEBUG", "1", 1);
 	/*
@@ -2387,37 +2281,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			shape.color_blend[0].alpha_blend_operation = 0;
 		}
 	}
-	/*
-	 * And the measurement this was built to make: what the window server actually asks
-	 * for, one line per attachment it has, printed BEFORE the library can refuse any of
-	 * it. These are Metal's own numbers, so `blend 1 rgb 1/5 op 0 alpha 1/5 op 0` is
-	 * premultiplied source-over (One, OneMinusSourceAlpha, Add) and `blend 1 rgb 4/5` is
-	 * straight alpha instead -- the one distinction a boot log has to be able to make.
-	 *
-	 * THE LABEL IS HERE BECAUSE IT IS THE ANSWER. CoreAnimation builds a pipeline's
-	 * label out of the specification it compiled: `encode_segment` emits a `B<mnemonic>`
-	 * segment IF AND ONLY IF the fixed-function blend mode is not its "none" value
-	 * (0x36), so `com.apple.coreanimation.draw.PBGRABsovXm_...` is a pipeline whose
-	 * blending this descriptor carries and `com.apple.coreanimation.draw.PBGRAXm_...` is
-	 * one that blends INSIDE ITS FRAGMENT SHADER and leaves this descriptor at Apple's
-	 * defaults. One grep over a boot log then says which of the two the home screen is
-	 * made of, which no amount of reading the enumerations can.
-	 */
-	bool blend_is_new = false;
-
-	for (unsigned i = 0; i < shape.color_count; i++) {
-		blend_is_new |= rw_blend_line(i, shape.color_format[i],
-		                              &shape.color_blend[i]);
-	}
-	/* and the label, on a pipeline whose blend configuration has not been seen before:
-	 * one per distinct configuration is the whole of what the label has to say, and the
-	 * compositor has over a hundred of them per boot */
-	if (blend_is_new) {
-		NSString *label = [descriptor label];
-
-		rw_print("blend: ... and the first such pipeline's label is %s\n",
-		         label != nil ? [label UTF8String] : "(none)");
-	}
 	/* Both aspect formats, as Metal's descriptor has them, and the library requires
 	 * them to name one texture: an application with a combined format sets the same
 	 * MTLPixelFormat on both, because there is one attachment behind the two
@@ -2446,22 +2309,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	 * and the formats decide. The range is Apple's 31 of each, from the feature tables,
 	 * and asking past it would raise.
 	 */
-	/* (hakios, metal 234) the render pipeline's real fragment entry name, printed here
-	 * rather than in the compute pipeline (metal 233 printed there and never ran). */
-	{
-		static unsigned rtold;
-		id rf = [descriptor fragmentFunction];
-
-		if (rtold < 24) {
-			rtold++;
-			rw_print("render fragment: %s\n",
-			         rf != nil && [rf name] != nil ? [[rf name] UTF8String] : "-");
-		}
-	}
 	MTLVertexDescriptor *vd = [descriptor vertexDescriptor];
 
 	if (vd != nil) {
-		unsigned configured = 0, highest = 0;
 
 		for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES; i++) {
 			MTLVertexAttributeDescriptor *a =
@@ -2474,10 +2324,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			shape.vertex_attribute[i].format = format;
 			shape.vertex_attribute[i].offset = (unsigned)[a offset];
 			shape.vertex_attribute[i].buffer_index = (unsigned)[a bufferIndex];
-			configured++;
-			if ((unsigned)[a bufferIndex] > highest) {
-				highest = (unsigned)[a bufferIndex];
-			}
 		}
 		for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS; k++) {
 			MTLVertexBufferLayoutDescriptor *l =
@@ -2490,91 +2336,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			shape.vertex_layout[k].step_function = (unsigned)[l stepFunction];
 			shape.vertex_layout[k].step_rate = (unsigned)[l stepRate];
 		}
-		if (configured > 0) {
-			rw_print("this pipeline's vertex descriptor configures %u "
-			         "attribute%s, the highest from buffer index %u\n", configured,
-			         configured == 1 ? "" : "s", highest);
-			/* (hakios, metal drill) the attributes themselves, the first few pipelines only */
-			{
-				/*
-				 * (hakios, metal 225) Raised from 12 to 64: the pipelines that matter for the
-				 * rim (the vibrancy material's 48-vertex triangles) are created when Control
-				 * Center first opens, long after the first twelve.
-				 */
-				static unsigned told;
-				if (told < 64) {
-					char line[400];
-					int at = 0;
-
-					told++;
-					at += snprintf(line + at, sizeof(line) - at, "drawable: vertex attributes");
-					for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES && at < 320; i++) {
-						MTLVertexAttributeDescriptor *a =
-						    [[vd attributes] objectAtIndexedSubscript:i];
-						if (a == nil || (unsigned)[a format] == 0)
-							continue;
-						at += snprintf(line + at, sizeof(line) - at,
-						    "; %u: fmt %u offset %u buffer %u", i, (unsigned)[a format],
-						    (unsigned)[a offset], (unsigned)[a bufferIndex]);
-					}
-					for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS && at < 360; k++) {
-						MTLVertexBufferLayoutDescriptor *l =
-						    [[vd layouts] objectAtIndexedSubscript:k];
-						if (l == nil || (unsigned)[l stride] == 0)
-							continue;
-						at += snprintf(line + at, sizeof(line) - at,
-						    "; layout %u stride %u step %u", k, (unsigned)[l stride],
-						    (unsigned)[l stepFunction]);
-					}
-					snprintf(line + at, sizeof(line) - at, "\n");
-					rw_print("%s", line);
-				}
-			}
-		}
 	}
 
-	/*
-	 * (hakios, metal 262) Every Bvcm pipeline's vertex descriptor, however many pipelines
-	 * came before it. fixed_vert_lph_spc takes position at attribute 0, two texcoords at 1
-	 * and 2 (both marked unused) and colour at 3, and metal 260 showed the colour arriving
-	 * as texture coordinates -- so the offsets and stride CA configured are what to see.
-	 */
-	{
-		NSString *plabel = [descriptor label];
-
-		if (plabel != nil && strstr([plabel UTF8String], "Bvcm") != NULL) {
-			static unsigned vtold;
-
-			if (vtold < 24 && vd != nil) {
-				char line[400];
-				int at = 0;
-
-				vtold++;
-				at += snprintf(line + at, sizeof(line) - at, "bvcm vertex %s:",
-				               [plabel UTF8String]);
-				for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES && at < 300; i++) {
-					MTLVertexAttributeDescriptor *a =
-					    [[vd attributes] objectAtIndexedSubscript:i];
-					if (a == nil || (unsigned)[a format] == 0)
-						continue;
-					at += snprintf(line + at, sizeof(line) - at,
-					    "; a%u fmt %u off %u buf %u", i, (unsigned)[a format],
-					    (unsigned)[a offset], (unsigned)[a bufferIndex]);
-				}
-				for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS && at < 350; k++) {
-					MTLVertexBufferLayoutDescriptor *l =
-					    [[vd layouts] objectAtIndexedSubscript:k];
-					if (l == nil || (unsigned)[l stride] == 0)
-						continue;
-					at += snprintf(line + at, sizeof(line) - at,
-					    "; l%u stride %u step %u", k, (unsigned)[l stride],
-					    (unsigned)[l stepFunction]);
-				}
-				snprintf(line + at, sizeof(line) - at, "\n");
-				rw_print("%s", line);
-			}
-		}
-	}
 	char why[512] = { 0 };
 	struct rwa_render_info info = { 0 };
 	rw_trace("pipeline: render_create begin (%s / %s)",
@@ -2625,13 +2388,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * vertex layout existed, and that number had to be counted by hand. */
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
-	}
-	/* and what the library made of it, in GALLIUM's bits: for any mask but All, None,
-	 * green|blue and red|alpha these nibbles must DIFFER from the writeMask printed
-	 * above, because the two enumerations number their channels in opposite directions.
-	 * A log where 0xe went in and 0xe came back is a log saying nothing reversed them. */
-	if (shape.color_count > 0) {
-		rw_blend_result(info.blend_enabled_mask, info.color_write_masks);
 	}
 	{
 		HakiosMetalRenderPipeline *pipe =
@@ -3479,7 +3235,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	if (_gpu == IO_OBJECT_NULL && mesa.texture_from_surface != NULL && surface_id != NULL &&
 	    surface_row_bytes != NULL) {
 		static uint32_t (*surface_fourcc)(void *);
-		static size_t (*surface_width)(void *), (*surface_height)(void *);
 		static void *(*base_of)(void *);
 		static void *(*base_of_plane)(void *, size_t);
 		uint32_t id = surface_id(s);
@@ -3489,8 +3244,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 		if (surface_fourcc == NULL) {
 			surface_fourcc = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
-			surface_width = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
-			surface_height = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
 			base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
 			base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
 									 "IOSurfaceGetBaseAddressOfPlane");
@@ -3528,10 +3281,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 								    (uintptr_t)surface_base);
 					}
 				}
-				rw_print("drawable: the surface is biplanar YUV (%c%c%c%c), plane %lu: format %u "
-					 "at offset %u, %u bytes a row\n",
-					 (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
-					 (char)fourcc, (unsigned long)p, shape.pixel_format, offset, (unsigned)row);
 				break;
 			}
 			if (!yuv_surface) {
@@ -3551,22 +3300,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				for (size_t k = 0; k < sizeof(by_surface) / sizeof(by_surface[0]); k++) {
 					if (fourcc == by_surface[k].fourcc &&
 					    shape.pixel_format != by_surface[k].format) {
-						rw_print("drawable: the descriptor says format %u and the surface is "
-							 "(%c%c%c%c); the surface's %s is used\n", shape.pixel_format,
-							 (char)(fourcc >> 24), (char)(fourcc >> 16),
-							 (char)(fourcc >> 8), (char)fourcc, by_surface[k].what);
 						shape.pixel_format = by_surface[k].format;
 						break;
 					}
 				}
 			}
-		}
-		if (surface_width != NULL) {
-			rw_print("drawable: <%s> format %u, %ux%u, type %u, usage %#x; surface %u: '%c%c%c%c' "
-				 "%zux%zu, %zu bytes a row\n", object_getClassName(d), (unsigned)[d pixelFormat],
-				 (unsigned)[d width], (unsigned)[d height], (unsigned)[d textureType],
-				 (unsigned)[d usage], id, (char)(fourcc >> 24), (char)(fourcc >> 16),
-				 (char)(fourcc >> 8), (char)fourcc, surface_width(s), surface_height(s), row);
 		}
 		texture = mesa.texture_from_surface(_mesa, &shape, (int)id, offset, (unsigned)row, why,
 						    sizeof(why));
@@ -3600,8 +3338,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		size_t row = 0;
 
 		if ((usage & 0x6) == 0) {
-			unsigned the_id = surface_id != NULL ? surface_id(s) : 0;
-			static unsigned copy_told;
 
 			if (base_of == NULL) {
 				base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
@@ -3634,102 +3370,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 						copy = NULL;
 					}
 				}
-				if (copy != NULL) {
-					if (copy_told < 24) {
-						const unsigned char *b = (const unsigned char *) base;
-						size_t nbytes = row * (size_t) shape.height;
-						unsigned long nz = 0, sum = 0;
-						size_t i, first = 0;
-
-						for (i = 0; i < nbytes; i++) {
-							unsigned char c = b[i];
-
-							sum += c;
-							if (c != 0) {
-								if (nz == 0 && i + 1 < nbytes)
-									first = i;
-								nz++;
-							}
-						}
-						copy_told++;
-						rw_print("copy: surface %u %ux%u fmt %u row %zu base %p: "
-							 "nonzero %lu of %zu, sum %lu; first pair @%zu: "
-							 "%02x %02x\n",
-							 the_id, shape.width, shape.height, shape.pixel_format,
-							 row, base, nz, nbytes, sum, first,
-							 first + 1 < nbytes ? b[first] : 0,
-							 first + 1 < nbytes ? b[first + 1] : 0);
-						/* (hakios, metal 188) IS THE MASK EDGE A RAMP OR A STIPPLE?
-						 * The rims the panel should not show are a white plate under a
-						 * module seen through that module's mask; the plate shows through
-						 * in dashes, so the question is whether the mask's own edge holds
-						 * coverage values between 0 and 255 or only 0 and 255. A ramp is a
-						 * mask drawn with antialiasing and the dither is added later; a
-						 * stipple means the dither is already baked into the mask and the
-						 * draw that wrote it is the one to fix.
-						 */
-						{
-							unsigned long h[7] = { 0 };
-							size_t hy;
-
-							for (hy = 0; hy < shape.height; hy++) {
-								const unsigned char *r = b + hy * row;
-								size_t hx;
-
-								for (hx = 0; hx < shape.width; hx++) {
-									unsigned v = r[hx * 2] > r[hx * 2 + 1]
-									                ? r[hx * 2] : r[hx * 2 + 1];
-
-									if (v == 0) h[0]++;
-									else if (v < 16) h[1]++;
-									else if (v < 64) h[2]++;
-									else if (v < 128) h[3]++;
-									else if (v < 192) h[4]++;
-									else if (v < 255) h[5]++;
-									else h[6]++;
-								}
-							}
-							rw_print("mask %u coverage: 0:%lu 1-15:%lu 16-63:%lu "
-							         "64-127:%lu 128-191:%lu 192-254:%lu 255:%lu\n",
-							         the_id, h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
-						}
-						/* (hakios, metal 155) what the mask holds, as text: 56 x 24 cells,
-						 * each the larger of its pixel's two bytes. A rounded rectangle
-						 * reads as a filled frame; a glyph reads as the glyph. */
-						{
-							static const char ramp[] = " .:-=+*#%@";
-							unsigned cols = 56, rows_of_art = 24, cx, ry;
-
-							rw_print("mask %u:\n", the_id);
-							for (ry = 0; ry < rows_of_art; ry++) {
-								char art[60];
-								size_t y = ((size_t) ry * shape.height +
-									    shape.height / 2) / rows_of_art;
-
-								for (cx = 0; cx < cols; cx++) {
-									size_t x = ((size_t) cx * shape.width +
-										    shape.width / 2) / cols;
-									size_t o = y * row + x * 2;
-									unsigned v = 0;
-
-									if (o + 1 < nbytes)
-										v = b[o] > b[o + 1] ? b[o] : b[o + 1];
-									art[cx] = ramp[v / 26];
-								}
-								art[cols] = '\0';
-								rw_print("|%s|\n", art);
-							}
-						}
-					}
-					RW_ONCE("a read-only surface's pitch is not one this GPU can fetch "
-						"from; its pixels were copied into a texture of this driver's "
-						"(read-only surfaces change only by being imported again)\n");
+				if (copy != NULL)
 					texture = copy;
-				} else if (copy_told < 24) {
-					copy_told++;
-					rw_print("copy: surface %u %ux%u fmt %u row %zu failed: %s\n",
-						 the_id, shape.width, shape.height, shape.pixel_format, row, why);
-				}
 			}
 		}
 		if (texture == NULL) {
@@ -7075,86 +6717,6 @@ done:
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
 		return;
-	}
-	/*
-	 * (hakios, metal 242) The first constant buffers the fragment stage is given, as
-	 * floats. metal 241 showed the coordinate is interpolated correctly, so a texture
-	 * coordinate that shears across a scroll must be computed from these numbers here.
-	 */
-	{
-		static unsigned bftold;
-		const uint8_t *raw = buffer != nil ? (const uint8_t *)[buffer contents] : NULL;
-
-		/*
-		 * (hakios, metal 249) The config buffer: 52 bytes at fragment buffer 0, whose
-		 * second byte is "layout". fixed_frag_lph_cpf takes the [[point_coord]] path when
-		 * layout == 2 and texcoord0A otherwise, and the point coordinate of a triangle is
-		 * undefined -- so if this byte is 2, that is the rim's cause, not a texture.
-		 */
-		if (raw != NULL && index == 0 && [buffer length] >= offset + 52) {
-			static unsigned cftold;
-
-			if (cftold < 12) {
-				cftold++;
-				rw_print("config[0]: layout %u texture_function %u blend %u dest %u "
-				         "image_count %u dest_index %u dest_count %u noise_width %u\n",
-				         raw[offset + 1], raw[offset + 2], raw[offset + 3],
-				         raw[offset + 4], raw[offset + 5], raw[offset + 6],
-				         raw[offset + 7], raw[offset + 8]);
-			}
-		}
-		if (raw != NULL && [buffer length] >= offset + 128 && bftold < 60) {
-			float *f = (float *) (raw + offset);
-
-			/*
-			 * (hakios, metal 247) 0.00782681 is about 1/127.8 and appears four times
-			 * beside the rectangles "466 1013" and "660 1013"; a texture coordinate scale
-			 * is the one number here that decides which texel an edge falls on. Zeroed to
-			 * test whether the travelling rim comes from it.
-			 */
-			for (unsigned k = 0; k < 32; k++)
-				if (f[k] == 0.00782681f)
-					f[k] = 0.0f;
-			bftold++;
-			rw_print("fragbuf[%lu] off %lu: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",
-			         (unsigned long) index, (unsigned long) offset,
-			         f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
-			         f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
-			rw_print("fragbuf[%lu] +16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",
-			         (unsigned long) index,
-			         f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23],
-			         f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31]);
-		}
-	}
-	/*
-	 * (hakios, metal 251) Which indices the fragment stage really binds, and how big
-	 * each is. metal 249 assumed the config sat at index 0 and printed nothing, so the
-	 * index is the thing to learn first.
-	 */
-	{
-		static unsigned bitold;
-
-		/*
-		 * (hakios, metal 252) No cap: metal 251's 24 were spent before backboardd ever
-		 * bound its material, which is why that log had none. The first bytes of a
-		 * 52-byte binding are printed too -- that shape is the FragmentShaderConfig.
-		 */
-		/*
-		 * (hakios, metal 253) Only the 52-byte binding, not the first 400 of everything:
-		 * 400 bindings pass in the first second, long before backboardd binds its
-		 * material, which is why metal 252 printed none of them either.
-		 */
-		if (buffer != nil && [buffer length] == 52 && bitold < 400) {
-			const uint8_t *b = (const uint8_t *) [buffer contents];
-
-			bitold++;
-			if (b != NULL) {
-				rw_print("config[%lu]: layout %u texture_function %u blend %u dest %u "
-				         "image_count %u dest_index %u dest_count %u noise_width %u\n",
-				         (unsigned long) index, b[0], b[1], b[2], b[3], b[4], b[5],
-				         b[6], b[7]);
-			}
-		}
 	}
 	_fragmentBuffers[index] = buffer;
 	_fragmentBufferOffsets[index] = offset;

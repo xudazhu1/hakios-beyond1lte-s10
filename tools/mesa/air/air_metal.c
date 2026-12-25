@@ -2806,9 +2806,6 @@ rwa_argbuf_encode_buffer(struct rwa_buffer *dest, size_t dest_offset, unsigned i
    return 0;
 }
 
-/* (hakios, metal 230) defined below, used by the argument-buffer encoder as well */
-static struct rwa_texture *flat167_texture(struct rwa_device *device);
-
 int
 rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                           struct rwa_texture *texture, char *why, size_t why_size)
@@ -2827,20 +2824,6 @@ rwa_argbuf_encode_texture(struct rwa_buffer *dest, size_t dest_offset, unsigned 
    if (texture->device != dest->device) {
       say(why, why_size, "the texture encoded at id %u belongs to another device", id);
       return -1;
-   }
-   /*
-    * (hakios, metal 230) The module's own backdrop, replaced here as well as in
-    * bind_stage. CoreAnimation's material pipeline takes its textures through an
-    * argument buffer, which bind_stage never sees, so a replacement made only there
-    * changes nothing -- which is what metal 227/229 showed.
-    */
-   if (texture->shape.width >= 160 && texture->shape.width <= 175 &&
-       texture->shape.height >= 360 && texture->shape.height <= 385 &&
-       texture->shape.pixel_format == 80) {
-      struct rwa_texture *flat = flat167_texture(dest->device);
-
-      if (flat != NULL)
-         texture = flat;
    }
    if (!e->slot[id].set)
       e->members++;
@@ -4077,33 +4060,6 @@ nodither_texture(struct rwa_device *device)
    return nodither_tex;
 }
 
-/* (hakios, metal 226) a 1 x 1 BGRA8 grey, for a module's own 167 x 371 backdrop */
-static struct rwa_texture *flat167_tex;
-
-static struct rwa_texture *
-flat167_texture(struct rwa_device *device)
-{
-   if (flat167_tex == NULL) {
-      struct rwa_texture_shape shape = {
-         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
-         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
-      char why[128] = { 0 };
-      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
-
-      if (t != NULL) {
-         const uint8_t px[4] = { 128, 128, 128, 255 };
-         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
-
-         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
-            rwa_texture_destroy(t);
-            t = NULL;
-         }
-      }
-      flat167_tex = t;
-   }
-   return flat167_tex;
-}
-
 /* (hakios, metal 222) a 1 x 1 BGRA8 grey, for the material's 1127 x 2378 backdrop */
 static struct rwa_texture *flatbig_tex;
 
@@ -4423,65 +4379,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             if (flat != NULL)
                t = flat;
          }
-         /*
-          * (hakios, metal 221) The vibrancy material binds a 32 x 32 BGRA8 table next to
-          * its 1127 x 2378 backdrop. A 32 px table repeated over a 1125 px panel is the
-          * period the strip's dashes were measured at, and a 2-D table explains the
-          * slope, so this replaces it with one grey texel: if the dashes are gone, the
-          * table was a dither and metal 190 simply missed it.
-          */
-         /*
-          * (hakios, metal 222) The 1127 x 2378 backdrop, replaced by one grey texel. The
-          * dashes were measured as the background colour showing through, so if this
-          * texture carries them the strip changes colour or vanishes entirely; if the
-          * strip survives a flat backdrop, it is the geometry's gaps and not the texels.
-          */
-         /*
-          * (hakios, metal 226) A module's own backdrop is 167 x 371 and the module is
-          * drawn larger than that, so its texels are magnified and a one-texel line
-          * lands between samples. Replacing it with one grey texel separates "the rim
-          * is in this texture" from "the rim is how this texture is sampled".
-          */
-         /*
-          * (hakios, metal 228) What the bind actually sees, for the sizes a module's own
-          * backdrop would have. metal 227 replaced 167 x 371 unconditionally and nothing
-          * changed, and Control Center is drawn during boot rather than when it is
-          * opened, so the condition -- not the timing -- has to be wrong.
-          */
-         if (t != NULL && t->shape.width >= 120 && t->shape.width <= 300 &&
-             t->shape.height >= 120 && t->shape.height <= 600) {
-            static unsigned sz_told;
-            static unsigned short sz_seen[24][3];
-            unsigned k;
-
-            for (k = 0; k < sz_told && k < 24; k++)
-               if (sz_seen[k][0] == (unsigned short)t->shape.width &&
-                   sz_seen[k][1] == (unsigned short)t->shape.height &&
-                   sz_seen[k][2] == (unsigned short)t->shape.pixel_format)
-                  break;
-            if (k == sz_told && sz_told < 24) {
-               sz_seen[sz_told][0] = (unsigned short)t->shape.width;
-               sz_seen[sz_told][1] = (unsigned short)t->shape.height;
-               sz_seen[sz_told][2] = (unsigned short)t->shape.pixel_format;
-               sz_told++;
-               fprintf(stderr, "air bind size %ux%u fmt %u\n", t->shape.width,
-                       t->shape.height, t->shape.pixel_format);
-            }
-         }
-         /*
-          * (hakios, metal 229) A range rather than 167 x 371 exactly, because metal 227's
-          * exact size replaced nothing and nothing changed -- either the shape this
-          * library keeps is rounded up from what the encoder reports, or the size belongs
-          * to another path. The format is still fixed at BGRA8.
-          */
-         if (t != NULL && t->shape.width >= 160 && t->shape.width <= 175 &&
-             t->shape.height >= 360 && t->shape.height <= 385 &&
-             t->shape.pixel_format == 80) {
-            struct rwa_texture *flat = flat167_texture(device);
-
-            if (flat != NULL)
-               t = flat;
-         }
          if (RWA_ENV("RWA_FLATBIG") && t != NULL &&
              t->shape.width == 1127 && t->shape.height == 2378 &&
              t->shape.pixel_format == 80) {
@@ -4497,16 +4394,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
             if (flat != NULL)
                t = flat;
-         }
-         /* (hakios, metal drill) once: what the fragment stage's texture slots came to */
-         if (stage == PIPE_SHADER_FRAGMENT) {
-            static unsigned told;
-            if (told < 1) {
-               told++;
-               fprintf(stderr, "air bind: fragment texture %u (%s) is %s\n", r->index,
-                       r->argbuf_set != ~0u ? "an argument buffer member" : "a direct binding",
-                       t != NULL ? "bound" : "NULL");
-            }
          }
          /* The view is made once and kept with the texture: a device has one context,
           * so a view of this texture is a view for every pipeline that will sample it.
