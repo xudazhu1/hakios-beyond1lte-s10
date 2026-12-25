@@ -244,14 +244,41 @@ static struct cluster {
 	uint32_t sat, stat_windows, reversals, sum_now, cooled;
 	uint32_t core_load[SCION_BIG_CORES];    /* the window's, busiest first */
 	uint64_t sum_sum;
-} clusters[2];
+} clusters[3];
+
+/*
+ * (gl1135) The S10 has three CPU clusters, and the ACPM's DVFS domains are cpucl0 = 2, cpucl1 = 3, cpucl2 = 4:
+ *   cpu 0-3  Cortex-A55  (MPIDR 0x000-0x003)  clusters[0] "lit"  index 2
+ *   cpu 4-5  Cortex-A75  (MPIDR 0x004-0x005)  clusters[2] "mid"  index 3
+ *   cpu 6-7  Exynos M4   (MPIDR 0x100-0x101)  clusters[1] "big"  index 4
+ * clusters[1] stays the big (M3/M4) slot every existing big path refers to; clusters[2] is the A75 middle cluster.
+ * (Before gl1135 clusters[0] took phys_id 0-5 (A55+A75) as one and clusters[1] (phys_id 0x100/0x101, M4) sent its
+ * requests to DVFS 3 = A75, so the M4s never left their 1378 MHz boot rate and measured 1377 forever.)
+ */
+static struct cluster *
+cluster_of_phys(uint32_t phys_id)
+{
+	if (((phys_id >> 8) & 0xff) != 0) {
+		return &clusters[1];    /* 0x100-0x101: the M4s */
+	}
+	if (phys_id >= 4) {
+		return &clusters[2];    /* 4-5: the A75s */
+	}
+	return &clusters[0];            /* 0-3: the A55s */
+}
 
 static const uint32_t lit_dt[] = {
 	1950000, 1794000, 1690000, 1456000, 1248000, 1053000, 949000, 832000, 715000, 598000, 455000,
 };
+/* Cortex-A75 (cpucl1), from the S10's exynos9820.dtsi cpucl1_opp_table (507..2314 MHz) */
+static const uint32_t mid_dt[] = {
+	2314000, 2210000, 2106000, 2002000, 1898000, 1794000, 1690000, 1586000, 1508000, 1404000, 1222000, 1066000,
+	962000, 845000, 754000, 650000, 507000,
+};
+/* Exynos M4 (cpucl2), from the S10's exynos9820.dtsi cpucl2_opp_table (520..2530 MHz enabled) */
 static const uint32_t big_dt[] = {
-	2886000, 2860000, 2704000, 2652000, 2496000, 2314000, 2106000, 2002000, 1924000, 1794000, 1690000, 1586000, 1469000,
-	1261000, 1170000, 1066000, 962000, 858000, 741000, 650000, 598000,
+	2530000, 2470000, 2340000, 2236000, 2080000, 1976000, 1820000, 1664000, 1560000, 1456000, 1378000, 1248000,
+	1144000, 1040000, 936000, 819000, 728000, 624000, 520000,
 };
 
 static uint32_t window_ms = 40, log_seconds = 1, target_load = TARGET_LOAD, down_windows = DOWN_WINDOWS;
@@ -552,7 +579,7 @@ ocp_on_m3(struct ocp_m3 *r)
 	int cpu = -1;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		if (((topology->cpus[i].phys_id >> 8) & 0xff) == clusters[1].affinity && ever_idle_cpu(i)) {
+		if (cluster_of_phys(topology->cpus[i].phys_id) == &clusters[1] && ever_idle_cpu(i)) {
 			cpu = (int)topology->cpus[i].cpu_id;
 			break;
 		}
@@ -948,7 +975,7 @@ ocpg_thread(void *arg __unused, wait_result_t wr __unused)
 	/* the first M3 the scheduler has (one that has been idle: the governor's measure() says so), ten seconds at most */
 	for (int tries = 0; tries < 100 && ocpg_cpu < 0; tries++) {
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			if (OCPG_CPU_CLUSTER(&topology->cpus[i]) == clusters[1].affinity && ever_idle_cpu(i)) {
+			if (cluster_of_phys(topology->cpus[i].phys_id) == &clusters[1] && ever_idle_cpu(i)) {
 				ocpg_cpu = (int)topology->cpus[i].cpu_id;
 				break;
 			}
@@ -1101,7 +1128,7 @@ big_held(struct cluster *c, uint32_t max)
 		if (!unlock_said) {
 			unlock_said = true;
 			say("cpufreq_gov: big: the 1794 MHz clip is off (cpufreq_gov_big_unlock=1): the OCP guard is NOT running; the "
-			    "ceiling is the online count's (%u kHz with %u on)\n", big_online_limit(c->online), c->online);
+			    "ceiling is the cluster's (%u kHz with %u on)\n", c->ceiling, c->online);
 		}
 		return max;
 	}
@@ -1221,7 +1248,11 @@ ceiling_now(struct cluster *c)
 			max = scion_limit(&scion_soc, big_cores);
 		}
 	} else if (c == &clusters[1]) {
-		max = MIN(max, ocp_on ? ocp_big_limit(big_busy(c)) : big_online_limit(c->online));
+		/* (gl1135) the M4s (cpucl2): the S10's own table goes to 2530 MHz with both cores online; the S9's online-count
+		 * limit (2314) does not apply. Only OCP (cpufreq_ocp=1, off by default) and missing temperatures clamp them. */
+		if (ocp_on) {
+			max = MIN(max, ocp_big_limit(big_busy(c)));
+		}
 		if (c->temp_mc == NOT_READ_MC) {
 			max = MIN(max, NO_TEMP_BIG_MAX);
 		}
@@ -1348,7 +1379,7 @@ ramp_raise(uint64_t now)
 static void
 boost(uint64_t now)
 {
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t floor = boost_floor(c, now);
 
@@ -1369,7 +1400,7 @@ boost(uint64_t now)
 static bool
 boost_due(uint64_t now)
 {
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct cluster *c = &clusters[i];
 
 		if (c->cur != 0 && c->online != 0 && boost_floor(c, now) > c->cur) {
@@ -1506,7 +1537,7 @@ measure_mhz(const struct cluster *c)
 	int cpu = -1;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		if (((topology->cpus[i].phys_id >> 8) & 0xff) == c->affinity && ever_idle_cpu(i)) {
+		if (cluster_of_phys(topology->cpus[i].phys_id) == c && ever_idle_cpu(i)) {
 			cpu = (int)topology->cpus[i].cpu_id;
 			break;
 		}
@@ -1539,12 +1570,13 @@ measure(uint64_t span)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 
-	clusters[0].load = clusters[1].load = 0;
-	clusters[0].online = clusters[1].online = 0;
-	clusters[0].sum_now = clusters[1].sum_now = 0;
+	for (int i = 0; i < 3; i++) {
+		clusters[i].load = 0;
+		clusters[i].online = 0;
+		clusters[i].sum_now = 0;
+	}
 	memset(clusters[1].core_load, 0, sizeof(clusters[1].core_load));
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		uint32_t aff = (topology->cpus[i].phys_id >> 8) & 0xff;
 		uint64_t idle = 0, busy;
 		struct cluster *c;
 
@@ -1556,7 +1588,7 @@ measure(uint64_t span)
 		if (idle != 0) {
 			ever_idle[i] = true;
 		}
-		c = aff == clusters[1].affinity ? &clusters[1] : (aff == clusters[0].affinity ? &clusters[0] : NULL);
+		c = cluster_of_phys(topology->cpus[i].phys_id);
 		if (c == NULL || !ever_idle[i]) {
 			continue;
 		}
@@ -1595,7 +1627,7 @@ cores_set(uint32_t cores, uint64_t now)
 		}
 	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-		if (((topology->cpus[i].phys_id >> 8) & 0xff) == b->affinity && ++m3 > cores) {
+		if (cluster_of_phys(topology->cpus[i].phys_id) == b && ++m3 > cores) {
 			mask &= ~(1u << topology->cpus[i].cpu_id);
 		}
 	}
@@ -1812,6 +1844,7 @@ stat_line(uint64_t seconds, uint64_t now, bool active)
 	}
 	residency(l, now);
 	residency(b, now);
+	residency(&clusters[2], now);
 	fingered = __atomic_exchange_n(&finger_time, 0, __ATOMIC_RELAXED);
 	since = __atomic_load_n(&finger_since, __ATOMIC_ACQUIRE);
 	if (since != 0 && __atomic_compare_exchange_n(&finger_since, &since, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -1832,7 +1865,7 @@ stat_line(uint64_t seconds, uint64_t now, bool active)
 	    to_us(fingered) / 1000, to_us(few_time + (big_cores < SCION_BIG_CORES ? now - few_since : 0)) / 1000, b->cooled + l->cooled);
 	few_time = 0;
 	few_since = now;
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct cluster *c = &clusters[i];
 
 		for (int r = 0; r < RES_BUCKETS; r++) {
@@ -1847,17 +1880,19 @@ stat_line(uint64_t seconds, uint64_t now, bool active)
 static void
 summary(uint64_t seconds)
 {
-	struct cluster *l = &clusters[0], *b = &clusters[1];
-	char tb[16], tl[16], ml[16], mb[16];
+	struct cluster *l = &clusters[0], *m = &clusters[2], *b = &clusters[1];
+	char tb[16], tl[16], ml[16], mm[16], mb[16];
 	uint32_t touches, frames, raises;
 	uint64_t now;
 	bool touched, framed;
 
 	l->measured = measure_mhz(l);
+	m->measured = measure_mhz(m);
 	b->measured = measure_mhz(b);
 	temp_text(tb, sizeof(tb), b->temp_mc);
 	temp_text(tl, sizeof(tl), l->temp_mc);
 	snprintf(ml, sizeof(ml), l->measured ? "%u" : "?", l->measured);
+	snprintf(mm, sizeof(mm), m->measured ? "%u" : "?", m->measured);
 	snprintf(mb, sizeof(mb), b->measured ? "%u" : "?", b->measured);
 	now = mach_absolute_time();
 	touched = boost_on(__atomic_load_n(&touch_last, __ATOMIC_ACQUIRE), boost_span, now);
@@ -1865,14 +1900,17 @@ summary(uint64_t seconds)
 	touches = __atomic_exchange_n(&touch_count, 0, __ATOMIC_RELAXED);
 	frames = __atomic_exchange_n(&frame_count, 0, __ATOMIC_RELAXED);
 	raises = __atomic_exchange_n(&boost_raises, 0, __ATOMIC_RELAXED);
-	say("cpufreq_gov: %llu s: lit %u MHz%s load %u%% (avg %u%%, %u online, %u max, measured %s) | big %u MHz%s load %u%% "
+	say("cpufreq_gov: %llu s: lit %u MHz%s load %u%% (avg %u%%, %u online, %u max, measured %s) | mid %u MHz%s load %u%% "
+	    "(avg %u%%, %u online, %u max, measured %s) | big %u MHz%s load %u%% "
 	    "(avg %u%%, %u online, %u max, measured %s) | temp big %s lit %s C | %u changes | boost: %u touch, %u frames, %u "
 	    "raised, %s\n", seconds, l->cur / 1000,
 	    l->asked ? " asked" : "", l->load, l->windows ? l->load_sum / l->windows : 0, l->online, ceiling_now(l) / 1000, ml,
-	    b->cur / 1000, b->asked ? " asked" : "", b->load, b->windows ? b->load_sum / b->windows : 0, b->online,
-	    ceiling_now(b) / 1000, mb, tb, tl, l->changes + b->changes, touches, frames, raises,
+	    m->cur / 1000, m->asked ? " asked" : "", m->load, m->windows ? m->load_sum / m->windows : 0, m->online,
+	    ceiling_now(m) / 1000, mm, b->cur / 1000, b->asked ? " asked" : "", b->load,
+	    b->windows ? b->load_sum / b->windows : 0, b->online, ceiling_now(b) / 1000, mb, tb, tl,
+	    l->changes + m->changes + b->changes, touches, frames, raises,
 	    touched && framed ? "touch and frames on" : touched ? "touch on" : framed ? "frames on" : "off");
-	l->load_sum = l->windows = b->load_sum = b->windows = 0;
+	l->load_sum = l->windows = m->load_sum = m->windows = b->load_sum = b->windows = 0;
 	stat_line(seconds, now, touches != 0 || frames != 0 || raises != 0);
 	ocpg_line(seconds);
 }
@@ -1884,6 +1922,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	log_every = second * log_seconds;
+	last_second = then - second;    /* (gl1135) read the temperatures in the first window: the M4s are not held to 1664 MHz waiting a second */
 	measure(1);     /* the idle times so far, and which cores have been idle: the first window starts here */
 	for (;;) {
 		uint64_t now, ns, deadline, span_ms;
@@ -1924,10 +1963,12 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			last_second = now;
 			cool(&clusters[0]);
 			cool(&clusters[1]);
+			cool(&clusters[2]);
 			ocp_poll();
 		}
 		decide(&clusters[0], now, (uint32_t)span_ms);
 		decide(&clusters[1], now, (uint32_t)span_ms);
+		decide(&clusters[2], now, (uint32_t)span_ms);
 		ramp_check(now);
 		if (log_seconds != 0 && now - last_log >= log_every) {
 			last_log = now;
@@ -1970,7 +2011,7 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 bool
 hakios_exynos_cpufreq_gov_start(void)
 {
-	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 2314000, big_min = 0;
+	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2530000, big_min = 0;
 	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
 	thread_t thread;
 
@@ -1986,6 +2027,8 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	(void)PE_parse_boot_argn("cpufreq_gov_lit_max", &lit_max, sizeof(lit_max));
 	(void)PE_parse_boot_argn("cpufreq_gov_lit_min", &lit_min, sizeof(lit_min));
+	(void)PE_parse_boot_argn("cpufreq_gov_mid_max", &mid_max, sizeof(mid_max));
+	(void)PE_parse_boot_argn("cpufreq_gov_mid_min", &mid_min, sizeof(mid_min));
 	(void)PE_parse_boot_argn("cpufreq_gov_big_max", &big_max, sizeof(big_max));
 	(void)PE_parse_boot_argn("cpufreq_gov_big_min", &big_min, sizeof(big_min));
 	(void)PE_parse_boot_argn("cpufreq_gov_acpm_temp", &acpm_temp, sizeof(acpm_temp));
@@ -2048,9 +2091,12 @@ hakios_exynos_cpufreq_gov_start(void)
 	clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1, .index = 2, .affinity = 0,
 		                        .control_mc = 76000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
-	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 1,
-		                        .control_mc = 83000, .dt_min = 650000, .dt_max = 2314000, .dt_levels = big_dt,
+	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
+		                        .control_mc = 83000, .dt_min = 520000, .dt_max = 2530000, .dt_levels = big_dt,
 		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
+	clusters[2] = (struct cluster){ .name = "mid", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 0,
+		                        .control_mc = 83000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
+		                        .n_dt_levels = sizeof(mid_dt) / sizeof(mid_dt[0]) };
 	value = 0;
 	if (PE_parse_boot_argn("cpufreq_ocp_regs", &value, sizeof(value)) && value != 0) {
 		/* retired: Samsung's 9810 kernel never touches these registers (CONFIG_EXYNOS_OCP off); here the first read never returned */
@@ -2092,24 +2138,34 @@ hakios_exynos_cpufreq_gov_start(void)
 	cluster_setup(&clusters[0], lit_max, lit_min, 1794000, 1053000);
 	/* (with OCP: up to the busy-count limits above, or cpufreq_gov_big_oc's) */
 	cluster_setup(&clusters[1], big_max, big_min,
-	    !ocp_on ? 1794000 : big_oc != 0 ? big_oc : MAX(big_single, MAX(big_dual, big_quad)), 650000);
+	    !ocp_on ? 2530000 : big_oc != 0 ? big_oc : MAX(big_single, MAX(big_dual, big_quad)), 650000);
+	cluster_setup(&clusters[2], mid_max, mid_min, 2314000, 650000);
 	if (big_oc != 0 && clusters[1].levels[level_at_most(&clusters[1], big_oc)] != big_oc) {
 		big_oc = clusters[1].levels[level_at_most(&clusters[1], big_oc)];
 	}
 	clusters[0].touch_khz = touch_lit;
 	clusters[1].touch_khz = touch_big;
 	clusters[1].frame_khz = frame_big;
+	clusters[2].touch_khz = touch_big;
+	clusters[2].frame_khz = frame_big;
 	clusters[0].scion_touch = scion_soc.lit_touch;
 	clusters[1].scion_touch = scion_soc.big_touch;
+	clusters[2].scion_touch = scion_soc.big_touch;
 	clusters[0].scion_safe = scion_soc.lit_safe;
 	clusters[1].scion_safe = scion_soc.big_safe;
+	clusters[2].scion_safe = scion_soc.big_safe;
 	clusters[1].burst = true;
+	clusters[2].burst = true;
 	clusters[0].res_khz[0] = clusters[0].res_khz[1] = clusters[0].res_khz[2] = clusters[0].res_khz[3] = 1053001;
-	clusters[1].res_khz[0] = 1261000;
-	clusters[1].res_khz[1] = 1469000;
-	clusters[1].res_khz[2] = 1794000;
-	clusters[1].res_khz[3] = 1794001;
-	for (int i = 0; i < 2; i++) {
+	clusters[1].res_khz[0] = 1378000;
+	clusters[1].res_khz[1] = 1664000;
+	clusters[1].res_khz[2] = 1976000;
+	clusters[1].res_khz[3] = 1976001;
+	clusters[2].res_khz[0] = 1222000;
+	clusters[2].res_khz[1] = 1586000;
+	clusters[2].res_khz[2] = 1794000;
+	clusters[2].res_khz[3] = 1794001;
+	for (int i = 0; i < 3; i++) {
 		struct cluster *c = &clusters[i];
 		uint32_t found = 0;
 		int e = hakios_acpm_dvfs_get(c->index, &found);
@@ -2124,7 +2180,7 @@ hakios_exynos_cpufreq_gov_start(void)
 			set_rate(c, c->levels[level_at_most(c, c->ceiling)], c->ceiling);
 		}
 	}
-	say("cpufreq_gov: every %u ms, the busiest core %u%% busy wanted, down after %u windows; cooling from %d C (big), %d C "
+	say("cpufreq_gov: every %u ms, the busiest core %u%% busy wanted, down after %u windows; cooling from %d C (big/mid), %d C "
 	    "(lit), the lowest level from %d C; a line every %u s\n", window_ms, target_load, down_windows,
 	    clusters[1].control_mc / 1000, clusters[0].control_mc / 1000, HOT_CUT_MC / 1000, log_seconds);
 	say("cpufreq_gov: boosts: touch big %u lit %u kHz for %u ms after the last finger event; frames big %u kHz while one "
