@@ -288,14 +288,32 @@ struct rwa_device {
     * the whole state, fused fragment descriptor included.
     */
    struct {
-      const void *dsa, *rast, *vs, *fs, *velem;
+      const void *blend, *dsa, *rast, *vs, *fs, *velem;
       unsigned stencil[2];
       bool stencil_valid;
+      struct pipe_viewport_state viewport;
+      bool viewport_valid;
+      struct pipe_scissor_state scissor;
+      bool scissor_valid;
       struct pipe_surface *colour[PIPE_MAX_COLOR_BUFS];
       unsigned colour_count;
       struct pipe_surface *depth;
       unsigned width, height;
       bool fb_valid;
+      bool vb_valid;
+      unsigned vb_count;
+      struct pipe_resource *vb_res[PIPE_MAX_ATTRIBS];
+      unsigned vb_off[PIPE_MAX_ATTRIBS];
+      struct {
+         bool valid[PIPE_MAX_CONSTANT_BUFFERS];
+         struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
+      } const_buf[PIPE_SHADER_TYPES];
+      struct {
+         unsigned num_views;
+         struct pipe_sampler_view *views[RWA_MAX_TEXTURES];
+         unsigned num_samplers;
+         void *samplers[RWA_MAX_TEXTURES];
+      } stage[PIPE_SHADER_TYPES];
    } bound;
 
    /* what the screen says about dispatching, read once (see rwa_device_open) */
@@ -868,6 +886,73 @@ fail:
    return NULL;
 }
 
+/* (gl1118) Forget one stage's cached sampler views / sampler states, releasing the context's
+ * hold on them first (softpipe's delete is a plain FREE; a context left holding the pointer
+ * would be a use-after-free). The cache is only updated after the pipe call succeeds here.
+ */
+static void
+rwa_forget_stage_views(struct rwa_device *device, enum pipe_shader_type stage)
+{
+   struct pipe_context *pipe = device->pipe;
+   unsigned n = device->bound.stage[stage].num_views;
+
+   if (n == 0)
+      return;
+   pipe->set_sampler_views(pipe, stage, 0, 0, n, false, NULL);
+   memset(device->bound.stage[stage].views, 0, sizeof(device->bound.stage[stage].views));
+   device->bound.stage[stage].num_views = 0;
+}
+
+static void
+rwa_forget_stage_samplers(struct rwa_device *device, enum pipe_shader_type stage)
+{
+   struct pipe_context *pipe = device->pipe;
+   unsigned n = device->bound.stage[stage].num_samplers;
+
+   if (n == 0)
+      return;
+   void *none[RWA_MAX_TEXTURES] = { 0 };
+   pipe->bind_sampler_states(pipe, stage, 0, n, none);
+   memset(device->bound.stage[stage].samplers, 0, sizeof(device->bound.stage[stage].samplers));
+   device->bound.stage[stage].num_samplers = 0;
+}
+
+static void
+rwa_forget_views_of(struct rwa_device *device, struct pipe_sampler_view *view)
+{
+   if (view == NULL)
+      return;
+   for (unsigned st = 0; st < PIPE_SHADER_TYPES; st++) {
+      bool mine = false;
+      for (unsigned i = 0; i < device->bound.stage[st].num_views; i++) {
+         if (device->bound.stage[st].views[i] == view) {
+            mine = true;
+            break;
+         }
+      }
+      if (mine)
+         rwa_forget_stage_views(device, (enum pipe_shader_type) st);
+   }
+}
+
+static void
+rwa_forget_samplers_of(struct rwa_device *device, void *cso)
+{
+   if (cso == NULL)
+      return;
+   for (unsigned st = 0; st < PIPE_SHADER_TYPES; st++) {
+      bool mine = false;
+      for (unsigned i = 0; i < device->bound.stage[st].num_samplers; i++) {
+         if (device->bound.stage[st].samplers[i] == cso) {
+            mine = true;
+            break;
+         }
+      }
+      if (mine)
+         rwa_forget_stage_samplers(device, (enum pipe_shader_type) st);
+   }
+}
+
 void
 rwa_device_close(struct rwa_device *device)
 {
@@ -875,6 +960,10 @@ rwa_device_close(struct rwa_device *device)
       return;
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
+   for (unsigned st = 0; st < PIPE_SHADER_TYPES; st++) {
+      rwa_forget_stage_views(device, (enum pipe_shader_type) st);
+      rwa_forget_stage_samplers(device, (enum pipe_shader_type) st);
+   }
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    device->pipe->destroy(device->pipe);
@@ -1850,14 +1939,14 @@ rwa_texture_destroy(struct rwa_texture *texture)
       return;
    RWA_LOCK(texture->device);
    argbuf_scrub(texture->device, NULL, texture, NULL);
-   /* The view first: it holds a reference of its own on the resource. Nothing has to
-    * be unbound here, because rwa_dispatch unbinds every texture it bound once its
-    * fence has come back -- a context left holding this would be holding freed memory
-    * the moment the last reference went, which is the same trap delete_compute_state
-    * below is about.
+   /* The view first: it holds a reference of its own on the resource. rwa_render_draw now
+    * leaves a stage's sampler views bound between draws (gl1118), so drop any cached hold on
+    * this view before destroying it.
     */
-   if (texture->view)
+   if (texture->view) {
+      rwa_forget_views_of(texture->device, texture->view);
       texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
+   }
    if (texture->surface) {
       struct rwa_device *device = texture->device;
       bool bound = device->bound.fb_valid && device->bound.depth == texture->surface;
@@ -2656,12 +2745,12 @@ rwa_sampler_destroy(struct rwa_sampler *sampler)
    if (!sampler)
       return;
    RWA_LOCK(sampler->device);
-   /* Nothing is unbound here: rwa_dispatch binds the samplers it needs and unbinds
-    * them once its fence has come back, so nothing of this is in the context now. It
-    * matters that it is not -- softpipe's delete_sampler_state is a plain FREE
-    * (sp_state_sampler.c), so a state deleted while bound leaves the context holding
-    * freed memory until something else is bound over it.
+   /* rwa_render_draw leaves a stage's samplers bound between draws (gl1118); clear any
+    * cached stage that still points at these states before they are freed, since softpipe's
+    * delete_sampler_state is a plain FREE (sp_state_sampler.c).
     */
+   rwa_forget_samplers_of(sampler->device, sampler->cso);
+   rwa_forget_samplers_of(sampler->device, sampler->cso_compare);
    argbuf_scrub(sampler->device, NULL, NULL, sampler);
    sampler->device->pipe->delete_sampler_state(sampler->device->pipe, sampler->cso);
    sampler->device->pipe->delete_sampler_state(sampler->device->pipe,
@@ -3460,9 +3549,11 @@ rwa_compute_destroy(struct rwa_compute *compute)
     * nothing of its own bound.
     */
    for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++)
-      if (compute->own_sampler[i])
+      if (compute->own_sampler[i]) {
+         rwa_forget_samplers_of(compute->device, compute->own_sampler[i]);
          compute->device->pipe->delete_sampler_state(compute->device->pipe,
                                                      compute->own_sampler[i]);
+      }
    ralloc_free(compute->mem_ctx);
    free(compute);
 }
@@ -4358,7 +4449,24 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
          }
-         pipe->set_constant_buffer(pipe, stage, r->index + device->ubo_base, false, &cb);
+         {
+            const unsigned slot = r->index + device->ubo_base;
+
+            if (slot >= PIPE_MAX_CONSTANT_BUFFERS) {
+               say(why, why_size, "%s binds a constant buffer at slot %u, past the %u ",
+                   name, slot, (unsigned) PIPE_MAX_CONSTANT_BUFFERS);
+               return -1;
+            }
+            if (!device->bound.const_buf[stage].valid[slot] ||
+                device->bound.const_buf[stage].cb[slot].buffer != cb.buffer ||
+                device->bound.const_buf[stage].cb[slot].buffer_offset != cb.buffer_offset ||
+                device->bound.const_buf[stage].cb[slot].buffer_size != cb.buffer_size ||
+                device->bound.const_buf[stage].cb[slot].user_buffer != cb.user_buffer) {
+               pipe->set_constant_buffer(pipe, stage, slot, false, &cb);
+               device->bound.const_buf[stage].valid[slot] = true;
+               device->bound.const_buf[stage].cb[slot] = cb;
+            }
+         }
          break;
       }
 
@@ -4510,12 +4618,66 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
    if (num_ssbo)
       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
-   if (num_views)
-      pipe->set_sampler_views(pipe, stage, 0, num_views, 0, false, views);
    if (num_images)
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
-   if (num_samplers)
-      pipe->bind_sampler_states(pipe, stage, 0, num_samplers, samplers);
+
+   /* (gl1118) The sampler views and sampler states are cached per stage: consecutive draws
+    * share most of them and Panfrost re-emits its texture/sampler descriptors whenever the
+    * setters are called, even with identical pointers. Trailing stale slots are unbound.
+    */
+   {
+      unsigned oldv = device->bound.stage[stage].num_views;
+      unsigned maxv = MAX2(oldv, num_views);
+      bool samev = true;
+
+      for (unsigned i = 0; i < maxv; i++) {
+         struct pipe_sampler_view *a = i < oldv ? device->bound.stage[stage].views[i] : NULL;
+         struct pipe_sampler_view *b = i < num_views ? views[i] : NULL;
+
+         if (a != b) {
+            samev = false;
+            break;
+         }
+      }
+      if (!samev) {
+         unsigned trailing = oldv > num_views ? oldv - num_views : 0;
+
+         pipe->set_sampler_views(pipe, stage, 0, num_views, trailing, false,
+                                 num_views ? views : NULL);
+         memset(device->bound.stage[stage].views, 0,
+                sizeof(device->bound.stage[stage].views));
+         for (unsigned i = 0; i < num_views; i++)
+            device->bound.stage[stage].views[i] = views[i];
+         device->bound.stage[stage].num_views = num_views;
+      }
+   }
+   {
+      unsigned olds = device->bound.stage[stage].num_samplers;
+      unsigned maxs = MAX2(olds, num_samplers);
+      bool sames = true;
+
+      for (unsigned i = 0; i < maxs; i++) {
+         void *a = i < olds ? device->bound.stage[stage].samplers[i] : NULL;
+         void *b = i < num_samplers ? samplers[i] : NULL;
+
+         if (a != b) {
+            sames = false;
+            break;
+         }
+      }
+      if (!sames) {
+         void *all[RWA_MAX_TEXTURES] = { 0 };
+
+         for (unsigned i = 0; i < num_samplers; i++)
+            all[i] = samplers[i];
+         pipe->bind_sampler_states(pipe, stage, 0, maxs, all);
+         memset(device->bound.stage[stage].samplers, 0,
+                sizeof(device->bound.stage[stage].samplers));
+         for (unsigned i = 0; i < num_samplers; i++)
+            device->bound.stage[stage].samplers[i] = samplers[i];
+         device->bound.stage[stage].num_samplers = num_samplers;
+      }
+   }
 
    bound->num_ssbo = num_ssbo;
    bound->num_views = num_views;
@@ -4524,25 +4686,20 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    return 0;
 }
 
-/* Take back the views, images and samplers once the fence is in, which is why it can be
- * done at all: the caller's next call may be rwa_texture_destroy or rwa_sampler_destroy,
- * and a Gallium context that still holds a sampler state is holding a pointer the next
- * delete_sampler_state frees -- softpipe's is a plain FREE (sp_state_sampler.c). The
- * buffers are left bound (see struct rwa_bound).
+/* Take back the views, images and samplers once the fence is in (compute dispatch; a render
+ * draw now keeps its views/samplers cached between draws and only clears images here).
+ * The cache forget helpers release the context's pointers before any destroy frees them.
  */
 static void
 unbind_stage(struct rwa_device *device, enum pipe_shader_type stage,
              const struct rwa_bound *bound)
 {
-   struct pipe_context *pipe = device->pipe;
    if (bound->num_views)
-      pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, false, NULL);
+      rwa_forget_stage_views(device, stage);
    if (bound->num_images)
-      pipe->set_shader_images(pipe, stage, 0, 0, bound->num_images, NULL);
-   if (bound->num_samplers) {
-      void *none[RWA_MAX_TEXTURES] = { 0 };
-      pipe->bind_sampler_states(pipe, stage, 0, bound->num_samplers, none);
-   }
+      device->pipe->set_shader_images(device->pipe, stage, 0, 0, bound->num_images, NULL);
+   if (bound->num_samplers)
+      rwa_forget_stage_samplers(device, stage);
 }
 
 int
@@ -5566,6 +5723,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
     * -- the same trap delete_compute_state is about.
     */
    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
+   state->device->bound.dsa = NULL;
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
    free(state);
 }
@@ -7520,22 +7678,27 @@ rwa_render_destroy(struct rwa_render *render)
     */
    if (render->vs_cso) {
       pipe->bind_vs_state(pipe, NULL);
+      render->device->bound.vs = NULL;
       pipe->delete_vs_state(pipe, render->vs_cso);
    }
    if (render->fs_cso) {
       pipe->bind_fs_state(pipe, NULL);
+      render->device->bound.fs = NULL;
       pipe->delete_fs_state(pipe, render->fs_cso);
    }
    if (render->blend) {
       pipe->bind_blend_state(pipe, NULL);
+      render->device->bound.blend = NULL;
       pipe->delete_blend_state(pipe, render->blend);
    }
    if (render->dsa) {
       pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+      render->device->bound.dsa = NULL;
       pipe->delete_depth_stencil_alpha_state(pipe, render->dsa);
    }
    if (render->rast) {
       pipe->bind_rasterizer_state(pipe, NULL);
+      render->device->bound.rast = NULL;
       pipe->delete_rasterizer_state(pipe, render->rast);
    }
    if (render->velem) {
@@ -7545,16 +7708,25 @@ rwa_render_destroy(struct rwa_render *render)
        */
       pipe->bind_vertex_elements_state(pipe, NULL);
       pipe->set_vertex_buffers(pipe, 0, NULL);
+      render->device->bound.velem = NULL;
+      render->device->bound.vb_valid = false;
+      render->device->bound.vb_count = 0;
+      memset(render->device->bound.vb_res, 0, sizeof(render->device->bound.vb_res));
+      memset(render->device->bound.vb_off, 0, sizeof(render->device->bound.vb_off));
       pipe->delete_vertex_elements_state(pipe, render->velem);
    }
    if (render->vbuf)
       pipe_resource_reference(&render->vbuf, NULL);
 
    for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++) {
-      if (render->frag_own_sampler[i])
+      if (render->frag_own_sampler[i]) {
+         rwa_forget_samplers_of(render->device, render->frag_own_sampler[i]);
          pipe->delete_sampler_state(pipe, render->frag_own_sampler[i]);
-      if (render->vert_own_sampler[i])
+      }
+      if (render->vert_own_sampler[i]) {
+         rwa_forget_samplers_of(render->device, render->vert_own_sampler[i]);
          pipe->delete_sampler_state(pipe, render->vert_own_sampler[i]);
+      }
    }
 
    ralloc_free(render->mem_ctx);
@@ -8178,7 +8350,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  draw->vertex_count, draw->color_count);
       }
    }
-   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+   {
+      struct pipe_viewport_state vp = {
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
        * here. Metal's render-target origin is the top left and its NDC y points up, so clip
        * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
@@ -8201,7 +8374,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
       .translate = { w / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
                      h / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
-                     znear } });
+                     znear } };
+      /* (gl1118) only hand the state back when it actually changed: Panfrost's viewport setter
+       * always marks PAN_DIRTY_VIEWPORT, which makes every draw re-emit its const-buffer block. */
+      if (!device->bound.viewport_valid ||
+          memcmp(&device->bound.viewport, &vp, sizeof(vp)) != 0) {
+         pipe->set_viewport_states(pipe, 0, 1, &vp);
+         device->bound.viewport = vp;
+         device->bound.viewport_valid = true;
+      }
+   }
    /* (hakios, air drill) and the scissor. Metal's default is the whole attachment, and the encoder names a
     * rectangle with -setScissorRect: -- which CoreAnimation uses for every damage rectangle it redraws. Ignoring
     * it painted a fill meant for one rectangle over the whole attachment, erasing the layers it was not
@@ -8224,25 +8406,58 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             sc.maxy = (unsigned) CLAMP(y + sh, 0, (int32_t) h);
          }
       }
-      pipe->set_scissor_states(pipe, 0, 1, &sc);
+      if (!device->bound.scissor_valid ||
+          memcmp(&device->bound.scissor, &sc, sizeof(sc)) != 0) {
+         pipe->set_scissor_states(pipe, 0, 1, &sc);
+         device->bound.scissor = sc;
+         device->bound.scissor_valid = true;
+      }
    }
 
-   pipe->bind_blend_state(pipe, render->blend);
+   if (device->bound.blend != render->blend) {
+      pipe->bind_blend_state(pipe, render->blend);
+      device->bound.blend = render->blend;
+   }
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
     */
-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
-                                                                  : render->dsa);
+   {
+      void *dsa = draw->depth_stencil ? draw->depth_stencil->cso : render->dsa;
+
+      if (device->bound.dsa != dsa) {
+         pipe->bind_depth_stencil_alpha_state(pipe, dsa);
+         device->bound.dsa = dsa;
+      }
+   }
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
     * width; Metal's is a uint32 and only those bits can match anything.
     */
-   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
-      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } });
-   pipe->bind_rasterizer_state(pipe, render->rast);
-   pipe->bind_vs_state(pipe, render->vs_cso);
-   pipe->bind_fs_state(pipe, render->fs_cso);
+   {
+      unsigned s0 = (unsigned) (draw->stencil_reference[0] & 0xff);
+      unsigned s1 = (unsigned) (draw->stencil_reference[1] & 0xff);
+
+      if (!device->bound.stencil_valid || device->bound.stencil[0] != s0 ||
+          device->bound.stencil[1] != s1) {
+         pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){
+            .ref_value = { (uint8_t) s0, (uint8_t) s1 } });
+         device->bound.stencil[0] = s0;
+         device->bound.stencil[1] = s1;
+         device->bound.stencil_valid = true;
+      }
+   }
+   if (device->bound.rast != render->rast) {
+      pipe->bind_rasterizer_state(pipe, render->rast);
+      device->bound.rast = render->rast;
+   }
+   if (device->bound.vs != render->vs_cso) {
+      pipe->bind_vs_state(pipe, render->vs_cso);
+      device->bound.vs = render->vs_cso;
+   }
+   if (device->bound.fs != render->fs_cso) {
+      pipe->bind_fs_state(pipe, render->fs_cso);
+      device->bound.fs = render->fs_cso;
+   }
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -8289,23 +8504,34 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * where the placeholder for a gated, unconfigured attribute reads this library's own
     * quad.
     */
-   struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+   struct pipe_resource *vb_res[PIPE_MAX_ATTRIBS] = { 0 };
+   unsigned vb_off[PIPE_MAX_ATTRIBS] = { 0 };
    unsigned nvb = 1;
    if (vst->count) {
       nvb = MIN2(vst->stream_count, (unsigned)PIPE_MAX_ATTRIBS);
       for (unsigned k = 0; k < nvb; k++) {
          if (k == RWA_MAX_VERTEX_BUFFERS) {
-            pipe_resource_reference(&vbs[k].buffer.resource, render->vbuf);
+            vb_res[k] = render->vbuf;
             continue;
          }
          if (!(vst->stream_mask & (1u << k)))
             continue;
          const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
-         vbs[k].buffer_offset = (unsigned)s->offset;
-         pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
+         vb_res[k] = s->buffer->res;
+         vb_off[k] = (unsigned)s->offset;
       }
    } else {
-      pipe_resource_reference(&vbs[0].buffer.resource, render->vbuf);
+      vb_res[0] = render->vbuf;
+   }
+   bool vb_same = device->bound.vb_valid && device->bound.vb_count == nvb;
+   if (vb_same) {
+      for (unsigned k = 0; k < nvb; k++) {
+         if (device->bound.vb_res[k] != vb_res[k] ||
+             device->bound.vb_off[k] != vb_off[k]) {
+            vb_same = false;
+            break;
+         }
+      }
    }
    /* Elements first, buffers second, which is the order p_context.h requires of a
     * frontend: "Frontends MUST call set_vertex_buffers after bind_vertex_elements_state
@@ -8313,8 +8539,28 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
     * other order worked; it worked by permission and not by contract.
     */
-   pipe->bind_vertex_elements_state(pipe, render->velem);
-   pipe->set_vertex_buffers(pipe, nvb, vbs);
+   if (device->bound.velem != render->velem) {
+      pipe->bind_vertex_elements_state(pipe, render->velem);
+      device->bound.velem = render->velem;
+   }
+   if (!vb_same) {
+      struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+
+      for (unsigned k = 0; k < nvb; k++) {
+         vbs[k].buffer_offset = vb_off[k];
+         if (vb_res[k])
+            pipe_resource_reference(&vbs[k].buffer.resource, vb_res[k]);
+      }
+      pipe->set_vertex_buffers(pipe, nvb, vbs);
+      memset(device->bound.vb_res, 0, sizeof(device->bound.vb_res));
+      memset(device->bound.vb_off, 0, sizeof(device->bound.vb_off));
+      for (unsigned k = 0; k < nvb; k++) {
+         device->bound.vb_res[k] = vb_res[k];
+         device->bound.vb_off[k] = vb_off[k];
+      }
+      device->bound.vb_count = nvb;
+      device->bound.vb_valid = true;
+   }
    rwa_trace("draw: vertex buffers bound (%u)", nvb);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
@@ -8920,9 +9166,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
 unbind:
    rwa_trace("draw: unbind (rc %d)", rc);
-   unbind_stage(device, PIPE_SHADER_FRAGMENT, &fbound);
-   if (!render->generated_vertex)
-      unbind_stage(device, PIPE_SHADER_VERTEX, &vbound);
+   /* (gl1118) The sampler views and sampler states stay bound for the next draw and are
+    * cached per stage; only shader images (which the context does not own a reference to)
+    * are taken back here. A texture/sampler being destroyed clears its cached slots first.
+    */
+   if (fbound.num_images)
+      pipe->set_shader_images(pipe, PIPE_SHADER_FRAGMENT, 0, 0, fbound.num_images, NULL);
+   if (!render->generated_vertex && vbound.num_images)
+      pipe->set_shader_images(pipe, PIPE_SHADER_VERTEX, 0, 0, vbound.num_images, NULL);
    /* The framebuffer is released before the surfaces are destroyed, and both before the
     * caller's next call, which may be rwa_texture_destroy on one of these attachments:
     * a context still holding a surface of a freed resource is the same trap as a bound
