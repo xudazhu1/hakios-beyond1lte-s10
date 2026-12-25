@@ -102,6 +102,27 @@ csay(const char *format, ...)
 	}
 }
 
+/* (hakios, gl1134) touch_lat diagnostics: say() has been compiled out since gl884 (restoring it
+ * made SpringBoard fail to come up). These two lines go to say_fd directly, so watch_main_loop()'s
+ * "tl: a WOKE COMMIT DONE CPU_US" and stall_say()'s "tl: t MS stack" are actually written. */
+static void
+tl_say(const char *format, ...)
+{
+	char line[2048];
+	va_list ap;
+	int n;
+
+	va_start(ap, format);
+	n = vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	if (n > 0) {
+		if (n > (int)sizeof(line) - 1) {
+			n = (int)sizeof(line) - 1;
+		}
+		(void)write(say_fd, line, (size_t)n);
+	}
+}
+
 /*
  * Boot-arg touch_lat=1: a line for every turn of SpringBoard's main run loop -- when it woke up (a
  * touch, a timer, the display link ...), when CoreAnimation's commit of what that turn changed
@@ -142,7 +163,7 @@ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activit
 	} else if (activity == kCFRunLoopBeforeWaiting && info == NULL) {
 		commit_began = now_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && main_woke != 0) {
-		say("tl: a %llu %llu %llu %llu\n", main_woke, commit_began, now_us(), thread_cpu_us() - main_cpu_woke);
+		tl_say("tl: a %llu %llu %llu %llu\n", main_woke, commit_began, now_us(), thread_cpu_us() - main_cpu_woke);
 		main_woke = 0;
 		turn_began = 0;
 	}
@@ -198,7 +219,7 @@ stall_say(thread_t thread, uint64_t ms)
 			at += snprintf(line + at, sizeof(line) - at, " %#lx", pcs[i]);
 		}
 	}
-	say("%s\n", line);
+	tl_say("%s\n", line);
 }
 
 static void *
