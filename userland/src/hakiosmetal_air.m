@@ -509,6 +509,65 @@ rw_print(const char *fmt, ...)
 	fflush(stdout);
 }
 
+/* (hakios, air drill, gl1123) Where the render thread's other milliseconds go: the Metal
+ * plugin's own entry points, timed every 250 ms when RWA_TIME is set (mtl_time=1). */
+struct air_plugin_stat {
+	unsigned long n;
+	unsigned long long sum_ns, max_ns;
+};
+
+static int
+air_plugin_time_on(void)
+{
+	return RWA_ENV("RWA_TIME");
+}
+
+static unsigned long long
+air_plugin_ns(const struct timespec *a, const struct timespec *b)
+{
+	return (unsigned long long) (b->tv_sec - a->tv_sec) * 1000000000ull +
+	       (unsigned long long) (b->tv_nsec - a->tv_nsec);
+}
+
+static void
+air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
+{
+	st->n++;
+	st->sum_ns += ns;
+	if (ns > st->max_ns)
+		st->max_ns = ns;
+}
+
+static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record;
+static struct timespec ap_last;
+
+static void
+air_plugin_tick(void)
+{
+	struct timespec now;
+
+	if (!air_plugin_time_on())
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (ap_last.tv_sec == 0) {
+		ap_last = now;
+		return;
+	}
+	if (air_plugin_ns(&ap_last, &now) < 250000000ull)
+		return;
+	ap_last = now;
+	if (ap_commit.n != 0) {
+		rw_print("air plugin: %lu commits, commit avg/max %llu/%llu us, runDraw avg/max %llu/%llu us, "
+		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, record %lu calls avg/max %llu/%llu us\n",
+		         ap_commit.n, ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
+		         ap_run.n ? ap_run.sum_ns / ap_run.n / 1000 : 0, ap_run.max_ns / 1000,
+		         ap_wait.n ? ap_wait.sum_ns / ap_wait.n / 1000 : 0, ap_wait.max_ns / 1000,
+		         ap_submit.n ? ap_submit.sum_ns / ap_submit.n / 1000 : 0, ap_submit.max_ns / 1000,
+		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000);
+	}
+	ap_commit = ap_run = ap_wait = ap_submit = ap_record = (struct air_plugin_stat) { 0 };
+}
+
 /* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
  * crash loop with no backtrace is located by the last numbered line, so both sides count in one
  * sequence and every step around the calls into the library says so. The line goes into the
@@ -5006,8 +5065,11 @@ enum {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
+	struct timespec pt_commit0, pt0, pt1;
 
 	_status = RW_CB_COMMITTED;
+	if (air_plugin_time_on())
+		clock_gettime(CLOCK_MONOTONIC, &pt_commit0);
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
 	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
@@ -5117,8 +5179,14 @@ enum {
 	for (HakiosMetalWork *work in run) {
 		if (work->render != nil) {
 			rw_trace("commit: draw work");
+			if (air_plugin_time_on())
+				clock_gettime(CLOCK_MONOTONIC, &pt0);
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
+			}
+			if (air_plugin_time_on()) {
+				clock_gettime(CLOCK_MONOTONIC, &pt1);
+				air_plugin_add(&ap_run, air_plugin_ns(&pt0, &pt1));
 			}
 			rw_trace("commit: draw work done");
 			continue;
@@ -5187,14 +5255,26 @@ enum {
 		 * that previous frame has left the completion thread, then hand this one to the
 		 * GPU without waiting for it; the completion thread waits for it next. */
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
+		if (air_plugin_time_on())
+			clock_gettime(CLOCK_MONOTONIC, &pt0);
 		[dev hakiosWaitFenceIdle];
+		if (air_plugin_time_on()) {
+			clock_gettime(CLOCK_MONOTONIC, &pt1);
+			air_plugin_add(&ap_wait, air_plugin_ns(&pt0, &pt1));
+		}
 		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
 			[self failWith:"the GPU did not finish the previous frame"];
 			goto done;
 		}
+		if (air_plugin_time_on())
+			clock_gettime(CLOCK_MONOTONIC, &pt0);
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			goto done;
+		}
+		if (air_plugin_time_on()) {
+			clock_gettime(CLOCK_MONOTONIC, &pt1);
+			air_plugin_add(&ap_submit, air_plugin_ns(&pt0, &pt1));
 		}
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
@@ -5437,6 +5517,11 @@ done:
 		[self hakiosDeliverHandlers];
 	}
 	rw_trace("commit: handlers delivered");
+	if (air_plugin_time_on()) {
+		clock_gettime(CLOCK_MONOTONIC, &pt1);
+		air_plugin_add(&ap_commit, air_plugin_ns(&pt_commit0, &pt1));
+		air_plugin_tick();
+	}
 }
 
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
@@ -6841,8 +6926,12 @@ done:
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
+	struct timespec pt0;
+	int pt_on = air_plugin_time_on();
 	HakiosMetalWork *work = [[HakiosMetalWork alloc] init];
 
+	if (pt_on)
+		clock_gettime(CLOCK_MONOTONIC, &pt0);
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
 		rw_print("this draw has %s and is dropped\n",
 		         _pipeline == nil ? "no pipeline state" : "nothing to draw into");
@@ -6938,6 +7027,12 @@ done:
 		work->samplers[i] = _fragmentSamplers[i];
 	}
 	[_commandBuffer recordWork:work];
+	if (pt_on) {
+		struct timespec pt1;
+
+		clock_gettime(CLOCK_MONOTONIC, &pt1);
+		air_plugin_add(&ap_record, air_plugin_ns(&pt0, &pt1));
+	}
 	[work release];
 }
 
