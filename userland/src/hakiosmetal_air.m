@@ -509,8 +509,8 @@ rw_print(const char *fmt, ...)
 	fflush(stdout);
 }
 
-/* (hakios, air drill, gl1123) Where the render thread's other milliseconds go: the Metal
- * plugin's own entry points, timed every 250 ms when RWA_TIME is set (mtl_time=1). */
+/* (hakios, air drill, gl1123/gl1124) Where the render thread's other milliseconds go: the Metal
+ * plugin's own entry points, timed once a second when RWA_TIME is set (mtl_time=1). */
 struct air_plugin_stat {
 	unsigned long n;
 	unsigned long long sum_ns, max_ns;
@@ -553,7 +553,7 @@ air_plugin_tick(void)
 		ap_last = now;
 		return;
 	}
-	if (air_plugin_ns(&ap_last, &now) < 250000000ull)
+	if (air_plugin_ns(&ap_last, &now) < 1000000000ull)
 		return;
 	ap_last = now;
 	if (ap_commit.n != 0) {
