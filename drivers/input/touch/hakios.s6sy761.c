@@ -35,7 +35,7 @@
 
 /* ---- where things are ---- */
 #define ALIVE_PA                EXYNOS_GPIO_ALIVE_PA
-#define GPA1                    0x040
+#define GPA1                    EXYNOS_GPIO_ALIVE_GPA1  /* (gl1142) S10: +0x020; the S9's +0x040 is GPA2 on the S10 */
 #define IRQ_PIN                 0
 #define CHIP                    0x48
 
@@ -46,7 +46,7 @@
  *   CMU_PERIC0         0x10400000   gates +0x2018, +0x206C, +0x20DC, +0x20E0 (bit 20 manual, bit 21 on), Q-channel
  *                                   +0x3038 (bits 0-1); the IP clock's divider +0x1810 [3:0] (of 400 MHz) and mux +0x120
  *   PERIC0 GPIO        0x10430020   gpp1: pins 4 (SCL) and 5 (SDA), function 2
- *   the touch's IRQ    0x14050044   gpa1 pin 0 of the ALIVE block, low while the chip has events
+ *   the touch's IRQ    0x15850024   gpa1 pin 0 of the ALIVE block (+0x020), low while the chip has events
  */
 static struct hakios_hsi2c bus = {
 	.name = "s6sy761",
@@ -154,7 +154,6 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 static uint32_t trace_left;
 /* touch_lat=1: "tl: c before US seen US read US" for every report read (tools/latency.py, as goodix does) */
 static uint32_t latency;
-static uint32_t diag_reads;             /* (gl1141) temporary: first reads' bytes, to see why the IRQ stays low */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
 static uint64_t
@@ -262,18 +261,8 @@ read_events(void)
 {
 	uint8_t one[EVENT_SIZE], rest[EVENT_SIZE * EVENTS_MOST];
 	uint32_t left;
-	int e;
 
-	e = chip_read(CMD_ONE_EVENT, one, sizeof(one));
-	if (e != 0) {
-		e = chip_read(CMD_ONE_EVENT, one, sizeof(one));
-	}
-	if (latency && diag_reads < 8) {
-		diag_reads++;
-		say("s6sy761: diag read %u: e=%d one %02x %02x %02x %02x %02x %02x %02x %02x left %u\n", diag_reads, e, one[0],
-		    one[1], one[2], one[3], one[4], one[5], one[6], one[7], one[7] & 0x1f);
-	}
-	if (e != 0 || one[0] == 0) {
+	if ((chip_read(CMD_ONE_EVENT, one, sizeof(one)) != 0 && chip_read(CMD_ONE_EVENT, one, sizeof(one)) != 0) || one[0] == 0) {
 		return;
 	}
 	handle_event(one);
@@ -482,30 +471,17 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 	/* up to four rounds of reads per tick while the pin is low */
 	{
 		uint64_t before = 0;
-		uint32_t diag_looks = 0;
 
 		for (unsigned tick = 1;; tick++) {
 			uint64_t looked = micros_now(), read_at;
 			bool low = irq_low();
 
-			if (low && latency && diag_looks < 6) {
-				diag_looks++;
-				say("s6sy761: diag look %u: before %llu seen %llu irq %d CON %x PUD %x\n", diag_looks, before, looked,
-				    low, rd(alive, GPA1) & 0xf, rd(alive, GPA1 + 8) & 0xf);
-			}
 			for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
 				read_events();
 			}
 			if (low && latency) {
 				read_at = micros_now();
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
-				if (diag_looks != 0 && diag_looks <= 6) {
-					say("s6sy761: diag look %u: after read irq %d\n", diag_looks, irq_low());
-					if (irq_low()) {
-						(void)chip_write(CMD_CLEAR_EVENTS, NULL, 0);
-						say("s6sy761: diag look %u: after clear irq %d\n", diag_looks, irq_low());
-					}
-				}
 			}
 			before = looked;
 			if (tick % MINUTE_TICKS == 0) {
