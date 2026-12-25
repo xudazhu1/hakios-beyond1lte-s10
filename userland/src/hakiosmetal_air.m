@@ -538,8 +538,15 @@ air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
 		st->max_ns = ns;
 }
 
-static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record;
+static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record, ap_state, ap_encoder;
 static struct timespec ap_last;
+
+/* (hakios, gl1128) CA encode-side calls the plugin sees outside -commit: the set* bindings and
+ * the render encoder creation. */
+#define AP_TIME_DECL() struct timespec _apt0, _apt1; int _apt_on = air_plugin_time_on()
+#define AP_TIME_START() do { if (_apt_on) clock_gettime(CLOCK_MONOTONIC, &_apt0); } while (0)
+#define AP_TIME_STOP() do { if (_apt_on) { clock_gettime(CLOCK_MONOTONIC, &_apt1); \
+	air_plugin_add(&ap_state, air_plugin_ns(&_apt0, &_apt1)); } } while (0)
 
 static void
 air_plugin_tick(void)
@@ -558,14 +565,18 @@ air_plugin_tick(void)
 	ap_last = now;
 	if (ap_commit.n != 0) {
 		rw_print("air plugin: %lu commits, commit avg/max %llu/%llu us, runDraw avg/max %llu/%llu us, "
-		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, record %lu calls avg/max %llu/%llu us\n",
+		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, record %lu calls avg/max %llu/%llu us, "
+		         "state %lu calls avg/max %llu/%llu us, encoder %lu calls avg/max %llu/%llu us\n",
 		         ap_commit.n, ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
 		         ap_run.n ? ap_run.sum_ns / ap_run.n / 1000 : 0, ap_run.max_ns / 1000,
 		         ap_wait.n ? ap_wait.sum_ns / ap_wait.n / 1000 : 0, ap_wait.max_ns / 1000,
 		         ap_submit.n ? ap_submit.sum_ns / ap_submit.n / 1000 : 0, ap_submit.max_ns / 1000,
-		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000);
+		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000,
+		         ap_state.n, ap_state.n ? ap_state.sum_ns / ap_state.n / 1000 : 0, ap_state.max_ns / 1000,
+		         ap_encoder.n, ap_encoder.n ? ap_encoder.sum_ns / ap_encoder.n / 1000 : 0, ap_encoder.max_ns / 1000);
 	}
-	ap_commit = ap_run = ap_wait = ap_submit = ap_record = (struct air_plugin_stat) { 0 };
+	ap_commit = ap_run = ap_wait = ap_submit = ap_record = ap_state = ap_encoder =
+	    (struct air_plugin_stat) { 0 };
 }
 
 /* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
@@ -5007,13 +5018,24 @@ enum {
 
 - (id)renderCommandEncoderWithDescriptor:(id)descriptor
 {
+	struct timespec pt0, pt1;
+	int on = air_plugin_time_on();
+	id enc;
+
+	if (on)
+		clock_gettime(CLOCK_MONOTONIC, &pt0);
 	if (descriptor == nil) {
 		rw_print("a render pass needs a descriptor\n");
 		return nil;
 	}
-	return [[[HakiosMetalRenderEncoder alloc] initWithHakiosCommandBuffer:self
+	enc = [[[HakiosMetalRenderEncoder alloc] initWithHakiosCommandBuffer:self
 								    descriptor:descriptor]
 		   autorelease];
+	if (on) {
+		clock_gettime(CLOCK_MONOTONIC, &pt1);
+		air_plugin_add(&ap_encoder, air_plugin_ns(&pt0, &pt1));
+	}
+	return enc;
 }
 
 - (id)parallelRenderCommandEncoderWithDescriptor:(id)descriptor
@@ -6755,7 +6777,14 @@ done:
 
 - (id)device { return [_commandBuffer device]; }
 
-- (void)setRenderPipelineState:(id)state { _pipeline = state; }
+- (void)setRenderPipelineState:(id)state
+{
+	AP_TIME_DECL();
+
+	AP_TIME_START();
+	_pipeline = state;
+	AP_TIME_STOP();
+}
 
 /*
  * One table, two meanings, and the offset is no longer thrown away.
@@ -6770,10 +6799,14 @@ done:
  */
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
 		rw_print("vertex buffer %lu is past this driver's limit of %u\n",
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
+		AP_TIME_STOP();
 		return;
 	}
 	_vertexBuffers[index] = buffer;
@@ -6781,6 +6814,7 @@ done:
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 /*
@@ -6797,10 +6831,14 @@ done:
  */
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
 		rw_print("fragment buffer %lu is past this driver's limit of %u\n",
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
+		AP_TIME_STOP();
 		return;
 	}
 	_fragmentBuffers[index] = buffer;
@@ -6808,13 +6846,18 @@ done:
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
 	NSUInteger offset = 0;
-	id buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
+	id buffer;
 
+	AP_TIME_START();
+	buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
+	AP_TIME_STOP();
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
@@ -6822,9 +6865,13 @@ done:
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
 	NSUInteger offset = 0;
-	id buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
+	id buffer;
 
+	AP_TIME_START();
+	buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
+	AP_TIME_STOP();
 	if (buffer != nil) {
 		[self setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
@@ -6832,24 +6879,34 @@ done:
 
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
 		return;
 	}
 	_fragmentTextures[index] = texture;
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 - (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
 		return;
 	}
 	_fragmentSamplers[index] = sampler;
 	if (index + 1 > _fragmentSamplerCount) {
 		_fragmentSamplerCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 /*
@@ -6868,9 +6925,11 @@ done:
  */
 - (void)setViewport:(MTLViewport)viewport
 {
+	AP_TIME_DECL();
 	id first = _colorCount > 0 ? _color[0] : _depth;
 	NSUInteger w = [first width], h = [first height];
 
+	AP_TIME_START();
 	if ((viewport.originX != 0.0 || viewport.originY != 0.0 ||
 	     (NSUInteger)viewport.width != w || (NSUInteger)viewport.height != h) &&
 	    !_complained) {
@@ -6883,15 +6942,20 @@ done:
 	_depthRange[0] = (float)viewport.znear;
 	_depthRange[1] = (float)viewport.zfar;
 	_hasDepthRange = YES;
+	AP_TIME_STOP();
 }
 - (void)setScissorRect:(MTLScissorRect)rect
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	/* (hakios) Metal's rule: the rectangle clips every draw until it is set again, and one that
 	 * reaches past the attachment is clamped there. Kept and passed per draw; the library sets
 	 * Gallium's scissor from it, which is what stops a full-screen fill meant for one damaged
 	 * rectangle from painting over the layers it was not redrawing. */
 	_scissor = rect;
 	_hasScissor = YES;
+	AP_TIME_STOP();
 }
 - (void)setCullMode:(NSUInteger)mode                  { (void)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }
@@ -6903,6 +6967,9 @@ done:
  * nil, and the library draws with its own zeroed state, which is the same thing. */
 - (void)setDepthStencilState:(id)state
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (state != nil && ![state isKindOfClass:[HakiosMetalDepthStencilState class]]) {
 		rw_print("this depth/stencil state is a %s and not one of ours, so "
 		         "it cannot be bound; this pass draws with no depth test\n",
@@ -6910,6 +6977,7 @@ done:
 		state = nil;
 	}
 	_depthStencilState = state;
+	AP_TIME_STOP();
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
@@ -7089,13 +7157,18 @@ done:
  * (it has the pipeline's mask and this method has not). */
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
 		return;
 	}
 	_vertexBufferOffsets[index] = offset;
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 /* The same for the fragment stage, and now with the same answer as the vertex one: the
@@ -7105,13 +7178,18 @@ done:
  * refuse. */
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	AP_TIME_DECL();
+
+	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
 		return;
 	}
 	_fragmentBufferOffsets[index] = offset;
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
 	}
+	AP_TIME_STOP();
 }
 
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
