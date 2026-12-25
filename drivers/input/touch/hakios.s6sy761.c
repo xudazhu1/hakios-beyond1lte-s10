@@ -105,6 +105,12 @@ rd(vm_offset_t base, uint32_t off)
 	return *(volatile uint32_t *)(base + off);
 }
 
+static inline void
+wr(vm_offset_t base, uint32_t off, uint32_t value)
+{
+	*(volatile uint32_t *)(base + off) = value;
+}
+
 /* write a command byte and its data to the chip */
 static uint32_t
 chip_write(uint8_t cmd, const uint8_t *data, uint32_t len)
@@ -378,7 +384,15 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 	if (!alive || !hakios_hsi2c_map(&bus, say)) {
 		goto out;
 	}
-	say("s6sy761: the IRQ pin: CON %x, %s\n", rd(alive, GPA1) & 0xf, irq_low() ? "low (events waiting)" : "high");
+	/*
+	 * (gl1140) GPA1-0 is the chip's IRQ line: input (CON 0) with its pull-up (PUD 3). Without the pull-up the line read
+	 * low even with no event, so the poll loop read I2C every 3.3 ms (gl1139's tl: c: 305 a second, idle too).
+	 */
+	wr(alive, GPA1, rd(alive, GPA1) & ~0xfu);
+	wr(alive, GPA1 + 8, (rd(alive, GPA1 + 8) & ~0xfu) | 0x3u);
+	delay_for_interval(1, NSEC_PER_MSEC);
+	say("s6sy761: the IRQ pin: CON %x PUD %x, %s\n", rd(alive, GPA1) & 0xf, rd(alive, GPA1 + 8) & 0xf,
+	    irq_low() ? "low (events waiting)" : "high");
 	if (++step >= steps) {
 		goto out;
 	}
