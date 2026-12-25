@@ -74,6 +74,10 @@
  * waited for is not a result, and on this GPU one timeout wedges the core for the rest
  * of the boot, so every later dispatch would be vacuous too (docs/air.md section 5).
  */
+/* (gl1108) Options from the environment, read once: the draw path checked a dozen of
+ * them for every draw, and getenv() walks the whole environment each time. */
+#define RWA_ENV(name) ({ static int cached_ = -1; if (cached_ < 0) cached_ = getenv(name) != NULL; cached_; })
+
 #define RWA_FENCE_TIMEOUT_NS 2000000000ull
 
 /* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
@@ -163,7 +167,7 @@ rwa_probe_on(void)
    static int on = -1;
 
    if (on < 0)
-      on = getenv("RWA_PROBE") != NULL;
+      on = RWA_ENV("RWA_PROBE");
    return on;
 }
 
@@ -189,8 +193,8 @@ rwa_trace_init(void)
     * boot line asks (mtl_trace sets RWA_TRACE): a capture that says nothing is a frame's
     * worth of milliseconds spent saying it.
     */
-   rwa_trace_on = getenv("RWA_TRACE") != NULL;
-   rwa_trace_console = getenv("RWA_TRACE_CONSOLE") != NULL;
+   rwa_trace_on = RWA_ENV("RWA_TRACE");
+   rwa_trace_console = RWA_ENV("RWA_TRACE_CONSOLE");
    pan_trace_fn = rwa_trace_mark;
    rwa_trace_install();
 }
@@ -2381,9 +2385,9 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
        * [0,1] does under repeat: the opposite edge comes back in, one period at a time.
        * Clamping turns that into the edge texel instead of a travelling pattern.
        */
-      .wrap_s = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[0]],
-      .wrap_t = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[1]],
-      .wrap_r = getenv("RWA_CLAMP") != NULL ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[2]],
+      .wrap_s = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[0]],
+      .wrap_t = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[1]],
+      .wrap_r = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[2]],
       /*
        * (hakios, metal 211) RWA_NOFILTER takes every sampler to nearest. The rim is a
        * 1 px line that comes out as dashes, and a line thinner than one texel is
@@ -2391,10 +2395,10 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
        * position drifts: nearest either keeps the line or drops it in whole texels,
        * and never turns it into something that repeats every 36 px.
        */
-      .min_img_filter = getenv("RWA_NOFILTER") != NULL ? PIPE_TEX_FILTER_NEAREST
+      .min_img_filter = RWA_ENV("RWA_NOFILTER") ? PIPE_TEX_FILTER_NEAREST
                         : (st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
                                                               : PIPE_TEX_FILTER_NEAREST),
-      .mag_img_filter = getenv("RWA_NOFILTER") != NULL ? PIPE_TEX_FILTER_NEAREST
+      .mag_img_filter = RWA_ENV("RWA_NOFILTER") ? PIPE_TEX_FILTER_NEAREST
                         : (st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
                                                               : PIPE_TEX_FILTER_NEAREST),
       .min_mip_filter = mip[st->mip_filter],
@@ -4369,7 +4373,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
              * runtime index; metal 337 refuses to shrink that case (ubo_dynamic). */
             want = MIN2(left, need != 0 ? need : (size_t) 16384);
 
-            if (getenv("RWA_TIME") != NULL) {
+            if (RWA_ENV("RWA_TIME")) {
                static size_t biggest;
                static unsigned long uploads;
                static time_t last;
@@ -4412,7 +4416,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           * label carries hfn). With mtl_nodither=1 such a texture is replaced by a 1 x 1
           * half-float 0.5, the value a dither is centred on.
           */
-         if (getenv("RWA_NODITHER") != NULL && t != NULL && t->shape.width == 256 &&
+         if (RWA_ENV("RWA_NODITHER") && t != NULL && t->shape.width == 256 &&
              t->shape.height == 1 && t->shape.pixel_format == 115) {
             struct rwa_texture *flat = nodither_texture(device);
 
@@ -4478,7 +4482,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             if (flat != NULL)
                t = flat;
          }
-         if (getenv("RWA_FLATBIG") != NULL && t != NULL &&
+         if (RWA_ENV("RWA_FLATBIG") && t != NULL &&
              t->shape.width == 1127 && t->shape.height == 2378 &&
              t->shape.pixel_format == 80) {
             struct rwa_texture *flat = flatbig_texture(device);
@@ -4486,7 +4490,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             if (flat != NULL)
                t = flat;
          }
-         if (getenv("RWA_NODITHER32") != NULL && t != NULL &&
+         if (RWA_ENV("RWA_NODITHER32") && t != NULL &&
              t->shape.width == 32 && t->shape.height == 32 &&
              t->shape.pixel_format == 80) {
             struct rwa_texture *flat = flat32_texture(device);
@@ -6810,7 +6814,7 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
        * in the sampled texture and the blender is innocent. Nothing here can hang the
        * window server the way skipping a pipeline did (metal 207).
        */
-      if (getenv("RWA_NOBLEND") != NULL) {
+      if (RWA_ENV("RWA_NOBLEND")) {
          rt->blend_enable = 0;
          continue;
       }
@@ -7203,14 +7207,14 @@ rwa_render_create(struct rwa_device *device,
     * changed, and the name this CoreAnimation build hands over is not known to include
     * it -- so the switch alone decides, and every fragment stage becomes the UV view.
     */
-   if (render->finfo.entry_point != NULL && getenv("RWA_UVDEBUG") != NULL) {
+   if (render->finfo.entry_point != NULL && RWA_ENV("RWA_UVDEBUG")) {
       fs = uv_fragment_shader(device->nir_options);
       memset(&render->finfo, 0, sizeof(render->finfo));
       render->finfo.stage = MESA_SHADER_FRAGMENT;
       render->finfo.entry_point = "uvdebug";
    }
    if (render->finfo.entry_point != NULL && strstr(render->finfo.entry_point, "fixed_frag") != NULL &&
-       getenv("RWA_SOLID") != NULL) {
+       RWA_ENV("RWA_SOLID")) {
       /* magenta: the vertex-colour passthrough (cph); green: the textured variant (cpf) */
       bool textured = strstr(render->finfo.entry_point, "cpf") != NULL;
       fprintf(stderr, "air solid: %s replaced by opaque %s (RWA_SOLID)\n", render->finfo.entry_point,
@@ -7229,7 +7233,7 @@ rwa_render_create(struct rwa_device *device,
     * made -- location, driver_location and width -- for every input, through stdout
     * because stderr from this library has never reached the console.
     */
-   if (getenv("RWA_SLOTLOG") != NULL) {
+   if (RWA_ENV("RWA_SLOTLOG")) {
       nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
          printf("air slotlog: %s in %s loc %u driver %u bits %u\n",
                 render->finfo.entry_point ? render->finfo.entry_point : "(none)",
@@ -7714,7 +7718,7 @@ air_time_on(void)
    static int on = -1;
 
    if (on < 0)
-      on = getenv("RWA_TIME") != NULL;
+      on = RWA_ENV("RWA_TIME");
    return on != 0;
 }
 
@@ -8308,8 +8312,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * at all the gap is in the texture the triangles sample.
        */
       .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
-      .translate = { w / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
-                     h / 2.0f + (getenv("RWA_SHIFT") != NULL ? 0.5f : 0.0f),
+      .translate = { w / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
+                     h / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
                      znear } });
    /* (hakios, air drill) and the scissor. Metal's default is the whole attachment, and the encoder names a
     * rectangle with -setScissorRect: -- which CoreAnimation uses for every damage rectangle it redraws. Ignoring
@@ -8646,7 +8650,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       bool hide_big = false;
       /* (hakios, air drill) RWA_GREEN: fill this attachment with opaque green and draw nothing. The
        * framebuffer is bound here, so the clear lands where the draw would. */
-      if (getenv("RWA_GREEN") != NULL) {
+      if (RWA_ENV("RWA_GREEN")) {
          union pipe_color_union green;
 
          green.f[0] = 0.0f;
@@ -8658,7 +8662,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       /* (hakios, air drill) RWA_ICON_ONLY: green, then only the draws that sample a 150..200 pixel texture
        * (the icons). On a green screen an icon is either a picture or it is not. */
-      if (getenv("RWA_ICON_ONLY") != NULL) {
+      if (RWA_ENV("RWA_ICON_ONLY")) {
          union pipe_color_union green;
          bool icon = false;
 
@@ -8680,15 +8684,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             hide_big = true;
       }
       /* (hakios, air drill) RWA_HIDE_ALL: no draw at all, to see what the screen keeps when nothing draws. */
-      if (getenv("RWA_HIDE_ALL") != NULL)
+      if (RWA_ENV("RWA_HIDE_ALL"))
          hide_big = true;
       /* (hakios, metal drill) RWA_NO_BOOST: CoreAnimation's EDR luma-boost pass rewrites the whole attachment
        * through a framebuffer fetch and is the last draw of the frame. Skipped, the panel shows what the UI's
        * own draws produced. A measurement, not a behaviour. */
-      if (!hide_big && getenv("RWA_NO_BOOST") != NULL && render->finfo.entry_point != NULL &&
+      if (!hide_big && RWA_ENV("RWA_NO_BOOST") && render->finfo.entry_point != NULL &&
           strstr(render->finfo.entry_point, "luma_boost") != NULL)
          hide_big = true;
-      if (!hide_big && getenv("RWA_HIDE_BIG") != NULL && draw->fragment.textures != NULL) {
+      if (!hide_big && RWA_ENV("RWA_HIDE_BIG") && draw->fragment.textures != NULL) {
          for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
             const struct rwa_texture *tx = draw->fragment.textures[t];
 
@@ -8699,7 +8703,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (hakios, air drill) RWA_UI_ONLY: keep only the draws that sample a texture 16..500 pixels wide --
        * icons, glyphs, the clock -- and drop the wallpaper, its gradients and every full-screen fill. What
        * is left is the UI itself, to be photographed. */
-      if (!hide_big && getenv("RWA_UI_ONLY") != NULL) {
+      if (!hide_big && RWA_ENV("RWA_UI_ONLY")) {
          bool keep = false;
 
          for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
@@ -8741,7 +8745,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * panel ran slower than the CPU renderer did. RWA_SYNC_DRAW puts it back for a shader whose completion
     * is in doubt; a readback finishes for itself (rwa_texture_read) and the plug-in submits once per frame.
     */
-   if (getenv("RWA_SYNC_DRAW") != NULL) {
+   if (RWA_ENV("RWA_SYNC_DRAW")) {
       rc = finish_or_say_why(device, true, "draw", why, why_size);
    } else {
       /* Nothing here: the framebuffer reset at the end of this draw ends panfrost's batch, and the wait
@@ -8835,7 +8839,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * pipeline that covered it, the textures it sampled, its scissor and the target's colour there right
     * after it. The frame as a list of effects: which draw painted the area that ended up wrong, and what
     * that area looked like the moment the draw was done. */
-   if (rc == 0 && getenv("RWA_DUMP") != NULL && draw->color_count > 0 && draw->color[0] != NULL &&
+   if (rc == 0 && RWA_ENV("RWA_DUMP") && draw->color_count > 0 && draw->color[0] != NULL &&
        draw->color[0]->shape.pixel_format == 80 && w >= 1000 && vst->count > 0 &&
        draw->vertex_streams != NULL) {
       static time_t last_dump;
@@ -9058,7 +9062,7 @@ unbind:
       tail_ns += (unsigned long long) (t_end.tv_sec - t_vbo.tv_sec) * 1000000000ull +
                  (unsigned long long) (t_end.tv_nsec - t_vbo.tv_nsec);
       timed++;
-      if (getenv("RWA_TIME") != NULL) {
+      if (RWA_ENV("RWA_TIME")) {
          time_t now = time(NULL);
 
          if (now != last_time) {

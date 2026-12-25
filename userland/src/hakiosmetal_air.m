@@ -107,6 +107,10 @@
 #include <unistd.h>
 #include <time.h>
 
+/* (gl1108) Options from the environment, read once: the draw path checked a dozen of
+ * them for every draw, and getenv() walks the whole environment each time. */
+#define RWA_ENV(name) ({ static int cached_ = -1; if (cached_ < 0) cached_ = getenv(name) != NULL; cached_; })
+
 /* The contract with Mesa's side, copied here rather than included: this file is built by
  * userland/build.sh, which knows nothing of Mesa's tree, and the declarations are few.
  * tools/mesa/air/air_metal.h is the original and explains each call. */
@@ -535,7 +539,7 @@ rw_probe_on(void)
 	static int on = -1;
 
 	if (on < 0)
-		on = getenv("RWA_PROBE") != NULL;
+		on = RWA_ENV("RWA_PROBE");
 	return on;
 }
 
@@ -2089,7 +2093,7 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	 * one that has no business being chosen; if it is not, the culprit is another label and
 	 * the next pass takes Ired/Ialp as well.
 	 */
-	if (getenv("RWA_NOVARIANT_ICIR") != NULL && pipeline != nil &&
+	if (RWA_ENV("RWA_NOVARIANT_ICIR") && pipeline != nil &&
 	    [pipeline rangeOfString:@"Icir"].location != NSNotFound) {
 		static unsigned icirtold;
 
@@ -2280,7 +2284,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	 */
 	const char *variant_frag_entry = NULL, *variant_vert_entry = NULL;
 
-	if (getenv("RWA_CAVARIANTS") == NULL) {
+	if (!RWA_ENV("RWA_CAVARIANTS")) {
 		NSData *fv = rwa_bitcode_for(fragment, [descriptor label], NO);
 		NSData *vv = vertex != nil ? rwa_bitcode_for(vertex, [descriptor label], YES) : nil;
 
@@ -2372,7 +2376,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	 * are transparent black, and the draw's own corners come back (0,0,0,0): with blending off that is the
 	 * black corner the panel shows. Opaque draws are unchanged by it (alpha 1 makes source-over a copy).
 	 */
-	if (getenv("RWA_FORCE_BLEND") != NULL && shape.color_blend_count > 0) {
+	if (RWA_ENV("RWA_FORCE_BLEND") && shape.color_blend_count > 0) {
 		if (!shape.color_blend[0].blending_enabled) {
 			shape.color_blend[0].blending_enabled = 1;
 			shape.color_blend[0].source_rgb_blend_factor = 1;   /* One */
@@ -2593,7 +2597,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	{
 		NSString *plabel = [descriptor label];
 
-		if (getenv("RWA_SOLIDBVCM") != NULL && plabel != nil &&
+		if (RWA_ENV("RWA_SOLIDBVCM") && plabel != nil &&
 		    strstr([plabel UTF8String], "Bvcm") != NULL) {
 			static unsigned sbold;
 
@@ -5367,7 +5371,7 @@ enum {
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
 	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
 	 * updates are built on. */
-	if (mesa.texture_read != NULL && getenv("RWA_DUMP") != NULL) {
+	if (mesa.texture_read != NULL && RWA_ENV("RWA_DUMP")) {
 		static struct timespec last_in;
 		struct timespec now_in;
 
@@ -5476,7 +5480,7 @@ enum {
 	/* (hakios, metal drill) RWA_UI_LAST: the draws that sample a UI-sized texture last, everything else
 	 * first, with each group keeping its own order. A measurement of whether the UI is drawn under a
 	 * full-screen layer, not a behaviour: the boot line asks for it. */
-	if (getenv("RWA_UI_LAST") != NULL) {
+	if (RWA_ENV("RWA_UI_LAST")) {
 		run = [NSMutableArray arrayWithCapacity:[_work count]];
 		for (HakiosMetalWork *w in _work) {
 			bool ui = false;
@@ -5640,7 +5644,7 @@ enum {
 				last_label = [w->render labelString];
 			}
 		}
-		if (last != nil && mesa.texture_read != NULL && getenv("RWA_DUMP") != NULL) {
+		if (last != nil && mesa.texture_read != NULL && RWA_ENV("RWA_DUMP")) {
 			id tex = last->color[0];
 			unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
 
@@ -5836,7 +5840,7 @@ done:
 - (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
 {
 	rw_trace("runDraw: begin");
-	if (getenv("RWA_HIDE_LINES") != NULL && work->primitive == 1) {
+	if (RWA_ENV("RWA_HIDE_LINES") && work->primitive == 1) {
 		static unsigned long hidden;
 		hidden++;
 		if ((hidden % 50) == 1)
@@ -5998,7 +6002,7 @@ done:
 		 * frames, Control Center's glyphs, and the opaque fill Reduce Transparency substitutes for
 		 * a backdrop) are each one pipeline of a hundred, and the names are what tell them apart.
 		 * Off unless the boot line says mtl_drawlog; at most 600 lines a second. */
-		if (getenv("RWA_DRAWLOG") != NULL) {
+		if (RWA_ENV("RWA_DRAWLOG")) {
 			static time_t last_log;
 			static unsigned long lines;
 			time_t now_log = time(NULL);
@@ -6050,7 +6054,7 @@ done:
 		rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
 			 [work->render labelString] ? [work->render labelString] : "-",
 			 work->colorCount, work->vertexCount);
-	if (getenv("RWA_HIDEPLATE") != NULL) {
+	if (RWA_ENV("RWA_HIDEPLATE")) {
 		const char *lbl = [work->render labelString];
 
 		/* (hakios, metal 198) matched by SUFFIX, and the first match is printed with an
@@ -6081,11 +6085,11 @@ done:
 		if (!said) {
 			said = 1;
 			rw_print("tinytex: site reached, env %s, read %s, %u textures\n",
-			         getenv("RWA_TINYTEX") != NULL ? "set" : "unset",
+			         RWA_ENV("RWA_TINYTEX") ? "set" : "unset",
 			         mesa.texture_read != NULL ? "yes" : "no", work->textureCount);
 		}
 	}
-	if (getenv("RWA_TINYTEX") != NULL && mesa.texture_read != NULL) {
+	if (RWA_ENV("RWA_TINYTEX") && mesa.texture_read != NULL) {
 		/* (hakios, metal 194) counted, not flagged by slot: a 1px texture that fails its
 		 * readback used to mark the slot and hide every later one in the same slot. */
 		static unsigned printed;
@@ -6136,7 +6140,7 @@ done:
 			}
 		}
 	}
-	if (getenv("RWA_MASKSTAT") != NULL && mesa.texture_read != NULL) {
+	if (RWA_ENV("RWA_MASKSTAT") && mesa.texture_read != NULL) {
 		static unsigned told[128];
 
 		for (unsigned t = 0; t < work->textureCount && t < 4; t++) {
@@ -6198,15 +6202,15 @@ done:
 		 * every draw that samples one of those pieces and prints a count -- a rim that
 		 * disappears is then answered by arithmetic, not by a lucky capture.
 		 */
-		if (getenv("RWA_TEXSIZES") != NULL || getenv("RWA_HIDE9") != NULL) {
+		if (RWA_ENV("RWA_TEXSIZES") || RWA_ENV("RWA_HIDE9")) {
 			{
 				static unsigned armed;
 
 				if (!armed) {
 					armed = 1;
 					rw_print("hide9: texsizes %s, hide9 %s, %u textures\n",
-					         getenv("RWA_TEXSIZES") != NULL ? "set" : "unset",
-					         getenv("RWA_HIDE9") != NULL ? "set" : "unset",
+					         RWA_ENV("RWA_TEXSIZES") ? "set" : "unset",
+					         RWA_ENV("RWA_HIDE9") ? "set" : "unset",
 					         work->textureCount);
 				}
 			}
@@ -6226,7 +6230,7 @@ done:
 					nine = 1;
 				else if (tw == 6 && th == 6)
 					nine = 2;
-				if (getenv("RWA_TEXSIZES") != NULL) {
+				if (RWA_ENV("RWA_TEXSIZES")) {
 					static unsigned long seen;
 					unsigned tw0 = 0, th0 = 0;
 
@@ -6256,7 +6260,7 @@ done:
 				if (nine)
 					break;
 			}
-			if (getenv("RWA_HIDE9") != NULL && nine) {
+			if (RWA_ENV("RWA_HIDE9") && nine) {
 				static unsigned long hid9;
 
 				hid9++;
@@ -6273,7 +6277,7 @@ done:
 		 * probe, so this pass is the first suspect for both the black corners and the
 		 * striped rim. Skipping it costs a shadow and answers both.
 		 */
-		if (getenv("RWA_HIDESHADOW") != NULL) {
+		if (RWA_ENV("RWA_HIDESHADOW")) {
 			const char *slbl = [work->render labelString];
 
 			if (slbl != NULL && strstr(slbl, "Tn19A2Xhf") != NULL) {
@@ -6292,7 +6296,7 @@ done:
 		 * when the scissor covers (400,378) -- the strip that measure came from. The
 		 * question this answers is which draws can even touch that pixel.
 		 */
-		if (getenv("RWA_DRAWBOX") != NULL) {
+		if (RWA_ENV("RWA_DRAWBOX")) {
 			static unsigned long boxseq;
 			unsigned btw = 0, bth = 0;
 			const char *blbl = [work->render labelString];
@@ -6410,7 +6414,7 @@ done:
 			const char *vclbl = [work->render labelString];
 
 			if (vclbl != NULL && strstr(vclbl, "Bvcm") != NULL &&
-			    getenv("RWA_VERTC") != NULL) {
+			    RWA_ENV("RWA_VERTC")) {
 				static unsigned vcold;
 
 				if (vcold < 12 && work->vertexBufferCount > 1 &&
@@ -6442,7 +6446,7 @@ done:
 				}
 			}
 		}
-		if (getenv("RWA_HIDEBVCM") != NULL) {
+		if (RWA_ENV("RWA_HIDEBVCM")) {
 			const char *vlbl = [work->render labelString];
 
 			if (vlbl != NULL && strstr(vlbl, "Bvcm") != NULL) {
@@ -6465,7 +6469,7 @@ done:
 		 * hides this draw alone (an empty scissor, so the stream is unchanged) to say whether
 		 * the rim is its pixels at all.
 		 */
-		if (getenv("RWA_HIDETIMGBVCM") != NULL) {
+		if (RWA_ENV("RWA_HIDETIMGBVCM")) {
 			const char *tlbl = [work->render labelString];
 
 			if (tlbl != NULL && strstr(tlbl, "TimgBvcm") != NULL) {
@@ -6478,7 +6482,7 @@ done:
 				draw.scissor = nothingt;
 			}
 		}
-		if (getenv("RWA_HIDETN19") != NULL) {
+		if (RWA_ENV("RWA_HIDETN19")) {
 			const char *nlbl = [work->render labelString];
 
 			if (nlbl != NULL && strstr(nlbl, "Tn19") != NULL) {
@@ -6491,7 +6495,7 @@ done:
 				draw.scissor = nothingn;
 			}
 		}
-		if (getenv("RWA_HIDEA2S1") != NULL) {
+		if (RWA_ENV("RWA_HIDEA2S1")) {
 			const char *albl = [work->render labelString];
 
 			if (albl != NULL && strstr(albl, "A2S1") != NULL) {
@@ -6504,7 +6508,7 @@ done:
 				draw.scissor = nothinga;
 			}
 		}
-		if (getenv("RWA_HIDETLUB") != NULL) {
+		if (RWA_ENV("RWA_HIDETLUB")) {
 			const char *llbl = [work->render labelString];
 
 			if (llbl != NULL && strstr(llbl, "Tlub") != NULL) {
@@ -6517,7 +6521,7 @@ done:
 				draw.scissor = nothingl;
 			}
 		}
-		if (getenv("RWA_HIDETCIM") != NULL) {
+		if (RWA_ENV("RWA_HIDETCIM")) {
 			const char *clbl = [work->render labelString];
 
 			if (clbl != NULL && strstr(clbl, "Tcim") != NULL) {
@@ -6530,7 +6534,7 @@ done:
 				draw.scissor = nothingc;
 			}
 		}
-		if (getenv("RWA_HIDETATC") != NULL) {
+		if (RWA_ENV("RWA_HIDETATC")) {
 			const char *tlbl = [work->render labelString];
 
 			if (tlbl != NULL && strstr(tlbl, "Tatc") != NULL) {
@@ -6546,7 +6550,7 @@ done:
 		dread = mesa.render_draw([work->render render], &draw, why, size);
 		rw_trace("runDraw: render_draw returned %d", dread);
 		/* (hakios, metal 179) the pixel the modules' rim runs through, after every draw */
-		if (dread == 0 && getenv("RWA_PIXPROBE") != NULL && work->colorCount > 0 &&
+		if (dread == 0 && RWA_ENV("RWA_PIXPROBE") && work->colorCount > 0 &&
 		    [work->color[0] isKindOfClass:[HakiosMetalTexture class]] &&
 		    [work->color[0] width] >= 1000 && mesa.texture_read != NULL) {
 			/* (hakios, metal 181) TWO PIXELS, the dash at (225,385) and the solid
@@ -7406,7 +7410,7 @@ done:
 			 * together with the target it is asked on, then paint it magenta: a rim
 			 * that turns magenta is the clear showing through, not a 9-slice.
 			 */
-			if (getenv("RWA_CLEARPROBE") != NULL) {
+			if (RWA_ENV("RWA_CLEARPROBE")) {
 				static unsigned clear_said;
 				id ctex = [attachment texture];
 				unsigned cw = ctex == nil ? 0 : (unsigned)[ctex width];
