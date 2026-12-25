@@ -3714,11 +3714,13 @@ hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
 }
 
 /*
- * (gl1150) RWA_FETCHDBG: show what a textured framebuffer-fetch draw (the Reduce
- * Transparency material, TcimBdsoA2Xhf_Ialp, and its kin) actually READ from the
- * target: output (fetch.r, fetch.g, fetch.a, 1). All-zero means the fetch read 0
- * and the material's alpha was multiplied by nothing; any colour in R/G/B means
- * the read was non-zero. Off unless the boot line says mtl_fetchdbg.
+ * (gl1150, gl1152) RWA_FETCHDBG: show what a framebuffer-fetch draw that writes
+ * rt0 and reads rt0 (the Reduce Transparency material, TcimBdsoA2Xhf_Ialp, and
+ * the untextured vibrancy materials BvcmA2Xhf / TcimBvcmA2Xhf_Isup / TimgBvcmA2Xhf_Isup)
+ * actually READ from the target: output (fetch.r, fetch.g, fetch.a, 1). All-zero
+ * means the fetch read 0; any colour in R/G/B means the read was non-zero. Off
+ * unless the boot line says mtl_fetchdbg. gl1150 required a texture and therefore
+ * missed the untextured Bvcm materials; gl1152 covers them too.
  */
 static nir_def *
 hakios_fetch_debug(struct air_ctx *c, nir_def *d)
@@ -3734,18 +3736,6 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
       return d;
    if (d->num_components != 4 || d->bit_size != 32)
       return d;
-   {
-      bool textured = false;
-
-      for (unsigned i = 0; i < c->info->num_resources; i++) {
-         if (c->info->resources[i].kind == AIR_RESOURCE_TEXTURE) {
-            textured = true;
-            break;
-         }
-      }
-      if (!textured)
-         return d;
-   }
    {
       nir_def *f = c->fetch_dbg[0];
 
