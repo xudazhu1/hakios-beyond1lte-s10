@@ -2568,7 +2568,10 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_dvs_floor", &mali_dvs_floor, sizeof(mali_dvs_floor));
 	(void)PE_parse_boot_argn("mali_nap_us", &mali_nap_us, sizeof(mali_nap_us));
 	mali_nap_us = mali_nap_us < 10 ? 10 : mali_nap_us > 1000 ? 1000 : mali_nap_us;
-	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step)) || last_step == 0) {
+	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step))) {
+		last_step = STEPS;
+	}
+	if (last_step == 0) {
 		return;
 	}
 	if (pe_arm_get_soc_base_phys() != SOC_BASE) {

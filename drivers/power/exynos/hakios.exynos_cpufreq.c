@@ -1969,7 +1969,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) || on == 0) {
+	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
 		return false;
 	}
 	if (PE_parse_boot_argn("cpufreq_gov_ms", &value, sizeof(value)) && value >= 20 && value <= 200) {

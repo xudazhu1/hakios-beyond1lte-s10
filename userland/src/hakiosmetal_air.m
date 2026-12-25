@@ -1707,7 +1707,7 @@ hakiosFenceThreadStart(void *arg)
 	if (profile == (NSUInteger)-1) {
 		const char *at = scion_boot_arg("metal_profile", NULL);
 
-		profile = at != NULL ? (NSUInteger)strtoul(at, NULL, 10) : 0;
+		profile = at != NULL ? (NSUInteger)strtoul(at, NULL, 10) : 1;
 		rw_print("feature profile %lu, which is what Metal reads this device's "
 		         "whole capability surface out of (metal_profile= to change it; 0 claims Apple1 "
 		         "alone, 1 adds Apple2, which is the lowest rung MPS asks about)\n",
