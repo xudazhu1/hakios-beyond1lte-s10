@@ -489,7 +489,6 @@ rw_print(const char *fmt, ...)
 		return;
 	}
 	if (!trace && (strncmp(fmt, "draws:", 6) == 0 || strncmp(fmt, "draw: ", 6) == 0 ||
-	               strncmp(fmt, "drawpipe:", 9) == 0 ||
 	               strncmp(fmt, "a viewport rectangle", 20) == 0 ||
 	               strncmp(fmt, "this pipeline's vertex descriptor", 33) == 0 ||
 	               strncmp(fmt, "layers: ", 8) == 0 ||
@@ -5235,7 +5234,7 @@ enum {
 	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
 	 * wallpaper and nothing above it. Every draw of this command buffer has run by now, so the last render
 	 * target on a DISPLAY surface (one with an IOSurface id) is the frame the screen is about to show. */
-	{
+	if (RWA_ENV("RWA_DUMP")) {
 		HakiosMetalWork *last = nil;
 		unsigned last_sid = 0;
 		const char *last_label = "(none)";
@@ -5250,7 +5249,7 @@ enum {
 				last_label = [w->render labelString];
 			}
 		}
-		if (last != nil && mesa.texture_read != NULL && RWA_ENV("RWA_DUMP")) {
+		if (last != nil && mesa.texture_read != NULL) {
 			id tex = last->color[0];
 			unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
 
@@ -5650,9 +5649,10 @@ done:
 	{
 		int dread;
 
-		rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
-			 [work->render labelString] ? [work->render labelString] : "-",
-			 work->colorCount, work->vertexCount);
+		if (RWA_ENV("RWA_TRACE"))
+			rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
+				 [work->render labelString] ? [work->render labelString] : "-",
+				 work->colorCount, work->vertexCount);
 	if (RWA_ENV("RWA_HIDEPLATE")) {
 		const char *lbl = [work->render labelString];
 
@@ -6848,106 +6848,6 @@ done:
 		         _pipeline == nil ? "no pipeline state" : "nothing to draw into");
 		[work release];
 		return;
-	}
-	/*
-	 * (hakios, metal 257) Every distinct (label, fragment entry) pair this process draws
-	 * with, printed the first time it is used. metal 233's "pipeline fragment:" was capped
-	 * at the first 24 pipelines a process built, and backboardd builds far more before it
-	 * draws a module -- so the material that draws the rim was never in that list. A draw
-	 * is what has to be named here, not a pipeline creation, and the pair is what tells
-	 * one material from another: CoreAnimation reuses a fragment entry across labels
-	 * (metal 233 saw fixed_frag_lph_cph nine times), so neither half alone identifies it.
-	 */
-	{
-		static char seen[96][192];
-		static unsigned nseen;
-		const char *dlb = [_pipeline labelString];
-		const char *dfn = [_pipeline fragmentName];
-		char key[192];
-		unsigned i;
-		int dup = 0;
-
-		const char *dvn = [_pipeline vertexName];
-
-		snprintf(key, sizeof(key), "%s | %s | %s",
-		         dlb != NULL ? dlb : "?", dvn != NULL ? dvn : "?",
-		         dfn != NULL ? dfn : "?");
-		for (i = 0; i < nseen; i++) {
-			if (strcmp(seen[i], key) == 0) {
-				dup = 1;
-				break;
-			}
-		}
-		if (!dup) {
-			if (nseen < 96)
-				snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
-			rw_print("drawpipe: %s\n", key);
-		}
-		/*
-		 * (hakios, metal 265) Where a Bvcm draw's vertices actually are, and what colour
-		 * they carry. metal 264 read buffer index 1 and printed nothing, so the index the
-		 * descriptor names is not necessarily the one the encoder has a buffer at. This
-		 * prints every bound vertex buffer -- its index, length and mapped pointer -- and
-		 * the Half4 at offset 32 of the first few stride-48 vertices of each, which is the
-		 * colour fixed_vert_lph_spc passes straight through.
-		 */
-		if (strstr(key, "Bvcm") != NULL) {
-			static unsigned vb2old;
-
-			if (vb2old < 16) {
-				vb2old++;
-				rw_print("vertbuf %s: %u bound:", key, _vertexBufferCount);
-				for (unsigned i = 0; i < _vertexBufferCount; i++) {
-					id vb = _vertexBuffers[i];
-
-					rw_print(" %u:len %lu off %lu at %p", i,
-					         vb != nil ? (unsigned long) [vb length] : 0,
-					         (unsigned long) _vertexBufferOffsets[i],
-					         vb != nil ? [vb contents] : NULL);
-				}
-				rw_print("\n");
-				for (unsigned i = 0; i < _vertexBufferCount; i++) {
-					id vb = _vertexBuffers[i];
-					const uint8_t *b =
-					    vb != nil ? (const uint8_t *) [vb contents] : NULL;
-					unsigned n;
-
-					/*
-					 * (hakios, metal 266) metal 265 read every buffer from its base and got
-					 * the same garbage from all four: they are one allocation bound four
-					 * times at four offsets. This one starts where the encoder said.
-					 */
-					b = b != NULL ? b + _vertexBufferOffsets[i] : NULL;
-					if (b == NULL || [vb length] < 48)
-						continue;
-					n = (unsigned) (([vb length] - _vertexBufferOffsets[i]) / 48);
-					if (n > 8)
-						n = 8;
-					rw_print("vertc %s buf %u off %lu count %u:", key, i,
-					         (unsigned long) _vertexBufferOffsets[i],
-					         (unsigned) count);
-					n = count < 64 ? (unsigned) count : 64;
-					if ((unsigned long) n * 48 > [vb length] - _vertexBufferOffsets[i])
-						n = (unsigned) (([vb length] - _vertexBufferOffsets[i]) / 48);
-					for (unsigned k = 0; k < n; k++) {
-						const _Float16 *h =
-						    (const _Float16 *) (b + (size_t) k * 48 + 32);
-
-						rw_print(" %.4f/%.4f", (double) h[0], (double) h[3]);
-					}
-					rw_print("\n");
-					rw_print("vertgba %s buf %u rgb:", key, i);
-					for (unsigned k = 0; k < n; k++) {
-						const _Float16 *h =
-						    (const _Float16 *) (b + (size_t) k * 48 + 32);
-
-						rw_print(" %.3f/%.3f/%.3f", (double) h[0],
-						         (double) h[1], (double) h[2]);
-					}
-					rw_print("\n");
-				}
-			}
-		}
 	}
 	/*
 	 * What the contract carries in 32 bits and Metal hands over in 64. These are not
