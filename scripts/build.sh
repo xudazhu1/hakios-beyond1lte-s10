@@ -14,6 +14,11 @@ ROOT=/mnt/d/project/hakios
 SRC=$ROOT/src/scion-kernel
 BUILD=/root/hakios-build/scion-kernel
 IMAGE=${1:?需要镜像版本名，例如 boot-beyond1lte-batt-c8-gpu-gl669}
+# HakiOS: image version glNNNN -> kernel fps_log prefix fps(NNNN): (for capture tools)
+HAKIOS_GL_VERSION=$(printf '%s\n' "$IMAGE" | sed -n 's/.*-gl\([0-9][0-9]*\).*/\1/p')
+export HAKIOS_GL_VERSION
+echo "HAKIOS_GL_VERSION=${HAKIOS_GL_VERSION:-<none>}"
+
 
 [ -d "$SRC/.git" ] || { echo "找不到源码：$SRC" >&2; exit 1; }
 
@@ -32,6 +37,8 @@ cd "$BUILD"
 bash xnu/sync-drivers.sh
 # drivers.h 由 hakios-config.py 生成，Makefile 不跟踪这个依赖：先 touch 平台文件，保证内建参数（触摸等）真的编进内核
 touch xnu-src/xnu-8796.121.2/bsd/dev/hakios.platform.c
+# fps_log 前缀带版本号：强制重编 frame buffer，让每次换 glNNNN 都重新编译 HAKIOS_GL_VERSION
+touch xnu-src/xnu-8796.121.2/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 make kernel JOBS=${JOBS:-16}
 
 # BASE=<镜像.tar> keeps that image's payload (ramdisk/root.apfs/loader) and swaps only the kernel.
