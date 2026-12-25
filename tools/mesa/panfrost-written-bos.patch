@@ -20,7 +20,7 @@ not take it. Buffers the chain only reads (a sampled surface) keep their seed.
  
  #if PAN_ARCH >= 10
  #error "JM helpers are only used for gen < 10"
-@@ -131,7 +134,16 @@
+@@ -131,7 +134,19 @@
           continue;
  
        assert(submit.bo_handle_count < batch->num_bos);
@@ -28,9 +28,12 @@ not take it. Buffers the chain only reads (a sampled surface) keep their seed.
 +      /* HakiosMali: a handle the chain writes carries HAKIOS_DRM_BO_WRITTEN, and
 +       * the kernel changes a surface's seed once the chain is queued, so a
 +       * reader in another process sees that its pixels changed (hakios-drm
-+       * takes the bit off where the kernel does not take it). */
++       * takes the bit off where the kernel does not take it). A handle the
++       * chain only reads carries HAKIOS_DRM_BO_SAMPLED so the kernel leaves a
++       * sampled surface's maliSeq alone; the kernel ignores SAMPLED on BOs
++       * that are not surfaces. */
 +      bo_handles[submit.bo_handle_count++] =
-+         i | ((flags[i] & PAN_BO_ACCESS_WRITE) ? HAKIOS_DRM_BO_WRITTEN : 0);
++         i | ((flags[i] & PAN_BO_ACCESS_WRITE) ? HAKIOS_DRM_BO_WRITTEN : HAKIOS_DRM_BO_SAMPLED);
 +#else
        bo_handles[submit.bo_handle_count++] = i;
 +#endif

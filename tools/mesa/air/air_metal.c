@@ -5130,21 +5130,37 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
             unsigned *max_out)
 {
    unsigned min = UINT32_MAX, max = 0;
-   for (unsigned i = 0; i < count; i++) {
-      unsigned v;
-      if (index_size == 2) {
-         uint16_t u;
-         memcpy(&u, indices + (size_t)i * 2, sizeof(u));
-         v = u;
-      } else {
-         uint32_t u;
-         memcpy(&u, indices + (size_t)i * 4, sizeof(u));
-         v = u;
+   uint8_t buf[4096];
+   unsigned chunk = sizeof(buf) / index_size;
+   unsigned done = 0;
+
+   if (chunk == 0)
+      chunk = 1;
+   /* (gl1122) The buffer is usually Write-Combined (gMaliCached=0): copy a chunk
+    * to cached stack memory with memcpy before scanning, instead of doing small
+    * 16/32-bit loads straight from WC memory.
+    */
+   while (done < count) {
+      unsigned n = MIN2(count - done, chunk);
+
+      memcpy(buf, indices + (size_t) done * index_size, (size_t) n * index_size);
+      for (unsigned i = 0; i < n; i++) {
+         unsigned v;
+         if (index_size == 2) {
+            uint16_t u;
+            memcpy(&u, buf + (size_t) i * 2, sizeof(u));
+            v = u;
+         } else {
+            uint32_t u;
+            memcpy(&u, buf + (size_t) i * 4, sizeof(u));
+            v = u;
+         }
+         if (v < min)
+            min = v;
+         if (v > max)
+            max = v;
       }
-      if (v < min)
-         min = v;
-      if (v > max)
-         max = v;
+      done += n;
    }
    *min_out = min;
    *max_out = max;
