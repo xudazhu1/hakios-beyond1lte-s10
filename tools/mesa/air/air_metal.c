@@ -9172,6 +9172,38 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  dlcb ? dlcb->rgb_blend_operation : 0, dlcb ? dlcb->alpha_blend_operation : 0,
                  render->finfo.fbfetch_targets, draw->fragment.texture_count);
       }
+      /* (gl1148) the framebuffer-fetch draws' full attachment/blend/clear state, still no readback */
+      if (render->finfo.fbfetch_targets != 0) {
+         static time_t last_fb;
+         static unsigned told_fb;
+         time_t now_fb = time(NULL);
+         const struct rwa_color_blend *fb1 =
+            render->shape.color_blend_count > 1 ? &render->shape.color_blend[1] : NULL;
+
+         if (now_fb != last_fb) {
+            last_fb = now_fb;
+            told_fb = 0;
+         }
+         if (told_fb < 60) {
+            told_fb++;
+            fprintf(stderr,
+                    "air fb: %s %ux%u fb %#x colors %u fmt %u/%u c0 %ux%u/%u c1 %ux%u/%u wm %u/%u blend %u/%u op %u/%u clear %d %.3f\n",
+                    render->finfo.entry_point ? render->finfo.entry_point : "-", w, h,
+                    render->finfo.fbfetch_targets, render->shape.color_count,
+                    render->shape.color_format[0],
+                    render->shape.color_count > 1 ? render->shape.color_format[1] : 0,
+                    draw->color[0] ? draw->color[0]->shape.width : 0,
+                    draw->color[0] ? draw->color[0]->shape.height : 0,
+                    draw->color[0] ? draw->color[0]->shape.pixel_format : 0,
+                    draw->color_count > 1 && draw->color[1] ? draw->color[1]->shape.width : 0,
+                    draw->color_count > 1 && draw->color[1] ? draw->color[1]->shape.height : 0,
+                    draw->color_count > 1 && draw->color[1] ? draw->color[1]->shape.pixel_format : 0,
+                    dlcb ? dlcb->write_mask : 0, fb1 ? fb1->write_mask : 0,
+                    dlcb ? dlcb->blending_enabled : 0, fb1 ? fb1->blending_enabled : 0,
+                    dlcb ? dlcb->rgb_blend_operation : 0, fb1 ? fb1->rgb_blend_operation : 0,
+                    draw->clear_color != NULL, draw->clear_color ? (double)draw->clear_color[3] : -1.0);
+         }
+      }
    }
 
    /* (hakios, air drill) did the icon land? Read the target immediately after a draw that samples a

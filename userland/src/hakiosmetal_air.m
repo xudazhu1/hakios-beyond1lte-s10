@@ -5803,6 +5803,13 @@ done:
 						       tex != nil ? (unsigned long) [tex height] : 0,
 						       tex != nil ? (unsigned long) [tex pixelFormat] : 0, tsid);
 				}
+				/* (gl1148) this draw's clear colour (the pass's loadAction=Clear is spent by its first draw) */
+				if (work->clears)
+					at += snprintf(line + at, sizeof(line) - at, "; clear %.3f %.3f %.3f %.3f",
+						       (double)work->clearColor[0], (double)work->clearColor[1],
+						       (double)work->clearColor[2], (double)work->clearColor[3]);
+				else if (at < 470)
+					at += snprintf(line + at, sizeof(line) - at, "; clear -");
 				rw_print("%s\n", line);
 			}
 		}
