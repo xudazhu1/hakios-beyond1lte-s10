@@ -154,6 +154,7 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 static uint32_t trace_left;
 /* touch_lat=1: "tl: c before US seen US read US" for every report read (tools/latency.py, as goodix does) */
 static uint32_t latency;
+static uint32_t diag_reads;             /* (gl1141) temporary: first reads' bytes, to see why the IRQ stays low */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
 static uint64_t
@@ -261,8 +262,18 @@ read_events(void)
 {
 	uint8_t one[EVENT_SIZE], rest[EVENT_SIZE * EVENTS_MOST];
 	uint32_t left;
+	int e;
 
-	if ((chip_read(CMD_ONE_EVENT, one, sizeof(one)) != 0 && chip_read(CMD_ONE_EVENT, one, sizeof(one)) != 0) || one[0] == 0) {
+	e = chip_read(CMD_ONE_EVENT, one, sizeof(one));
+	if (e != 0) {
+		e = chip_read(CMD_ONE_EVENT, one, sizeof(one));
+	}
+	if (latency && diag_reads < 8) {
+		diag_reads++;
+		say("s6sy761: diag read %u: e=%d one %02x %02x %02x %02x %02x %02x %02x %02x left %u\n", diag_reads, e, one[0],
+		    one[1], one[2], one[3], one[4], one[5], one[6], one[7], one[7] & 0x1f);
+	}
+	if (e != 0 || one[0] == 0) {
 		return;
 	}
 	handle_event(one);
@@ -471,17 +482,30 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 	/* up to four rounds of reads per tick while the pin is low */
 	{
 		uint64_t before = 0;
+		uint32_t diag_looks = 0;
 
 		for (unsigned tick = 1;; tick++) {
 			uint64_t looked = micros_now(), read_at;
 			bool low = irq_low();
 
+			if (low && latency && diag_looks < 6) {
+				diag_looks++;
+				say("s6sy761: diag look %u: before %llu seen %llu irq %d CON %x PUD %x\n", diag_looks, before, looked,
+				    low, rd(alive, GPA1) & 0xf, rd(alive, GPA1 + 8) & 0xf);
+			}
 			for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
 				read_events();
 			}
 			if (low && latency) {
 				read_at = micros_now();
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
+				if (diag_looks != 0 && diag_looks <= 6) {
+					say("s6sy761: diag look %u: after read irq %d\n", diag_looks, irq_low());
+					if (irq_low()) {
+						(void)chip_write(CMD_CLEAR_EVENTS, NULL, 0);
+						say("s6sy761: diag look %u: after clear irq %d\n", diag_looks, irq_low());
+					}
+				}
 			}
 			before = looked;
 			if (tick % MINUTE_TICKS == 0) {
