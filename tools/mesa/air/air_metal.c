@@ -9141,6 +9141,39 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
    }
 
+   /*
+    * (gl1145) RWA_DRAWLOG: one line per display draw, with NO readback. RWA_DUMP's
+    * rwa_texture_read re-entered CoreAnimation's display thread and crashed backboardd
+    * ("NSArrayM was mutated while being enumerated"); this only names the draw: the fragment
+    * function, its target format, blend state and whether it fetches the framebuffer
+    * ([[color(n)]] -- framebuffer fetch, the Reduce Transparency material's path).
+    */
+   if (rc == 0 && RWA_ENV("RWA_DRAWLOG") && draw->color_count > 0 && draw->color[0] != NULL &&
+       draw->color[0]->shape.pixel_format == 80 && w >= 1000) {
+      static time_t last_drawlog;
+      static unsigned told_drawlog;
+      time_t now_drawlog = time(NULL);
+      const struct rwa_color_blend *dlcb =
+         render->shape.color_blend_count > 0 ? &render->shape.color_blend[0] : NULL;
+
+      if (now_drawlog != last_drawlog) {
+         last_drawlog = now_drawlog;
+         told_drawlog = 0;
+      }
+      if (told_drawlog < 120) {
+         told_drawlog++;
+         fprintf(stderr,
+                 "air draw: %s %ux%u %u verts%s fmt %u blend %u %u %u %u op %u/%u fb %#x tex %u\n",
+                 render->finfo.entry_point ? render->finfo.entry_point : "-", w, h,
+                 draw->vertex_count, draw->index_buffer != NULL ? " idx" : "",
+                 draw->color[0]->shape.pixel_format, dlcb ? dlcb->blending_enabled : 0,
+                 dlcb ? dlcb->source_rgb_blend_factor : 0,
+                 dlcb ? dlcb->destination_rgb_blend_factor : 0, dlcb ? dlcb->write_mask : 0,
+                 dlcb ? dlcb->rgb_blend_operation : 0, dlcb ? dlcb->alpha_blend_operation : 0,
+                 render->finfo.fbfetch_targets, draw->fragment.texture_count);
+      }
+   }
+
    /* (hakios, air drill) did the icon land? Read the target immediately after a draw that samples a
     * 160..200 pixel icon texture, once a second, and count near-white pixels: the wallpaper is mid-bright,
     * a white icon is tens of thousands of them. */
