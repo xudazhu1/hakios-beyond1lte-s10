@@ -274,7 +274,12 @@ static int boost_event;
 /* the policy (see the head): written by the boot-arg and kern.hakios.gov_policy, read by this file's thread */
 static uint32_t gov_policy = 1;
 static uint32_t gov_stat = 1;
-static uint32_t acpm_temp, big_unlock;          /* cpufreq_gov_acpm_temp / cpufreq_gov_big_unlock (the 9820's, see the head) */
+/* (gl1119) defaults for the S10: the APM TMU is the only thermometer this port reads, and
+ * the two big cores use Samsung's dual-online ceiling (2314 MHz) when it is valid. Both
+ * remain boot-arg overridable (cpufreq_gov_acpm_temp=0 / cpufreq_gov_big_unlock=0); if
+ * no temperature is read, NO_TEMP_BIG_MAX still caps the big cores at 1794 MHz.
+ */
+static uint32_t acpm_temp = 1, big_unlock = 1;   /* cpufreq_gov_acpm_temp / cpufreq_gov_big_unlock (the 9820's, see the head) */
 static uint64_t burst_span, hold_span;
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
 static struct scion_park park;
@@ -1965,7 +1970,7 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 bool
 hakios_exynos_cpufreq_gov_start(void)
 {
-	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 0, big_min = 0;
+	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, big_max = 2314000, big_min = 0;
 	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
 	thread_t thread;
 
