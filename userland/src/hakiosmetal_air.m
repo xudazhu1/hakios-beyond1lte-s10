@@ -538,15 +538,23 @@ air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
 		st->max_ns = ns;
 }
 
-static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record, ap_state, ap_encoder;
+static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record, ap_state, ap_encoder, ap_create, ap_destroy;
 static struct timespec ap_last;
 
-/* (hakios, gl1128) CA encode-side calls the plugin sees outside -commit: the set* bindings and
- * the render encoder creation. */
+/* (hakios, gl1128/gl1132) CA encode-side calls the plugin sees outside -commit: the set* bindings,
+ * the render encoder creation, and resource/command-buffer creation and destruction. */
 #define AP_TIME_DECL() struct timespec _apt0, _apt1; int _apt_on = air_plugin_time_on()
 #define AP_TIME_START() do { if (_apt_on) clock_gettime(CLOCK_MONOTONIC, &_apt0); } while (0)
 #define AP_TIME_STOP() do { if (_apt_on) { clock_gettime(CLOCK_MONOTONIC, &_apt1); \
 	air_plugin_add(&ap_state, air_plugin_ns(&_apt0, &_apt1)); } } while (0)
+#define AP_TIME_DECL_CREATE() struct timespec _apc0, _apc1; int _apc_on = air_plugin_time_on()
+#define AP_TIME_START_CREATE() do { if (_apc_on) clock_gettime(CLOCK_MONOTONIC, &_apc0); } while (0)
+#define AP_TIME_STOP_CREATE() do { if (_apc_on) { clock_gettime(CLOCK_MONOTONIC, &_apc1); \
+	air_plugin_add(&ap_create, air_plugin_ns(&_apc0, &_apc1)); } } while (0)
+#define AP_TIME_DECL_DESTROY() struct timespec _apd0, _apd1; int _apd_on = air_plugin_time_on()
+#define AP_TIME_START_DESTROY() do { if (_apd_on) clock_gettime(CLOCK_MONOTONIC, &_apd0); } while (0)
+#define AP_TIME_STOP_DESTROY() do { if (_apd_on) { clock_gettime(CLOCK_MONOTONIC, &_apd1); \
+	air_plugin_add(&ap_destroy, air_plugin_ns(&_apd0, &_apd1)); } } while (0)
 
 static void
 air_plugin_tick(void)
@@ -566,16 +574,19 @@ air_plugin_tick(void)
 	if (ap_commit.n != 0) {
 		rw_print("air plugin: %lu commits, commit avg/max %llu/%llu us, runDraw avg/max %llu/%llu us, "
 		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, record %lu calls avg/max %llu/%llu us, "
-		         "state %lu calls avg/max %llu/%llu us, encoder %lu calls avg/max %llu/%llu us\n",
+		         "state %lu calls avg/max %llu/%llu us, encoder %lu calls avg/max %llu/%llu us, "
+		         "create %lu calls avg/max %llu/%llu us, destroy %lu calls avg/max %llu/%llu us\n",
 		         ap_commit.n, ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
 		         ap_run.n ? ap_run.sum_ns / ap_run.n / 1000 : 0, ap_run.max_ns / 1000,
 		         ap_wait.n ? ap_wait.sum_ns / ap_wait.n / 1000 : 0, ap_wait.max_ns / 1000,
 		         ap_submit.n ? ap_submit.sum_ns / ap_submit.n / 1000 : 0, ap_submit.max_ns / 1000,
 		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000,
 		         ap_state.n, ap_state.n ? ap_state.sum_ns / ap_state.n / 1000 : 0, ap_state.max_ns / 1000,
-		         ap_encoder.n, ap_encoder.n ? ap_encoder.sum_ns / ap_encoder.n / 1000 : 0, ap_encoder.max_ns / 1000);
+		         ap_encoder.n, ap_encoder.n ? ap_encoder.sum_ns / ap_encoder.n / 1000 : 0, ap_encoder.max_ns / 1000,
+		         ap_create.n, ap_create.n ? ap_create.sum_ns / ap_create.n / 1000 : 0, ap_create.max_ns / 1000,
+		         ap_destroy.n, ap_destroy.n ? ap_destroy.sum_ns / ap_destroy.n / 1000 : 0, ap_destroy.max_ns / 1000);
 	}
-	ap_commit = ap_run = ap_wait = ap_submit = ap_record = ap_state = ap_encoder =
+	ap_commit = ap_run = ap_wait = ap_submit = ap_record = ap_state = ap_encoder = ap_create = ap_destroy =
 	    (struct air_plugin_stat) { 0 };
 }
 
@@ -2184,8 +2195,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
+	AP_TIME_DECL_CREATE();
 	static SEL bitcode;
 
+	AP_TIME_START_CREATE();
 	if (bitcode == NULL) {
 		bitcode = sel_getUid("bitcodeData");
 	}
@@ -2232,6 +2245,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				id pipe = [e objectAtIndex:1];
 
 				pthread_mutex_unlock(&rw_pipeline_lock);
+				AP_TIME_STOP_CREATE();
 				return pipe;
 			}
 		}
@@ -2472,6 +2486,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			[rw_pipeline_cache addObject:@[pipe_key, pipe]];
 			pthread_mutex_unlock(&rw_pipeline_lock);
 		}
+		AP_TIME_STOP_CREATE();
 		return pipe;
 	}
 }
@@ -2650,8 +2665,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
+	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a texture needs the compiler library\n");
 		return nil;
@@ -2673,9 +2690,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		rw_print("%s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:self
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
 							 texture:texture
 							   shape:&shape];
+	AP_TIME_STOP_CREATE();
+	return made;
 }
 
 /* The sampler's own base class exists and owes its protocol nothing, so this is the cheapest
@@ -2684,8 +2703,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * against each other (docs/air.md 3.3). */
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
 {
+	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
+	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a sampler needs the compiler library\n");
 		return nil;
@@ -2709,9 +2730,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		rw_print("%s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalSampler alloc] initWithHakiosDevice:self
+	HakiosMetalSampler *made = [[HakiosMetalSampler alloc] initWithHakiosDevice:self
 							 sampler:sampler
 						      descriptor:descriptor];
+	AP_TIME_STOP_CREATE();
+	return made;
 }
 
 /*
@@ -2728,8 +2751,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor
 {
+	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
+	AP_TIME_START_CREATE();
 	if (descriptor == nil) {
 		rw_print("a depth/stencil state needs a descriptor\n");
 		return nil;
@@ -2782,9 +2807,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		rw_print("%s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalDepthStencilState alloc] initWithHakiosDevice:self
+	HakiosMetalDepthStencilState *made_state = [[HakiosMetalDepthStencilState alloc] initWithHakiosDevice:self
 								     state:made
 								descriptor:descriptor];
+	AP_TIME_STOP_CREATE();
+	return made_state;
 }
 
 /* _MTLDevice's own newCommandQueue and newCommandQueueWithMaxCommandBufferCount: are real
@@ -3264,6 +3291,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
+	AP_TIME_DECL_CREATE();
 	char why[512] = { 0 };
 	struct rwd_surface took;
 	struct rwa_texture_shape shape;   /* this file's own declaration; rwd_texture_shape is the
@@ -3271,6 +3299,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					   * below is the one place the two meet */
 	struct rwa_texture *texture;
 
+	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a drawable's texture needs the compiler library\n");
 		return nil;
@@ -3457,6 +3486,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	/* (hakios, metal 143) and the surface itself, for -iosurface and -iosurfacePlane: a copied
 	 * read-only surface is still the surface CoreAnimation asked this texture to be over. */
 	[made hakiosSetSurface:s plane:p];
+	AP_TIME_STOP_CREATE();
 	return made;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
@@ -3639,8 +3669,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	AP_TIME_DECL_CREATE();
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
-	return [[HakiosMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
+	AP_TIME_START_CREATE();
+	HakiosMetalBuffer *made = [[HakiosMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
+	AP_TIME_STOP_CREATE();
+	return made;
 }
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(NSUInteger)options
@@ -3798,8 +3832,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
+	AP_TIME_DECL_DESTROY();
+	AP_TIME_START_DESTROY();
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
+		AP_TIME_STOP_DESTROY();
 		[super dealloc];
 		return;
 	}
@@ -3814,6 +3851,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		IOConnectCallStructMethod(_gpu, kDrmGemClose, &request, sizeof(request), &request,
 					  &size);
 	}
+	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -3960,9 +3998,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
+	AP_TIME_DECL_DESTROY();
+	AP_TIME_START_DESTROY();
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 	}
+	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -4300,9 +4341,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
+	AP_TIME_DECL_DESTROY();
+	AP_TIME_START_DESTROY();
 	if (_state != NULL) {
 		mesa.depth_stencil_destroy(_state);
 	}
+	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -4434,9 +4478,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
+	AP_TIME_DECL_DESTROY();
+	AP_TIME_START_DESTROY();
 	if (_render != NULL) {
 		mesa.render_destroy(_render);
 	}
+	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -4709,7 +4756,11 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 - (id)commandBuffer
 {
-	return [[[HakiosMetalCommandBuffer alloc] initWithHakiosQueue:self] autorelease];
+	AP_TIME_DECL_CREATE();
+	AP_TIME_START_CREATE();
+	HakiosMetalCommandBuffer *made = [[HakiosMetalCommandBuffer alloc] initWithHakiosQueue:self];
+	AP_TIME_STOP_CREATE();
+	return [made autorelease];
 }
 
 - (id)commandBufferWithUnretainedReferences
@@ -4994,6 +5045,8 @@ enum {
 
 - (void)dealloc
 {
+	AP_TIME_DECL_DESTROY();
+	AP_TIME_START_DESTROY();
 	[self hakiosReturnSlot];
 	[_work release];
 	[_arena release];
@@ -5001,6 +5054,7 @@ enum {
 	[_scheduled release];
 	[_completed release];
 	[_queue release];
+	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
