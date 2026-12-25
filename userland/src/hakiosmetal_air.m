@@ -523,7 +523,7 @@ rw_trace(const char *fmt, ...)
 	va_list ap;
 	char buf[512];
 
-	if (rw_trace_mark_fn == NULL)
+	if (rw_trace_mark_fn == NULL || !RWA_ENV("RWA_TRACE"))
 		return;
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -5439,42 +5439,6 @@ enum {
 			}
 		}
 	}
-	/* (hakios, metal drill) what this frame is made of: wallpaper-sized layers, icon-sized layers, the rest. */
-	{
-		static struct timespec last_kinds;
-		struct timespec now_kinds;
-
-		clock_gettime(CLOCK_MONOTONIC, &now_kinds);
-		if (last_kinds.tv_sec == 0 || now_kinds.tv_sec - last_kinds.tv_sec >= 2) {
-			unsigned bg = 0, icons = 0, other = 0;
-
-			last_kinds = now_kinds;
-			for (HakiosMetalWork *w in _work) {
-				bool big = false, icon = false;
-
-				if (w->render == nil)
-					continue;
-				for (unsigned i = 0; i < w->textureCount; i++) {
-					id tex = w->textures[i];
-
-					if (tex == nil)
-						continue;
-					if ([tex width] >= 1000)
-						big = true;
-					if ([tex width] >= 150 && [tex width] <= 320 &&
-					    [tex height] >= 150 && [tex height] <= 320)
-						icon = true;
-				}
-				if (big)
-					bg++;
-				else if (icon)
-					icons++;
-				else
-					other++;
-			}
-			rw_print("layers: %u wallpaper-sized, %u icon-sized, %u other\n", bg, icons, other);
-		}
-	}
 	NSMutableArray *run = _work;
 
 	/* (hakios, metal drill) RWA_UI_LAST: the draws that sample a UI-sized texture last, everything else
@@ -6042,15 +6006,8 @@ done:
 		}
 	}
 	{
-		/* (hakios) how much of a frame this driver's own draw calls cost, once a second: the whole of why the
-		 * panel can be slow while the GPU sits idle (fps_log prints both sides). */
-		static struct timespec last_draws;
-		static unsigned long long inside;
-		static unsigned long calls;
-		struct timespec began, now;
 		int dread;
 
-		clock_gettime(CLOCK_MONOTONIC, &began);
 		rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
 			 [work->render labelString] ? [work->render labelString] : "-",
 			 work->colorCount, work->vertexCount);
@@ -6077,16 +6034,6 @@ done:
 					rw_print("hid plate: <%s> at %ld\n", lbl, (long) (tail - lbl));
 				return YES;
 			}
-		}
-	}
-	{
-		static unsigned said;
-
-		if (!said) {
-			said = 1;
-			rw_print("tinytex: site reached, env %s, read %s, %u textures\n",
-			         RWA_ENV("RWA_TINYTEX") ? "set" : "unset",
-			         mesa.texture_read != NULL ? "yes" : "no", work->textureCount);
 		}
 	}
 	if (RWA_ENV("RWA_TINYTEX") && mesa.texture_read != NULL) {
@@ -6364,57 +6311,10 @@ done:
 		 * The 10 textures decide whether a stretched 9-slice mask is among them: a 6-wide
 		 * mask over a 207 px module is 34.5 px a texel, which is the 36 px period measured.
 		 */
-		/*
-		 * (hakios, metal 220) Unconditional. metal 219 carried mtl_bvcm on a complete boot
-		 * line and still printed nothing, while mtl_hidetcim (the same mechanism, same
-		 * position) worked in 214, so the switch is the thing to remove, not the print.
-		 */
-		if (1) {
-			const char *blv = [work->render labelString];
-
-			if (blv != NULL && strstr(blv, "Bvcm") != NULL) {
-				static unsigned bv_told;
-
-				if (bv_told < 20) {
-					char line[512];
-					size_t at = 0;
-
-					bv_told++;
-					at += (size_t) snprintf(line + at, sizeof(line) - at,
-					                        "bvcm %s: prim %u verts %u, %u tex:",
-					                        blv, work->primitive,
-					                        work->vertexCount, work->textureCount);
-					for (unsigned t = 0; t < work->textureCount && t < 12 &&
-					     at + 24 < sizeof(line); t++) {
-						id tex = work->textures[t];
-
-						if (tex == nil ||
-						    ![tex isKindOfClass:[HakiosMetalTexture class]])
-							continue;
-						at += (size_t) snprintf(line + at, sizeof(line) - at,
-						                        " %ux%u/%u",
-						                        (unsigned)[tex width],
-						                        (unsigned)[tex height],
-						                        (unsigned)[tex pixelFormat]);
-					}
-					rw_print("%s\n", line);
-				}
-			}
-		}
-		/*
-		 * (hakios, metal 264) The 48 vertices' own colours, read out of the vertex buffer
-		 * metal 262 said CoreAnimation fills (attribute 3, Half4 at offset 32, stride 48).
-		 * metal 263 forced alpha to one and every rim stayed; metal 259 made the whole
-		 * fragment one colour and they all went -- so the rim is in RGB, and the only place
-		 * an RGB value comes from here is this array. If these are all one colour the rim is
-		 * not their colour and the next question is the blend; if they differ in a repeating
-		 * pattern, that difference is the rim.
-		 */
-		{
+		if (RWA_ENV("RWA_VERTC")) {
 			const char *vclbl = [work->render labelString];
 
-			if (vclbl != NULL && strstr(vclbl, "Bvcm") != NULL &&
-			    RWA_ENV("RWA_VERTC")) {
+			if (vclbl != NULL && strstr(vclbl, "Bvcm") != NULL) {
 				static unsigned vcold;
 
 				if (vcold < 12 && work->vertexBufferCount > 1 &&
@@ -6587,350 +6487,10 @@ done:
 				}
 			}
 		}
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		inside += (unsigned long long) (now.tv_sec - began.tv_sec) * 1000000000ull +
-		          (unsigned long long) (now.tv_nsec - began.tv_nsec);
-		calls++;
-		if (last_draws.tv_sec == 0 || now.tv_sec != last_draws.tv_sec) {
-			if (last_draws.tv_sec != 0 && calls != 0)
-				rw_print("draws: %lu calls, %llu us inside them, %llu us each, in the last second\n",
-				         calls, inside / 1000, inside / 1000 / calls);
-			last_draws = now;
-			inside = 0;
-			calls = 0;
-		}
 		if (dread != 0) {
 			rw_print("the draw failed: %s\n", why);
 			[self failWith:why];
 			return NO;
-		}
-	}
-	/*
-	 * (hakios, metal drill) What is drawn, once a second: draws and the vertices and instances they cover, and how
-	 * many of them go into the display drawable -- 1125 x 2376, the surface every swap carries and the kernel's
-	 * diagnostic finds black. A draw here names a texture the library accepted; if none names the display drawable,
-	 * the frame is blank because CoreAnimation drew nothing into it, not because the GPU's writes went elsewhere.
-	 */
-	{
-		static unsigned long draws, verts, one, two, other;
-		static struct timespec last;
-		struct timespec now;
-		unsigned long w = work->colorCount > 0 ? [work->color[0] width] : 0;
-		unsigned long h = work->colorCount > 0 ? [work->color[0] height] : 0;
-		unsigned long n = (unsigned long) work->vertexCount * (unsigned long) work->instanceCount;
-		unsigned sid0 = 0;
-		id target = work->colorCount > 0 ? work->color[0] : nil;
-
-		if (target != nil && [target isKindOfClass:[HakiosMetalTexture class]]) {
-			sid0 = [(HakiosMetalTexture *)target hakiosSurfaceID];
-		}
-		draws++;
-		verts += n;
-		/* (hakios, metal drill) the drawing order: which CoreAnimation pipeline each display draw used */
-		{
-			static time_t last_lbl;
-			static unsigned told_lbl;
-			time_t now_lbl = time(NULL);
-
-			if (now_lbl != last_lbl) {
-				last_lbl = now_lbl;
-				told_lbl = 0;
-			}
-			if (told_lbl < 60 && w >= 1000) {
-				unsigned lsid = 0;
-
-				if (work->colorCount > 0 &&
-				    [work->color[0] isKindOfClass:[HakiosMetalTexture class]])
-					lsid = [(HakiosMetalTexture *) work->color[0] hakiosSurfaceID];
-				told_lbl++;
-				rw_print("draw: surface %u %lux%lu, %s, %u vertices, %u textures\n",
-					 lsid, (unsigned long) w, (unsigned long) h,
-					 [work->render labelString], work->vertexCount, work->textureCount);
-			}
-		}
-		/* (hakios, metal drill) the draws into the display drawable, and how many of them sample anything */
-		{
-			static unsigned long s1_draws, s1_tex, s1_seen;
-			static unsigned s1_w, s1_h, s1_fmt, s1_slot;
-
-			s1_seen++;
-			static id s1_last_tex;
-
-			if (sid0 == 1 && w == 1125 && h == 2376) {
-				s1_draws++;
-				for (unsigned t = 0; t < work->textureCount; t++) {
-					id tex = work->textures[t];
-
-					if (tex == nil) {
-						continue;
-					}
-					s1_tex++;
-					s1_slot = t;
-					s1_w = (unsigned)[tex width];
-					s1_h = (unsigned)[tex height];
-					s1_fmt = (unsigned)[tex pixelFormat];
-					s1_last_tex = tex;
-					break;
-				}
-			}
-			if ((s1_seen % 60) == 0) {
-				rw_print("draws: into the display drawable %lu draws, %lu of them sample a texture (last slot %u, "
-				    "%ux%u fmt %u)\n", s1_draws, s1_tex, s1_slot, s1_w, s1_h, s1_fmt);
-				s1_draws = s1_tex = 0;
-				/* (hakios, metal drill) and what that sampled layer holds: 64x64 at its middle */
-				if (rw_probe_on() && s1_last_tex != nil &&
-				    [s1_last_tex isKindOfClass:[HakiosMetalTexture class]] &&
-				    mesa.texture_read != NULL && s1_w >= 128 && s1_h >= 128) {
-					unsigned origin2[3] = { s1_w / 2 - 32, s1_h / 2 - 32, 0 };
-					unsigned size2[3] = { 64, 64, 1 };
-					unsigned char block[64 * 64 * 4];
-					char why2[128] = { 0 };
-
-					if (mesa.texture_read([(HakiosMetalTexture *)s1_last_tex mesaTexture], 0, 0,
-							      origin2, size2, block, 0, why2, sizeof(why2)) == 0) {
-						unsigned long r2 = 0, g2 = 0, b2 = 0, lit2 = 0;
-
-						for (unsigned i2 = 0; i2 < sizeof(block); i2 += 4) {
-							b2 += block[i2];
-							g2 += block[i2 + 1];
-							r2 += block[i2 + 2];
-							if (block[i2] || block[i2 + 1] || block[i2 + 2])
-								lit2++;
-						}
-						{
-							unsigned long a2 = 0;
-
-							for (unsigned i2 = 0; i2 < sizeof(block); i2 += 4)
-								a2 += block[i2 + 3];
-							rw_print("draws: the sampled layer %ux%u: mean rgb %lu %lu %lu alpha %lu, %lu of "
-							    "4096 pixels not black, first %02x %02x %02x %02x\n", s1_w, s1_h,
-							    r2 / 4096, g2 / 4096, b2 / 4096, a2 / 4096, lit2, block[0], block[1],
-							    block[2], block[3]);
-						}
-					}
-				}
-			}
-		}
-		/* (hakios, metal drill) any real texture in this draw, not just the last one's slots */
-		{
-			static unsigned long with_tex, draws_total;
-			static unsigned last_slot, last_w, last_h, last_fmt, last_sid;
-
-			draws_total++;
-			for (unsigned t = 0; t < work->textureCount; t++) {
-				id tex = work->textures[t];
-
-				if (tex == nil) {
-					continue;
-				}
-				with_tex++;
-				last_slot = t;
-				last_w = (unsigned)[tex width];
-				last_h = (unsigned)[tex height];
-				last_fmt = (unsigned)[tex pixelFormat];
-				last_sid = [tex isKindOfClass:[HakiosMetalTexture class]]
-					       ? [(HakiosMetalTexture *)tex hakiosSurfaceID] : 0;
-				break;
-			}
-			if ((draws_total % 60) == 0) {
-				rw_print("draws: %lu of %lu draws bound a fragment texture; last was slot %u, %ux%u fmt %u "
-				    "surface %u\n", with_tex, draws_total, last_slot, last_w, last_h, last_fmt,
-				    last_sid);
-			}
-		}
-		if (w == 1125 && h == 2376) {
-			if (sid0 == 1) {
-				one++;
-			} else if (sid0 == 2) {
-				two++;
-			} else {
-				other++;
-			}
-		}
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (last.tv_sec == 0) {
-			last = now;
-		}
-		if (now.tv_sec - last.tv_sec >= 1) {
-			rw_print("draws: %lu (%lu vertices) in %ld s; 1125x2376: surface 1 %lu, surface 2 %lu, other %lu; last "
-			    "target %lux%lu surface %u, %u colour attachments, clears %u\n", draws, verts,
-			    (long) (now.tv_sec - last.tv_sec), one, two, other, w, h, sid0, work->colorCount,
-			    work->clears);
-			rw_print("draws: the last draw: %u vertices from %u, %u instances from %u, primitive %u, "
-			    "indexed %s\n", work->vertexCount, work->vertexStart, work->instanceCount,
-			    work->baseInstance, work->primitive, work->indexBuffer != nil ? "yes" : "no");
-			rw_print("draws: it samples %u texture%s", work->textureCount,
-			    work->textureCount == 1 ? "" : "s");
-			for (unsigned t = 0; t < work->textureCount && t < 4; t++) {
-				id tex = work->textures[t];
-				unsigned tsid = 0;
-
-				if (tex != nil && [tex isKindOfClass:[HakiosMetalTexture class]]) {
-					tsid = [(HakiosMetalTexture *)tex hakiosSurfaceID];
-				}
-				rw_print("; %u: %lux%lu fmt %lu surface %u", t, tex != nil ? (unsigned long)[tex width] : 0,
-				    tex != nil ? (unsigned long)[tex height] : 0,
-				    tex != nil ? (unsigned long)[tex pixelFormat] : 0, tsid);
-			}
-			rw_print("\n");
-			/* (hakios, metal drill) the buffer-argument offsets: a uniform block bound with a non-zero offset
-			 * is read from 0 by this library, which is a wrong picture rather than a missing one. */
-			if (work->vertexBufferCount > 0) {
-				rw_print("draws: vertex buffers %u: 0 at %lu, 1 at %lu, 2 at %lu, 3 at %lu; streams %#x\n",
-				    work->vertexBufferCount, (unsigned long) work->vertexBufferOffsets[0],
-				    (unsigned long) work->vertexBufferOffsets[1],
-				    (unsigned long) work->vertexBufferOffsets[2],
-				    (unsigned long) work->vertexBufferOffsets[3],
-				    (unsigned) [work->render vertexStreamMask]);
-			}
-			/*
-			 * (hakios, metal drill) What the GPU's own resource holds, over the whole surface, every other
-			 * second: how many pixels are not black and where the outside ones are. The kernel's map of the
-			 * same surface is black; this says whether the renderer wrote one pixel, one region, or all of it
-			 * in black.
-			 */
-			if (rw_probe_on() && sid0 != 0 && target != nil &&
-			    [target isKindOfClass:[HakiosMetalTexture class]] &&
-			    mesa.texture_read != NULL && w >= 64 && h >= 64 &&
-			    [target pixelFormat] == 80) {
-				static struct timespec last_full;
-
-				if (last_full.tv_sec == 0 || now.tv_sec - last_full.tv_sec >= 2) {
-					struct rwa_texture *t = [(HakiosMetalTexture *)target mesaTexture];
-					unsigned origin[3] = { 0, 0, 0 };
-					unsigned size[3] = { (unsigned) w, (unsigned) h, 1 };
-					size_t bytes = (size_t) w * h * 4;
-					unsigned char *pixels = malloc(bytes);
-					char why[128] = { 0 };
-
-					last_full = now;
-					if (pixels == NULL) {
-						rw_print("draws: no memory for a %zu-byte readback\n", bytes);
-					} else if (mesa.texture_read(t, 0, 0, origin, size, pixels, 0, why,
-								     sizeof(why)) != 0) {
-						rw_print("draws: readback of surface %u: %s\n", sid0, why);
-					} else {
-						unsigned long lit = 0, r = 0, g = 0, b = 0, white = 0;
-						unsigned x0 = (unsigned) w, y0 = (unsigned) h, x1 = 0, y1 = 0;
-						unsigned brightest = 0, bx = 0, by = 0;
-						unsigned y;
-
-						for (y = 0; y < h; y++) {
-							unsigned char *row = pixels + (size_t) y * w * 4;
-							unsigned x;
-
-							for (x = 0; x < w; x++) {
-								unsigned char *p = row + (size_t) x * 4;
-
-								unsigned lum = (p[0] + p[1] + p[2]) / 3;
-
-								b += p[0];
-								g += p[1];
-								r += p[2];
-								if (lum > 230) {
-									white++;
-								}
-								if (lum > brightest) {
-									brightest = lum;
-									bx = x;
-									by = y;
-								}
-								if (p[0] || p[1] || p[2]) {
-									lit++;
-									if (x < x0) x0 = x;
-									if (x > x1) x1 = x;
-									if (y < y0) y0 = y;
-									if (y > y1) y1 = y;
-								}
-							}
-						}
-						rw_print("draws: full readback of surface %u: %lu of %lu pixels not black, "
-						    "bbox (%u,%u)-(%u,%u), mean rgb %lu %lu %lu, %lu near-white, "
-						    "brightest %u at (%u,%u)\n", sid0, lit,
-						    (unsigned long) w * h, lit ? x0 : 0, lit ? y0 : 0, lit ? x1 : 0,
-						    lit ? y1 : 0, r / ((unsigned long) w * h), g / ((unsigned long) w * h),
-						    b / ((unsigned long) w * h), white, brightest, bx, by);
-						/* (hakios, metal drill) the same pixels as a coarse luminance map: bright
-						 * cells where the icons should be. A map that is one smooth gradient says the
-						 * layers above the wallpaper never reached this surface. */
-						{
-							static const char shades[] = " .:-=+*#%@";
-							enum { map_cols = 16, map_rows = 32 };
-							char line[map_cols + 1];
-
-							rw_print("draws: surface %u, %ux%u luminance (%s):\n", sid0,
-							         map_cols, map_rows, shades);
-							for (unsigned cy = 0; cy < map_rows; cy++) {
-								unsigned sy0 = (unsigned) ((unsigned long) cy * h / map_rows);
-								unsigned sy1 = (unsigned) ((unsigned long) (cy + 1) * h / map_rows);
-
-								for (unsigned cx = 0; cx < map_cols; cx++) {
-									unsigned sx0 = (unsigned) ((unsigned long) cx * w / map_cols);
-									unsigned sx1 = (unsigned) ((unsigned long) (cx + 1) * w / map_cols);
-									unsigned long acc = 0, n = 0;
-									unsigned lum;
-
-									for (unsigned sy = sy0; sy < sy1; sy += 8) {
-										const unsigned char *row = pixels + (size_t) sy * w * 4;
-
-										for (unsigned sx = sx0; sx < sx1; sx += 8) {
-											const unsigned char *p = row + (size_t) sx * 4;
-
-											acc += (p[0] + p[1] + p[2]) / 3;
-											n++;
-										}
-									}
-									lum = n ? (unsigned) (acc / n) : 0;
-									line[cx] = shades[(lum * 9) / 255];
-								}
-								line[map_cols] = 0;
-								rw_print("draws: |%s|\n", line);
-							}
-						}
-						/* (hakios, metal drill) and the second attachment, if this pass has one: the frame
-						 * may be there rather than in the drawable. */
-						for (unsigned a = 1; a < work->colorCount && a < 8; a++) {
-							id other = work->color[a];
-
-							if (other == nil || ![other isKindOfClass:[HakiosMetalTexture class]])
-								continue;
-							unsigned ow = (unsigned)[other width], oh = (unsigned)[other height];
-							unsigned osid = [(HakiosMetalTexture *)other hakiosSurfaceID];
-							size_t obytes = (size_t) ow * oh * 4;
-							unsigned char *op = malloc(obytes);
-							char owhy[128] = { 0 };
-
-							if (op == NULL)
-								continue;
-							if (mesa.texture_read([(HakiosMetalTexture *)other mesaTexture], 0, 0,
-									      origin, (unsigned[3]){ ow, oh, 1 }, op, 0,
-									      owhy, sizeof(owhy)) != 0) {
-								rw_print("draws: readback of attachment %u (surface %u, %ux%u): "
-								    "%s\n", a, osid, ow, oh, owhy);
-								free(op);
-								continue;
-							}
-							unsigned long olit = 0, orr = 0, og = 0, ob = 0;
-
-							for (size_t k = 0; k + 4 <= obytes; k += 4) {
-								ob += op[k];
-								og += op[k + 1];
-								orr += op[k + 2];
-								if (op[k] || op[k + 1] || op[k + 2])
-									olit++;
-							}
-							rw_print("draws: attachment %u is surface %u, %ux%u: %lu of %lu pixels not black, "
-							    "mean rgb %lu %lu %lu\n", a, osid, ow, oh, olit,
-							    (unsigned long) ow * oh, orr / ((unsigned long) ow * oh),
-							    og / ((unsigned long) ow * oh), ob / ((unsigned long) ow * oh));
-							free(op);
-						}
-					}
-					free(pixels);
-				}
-			}
-			draws = verts = one = two = other = 0;
-			last = now;
 		}
 	}
 	rw_trace("runDraw: done");
