@@ -1134,6 +1134,10 @@ struct gem_close { uint32_t handle, pad; };
 	unsigned colorCount;
 	float clearColor[4];
 	BOOL clears;
+	/* (gl1150) every colour attachment's own loadAction (0 DontCare, 1 Load, 2 Clear)
+	 * and clear colour; attachment 0's are the two fields above. */
+	unsigned attachLoad[8];
+	float attachClear[8][4];
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and
@@ -1342,6 +1346,10 @@ hakiosFenceThreadStart(void *arg)
 	 * and samples, for a picture that is wrong and has to be named */
 	if (scion_boot_arg_set("mtl_drawlog"))
 		setenv("RWA_DRAWLOG", "1", 1);
+	/* (gl1150) show what the textured framebuffer-fetch draws read (TcimBdsoA2Xhf_Ialp):
+	 * off unless mtl_fetchdbg is on the boot line. */
+	if (scion_boot_arg_set("mtl_fetchdbg"))
+		setenv("RWA_FETCHDBG", "1", 1);
 	/* (hakios, metal 178) A DRILL, NOT A FIX: skip every draw whose primitive is
 	 * MTLPrimitiveTypeLine. The dashed rims and the bounding box with its diagonals are
 	 * the one thing left that the panel should not show, and this answers whether they are
@@ -1793,6 +1801,45 @@ hakiosFenceThreadStart(void *arg)
 static NSMutableDictionary *rwa_ca_variants;     /* function label -> NSData of its module */
 static NSMutableDictionary *rwa_ca_pipelines;    /* draw label -> @[vertex label, fragment label] */
 static NSMutableDictionary *rwa_ca_frag_vert;    /* fragment label -> the vertex label of its pipelines */
+/* (gl1150) draw label -> the fragment variant chosen for it, or "own": printed beside the
+ * drawlog so a pipeline created before the capture can still be checked for its variant. */
+static pthread_mutex_t rwa_choice_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *rwa_ca_chosen;
+
+static void
+rwa_choice_set(NSString *pipeline, NSString *chosen)
+{
+	static NSString *const frag_prefix = @"com.apple.coreanimation.frag.";
+	NSString *value = chosen != nil ? chosen : @"own";
+
+	if (pipeline == nil)
+		return;
+	if ([value hasPrefix:frag_prefix])
+		value = [value substringFromIndex:[frag_prefix length]];
+	pthread_mutex_lock(&rwa_choice_lock);
+	if (rwa_ca_chosen == nil)
+		rwa_ca_chosen = [[NSMutableDictionary alloc] init];
+	rwa_ca_chosen[pipeline] = value;
+	pthread_mutex_unlock(&rwa_choice_lock);
+}
+
+/* (gl1151) labelString returns a C string, not an NSString: the gl1150 version
+ * passed it to the dictionary as an object and crashed backboardd's first draw. */
+static NSString *
+rwa_choice_get_c(const char *pipeline)
+{
+	NSString *value = nil;
+	NSString *key;
+
+	if (pipeline == NULL)
+		return nil;
+	key = [NSString stringWithUTF8String:pipeline];
+	pthread_mutex_lock(&rwa_choice_lock);
+	if (rwa_ca_chosen != nil)
+		value = rwa_ca_chosen[key];
+	pthread_mutex_unlock(&rwa_choice_lock);
+	return value;
+}
 
 static const void *
 rwa_memmem(const void *hay, size_t hayn, const void *needle, size_t needn)
@@ -2073,8 +2120,11 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	     [pipeline rangeOfString:@"A2S1Xhf_Isrc"].location != NSNotFound ||
 	     [pipeline rangeOfString:@"IsrcM1"].location != NSNotFound);
 
-	if (!is_bvcm && !is_exact)
+	if (!is_bvcm && !is_exact) {
+		if (!vertex)
+			rwa_choice_set(pipeline, nil);
 		return nil;
+	}
 	/*
 	 * (hakios, metal 274) A drill, by kind: every circular draw keeps its own module.
 	 * metal 256 (no variants at all) draws the icon-removal button correctly; metal 270/271
@@ -2135,6 +2185,8 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 		         label ? [label UTF8String] : "none", pipeline ? [pipeline UTF8String] : "none",
 		         variant ? "chose " : "kept its own module",
 		         variant ? [chosen UTF8String] : "");
+	if (!vertex)
+		rwa_choice_set(pipeline, variant != nil ? chosen : nil);
 	return variant != nil ? variant : own;
 }
 
@@ -5812,7 +5864,7 @@ done:
 				lines = 0;
 			}
 			if (lines++ < 600) {
-				char line[512];
+				char line[768];
 				int at = 0;
 				unsigned sid = 0, tw = 0, th = 0;
 
@@ -5826,7 +5878,7 @@ done:
 					       [work->render fragmentName] ? [work->render fragmentName] : "-",
 					       sid, tw, th, work->colorCount, work->primitive,
 					       work->vertexCount, work->textureCount);
-				for (unsigned t = 0; t < work->textureCount && t < 4 && at < 400; t++) {
+				for (unsigned t = 0; t < work->textureCount && t < 4 && at < 560; t++) {
 					id tex = work->textures[t];
 					unsigned tsid = 0;
 
@@ -5842,8 +5894,34 @@ done:
 					at += snprintf(line + at, sizeof(line) - at, "; clear %.3f %.3f %.3f %.3f",
 						       (double)work->clearColor[0], (double)work->clearColor[1],
 						       (double)work->clearColor[2], (double)work->clearColor[3]);
-				else if (at < 470)
+				else if (at < 600)
 					at += snprintf(line + at, sizeof(line) - at, "; clear -");
+				/* (gl1150) each colour attachment's loadAction and clear colour */
+				for (unsigned a = 0; a < work->colorCount && a < 8 && at < 660; a++) {
+					if (work->attachLoad[a] == (unsigned)MTLLoadActionClear)
+						at += snprintf(line + at, sizeof(line) - at,
+						               "; a%u Clear %.3f %.3f %.3f %.3f", a,
+						               (double)work->attachClear[a][0],
+						               (double)work->attachClear[a][1],
+						               (double)work->attachClear[a][2],
+						               (double)work->attachClear[a][3]);
+					else
+						at += snprintf(line + at, sizeof(line) - at, "; a%u %s", a,
+						               work->attachLoad[a] == (unsigned)MTLLoadActionLoad ? "Load" : "DontCare");
+				}
+				/* (gl1150) which CA fragment variant this pipeline compiled, for the
+				 * framebuffer-fetch families the Reduce Transparency screenshot cares about */
+				{
+					const char *lbl = [work->render labelString];
+					NSString *sel = nil;
+
+					if (lbl != NULL && at < 690 &&
+					    (strstr(lbl, "Bdso") != NULL || strstr(lbl, "Tbds") != NULL ||
+					     strstr(lbl, "A2S1Xhf_Isrc") != NULL || strstr(lbl, "IsrcM1") != NULL))
+						sel = rwa_choice_get_c(lbl);
+					if (sel != nil && at < 690)
+						at += snprintf(line + at, sizeof(line) - at, "; sel %s", [sel UTF8String]);
+				}
 				rw_print("%s\n", line);
 			}
 		}
@@ -6716,6 +6794,9 @@ done:
 	unsigned _colorCount;
 	float _clearColor[4];
 	BOOL _clears;
+	/* (gl1150) every colour attachment's loadAction and clear colour, not only attachment 0's */
+	unsigned _attachLoad[8];
+	float _attachClear[8][4];
 	id _depth;
 	id _depthStencilState;
 	float _clearDepth;
@@ -6764,6 +6845,18 @@ done:
 		}
 		_color[i] = texture;
 		_colorCount = i + 1;
+		/* (gl1150) record each present colour attachment's own loadAction/clearColor */
+		_attachLoad[i] = (unsigned)[attachment loadAction];
+		if (_attachLoad[i] == (unsigned)MTLLoadActionClear) {
+			MTLClearColor ac = [attachment clearColor];
+
+			_attachClear[i][0] = (float)ac.red;
+			_attachClear[i][1] = (float)ac.green;
+			_attachClear[i][2] = (float)ac.blue;
+			_attachClear[i][3] = (float)ac.alpha;
+		} else {
+			_attachClear[i][0] = _attachClear[i][1] = _attachClear[i][2] = _attachClear[i][3] = 0.0f;
+		}
 		/*
 		 * A resolve is the one thing a multisample pass asks for that this driver
 		 * cannot do, and it is said out loud rather than ignored. The compiler
@@ -7131,6 +7224,10 @@ done:
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
+		work->attachLoad[i] = _attachLoad[i];
+		for (unsigned j = 0; j < 4; j++) {
+			work->attachClear[i][j] = _attachClear[i][j];
+		}
 	}
 	work->clears = _clears && !_spentColor;
 	if (work->clears) {

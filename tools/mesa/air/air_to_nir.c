@@ -2506,6 +2506,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
                                          .dest_type = nir_type_float32,
                                          .io_semantics = sem);
+      /* (gl1150) RWA_FETCHDBG: keep the raw read before trim/half conversion. */
+      if (n < 8)
+         c->fetch_dbg[n] = fetched;
       unsigned want = air_nir_components(t);
       if (want < 4)
          fetched = nir_trim_vector(&c->b, fetched, want);
@@ -3710,6 +3713,51 @@ hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
                    nir_channel(&c->b, d, 2), nir_imm_float(&c->b, 1.0f));
 }
 
+/*
+ * (gl1150) RWA_FETCHDBG: show what a textured framebuffer-fetch draw (the Reduce
+ * Transparency material, TcimBdsoA2Xhf_Ialp, and its kin) actually READ from the
+ * target: output (fetch.r, fetch.g, fetch.a, 1). All-zero means the fetch read 0
+ * and the material's alpha was multiplied by nothing; any colour in R/G/B means
+ * the read was non-zero. Off unless the boot line says mtl_fetchdbg.
+ */
+static nir_def *
+hakios_fetch_debug(struct air_ctx *c, nir_def *d)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("RWA_FETCHDBG") != NULL;
+   if (!on || c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return d;
+   if (c->num_outputs != 1 || c->fetch_dbg[0] == NULL ||
+       c->outputs[0].location != FRAG_RESULT_DATA0)
+      return d;
+   if (d->num_components != 4 || d->bit_size != 32)
+      return d;
+   {
+      bool textured = false;
+
+      for (unsigned i = 0; i < c->info->num_resources; i++) {
+         if (c->info->resources[i].kind == AIR_RESOURCE_TEXTURE) {
+            textured = true;
+            break;
+         }
+      }
+      if (!textured)
+         return d;
+   }
+   {
+      nir_def *f = c->fetch_dbg[0];
+
+      if (f->bit_size == 16)
+         f = nir_f2fN(&c->b, f, 32);
+      if (f->num_components < 4)
+         return d;
+      return nir_vec4(&c->b, nir_channel(&c->b, f, 0), nir_channel(&c->b, f, 1),
+                      nir_channel(&c->b, f, 3), nir_imm_float(&c->b, 1.0f));
+   }
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3772,8 +3820,10 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt->members[i])))
             d = nir_f2fN(&c->b, d, 32);
          if (c->outputs[i].var->data.location >= FRAG_RESULT_DATA0 &&
-             c->outputs[i].var->data.location < FRAG_RESULT_DATA0 + 8)
+             c->outputs[i].var->data.location < FRAG_RESULT_DATA0 + 8) {
             d = hakios_opaque_alpha(c, d);
+            d = hakios_fetch_debug(c, d);
+         }
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -3790,8 +3840,10 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt)))
          d = nir_f2fN(&c->b, d, 32);
       if (c->outputs[0].var->data.location >= FRAG_RESULT_DATA0 &&
-          c->outputs[0].var->data.location < FRAG_RESULT_DATA0 + 8)
+          c->outputs[0].var->data.location < FRAG_RESULT_DATA0 + 8) {
          d = hakios_opaque_alpha(c, d);
+         d = hakios_fetch_debug(c, d);
+      }
       nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    }
    return true;
