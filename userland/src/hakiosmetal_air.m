@@ -2057,7 +2057,23 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	 * alpha needs the real derivative while the module's rim needs the constant. The rest
 	 * of CoreAnimation's variants are a later pass, one kind at a time.
 	 */
-	if (pipeline == nil || [pipeline rangeOfString:@"Bvcm"].location == NSNotFound)
+	/*
+	 * (gl1149) The Reduce Transparency backdrop / two-attachment families keep their exact
+	 * variant when the library has one: TimgA2S1...IsrcM0 copies color0 into color1,
+	 * TcimA2Xhf_IsrcM1 / TmuaA2Xhf_Isrc_IsrcM1 read color1 and blend it into color0, Tbds and
+	 * Bdso read the destination. They were running the generic fixed_frag_lph_cph while
+	 * gl1147/gl1148 kept only Bvcm variants. Only an EXACT variant is used: no
+	 * rwa_ca_nearest for these families (gl1146's black square was the nearest stand-in
+	 * TcimBpldA2Xhf_IsrgCcl -> TcimBpldA2Xhfc_Isrc).
+	 */
+	BOOL is_bvcm = pipeline != nil && [pipeline rangeOfString:@"Bvcm"].location != NSNotFound;
+	BOOL is_exact = pipeline != nil &&
+	    ([pipeline rangeOfString:@"Bdso"].location != NSNotFound ||
+	     [pipeline rangeOfString:@"Tbds"].location != NSNotFound ||
+	     [pipeline rangeOfString:@"A2S1Xhf_Isrc"].location != NSNotFound ||
+	     [pipeline rangeOfString:@"IsrcM1"].location != NSNotFound);
+
+	if (!is_bvcm && !is_exact)
 		return nil;
 	/*
 	 * (hakios, metal 274) A drill, by kind: every circular draw keeps its own module.
@@ -2078,7 +2094,25 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	rwa_ca_load();
 	if ([function respondsToSelector:@selector(label)])
 		label = [function label];
-	if (label != nil && (variant = rwa_ca_variants[label]) != nil) {
+	if (!is_bvcm) {
+		NSArray *pair = pipeline != nil ? rwa_ca_pipelines[pipeline] : nil;
+
+		if (pair != nil && [pair count] > 1 && rwa_ca_variants[pair[0]] != nil &&
+		    rwa_ca_variants[pair[1]] != nil) {
+			chosen = vertex ? pair[0] : pair[1];
+		} else if (pipeline != nil && [pipeline hasPrefix:@"com.apple.coreanimation.draw."]) {
+			NSString *spec = [pipeline substringFromIndex:[@"com.apple.coreanimation.draw." length]];
+			NSRange under = [spec rangeOfString:@"_"];
+			NSString *frag = under.location != NSNotFound ?
+			    [@"com.apple.coreanimation.frag." stringByAppendingString:[spec substringFromIndex:NSMaxRange(under)]] : nil;
+			NSString *vl = frag != nil ? rwa_ca_frag_vert[frag] : nil;
+
+			if (frag != nil && vl != nil && rwa_ca_variants[frag] != nil &&
+			    rwa_ca_variants[vl] != nil)
+				chosen = vertex ? vl : frag;
+		}
+		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+	} else if (label != nil && (variant = rwa_ca_variants[label]) != nil) {
 		chosen = label;
 	} else if (pipeline != nil && rwa_ca_pipelines[pipeline] != nil) {
 		NSArray *pair = rwa_ca_pipelines[pipeline];
