@@ -88,7 +88,7 @@ static struct hakios_hsi2c bus = {
 #define EVENTS_MOST             31      /* most events read in one batch; more than this empties the queue */
 #define FINGERS                 10
 
-#define POLL_MS                 4       /* the IRQ pin is polled this often */
+#define POLL_MS                 1       /* the IRQ pin is polled this often (was 4: the read lag jittered a report's 6.8 ms by up to 4 ms) */
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
 static vm_offset_t alive;
@@ -146,6 +146,18 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 
 /* s6sy761_trace=N: say the first N finger events, with their time (ms, from the 24 MHz counter), to measure the rate */
 static uint32_t trace_left;
+/* touch_lat=1: "tl: c before US seen US read US" for every report read (tools/latency.py, as goodix does) */
+static uint32_t latency;
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+
+static uint64_t
+micros_now(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000;
+}
 
 /* kern.hakios.touch_events: finger events read from the chip since boot; the first-boot report (userland/src/selftest.c) prints it */
 static uint32_t touch_events;
@@ -443,21 +455,33 @@ touch_thread(void *arg, __unused wait_result_t wr_)
 	say("s6sy761: step 6: watching the IRQ pin every %u ms; the coordinates are 0-%u x 0-%u\n", POLL_MS, res_x - 1,
 	    res_y - 1);
 	/* up to four rounds of reads per tick while the pin is low */
-	for (unsigned tick = 1;; tick++) {
-		for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
-			read_events();
+	{
+		uint64_t before = 0;
+
+		for (unsigned tick = 1;; tick++) {
+			uint64_t looked = micros_now(), read_at;
+			bool low = irq_low();
+
+			for (int rounds = 0; rounds < 4 && irq_low(); rounds++) {
+				read_events();
+			}
+			if (low && latency) {
+				read_at = micros_now();
+				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
+			}
+			before = looked;
+			if (tick % MINUTE_TICKS == 0) {
+				say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n", stats.downs,
+				    stats.events, bus.transfers, bus.errors, bus.last_error);
+			}
+			/* give up when more than half of at least 1000 transfers have failed */
+			if (bus.errors >= 1000 && bus.errors * 2 > bus.transfers) {
+				say("s6sy761: more than half of %llu transfers have failed: giving up\n", bus.transfers);
+				all_up();               /* (no finger left down for good) */
+				break;
+			}
+			delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 		}
-		if (tick % MINUTE_TICKS == 0) {
-			say("s6sy761: a minute: %llu touches, %llu events, %llu transfers, %llu failed (last %x)\n", stats.downs,
-			    stats.events, bus.transfers, bus.errors, bus.last_error);
-		}
-		/* give up when more than half of at least 1000 transfers have failed */
-		if (bus.errors >= 1000 && bus.errors * 2 > bus.transfers) {
-			say("s6sy761: more than half of %llu transfers have failed: giving up\n", bus.transfers);
-			all_up();               /* (no finger left down for good) */
-			break;
-		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (step < 6 && steps < 6) {
@@ -487,6 +511,7 @@ hakios_s6sy761_init(void)
 		return;
 	}
 	PE_parse_boot_argn("s6sy761_trace", &trace_left, sizeof(trace_left));
+	(void)PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	{
 		/*
 		 * s6sy761_pri=N: the polling thread's priority. Default 92 (BASEPRI_PREEMPT, as fb_pri, the display's
