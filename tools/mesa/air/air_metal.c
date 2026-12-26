@@ -7975,27 +7975,29 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
  * and writes rt1), each in the draw's box, capped at 128x128 at its centre.
  * Stops after the first hit, so the whole run adds no reads once found.
  */
+struct rwa_fbprobe_fr {
+   bool ok;
+   unsigned sx, sy, sw, sh, tw, th, mina, maxa, fbt;
+   unsigned long long sb, sg, sr, sa, zero, low, opa, red, purered, nz, npix;
+};
+
+static int rwa_fbpre_done;
+static bool rwa_fbpre_have;
+static struct rwa_fbprobe_fr rwa_fbpre_saved[2];
+
 static void
-rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
-                     unsigned w, unsigned h)
+rwa_fbprobe_firstred_sample(const struct rwa_draw *draw,
+                            const struct rwa_vertex_state *vst,
+                            unsigned w, unsigned h,
+                            struct rwa_fbprobe_fr st[2],
+                            unsigned *out_bx, unsigned *out_by,
+                            unsigned *out_bw, unsigned *out_bh)
 {
-   static int done;
    unsigned bx = 0, by = 0, bw = 0, bh = 0;
-   bool have_box;
+   bool have_box = rwa_fbprobe_box(draw, vst, w, h, &bx, &by, &bw, &bh);
 
-   if (done || getenv("RWA_FBFETCHPROBE") == NULL)
-      return;
-   const char *tag = getenv("RWA_DRAW_TAG");
-   if (tag == NULL)
-      tag = "-";
-   have_box = rwa_fbprobe_box(draw, vst, w, h, &bx, &by, &bw, &bh);
-   struct {
-      bool ok;
-      unsigned sx, sy, sw, sh, tw, th, mina, maxa, fbt;
-      unsigned long long sb, sg, sr, sa, zero, low, opa, red, purered, nz, npix;
-   } st[2] = { {0} };
-   bool hit = false;
-
+   memset(st, 0, sizeof(struct rwa_fbprobe_fr) * 2);
+   *out_bx = bx; *out_by = by; *out_bw = bw; *out_bh = bh;
    for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
       struct rwa_texture *fbrt = draw->color[fbt];
       unsigned tw, th, sx, sy, sw, sh;
@@ -8049,25 +8051,69 @@ rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state 
          if (r >= 250 && g <= 5 && b <= 5) st[fbt].purered++;
          if (b || g || r || a) st[fbt].nz++;
       }
-      if (st[fbt].purered > 0)
-         hit = true;
       free(px);
    }
+}
+
+static void
+rwa_fbprobe_print_fr(const char *what, const char *tag, const struct rwa_fbprobe_fr *st,
+                     unsigned bx, unsigned by, unsigned bw, unsigned bh, bool box_ok)
+{
+   fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu nz %llu/%llu\n",
+           what, (int) getpid(), tag, st->fbt, box_ok ? bw : 0, box_ok ? bh : 0,
+           box_ok ? bx : 0, box_ok ? by : 0, st->sw, st->sh, st->sx, st->sy,
+           st->sb / st->npix, st->sg / st->npix, st->sr / st->npix,
+           st->sa / st->npix, st->mina, st->maxa, st->zero, st->low,
+           st->opa, st->red, st->purered, st->nz, st->npix);
+}
+
+/* (gl1161) the same region BEFORE the draw, saved for the first red draw */
+static void
+rwa_fbprobe_firstred_pre(const struct rwa_draw *draw,
+                         const struct rwa_vertex_state *vst,
+                         unsigned w, unsigned h)
+{
+   unsigned bx = 0, by = 0, bw = 0, bh = 0;
+
+   rwa_fbpre_have = false;
+   if (rwa_fbpre_done || getenv("RWA_FBFETCHPROBE") == NULL ||
+       draw == NULL || draw->color_count == 0 || draw->color[0] == NULL)
+      return;
+   rwa_fbprobe_firstred_sample(draw, vst, w, h, rwa_fbpre_saved, &bx, &by, &bw, &bh);
+   rwa_fbpre_have = rwa_fbpre_saved[0].ok || rwa_fbpre_saved[1].ok;
+}
+
+static void
+rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
+                     unsigned w, unsigned h)
+{
+   unsigned bx = 0, by = 0, bw = 0, bh = 0;
+   struct rwa_fbprobe_fr st[2];
+   bool hit = false;
+   const char *tag;
+
+   if (rwa_fbpre_done || getenv("RWA_FBFETCHPROBE") == NULL)
+      return;
+   tag = getenv("RWA_DRAW_TAG");
+   if (tag == NULL)
+      tag = "-";
+   rwa_fbprobe_firstred_sample(draw, vst, w, h, st, &bx, &by, &bw, &bh);
+   for (unsigned fbt = 0; fbt < 2; fbt++)
+      if (st[fbt].ok && st[fbt].purered > 0)
+         hit = true;
    if (!hit)
       return;
-   done = 1;
-   for (unsigned fbt = 0; fbt < 2; fbt++) {
-      if (!st[fbt].ok)
-         continue;
-      fprintf(stderr, "air fbprobe firstred: pid=%d %s rt%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu nz %llu/%llu\n",
-              (int) getpid(), tag, st[fbt].fbt, bw, bh, bx, by, st[fbt].sw,
-              st[fbt].sh, st[fbt].sx, st[fbt].sy,
-              st[fbt].sb / st[fbt].npix, st[fbt].sg / st[fbt].npix,
-              st[fbt].sr / st[fbt].npix, st[fbt].sa / st[fbt].npix,
-              st[fbt].mina, st[fbt].maxa, st[fbt].zero, st[fbt].low,
-              st[fbt].opa, st[fbt].red, st[fbt].purered, st[fbt].nz,
-              st[fbt].npix);
+   rwa_fbpre_done = 1;
+   if (rwa_fbpre_have) {
+      for (unsigned fbt = 0; fbt < 2; fbt++)
+         if (rwa_fbpre_saved[fbt].ok)
+            rwa_fbprobe_print_fr("firstred pre", tag, &rwa_fbpre_saved[fbt],
+                                 bx, by, bw, bh, true);
    }
+   for (unsigned fbt = 0; fbt < 2; fbt++)
+      if (st[fbt].ok)
+         rwa_fbprobe_print_fr("firstred post", tag, &st[fbt], bx, by, bw, bh, true);
+   rwa_fbpre_have = false;
 }
 
 static bool
@@ -8445,6 +8491,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          fbprobe_pre_last[fbkey] = now_fbprobe;
          rwa_fbprobe_read(draw, vst, w, h, fbptag, "pre");
       }
+   }
+   /* (gl1161) save the target region before an fb&1 draw for firstred pre/post */
+   if (draw->color_count > 0 && draw->color[0] != NULL &&
+       getenv("RWA_FBFETCHPROBE") != NULL &&
+       (render->finfo.fbfetch_targets & 1u) != 0) {
+      rwa_fbprobe_firstred_pre(draw, vst, w, h);
    }
    /* (hakios, air drill) what the layer texture the composite samples actually holds, once a second: a
     * coarse grid of texels read back through the same call Metal's -getBytes: uses, with the blend state
