@@ -7907,6 +7907,7 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
       char fbwhy[120] = { 0 };
       unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
       unsigned long long zero = 0, low = 0, opa = 0;
+      unsigned long long red = 0, purered = 0;
       unsigned maxa = 0, mina = 255;
 
       if (fbrt == NULL || fbrt->shape.pixel_format != 80 ||
@@ -7954,13 +7955,118 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
          if (a == 0) zero++;
          if (a < 250) low++;
          if (a == 255) opa++;
+         if (r >= 200 && g <= 60 && b <= 60) red++;
+         if (r >= 250 && g <= 5 && b <= 5) purered++;
          if (b || g || r || a) nz++;
       }
-      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu\n",
+      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu nz %llu/%zu\n",
               phase, (int) getpid(), tag, fbt, fbrt->shape.pixel_format, tw, th,
               bw, bh, bx, by, sw, sh, sx, sy, sb / npix, sg / npix, sr / npix,
-              sa / npix, mina, maxa, zero, low, opa, nz, npix);
+              sa / npix, mina, maxa, zero, low, opa, red, purered, nz, npix);
       free(fbpx);
+   }
+}
+
+/*
+ * (gl1160) the first draw whose output carries RWA_FETCHZERO's pure red.  Only
+ * framebuffer-fetch draws that read rt0 can have their fetch output rewritten
+ * to red; the first one to show red pixels is the draw whose fetch read an
+ * alpha below 0.5.  Both attachments are measured (TimgA2S1Xhf_IsrcM0 reads rt0
+ * and writes rt1), each in the draw's box, capped at 128x128 at its centre.
+ * Stops after the first hit, so the whole run adds no reads once found.
+ */
+static void
+rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
+                     unsigned w, unsigned h)
+{
+   static int done;
+   unsigned bx = 0, by = 0, bw = 0, bh = 0;
+   bool have_box;
+
+   if (done || getenv("RWA_FBFETCHPROBE") == NULL)
+      return;
+   const char *tag = getenv("RWA_DRAW_TAG");
+   if (tag == NULL)
+      tag = "-";
+   have_box = rwa_fbprobe_box(draw, vst, w, h, &bx, &by, &bw, &bh);
+   struct {
+      bool ok;
+      unsigned sx, sy, sw, sh, tw, th, mina, maxa, fbt;
+      unsigned long long sb, sg, sr, sa, zero, low, opa, red, purered, nz, npix;
+   } st[2] = { {0} };
+   bool hit = false;
+
+   for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
+      struct rwa_texture *fbrt = draw->color[fbt];
+      unsigned tw, th, sx, sy, sw, sh;
+      unsigned fborg[3], fbsz[3];
+      char fbwhy[120] = { 0 };
+      uint8_t *px;
+      size_t npix;
+
+      if (fbrt == NULL || fbrt->shape.pixel_format != 80 ||
+          fbrt->shape.width < 1000 || fbrt->shape.height < 1000)
+         continue;
+      tw = fbrt->shape.width; th = fbrt->shape.height;
+      if (have_box && bw <= tw && bh <= th) {
+         if ((size_t) bw * bh > (size_t) 128 * 128) {
+            sw = MIN2(bw, 128u); sh = MIN2(bh, 128u);
+            sx = bx + (bw - sw) / 2; sy = by + (bh - sh) / 2;
+         } else {
+            sw = bw; sh = bh; sx = bx; sy = by;
+         }
+      } else {
+         sw = MIN2(tw, 64u); sh = MIN2(th, 64u);
+         sx = tw / 2 - sw / 2; sy = th / 2 - sh / 2;
+      }
+      if (!sw || !sh)
+         continue;
+      npix = (size_t) sw * sh;
+      px = malloc(npix * 4);
+      if (px == NULL)
+         continue;
+      fborg[0] = sx; fborg[1] = sy; fborg[2] = 0;
+      fbsz[0] = sw; fbsz[1] = sh; fbsz[2] = 1;
+      if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, px, 0, fbwhy,
+                           sizeof(fbwhy)) != 0) {
+         free(px);
+         continue;
+      }
+      st[fbt].ok = true; st[fbt].fbt = fbt; st[fbt].tw = tw; st[fbt].th = th;
+      st[fbt].sx = sx; st[fbt].sy = sy; st[fbt].sw = sw; st[fbt].sh = sh;
+      st[fbt].npix = npix; st[fbt].mina = 255;
+      for (size_t k = 0; k < npix; k++) {
+         uint8_t b = px[k * 4 + 0], g = px[k * 4 + 1];
+         uint8_t r = px[k * 4 + 2], a = px[k * 4 + 3];
+
+         st[fbt].sb += b; st[fbt].sg += g; st[fbt].sr += r; st[fbt].sa += a;
+         if (a < st[fbt].mina) st[fbt].mina = a;
+         if (a > st[fbt].maxa) st[fbt].maxa = a;
+         if (a == 0) st[fbt].zero++;
+         if (a < 250) st[fbt].low++;
+         if (a == 255) st[fbt].opa++;
+         if (r >= 200 && g <= 60 && b <= 60) st[fbt].red++;
+         if (r >= 250 && g <= 5 && b <= 5) st[fbt].purered++;
+         if (b || g || r || a) st[fbt].nz++;
+      }
+      if (st[fbt].purered > 0)
+         hit = true;
+      free(px);
+   }
+   if (!hit)
+      return;
+   done = 1;
+   for (unsigned fbt = 0; fbt < 2; fbt++) {
+      if (!st[fbt].ok)
+         continue;
+      fprintf(stderr, "air fbprobe firstred: pid=%d %s rt%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu nz %llu/%llu\n",
+              (int) getpid(), tag, st[fbt].fbt, bw, bh, bx, by, st[fbt].sw,
+              st[fbt].sh, st[fbt].sx, st[fbt].sy,
+              st[fbt].sb / st[fbt].npix, st[fbt].sg / st[fbt].npix,
+              st[fbt].sr / st[fbt].npix, st[fbt].sa / st[fbt].npix,
+              st[fbt].mina, st[fbt].maxa, st[fbt].zero, st[fbt].low,
+              st[fbt].opa, st[fbt].red, st[fbt].purered, st[fbt].nz,
+              st[fbt].npix);
    }
 }
 
@@ -9114,6 +9220,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          fbprobe_post_last[fbkey] = now_fbprobe;
          rwa_fbprobe_read(draw, vst, w, h, fbptag, "post");
       }
+   }
+
+   /* (gl1160) RWA_FETCHZERO: the first draw whose output carries pure red.
+    * Only a framebuffer-fetch draw that reads rt0 can be rewritten red. */
+   if (rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
+       getenv("RWA_FBFETCHPROBE") != NULL &&
+       (render->finfo.fbfetch_targets & 1u) != 0) {
+      rwa_fbprobe_firstred(draw, vst, w, h);
    }
 
    /* (hakios, air drill) THE ICON'S OWN BOX. For a draw that samples a ~168 pixel texture, read the region
