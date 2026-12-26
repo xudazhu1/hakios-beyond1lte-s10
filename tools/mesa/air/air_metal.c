@@ -8032,6 +8032,67 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
    }
 }
 
+/* (gl1189) animation-end probe: print the first vertex of the static
+ * Control Center fills (A2Xhf / A2S1Xhf) and its element bytes, so the
+ * vertex colour (half4 alpha) of the full-screen A2Xhf draws is visible. */
+static void
+rwa_late_vcol_log(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
+                  const char *tag)
+{
+   if (tag == NULL || vst == NULL || draw->vertex_streams == NULL || vst->count == 0)
+      return;
+   if (!strstr(tag, "A2Xhf") && !strstr(tag, "A2S1Xhf") &&
+       !strstr(tag, "A2Xhfn") && !strstr(tag, "A2S1Xhfn"))
+      return;
+   unsigned bi = vst->element[0].vertex_buffer_index;
+   if (bi >= RWA_MAX_VERTEX_BUFFERS || bi >= draw->vertex_stream_count)
+      return;
+   const struct rwa_vertex_stream *s = &draw->vertex_streams[bi];
+   if (s->buffer == NULL)
+      return;
+   const uint8_t *raw = rwa_buffer_map(s->buffer);
+   if (raw == NULL)
+      return;
+   const uint8_t *base = raw + s->offset;
+   unsigned stride = vst->stride[bi];
+   int idx = (int) draw->vertex_start;
+   if (draw->index_buffer != NULL) {
+      const uint8_t *ibuf = rwa_buffer_map(draw->index_buffer);
+      if (ibuf == NULL)
+         return;
+      ibuf += draw->index_buffer_offset;
+      if (draw->index_type == 1) {
+         uint32_t v32;
+         memcpy(&v32, ibuf, 4);
+         idx = (int) v32;
+      } else {
+         uint16_t v16;
+         memcpy(&v16, ibuf, 2);
+         idx = (int) v16;
+      }
+      idx += draw->base_vertex;
+   }
+   if (idx < 0)
+      return;
+   size_t off = (size_t) idx * stride;
+   if (off >= s->buffer->size)
+      return;
+   const uint8_t *vp = base + off;
+   fprintf(stderr, "air latevtx: pid=%d tag=%s idx=%d elem=%u",
+           (int) getpid(), tag, idx, vst->count);
+   for (unsigned e = 0; e < vst->count && e < 4; e++) {
+      unsigned eo = vst->element[e].src_offset;
+      fprintf(stderr, " e%u f%u o%u:", e, (unsigned) vst->element[e].src_format, eo);
+      for (unsigned k = 0; k < 8; k++) {
+         if (s->offset + off + eo + k < s->buffer->size && eo + k < stride)
+            fprintf(stderr, "%02x", vp[eo + k]);
+         else
+            fprintf(stderr, "..");
+      }
+   }
+   fprintf(stderr, "\n");
+}
+
 /*
  * (gl1171) RWA_FBFETCHPROBE: the full-screen backdrop (Control Center,
  * Today View, App Library, the Reduce Transparency fill) is built on a small
@@ -8885,6 +8946,48 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    bool chainprobe_do = false;
    const char *bgprobe_tag = NULL;
    const char *chainprobe_tag = NULL;
+   /* (gl1189) animation-end probe: Control Center's backdrop is re-rendered
+    * by TimgA2Xhf_IsrcCcl every animation frame, then the static pass covers
+    * the display with A2Xhf / attachment_clear and framebuffer-fetch
+    * materials (TimgA2Xhfn_Isrc / TmuaA2Xhfn_*) and no Ccl backdrop remains.
+    * Its own budget, because gl1170's bgprobe budget of 400 is spent before
+    * the animation ends. */
+   if (draw->color_count > 0 && draw->color[0] != NULL &&
+       draw->color[0]->shape.pixel_format == 80 &&
+       draw->color[0]->shape.width >= 1000 && draw->color[0]->shape.height >= 2000 &&
+       getenv("RWA_FBFETCHPROBE") != NULL) {
+      static time_t late_sec;
+      static unsigned late_in_sec, late_total;
+      const char *ltag = getenv("RWA_DRAW_TAG");
+      bool late_want = ltag != NULL &&
+         (strstr(ltag, "PBGRAXm_A2Xhf") != NULL || strstr(ltag, "PBGRABsovXm_A2Xhf") != NULL ||
+          strstr(ltag, "TatcA2S1Xhf") != NULL || strstr(ltag, "TimgA2Xhfn") != NULL ||
+          strstr(ltag, "TmuaA2Xhfn") != NULL || strstr(ltag, "TimgA2S1Xhfn") != NULL ||
+          strstr(ltag, "TmuaA2S1Xhfn") != NULL || strstr(ltag, "TimgBdsoA2Xhfn") != NULL ||
+          strstr(ltag, "TimgA2Xhf_IsrcCcl") != NULL ||
+          strstr(ltag, "TimgA2S1Xhf_IsrcCcl") != NULL);
+      time_t now_late = time(NULL);
+      if (now_late != late_sec) {
+         late_sec = now_late;
+         late_in_sec = 0;
+      }
+      if (late_want && !bgprobe_do && late_in_sec < 80 && late_total < 1500) {
+         const struct rwa_color_blend *lb =
+            render->shape.color_blend_count > 0 ? &render->shape.color_blend[0] : NULL;
+
+         late_in_sec++;
+         late_total++;
+         bgprobe_do = true;
+         bgprobe_tag = ltag;
+         fprintf(stderr, "air lateprobe: pid=%d tag=%s entry %s wm %u blend %u fb %#x fmt %u target %ux%u\n",
+                 (int) getpid(), ltag,
+                 render->finfo.entry_point ? render->finfo.entry_point : "-",
+                 lb ? lb->write_mask : 0, lb ? lb->blending_enabled : 0,
+                 render->finfo.fbfetch_targets, render->shape.color_format[0], w, h);
+         rwa_late_vcol_log(draw, vst, ltag);
+         rwa_fbprobe_read(draw, vst, w, h, ltag, "bgpre");
+      }
+   }
    if (draw->color_count > 0 && draw->color[0] != NULL &&
        draw->color[0]->shape.pixel_format == 80 &&
        draw->color[0]->shape.width >= 1000 && draw->color[0]->shape.height >= 2000 &&
