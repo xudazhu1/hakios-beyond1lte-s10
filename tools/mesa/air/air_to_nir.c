@@ -3722,8 +3722,9 @@ hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
  * unless the boot line says mtl_fetchdbg. gl1150 required a texture and therefore
  * missed the untextured Bvcm materials; gl1152 covers them too.
  *
- * (gl1159) RWA_FETCHZERO: do not replace the colour.  Only the pixels whose
- * framebuffer-fetch read has alpha < 0.5 are painted bright red (1,0,0,1); every
+ * (gl1159, gl1162) RWA_FETCHZERO: do not replace the colour.  Only the pixels
+ * whose framebuffer-fetch read has alpha < 0.5 are painted pure magenta
+ * (1,0,1,1) (gl1159 used red, which a normal red UI icon collided with); every
  * other pixel is the shader's own output.  Checks rt1-writing draws too
  * (TimgA2S1Xhf_IsrcM0 reads rt0 and writes rt1).  Off unless mtl_fzero.
  */
@@ -3755,11 +3756,13 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
       if (zero && !on) {
          nir_def *fa = nir_channel(&c->b, f, 3);
          nir_def *cond = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.5f));
-         nir_def *red = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
+         /* gl1162: pure magenta (1,0,1,1), not red: UI icons can be pure red
+          * and stole gl1160/gl1161's firstred detection. */
+         nir_def *mag = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
                                  nir_imm_float(&c->b, 0.0f),
-                                 nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 1.0f),
                                  nir_imm_float(&c->b, 1.0f));
-         return nir_bcsel(&c->b, cond, red, d);
+         return nir_bcsel(&c->b, cond, mag, d);
       }
       if (c->outputs[0].location != FRAG_RESULT_DATA0)
          return d;
