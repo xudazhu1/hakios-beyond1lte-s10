@@ -1073,6 +1073,13 @@ struct gem_close { uint32_t handle, pad; };
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
 @end
 
+/* (gl1191) CoreAnimation asks the command buffer for a blit encoder for its backdrop
+ * snapshot/copy operations; returning nil dropped those copies.  This one performs the
+ * common copies on the processor through the library's texture read/write calls. */
+@interface HakiosMetalBlitCommandEncoder : _MTLCommandEncoder
+- (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer;
+@end
+
 @interface HakiosMetalRenderEncoder : _MTLCommandEncoder
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer
 				  descriptor:(id)descriptor;
@@ -1176,6 +1183,17 @@ struct gem_close { uint32_t handle, pad; };
 	/* (hakios) the encoder's scissor for this draw: x, y, width, height, or hasScissor 0 */
 	int32_t scissor[4];
 	BOOL hasScissor;
+	/* (gl1191) a blit operation recorded between draws, run at commit in order */
+	BOOL isBlit;
+	unsigned blitOp;
+	id blitA, blitB;
+	NSUInteger blitSrcSlice, blitSrcLevel, blitDstSlice, blitDstLevel;
+	MTLOrigin blitSrcOrigin, blitDstOrigin;
+	MTLSize blitSize;
+	NSUInteger blitSrcOffset, blitSrcRow, blitSrcImage;
+	NSUInteger blitDstOffset, blitDstRow, blitDstImage;
+	NSUInteger blitLen;
+	uint8_t blitValue;
 }
 @end
 
@@ -1187,7 +1205,19 @@ struct gem_close { uint32_t handle, pad; };
 	void *_surface;            /* (hakios, metal 143) the IOSurface itself, for -iosurface */
 	NSUInteger _surfacePlane;  /* and the plane it was asked for */
 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
+	/* (gl1191) A render-target IOSurface whose row pitch panfrost refused (CA's
+	 * offscreen 1125x2436 surfaces have 4512 bytes a row, not 64-aligned).  The
+	 * pixels live in _texture, a private 64-row copy; they are copied back into
+	 * the IOSurface when a command buffer commits and before the same surface is
+	 * imported again. */
+	BOOL _surfaceCopy;
+	void *_surfaceCopyBase;
+	size_t _surfaceCopyRow;
+	BOOL _surfaceCopyDirty;
 }
+- (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
+- (BOOL)hakiosIsSurfaceCopy;
+- (void)hakiosMarkSurfaceDirty;
 - (unsigned)hakiosSurfaceID;
 - (void)hakiosSetSurfaceID:(unsigned)surface;
 /* (hakios, metal 143) -iosurface and -iosurfacePlane answer the surface this texture was asked for.
@@ -1250,6 +1280,9 @@ struct gem_close { uint32_t handle, pad; };
 	int _responsibleProcess;  /* what <MTLResourceSPI> calls the owner, for accounting */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+/* (gl1191) the blit encoder copies buffers through the same mapping the CPU sees. */
+- (void *)hakiosContents;
+- (NSUInteger)hakiosLength;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
@@ -1260,6 +1293,185 @@ hakiosFenceThreadStart(void *arg)
 {
 	[(HakiosMetalDevice *) arg hakiosFenceThreadMain];
 	return NULL;
+}
+
+enum {
+	RWA_BLIT_TEX_TEX = 1,
+	RWA_BLIT_BUF_TEX,
+	RWA_BLIT_TEX_BUF,
+	RWA_BLIT_BUF_BUF,
+	RWA_BLIT_FILL_BUF,
+};
+
+static void rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice,
+				  NSUInteger srcLevel, MTLOrigin srcOrigin, MTLSize size,
+				  HakiosMetalTexture *dst, NSUInteger dstSlice,
+				  NSUInteger dstLevel, MTLOrigin dstOrigin, const char *what);
+static void rwa_blit_buf_tex(HakiosMetalWork *w);
+static void rwa_blit_tex_buf(HakiosMetalWork *w);
+static void rwa_blit_buf_buf(HakiosMetalWork *w);
+static void rwa_blit_fill_buf(HakiosMetalWork *w);
+
+/*
+ * (gl1191) CA's offscreen render targets from IOSurfaces.
+ *
+ * CoreAnimation creates its own 1125x2436 BGRA8 IOSurfaces for offscreen layer
+ * targets with a 4512-byte row pitch (1125 * 4 rounded to 16).  panfrost on
+ * Bifrost v7 demands a 64-byte aligned row pitch and refuses to import them; CA
+ * logs "[Metal] Failed to allocate [1125 x 2436] BGRA framebuffer" and the
+ * backdrop layer stays empty (the Control Center background goes transparent
+ * once the opening animation ends).  The read-only IOSurface fallback already
+ * copies such surfaces into private 64-aligned textures; this extends it to
+ * render targets and copies the pixels back into the IOSurface when the frame
+ * commits and before the same surface is imported again.
+ */
+#define RWA_SURFACE_COPY_SLOTS 64
+struct rwa_surface_copy {
+	HakiosMetalTexture *texture;
+	unsigned sid;
+	void *base;
+	size_t row;
+	unsigned width, height;
+	BOOL dirty;
+};
+static struct rwa_surface_copy rwa_surface_copies[RWA_SURFACE_COPY_SLOTS];
+static pthread_mutex_t rwa_surface_copies_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+rwa_surface_copy_register(HakiosMetalTexture *texture, void *base, size_t row)
+{
+	unsigned i, slot = RWA_SURFACE_COPY_SLOTS;
+
+	if (texture == nil || base == NULL || row == 0)
+		return;
+	pthread_mutex_lock(&rwa_surface_copies_lock);
+	for (i = 0; i < RWA_SURFACE_COPY_SLOTS; i++) {
+		if (rwa_surface_copies[i].texture == texture) {
+			slot = i;
+			break;
+		}
+		if (rwa_surface_copies[i].texture == nil && slot == RWA_SURFACE_COPY_SLOTS)
+			slot = i;
+	}
+	if (slot == RWA_SURFACE_COPY_SLOTS) {
+		RW_ONCE("surface copy table full; an offscreen render target will not be copied back\n");
+	} else {
+		rwa_surface_copies[slot].texture = texture;
+		rwa_surface_copies[slot].sid = [texture hakiosSurfaceID];
+		rwa_surface_copies[slot].base = base;
+		rwa_surface_copies[slot].row = row;
+		rwa_surface_copies[slot].width = (unsigned) [texture width];
+		rwa_surface_copies[slot].height = (unsigned) [texture height];
+		rwa_surface_copies[slot].dirty = NO;
+	}
+	pthread_mutex_unlock(&rwa_surface_copies_lock);
+}
+
+static void
+rwa_surface_copy_unregister(HakiosMetalTexture *texture)
+{
+	unsigned i;
+
+	if (texture == nil)
+		return;
+	pthread_mutex_lock(&rwa_surface_copies_lock);
+	for (i = 0; i < RWA_SURFACE_COPY_SLOTS; i++) {
+		if (rwa_surface_copies[i].texture == texture) {
+			memset(&rwa_surface_copies[i], 0, sizeof(rwa_surface_copies[i]));
+			break;
+		}
+	}
+	pthread_mutex_unlock(&rwa_surface_copies_lock);
+}
+
+static void
+rwa_surface_copy_mark(HakiosMetalTexture *texture)
+{
+	unsigned i;
+
+	if (texture == nil)
+		return;
+	pthread_mutex_lock(&rwa_surface_copies_lock);
+	for (i = 0; i < RWA_SURFACE_COPY_SLOTS; i++) {
+		if (rwa_surface_copies[i].texture == texture) {
+			rwa_surface_copies[i].dirty = YES;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&rwa_surface_copies_lock);
+}
+
+static void
+rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *keep)
+{
+	char why[256] = { 0 };
+	unsigned origin[3] = { 0, 0, 0 };
+	unsigned size[3] = { e->width, e->height, 1 };
+	static unsigned told;
+
+	if (e->base == NULL || e->row == 0 || e->width == 0 || e->height == 0)
+		return;
+	if (mesa.texture_read == NULL) {
+		RW_ONCE("surface copy back needs rwa_texture_read, which this library lacks\n");
+		return;
+	}
+	if (mesa.texture_read([keep mesaTexture], 0, 0, origin, size, e->base, e->row,
+			      why, sizeof(why)) != 0) {
+		RW_ONCE("surface copy back refused for IOSurface %u: %s\n", e->sid, why);
+		return;
+	}
+	if (told++ < 60)
+		rw_print("surface copy back: IOSurface %u %ux%u row %zu\n", e->sid,
+			 e->width, e->height, e->row);
+}
+
+static void
+rwa_surface_copies_sync_all(void)
+{
+	struct rwa_surface_copy todo[RWA_SURFACE_COPY_SLOTS];
+	HakiosMetalTexture *keep[RWA_SURFACE_COPY_SLOTS];
+	unsigned i, n = 0;
+
+	pthread_mutex_lock(&rwa_surface_copies_lock);
+	for (i = 0; i < RWA_SURFACE_COPY_SLOTS; i++) {
+		if (rwa_surface_copies[i].texture != nil && rwa_surface_copies[i].dirty) {
+			rwa_surface_copies[i].dirty = NO;
+			todo[n] = rwa_surface_copies[i];
+			keep[n] = [rwa_surface_copies[i].texture retain];
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&rwa_surface_copies_lock);
+	for (i = 0; i < n; i++) {
+		rwa_surface_copy_sync_one(&todo[i], keep[i]);
+		[keep[i] release];
+	}
+}
+
+static void
+rwa_surface_copy_sync_id(unsigned sid)
+{
+	struct rwa_surface_copy todo[RWA_SURFACE_COPY_SLOTS];
+	HakiosMetalTexture *keep[RWA_SURFACE_COPY_SLOTS];
+	unsigned i, n = 0;
+
+	if (sid == 0)
+		return;
+	pthread_mutex_lock(&rwa_surface_copies_lock);
+	for (i = 0; i < RWA_SURFACE_COPY_SLOTS; i++) {
+		if (rwa_surface_copies[i].texture != nil && rwa_surface_copies[i].dirty &&
+		    rwa_surface_copies[i].sid == sid) {
+			rwa_surface_copies[i].dirty = NO;
+			todo[n] = rwa_surface_copies[i];
+			keep[n] = [rwa_surface_copies[i].texture retain];
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&rwa_surface_copies_lock);
+	for (i = 0; i < n; i++) {
+		rwa_surface_copy_sync_one(&todo[i], keep[i]);
+		[keep[i] release];
+	}
 }
 
 @implementation HakiosMetalDevice
@@ -3617,21 +3829,21 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 						  &took, why, sizeof(why));
 	}
+	BOOL surface_copy_back = NO;
+	void *surface_copy_base = NULL;
+	size_t surface_copy_row = 0;
 	if (texture == NULL) {
-		/* (hakios, metal 142) A surface this GPU cannot fetch from, copied when it is READ-ONLY.
+		/* (hakios, metal 142 / gl1191) A surface this GPU cannot fetch from is copied
+		 * into a private texture with panfrost's 64-byte row alignment.
 		 *
-		 * The 2026-12-08 crash log's pictures do not draw: CoreAnimation asks for a texture over an
-		 * IOSurface whose row is not a multiple of 64 (LA08 glyph masks at 224/480/736 bytes a row,
-		 * BGRA images at 2016/2400/2528), panfrost refuses it, and the icon -- a Mail account's
-		 * provider, every Control Center glyph, an App Library folder's decoration -- is a nil the
-		 * log counts 220 times in twenty seconds.
-		 *
-		 * metal 132 copied every such surface, and that was wrong for the ones CoreAnimation draws
-		 * into and presents (usage RenderTarget, 0x5): the draws land in the copy, the surface keeps
-		 * its old picture, and the panel shows a frame of something else -- the coloured flash when
-		 * an application opens. THIS copy is only for a texture nothing writes but the shader reads
-		 * (usage 0x1): a glyph or an image, complete when it is imported, so a private 64-row copy of
-		 * its pixels is the picture. Render targets are still refused, and are still a nil.
+		 * Read-only surfaces (usage 0x1: glyphs, images, widget snapshots) are complete
+		 * when imported, so a copy is the picture.  Render-target surfaces (usage has
+		 * 0x4/0x2: CoreAnimation's offscreen 1125x2436 BGRA8 framebuffer, row pitch
+		 * 4512 = 16-aligned, panfrost wants 64) are also copied in now, but their
+		 * pixels are copied back into the IOSurface when the command buffer commits
+		 * and before the same surface is imported again.  Without this CA logs
+		 * "[Metal] Failed to allocate [1125 x 2436] BGRA framebuffer" during the
+		 * Control Center transition and the static backdrop layer stays empty.
 		 */
 		unsigned usage = (unsigned) [d usage];
 		static void *(*base_of)(void *);
@@ -3640,42 +3852,61 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		static size_t (*row_bytes_of_plane)(void *, size_t);
 		void *base = NULL;
 		size_t row = 0;
+		unsigned sid = imported_surface;
 
-		if ((usage & 0x6) == 0) {
+		if (sid == 0 && surface_id != NULL)
+			sid = surface_id(s);
+		if (base_of == NULL) {
+			base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+			base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
+									 "IOSurfaceGetBaseAddressOfPlane");
+			row_bytes_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+			row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
+									      "IOSurfaceGetBytesPerRowOfPlane");
+		}
+		if (p != 0 && base_of_plane != NULL && row_bytes_of_plane != NULL) {
+			base = base_of_plane(s, p);
+			row = row_bytes_of_plane(s, p);
+		} else if (base_of != NULL && row_bytes_of != NULL) {
+			base = base_of(s);
+			row = row_bytes_of(s);
+		}
+		if (base != NULL && row != 0 && mesa.texture_write != NULL &&
+		    mesa.texture_create != NULL && shape.type == 2 && shape.sample_count <= 1 &&
+		    shape.mip_levels <= 1 && shape.depth <= 1 && shape.array_length <= 1) {
+			struct rwa_texture *copy;
 
-			if (base_of == NULL) {
-				base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
-				base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
-										 "IOSurfaceGetBaseAddressOfPlane");
-				row_bytes_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
-				row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
-										      "IOSurfaceGetBytesPerRowOfPlane");
-			}
-			if (p != 0 && base_of_plane != NULL && row_bytes_of_plane != NULL) {
-				base = base_of_plane(s, p);
-				row = row_bytes_of_plane(s, p);
-			} else if (base_of != NULL && row_bytes_of != NULL) {
-				base = base_of(s);
-				row = row_bytes_of(s);
-			}
+			/* an earlier private copy over this surface must land in the
+			 * IOSurface before we read its pixels */
+			rwa_surface_copy_sync_id(sid);
+			copy = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+			if (copy != NULL) {
+				unsigned size[3] = { shape.width, shape.height, 1 };
+				unsigned origin[3] = { 0, 0, 0 };
 
-			if (base != NULL && row != 0 && mesa.texture_write != NULL &&
-			    mesa.texture_create != NULL) {
-				struct rwa_texture *copy = mesa.texture_create(_mesa, &shape, why,
-									       sizeof(why));
-
-				if (copy != NULL) {
-					unsigned size[3] = { shape.width, shape.height, 1 };
-					unsigned origin[3] = { 0, 0, 0 };
-
-					if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
-							       sizeof(why)) != 0) {
-						mesa.texture_destroy(copy);
-						copy = NULL;
-					}
+				if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
+						       sizeof(why)) != 0) {
+					mesa.texture_destroy(copy);
+					copy = NULL;
 				}
-				if (copy != NULL)
-					texture = copy;
+			}
+			if (copy != NULL) {
+				static unsigned told_copy;
+
+				texture = copy;
+				if ((usage & 0x6) != 0) {
+					surface_copy_back = YES;
+					surface_copy_base = base;
+					surface_copy_row = row;
+					if (imported_surface == 0)
+						imported_surface = sid;
+					if (told_copy++ < 24)
+						rw_print("surface copy: IOSurface %u %ux%u fmt %lu "
+						         "row %zu usage %#x -> private 64-aligned "
+						         "render copy\n", sid, shape.width,
+						         shape.height, (unsigned long) shape.pixel_format,
+						         row, usage);
+				}
 			}
 		}
 		if (texture == NULL) {
@@ -3692,6 +3923,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	/* (hakios, metal 143) and the surface itself, for -iosurface and -iosurfacePlane: a copied
 	 * read-only surface is still the surface CoreAnimation asked this texture to be over. */
 	[made hakiosSetSurface:s plane:p];
+	if (surface_copy_back)
+		[made hakiosSetSurfaceCopyBase:surface_copy_base row:surface_copy_row];
 	AP_TIME_STOP_CREATE();
 	return made;
 }
@@ -4036,6 +4269,16 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	return _mesa;
 }
 
+- (void *)hakiosContents
+{
+	return _contents;
+}
+
+- (NSUInteger)hakiosLength
+{
+	return _length;
+}
+
 - (void)dealloc
 {
 	AP_TIME_DECL_DESTROY();
@@ -4164,6 +4407,22 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (unsigned)hakiosSurfaceID { return _surfaceID; }
 - (void)hakiosSetSurfaceID:(unsigned)surface { _surfaceID = surface; }
 - (void)hakiosSetSurface:(void *)surface plane:(NSUInteger)plane { _surface = surface; _surfacePlane = plane; }
+- (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row
+{
+	_surfaceCopy = YES;
+	_surfaceCopyBase = base;
+	_surfaceCopyRow = row;
+	_surfaceCopyDirty = NO;
+	rwa_surface_copy_register(self, base, row);
+}
+- (BOOL)hakiosIsSurfaceCopy { return _surfaceCopy; }
+- (void)hakiosMarkSurfaceDirty
+{
+	if (!_surfaceCopy)
+		return;
+	_surfaceCopyDirty = YES;
+	rwa_surface_copy_mark(self);
+}
 
 + (void)load
 {
@@ -4206,6 +4465,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 {
 	AP_TIME_DECL_DESTROY();
 	AP_TIME_START_DESTROY();
+	if (_surfaceCopy)
+		rwa_surface_copy_unregister(self);
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 	}
@@ -4277,6 +4538,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
 		rw_print("writing texels: %s\n", why);
+	} else if (_surfaceCopy) {
+		[self hakiosMarkSurfaceDirty];
 	}
 }
 
@@ -4740,6 +5003,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * CoreAnimation releases between encoding and -commit is otherwise freed under this record. */
 - (void)keepObjects
 {
+	if (blitA != nil)
+		[blitA retain];
+	if (blitB != nil)
+		[blitB retain];
 	if (pipeline != nil)
 		[pipeline retain];
 	if (render != nil)
@@ -4769,6 +5036,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
+	if (blitA != nil)
+		[blitA release];
+	if (blitB != nil)
+		[blitB release];
 	if (pipeline != nil)
 		[pipeline release];
 	if (render != nil)
@@ -5309,17 +5580,11 @@ enum {
  * caller, and these are the four that were still missing. */
 - (id)blitCommandEncoder
 {
-	/* (hakios, metal drill) nil swallows the copy: a caller that gets nil and then sends
-	 * -copyFromTexture:toTexture: has asked a nil object for a copy, and a layer texture that never
-	 * received its content looks, at the composite, exactly like a shader that samples nothing. */
-	static unsigned told;
-
-	if (told < 1) {
-		told++;
-		rw_print("a blit encoder was asked for: this driver has none, so every copy encoded "
-		         "into it is dropped\n");
-	}
-	return nil;
+	/* (gl1191) CoreAnimation encodes copies into a blit encoder during its backdrop
+	 * transitions (the "Unable to start blit command encoder" lines in the log were
+	 * this method returning nil and dropping every copy).  The encoder below executes
+	 * the copies through the library's texture/buffer CPU mappings in order. */
+	return [[[HakiosMetalBlitCommandEncoder alloc] initWithHakiosCommandBuffer:self] autorelease];
 }
 - (id)resourceStateCommandEncoder { return nil; }
 - (id)accelerationStructureCommandEncoder { return nil; }
@@ -5459,12 +5724,25 @@ enum {
 		}
 	}
 	for (HakiosMetalWork *work in run) {
+		if (work->isBlit) {
+			rw_trace("commit: blit work");
+			[self runBlitWork:work];
+			continue;
+		}
 		if (work->render != nil) {
 			rw_trace("commit: draw work");
 			if (air_plugin_time_on())
 				clock_gettime(CLOCK_MONOTONIC, &pt0);
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
+			}
+			/* (gl1191) a draw into an emulated render-target IOSurface
+			 * leaves its pixels in the private 64-row copy until commit */
+			for (unsigned ci = 0; ci < work->colorCount; ci++) {
+				id ct = work->color[ci];
+
+				if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
+					[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
 			}
 			if (air_plugin_time_on()) {
 				clock_gettime(CLOCK_MONOTONIC, &pt1);
@@ -5525,6 +5803,10 @@ enum {
 			goto done;
 		}
 	}
+	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
+	 * back into their IOSurface memory before this frame is handed to the display
+	 * (and before a later command buffer imports that surface again). */
+	rwa_surface_copies_sync_all();
 	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
 	 * this command buffer have all been recorded by now, so one submit here is what the display needs
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
@@ -5803,6 +6085,55 @@ done:
 		clock_gettime(CLOCK_MONOTONIC, &pt1);
 		air_plugin_add(&ap_commit, air_plugin_ns(&pt_commit0, &pt1));
 		air_plugin_tick();
+	}
+}
+
+/* (gl1191) run one recorded blit operation at commit, in order with the draws. */
+- (void)runBlitWork:(HakiosMetalWork *)w
+{
+	switch (w->blitOp) {
+	case RWA_BLIT_TEX_TEX: {
+		HakiosMetalTexture *s = (HakiosMetalTexture *) w->blitA;
+		HakiosMetalTexture *d = (HakiosMetalTexture *) w->blitB;
+
+		if (s == nil || d == nil || ![s isKindOfClass:[HakiosMetalTexture class]] ||
+		    ![d isKindOfClass:[HakiosMetalTexture class]]) {
+			RW_ONCE("blit tex->tex: source or destination is not a texture of this driver\n");
+			break;
+		}
+		rwa_blit_texture_copy(s, w->blitSrcSlice, w->blitSrcLevel, w->blitSrcOrigin,
+				      w->blitSize, d, w->blitDstSlice, w->blitDstLevel,
+				      w->blitDstOrigin, "tex->tex");
+		break;
+	}
+	case RWA_BLIT_BUF_TEX: {
+		HakiosMetalTexture *d = (HakiosMetalTexture *) w->blitB;
+
+		if (d == nil || ![d isKindOfClass:[HakiosMetalTexture class]]) {
+			RW_ONCE("blit buf->tex: destination is not a texture of this driver\n");
+			break;
+		}
+		rwa_blit_buf_tex(w);
+		break;
+	}
+	case RWA_BLIT_TEX_BUF: {
+		HakiosMetalTexture *s = (HakiosMetalTexture *) w->blitA;
+
+		if (s == nil || ![s isKindOfClass:[HakiosMetalTexture class]]) {
+			RW_ONCE("blit tex->buf: source is not a texture of this driver\n");
+			break;
+		}
+		rwa_blit_tex_buf(w);
+		break;
+	}
+	case RWA_BLIT_BUF_BUF:
+		rwa_blit_buf_buf(w);
+		break;
+	case RWA_BLIT_FILL_BUF:
+		rwa_blit_fill_buf(w);
+		break;
+	default:
+		break;
 	}
 }
 
@@ -8797,6 +9128,538 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)endEncoding
 {
 	[super endEncoding];
+}
+
+@end
+
+/*
+ * ---------------------------------------------------------------------------------------
+ * MTLBlitCommandEncoder (gl1191).
+ *
+ * CoreAnimation asks for this during its backdrop/animation passes and logs
+ * "[Metal] Unable to start blit command encoder" when the command buffer returns nil.
+ * The blit methods only RECORD a work item here; the commit loop runs it in order with
+ * the draws through the library's texture read/write calls (which flush queued panfrost
+ * draws first).  The log names each copy while the fix is being verified.
+ * ---------------------------------------------------------------------------------------
+ */
+static unsigned
+rwa_blit_bytes_per_pixel(NSUInteger fmt)
+{
+	switch (fmt) {
+	case 1:    /* A8Unorm */
+	case 10:   /* R8Unorm */
+	case 12:   /* R8Snorm */
+	case 13:   /* R8Uint */
+	case 14:   /* R8Sint */
+		return 1;
+	case 30:   /* RG8Unorm */
+	case 32:   /* RG8Snorm */
+	case 20:   /* R16Unorm */
+	case 22:   /* R16Float */
+		return 2;
+	case 70:   /* RGBA8Unorm */
+	case 71:   /* RGBA8Unorm_sRGB */
+	case 80:   /* BGRA8Unorm */
+	case 81:   /* BGRA8Unorm_sRGB */
+	case 552:  /* BGR10A2Unorm */
+	case 553:
+	case 100:  /* RGB10A2Unorm */
+	case 110:  /* RGBA16Unorm */
+	case 112:  /* RGBA16Snorm */
+		return 4;
+	case 115:  /* RGBA16Float */
+		return 8;
+	default:
+		return 0;
+	}
+}
+
+static void
+rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger srcLevel,
+		      MTLOrigin srcOrigin, MTLSize size, HakiosMetalTexture *dst,
+		      NSUInteger dstSlice, NSUInteger dstLevel, MTLOrigin dstOrigin,
+		      const char *what)
+{
+	static unsigned told, total;
+	unsigned bpp = rwa_blit_bytes_per_pixel([src pixelFormat]);
+	unsigned dbpp = rwa_blit_bytes_per_pixel([dst pixelFormat]);
+	unsigned w = (unsigned) size.width, h = (unsigned) size.height, d = (unsigned) size.depth;
+	unsigned char *tmp;
+	char why[256] = { 0 };
+
+	if (bpp == 0 || bpp != dbpp) {
+		RW_ONCE("blit %s: pixel formats %lu -> %lu are not a plain same-size copy\n",
+			what, (unsigned long) [src pixelFormat], (unsigned long) [dst pixelFormat]);
+		return;
+	}
+	if (w == 0 || h == 0 || d == 0) {
+		RW_ONCE("blit %s: empty region\n", what);
+		return;
+	}
+	if (d > 64 || (size_t) w * h * bpp > (size_t) 64 * 1024 * 1024) {
+		RW_ONCE("blit %s: region %ux%ux%u is too large for the CPU copy path\n",
+			what, w, h, d);
+		return;
+	}
+	tmp = malloc((size_t) w * h * bpp);
+	if (tmp == NULL) {
+		RW_ONCE("blit %s: out of memory for a %ux%u copy\n", what, w, h);
+		return;
+	}
+	total++;
+	for (unsigned z = 0; z < d; z++) {
+		unsigned so[3] = { (unsigned) srcOrigin.x, (unsigned) srcOrigin.y,
+				   (unsigned) srcOrigin.z + z };
+		unsigned dof[3] = { (unsigned) dstOrigin.x, (unsigned) dstOrigin.y,
+				    (unsigned) dstOrigin.z + z };
+		unsigned sz[3] = { w, h, 1 };
+
+		if (mesa.texture_read([src mesaTexture], (unsigned) srcLevel, (unsigned) srcSlice,
+				      so, sz, tmp, 0, why, sizeof(why)) != 0) {
+			RW_ONCE("blit %s: reading the source refused: %s\n", what, why);
+			break;
+		}
+		if (mesa.texture_write([dst mesaTexture], (unsigned) dstLevel,
+				       (unsigned) dstSlice, dof, sz, tmp, 0, why,
+				       sizeof(why)) != 0) {
+			RW_ONCE("blit %s: writing the destination refused: %s\n", what, why);
+			break;
+		}
+	}
+	free(tmp);
+	[dst hakiosMarkSurfaceDirty];
+	if (told++ < 80)
+		rw_print("blit: %s %ux%u bpp %u src surface %u -> dst surface %u (%u total)\n",
+			 what, w, h, bpp, [src hakiosSurfaceID], [dst hakiosSurfaceID], total);
+}
+
+static void *
+rwa_blit_buffer_ptr(id buffer, NSUInteger offset, NSUInteger length)
+{
+	HakiosMetalBuffer *b;
+	unsigned char *base;
+
+	if (buffer == nil || ![buffer isKindOfClass:[HakiosMetalBuffer class]])
+		return NULL;
+	b = (HakiosMetalBuffer *) buffer;
+	base = (unsigned char *) [b hakiosContents];
+	if (base == NULL || offset > [b hakiosLength] || length > [b hakiosLength] - offset)
+		return NULL;
+	return base + offset;
+}
+
+static void
+rwa_blit_buf_tex(HakiosMetalWork *w)
+{
+	HakiosMetalTexture *d = (HakiosMetalTexture *) w->blitB;
+	unsigned bpp = rwa_blit_bytes_per_pixel([d pixelFormat]);
+	unsigned width = (unsigned) w->blitSize.width, height = (unsigned) w->blitSize.height;
+	unsigned depth = (unsigned) w->blitSize.depth;
+	NSUInteger row = w->blitSrcRow ? w->blitSrcRow : (NSUInteger) width * bpp;
+	NSUInteger image = w->blitSrcImage ? w->blitSrcImage : row * height;
+	unsigned char *base;
+	char why[256] = { 0 };
+	static unsigned told, total;
+
+	if (bpp == 0 || width == 0 || height == 0 || depth == 0 || depth > 64) {
+		RW_ONCE("blit buf->tex: unsupported format %lu or size %ux%ux%u\n",
+			(unsigned long) [d pixelFormat], width, height, depth);
+		return;
+	}
+	base = rwa_blit_buffer_ptr(w->blitA, w->blitSrcOffset,
+				   image * (depth - 1) + row * height);
+	if (base == NULL) {
+		RW_ONCE("blit buf->tex: source buffer %p+%lu is outside its mapping\n",
+			w->blitA, (unsigned long) w->blitSrcOffset);
+		return;
+	}
+	total++;
+	for (unsigned z = 0; z < depth; z++) {
+		unsigned org[3] = { (unsigned) w->blitDstOrigin.x, (unsigned) w->blitDstOrigin.y,
+				    (unsigned) w->blitDstOrigin.z + z };
+		unsigned sz[3] = { width, height, 1 };
+
+		if (mesa.texture_write([d mesaTexture], (unsigned) w->blitDstLevel,
+				       (unsigned) w->blitDstSlice, org, sz,
+				       base + (size_t) z * image, row, why, sizeof(why)) != 0) {
+			RW_ONCE("blit buf->tex: write refused: %s\n", why);
+			break;
+		}
+	}
+	[d hakiosMarkSurfaceDirty];
+	if (told++ < 80)
+		rw_print("blit: buf->tex %ux%u bpp %u row %lu -> surface %u (%u total)\n",
+			 width, height, bpp, (unsigned long) row, [d hakiosSurfaceID], total);
+}
+
+static void
+rwa_blit_tex_buf(HakiosMetalWork *w)
+{
+	HakiosMetalTexture *s = (HakiosMetalTexture *) w->blitA;
+	unsigned bpp = rwa_blit_bytes_per_pixel([s pixelFormat]);
+	unsigned width = (unsigned) w->blitSize.width, height = (unsigned) w->blitSize.height;
+	unsigned depth = (unsigned) w->blitSize.depth;
+	NSUInteger row = w->blitDstRow ? w->blitDstRow : (NSUInteger) width * bpp;
+	NSUInteger image = w->blitDstImage ? w->blitDstImage : row * height;
+	unsigned char *base;
+	char why[256] = { 0 };
+	static unsigned told, total;
+
+	if (bpp == 0 || width == 0 || height == 0 || depth == 0 || depth > 64) {
+		RW_ONCE("blit tex->buf: unsupported format %lu or size %ux%ux%u\n",
+			(unsigned long) [s pixelFormat], width, height, depth);
+		return;
+	}
+	base = rwa_blit_buffer_ptr(w->blitB, w->blitDstOffset,
+				   image * (depth - 1) + row * height);
+	if (base == NULL) {
+		RW_ONCE("blit tex->buf: destination buffer %p+%lu is outside its mapping\n",
+			w->blitB, (unsigned long) w->blitDstOffset);
+		return;
+	}
+	total++;
+	for (unsigned z = 0; z < depth; z++) {
+		unsigned org[3] = { (unsigned) w->blitSrcOrigin.x, (unsigned) w->blitSrcOrigin.y,
+				    (unsigned) w->blitSrcOrigin.z + z };
+		unsigned sz[3] = { width, height, 1 };
+
+		if (mesa.texture_read([s mesaTexture], (unsigned) w->blitSrcLevel,
+				      (unsigned) w->blitSrcSlice, org, sz,
+				      base + (size_t) z * image, row, why, sizeof(why)) != 0) {
+			RW_ONCE("blit tex->buf: read refused: %s\n", why);
+			break;
+		}
+	}
+	if (told++ < 80)
+		rw_print("blit: tex->buf surface %u %ux%u bpp %u row %lu (%u total)\n",
+			 [s hakiosSurfaceID], width, height, bpp, (unsigned long) row, total);
+}
+
+static void
+rwa_blit_buf_buf(HakiosMetalWork *w)
+{
+	void *sp = rwa_blit_buffer_ptr(w->blitA, w->blitSrcOffset, w->blitLen);
+	void *dp = rwa_blit_buffer_ptr(w->blitB, w->blitDstOffset, w->blitLen);
+	static unsigned told, total;
+
+	total++;
+	if (sp == NULL || dp == NULL) {
+		RW_ONCE("blit buf->buf: source or destination outside its mapping\n");
+		return;
+	}
+	memmove(dp, sp, w->blitLen);
+	if (told++ < 80)
+		rw_print("blit: buf->buf %lu bytes (%u total)\n",
+			 (unsigned long) w->blitLen, total);
+}
+
+static void
+rwa_blit_fill_buf(HakiosMetalWork *w)
+{
+	void *p = rwa_blit_buffer_ptr(w->blitA, w->blitSrcOffset, w->blitLen);
+	static unsigned told, total;
+
+	total++;
+	if (p == NULL) {
+		RW_ONCE("blit fillBuffer: range outside the buffer mapping\n");
+		return;
+	}
+	memset(p, w->blitValue, w->blitLen);
+	if (told++ < 80)
+		rw_print("blit: fillBuffer %lu bytes with %#x (%u total)\n",
+			 (unsigned long) w->blitLen, w->blitValue, total);
+}
+
+@implementation HakiosMetalBlitCommandEncoder {
+	HakiosMetalCommandBuffer *_commandBuffer;   /* not retained: the command buffer owns us */
+}
+
++ (void)load
+{
+	Protocol *p = objc_getProtocol("MTLBlitCommandEncoder");
+
+	if (p != NULL && !class_conformsToProtocol(self, p) && !class_addProtocol(self, p))
+		rw_print("class_addProtocol(MTLBlitCommandEncoder) refused\n");
+}
+
+- (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer
+{
+	self = [super initWithCommandBuffer:commandBuffer];
+	if (self == nil)
+		return nil;
+	_commandBuffer = commandBuffer;
+	return self;
+}
+
+- (void)endEncoding
+{
+	[super endEncoding];
+}
+
+- (void)insertDebugSignpost:(NSString *)string { (void) string; }
+- (void)pushDebugGroup:(NSString *)string { (void) string; }
+- (void)popDebugGroup { }
+- (void)setLabel:(NSString *)label { (void) label; }
+
+- (HakiosMetalWork *)recordBlit:(unsigned)op a:(id)a b:(id)b
+{
+	HakiosMetalWork *w = [[HakiosMetalWork alloc] init];
+
+	w->isBlit = YES;
+	w->blitOp = op;
+	w->blitA = a;
+	w->blitB = b;
+	return w;
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+	    sourceSlice:(NSUInteger)sourceSlice
+	    sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin
+	     sourceSize:(MTLSize)sourceSize
+	      toTexture:(id<MTLTexture>)destinationTexture
+ destinationSlice:(NSUInteger)destinationSlice
+ destinationLevel:(NSUInteger)destinationLevel
+destinationOrigin:(MTLOrigin)destinationOrigin
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_TEX_TEX a:sourceTexture b:destinationTexture];
+
+	w->blitSrcSlice = sourceSlice;
+	w->blitSrcLevel = sourceLevel;
+	w->blitSrcOrigin = sourceOrigin;
+	w->blitDstSlice = destinationSlice;
+	w->blitDstLevel = destinationLevel;
+	w->blitDstOrigin = destinationOrigin;
+	w->blitSize = sourceSize;
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_TEX_TEX a:sourceTexture b:destinationTexture];
+
+	if (sourceTexture != nil)
+		w->blitSize = MTLSizeMake([sourceTexture width], [sourceTexture height], 1);
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+	    sourceSlice:(NSUInteger)sourceSlice
+	    sourceLevel:(NSUInteger)sourceLevel
+	      toTexture:(id<MTLTexture>)destinationTexture
+ destinationSlice:(NSUInteger)destinationSlice
+ destinationLevel:(NSUInteger)destinationLevel
+	   sliceCount:(NSUInteger)sliceCount
+	   levelCount:(NSUInteger)levelCount
+{
+	for (NSUInteger l = 0; l < levelCount; l++) {
+		for (NSUInteger sl = 0; sl < sliceCount; sl++) {
+			NSUInteger sw = sourceTexture != nil ? [sourceTexture width] >> (sourceLevel + l) : 1;
+			NSUInteger sh = sourceTexture != nil ? [sourceTexture height] >> (sourceLevel + l) : 1;
+			HakiosMetalWork *w = [self recordBlit:RWA_BLIT_TEX_TEX
+							   a:sourceTexture b:destinationTexture];
+
+			if (sw == 0)
+				sw = 1;
+			if (sh == 0)
+				sh = 1;
+			w->blitSrcSlice = sourceSlice + sl;
+			w->blitSrcLevel = sourceLevel + l;
+			w->blitDstSlice = destinationSlice + sl;
+			w->blitDstLevel = destinationLevel + l;
+			w->blitSize = MTLSizeMake(sw, sh, 1);
+			[_commandBuffer recordWork:w];
+			[w release];
+		}
+	}
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+	  sourceOffset:(NSUInteger)sourceOffset
+       sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+     sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+	    sourceSize:(MTLSize)sourceSize
+	     toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_BUF_TEX a:sourceBuffer b:destinationTexture];
+
+	w->blitSrcOffset = sourceOffset;
+	w->blitSrcRow = sourceBytesPerRow;
+	w->blitSrcImage = sourceBytesPerImage;
+	w->blitSize = sourceSize;
+	w->blitDstSlice = destinationSlice;
+	w->blitDstLevel = destinationLevel;
+	w->blitDstOrigin = destinationOrigin;
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+	  sourceOffset:(NSUInteger)sourceOffset
+       sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+     sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+	    sourceSize:(MTLSize)sourceSize
+	     toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+	       options:(MTLBlitOption)options
+{
+	(void) options;
+	[self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+	     sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
+		  sourceSize:sourceSize toTexture:destinationTexture
+	   destinationSlice:destinationSlice destinationLevel:destinationLevel
+	  destinationOrigin:destinationOrigin];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+	    sourceSlice:(NSUInteger)sourceSlice
+	    sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin
+	     sourceSize:(MTLSize)sourceSize
+	       toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+   destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_TEX_BUF a:sourceTexture b:destinationBuffer];
+
+	w->blitSrcSlice = sourceSlice;
+	w->blitSrcLevel = sourceLevel;
+	w->blitSrcOrigin = sourceOrigin;
+	w->blitSize = sourceSize;
+	w->blitDstOffset = destinationOffset;
+	w->blitDstRow = destinationBytesPerRow;
+	w->blitDstImage = destinationBytesPerImage;
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+	    sourceSlice:(NSUInteger)sourceSlice
+	    sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin
+	     sourceSize:(MTLSize)sourceSize
+	       toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+   destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+		options:(MTLBlitOption)options
+{
+	(void) options;
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+		 sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer
+	      destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	 destinationBytesPerImage:destinationBytesPerImage];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+	  sourceOffset:(NSUInteger)sourceOffset
+	    toBuffer:(id<MTLBuffer>)destinationBuffer
+     destinationOffset:(NSUInteger)destinationOffset
+		  size:(NSUInteger)size
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_BUF_BUF a:sourceBuffer b:destinationBuffer];
+
+	w->blitSrcOffset = sourceOffset;
+	w->blitDstOffset = destinationOffset;
+	w->blitLen = size;
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
+{
+	HakiosMetalWork *w = [self recordBlit:RWA_BLIT_FILL_BUF a:buffer b:nil];
+
+	w->blitSrcOffset = range.location;
+	w->blitLen = range.length;
+	w->blitValue = value;
+	[_commandBuffer recordWork:w];
+	[w release];
+}
+
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture
+{
+	(void) texture;
+	RW_ONCE("blit: generateMipmapsForTexture is not implemented\n");
+}
+
+- (void)updateFence:(id<MTLFence>)fence { (void) fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void) fence; }
+- (void)synchronizeResource:(id<MTLResource>)resource { (void) resource; }
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice
+		mipmapLevel:(NSUInteger)level
+{
+	(void) texture; (void) slice; (void) level;
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void) texture; }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice
+			       level:(NSUInteger)level
+{
+	(void) texture; (void) slice; (void) level;
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture { (void) texture; }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice
+			       level:(NSUInteger)level
+{
+	(void) texture; (void) slice; (void) level;
+}
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+	(void) buffer; (void) range;
+	RW_ONCE("blit: resetCommandsInBuffer is not implemented\n");
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source
+		      sourceRange:(NSRange)sourceRange
+		      destination:(id<MTLIndirectCommandBuffer>)destination
+		 destinationIndex:(NSUInteger)destinationIndex
+{
+	(void) source; (void) sourceRange; (void) destination; (void) destinationIndex;
+	RW_ONCE("blit: copyIndirectCommandBuffer is not implemented\n");
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer
+			    withRange:(NSRange)range
+{
+	(void) buffer; (void) range;
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+		atSampleIndex:(NSUInteger)sampleIndex
+		  withBarrier:(BOOL)barrier
+{
+	(void) sampleBuffer; (void) sampleIndex; (void) barrier;
+}
+- (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
+		inRange:(NSRange)range
+       destinationBuffer:(id<MTLBuffer>)destinationBuffer
+     destinationOffset:(NSUInteger)destinationOffset
+{
+	(void) sampleBuffer; (void) range; (void) destinationBuffer; (void) destinationOffset;
+}
+- (void)getTextureAccessCounters:(id<MTLTexture>)texture
+			  region:(MTLRegion)region
+			mipLevel:(NSUInteger)mipLevel
+			   slice:(NSUInteger)slice
+		   resetCounters:(BOOL)resetCounters
+		  countersBuffer:(id<MTLBuffer>)countersBuffer
+	    countersBufferOffset:(NSUInteger)countersBufferOffset
+{
+	(void) texture; (void) region; (void) mipLevel; (void) slice; (void) resetCounters;
+	(void) countersBuffer; (void) countersBufferOffset;
+}
+- (void)resetTextureAccessCounters:(id<MTLTexture>)texture
+			    region:(MTLRegion)region
+			  mipLevel:(NSUInteger)mipLevel
+			     slice:(NSUInteger)slice
+{
+	(void) texture; (void) region; (void) mipLevel; (void) slice;
 }
 
 @end
