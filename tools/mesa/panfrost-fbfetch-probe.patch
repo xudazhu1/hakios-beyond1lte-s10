@@ -1,0 +1,106 @@
+panfrost: RWA_FBFETCHPROBE diagnostics for framebuffer fetch (off unless mtl_fbprobe)
+
+Off entirely unless the environment has RWA_FBFETCHPROBE (the Metal plug-in
+sets it from the mtl_fbprobe boot arg). Three bounded logs answer where the
+fetch value is lost:
+  - pan_cmdstream.c panfrost_update_state_3d: the fragment shader's
+    info.fs.outputs_read each time it changes (is the frontend setting it?);
+  - pan_cmdstream.c panfrost_upload_rt_conversion_sysval: the rt conversion
+    descriptor handed to LD_TILE (is the tile format conversion right?);
+  - pan_job.c panfrost_batch_to_fb_info: for batches whose colour targets are
+    read by a fetch, clear/read/draws/valid/preload/discard (is the preload
+    requested, and does the colour attachment's valid bit allow it?).
+
+No behaviour changes: the reads only print what the existing code computes.
+The batch->read setup itself is in panfrost-fbfetch-preload.patch (gl1154).
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -24,6 +24,9 @@
+  * SOFTWARE.
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "gallium/auxiliary/util/u_blend.h"
+ #include "pipe/p_defines.h"
+ #include "pipe/p_state.h"
+@@ -1206,6 +1209,21 @@
+          cfg.memory_format =
+             GENX(panfrost_format_from_pipe_format)(PIPE_FORMAT_NONE)->hw;
+    }
++   {
++      static int pf_probe = -1;
++      static unsigned pf_conv;
++
++      if (pf_probe < 0)
++         pf_probe = getenv("RWA_FBFETCHPROBE") != NULL;
++      if (pf_probe && pf_conv < 24) {
++         unsigned fmt = (rt < batch->key.nr_cbufs && batch->key.cbufs[rt])
++                           ? (unsigned) batch->key.cbufs[rt]->format : 0;
++
++         fprintf(stderr, "pfprobe: rtconv rt=%u size=%u fmt=%u desc=0x%08x\n",
++                 rt, size, fmt, uniform->u[0]);
++         pf_conv++;
++      }
++   }
+ }
+ #endif
+ 
+@@ -2896,6 +2914,19 @@
+          if (i < batch->key.nr_cbufs && batch->key.cbufs[i] != NULL)
+             batch->read |= PIPE_CLEAR_COLOR0 << i;
+       }
++      {
++         static int pf_probe = -1;
++         static unsigned pf_last_read = ~0u;
++
++         if (pf_probe < 0)
++            pf_probe = getenv("RWA_FBFETCHPROBE") != NULL;
++         if (pf_probe && (pf_last_read == ~0u || outputs_read != pf_last_read)) {
++            fprintf(stderr,
++                    "pfprobe: outputs_read=0x%x batch_read=0x%x cbufs=%u\n",
++                    outputs_read, batch->read, batch->key.nr_cbufs);
++            pf_last_read = outputs_read;
++         }
++      }
+    }
+ 
+    if (dirty & PAN_DIRTY_TLS_SIZE)
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -25,6 +25,8 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "util/format/u_format.h"
+ #include "util/hash_table.h"
+@@ -546,6 +548,24 @@
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+          fb->rts[i].preload = true;
++
++      {
++         static int pf_probe = -1;
++         static unsigned pf_fb;
++
++         if (pf_probe < 0)
++            pf_probe = getenv("RWA_FBFETCHPROBE") != NULL;
++         if (pf_probe && !reserve && pf_fb < 80 && (batch->read & mask)) {
++            fprintf(stderr,
++                    "pfprobe: fb rt%u fmt=%u clear=%d read=%d draws=%d valid=%d preload=%d discard=%d\n",
++                    i, (unsigned) surf->format, !!(batch->clear & mask),
++                    !!(batch->read & mask), !!(batch->draws & mask),
++                    (int) BITSET_TEST(prsrc->valid.data,
++                                      fb->rts[i].view->first_level),
++                    (int) fb->rts[i].preload, (int) fb->rts[i].discard);
++            pf_fb++;
++         }
++      }
+    }
+ 
+    const struct pan_image_view *s_view = NULL, *z_view = NULL;

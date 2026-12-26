@@ -8141,6 +8141,61 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
+   /* (gl1155) RWA_FBFETCHPROBE: read the colour target's memory BEFORE a
+    * framebuffer-fetch draw. The draw's shader is left alone; the question is
+    * whether the target memory already holds the scene (so an all-zero fetch
+    * is the fetch/preload path's fault) or is itself empty (so nothing was
+    * written or written back before the fetch). One probe a second at most,
+    * the first 12 times, from the centre 32x32 of each fetched colour target.
+    */
+   if (RWA_ENV("RWA_FBFETCHPROBE") && render->finfo.fbfetch_targets != 0 &&
+       draw->color_count > 0 && draw->color[0] != NULL) {
+      static time_t last_fbprobe;
+      static unsigned told_fbprobe;
+      time_t now_fbprobe = time(NULL);
+
+      if (now_fbprobe != last_fbprobe && told_fbprobe < 12) {
+         const char *fbptag = getenv("RWA_DRAW_TAG");
+
+         last_fbprobe = now_fbprobe;
+         told_fbprobe++;
+         for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
+            struct rwa_texture *fbrt = draw->color[fbt];
+            uint8_t fbpx[32 * 32 * 4];
+            unsigned fborg[3], fbsz[3] = { 32, 32, 1 };
+            char fbwhy[120] = { 0 };
+            unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
+            unsigned maxa = 0;
+
+            if (!(render->finfo.fbfetch_targets & (1u << fbt)) || fbrt == NULL ||
+                fbrt->shape.pixel_format != 80 || fbrt->shape.width < 1000 ||
+                fbrt->shape.height < 1000)
+               continue;
+            fborg[0] = fbrt->shape.width / 2 - 16;
+            fborg[1] = fbrt->shape.height / 2 - 16;
+            fborg[2] = 0;
+            if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, fbpx, 0, fbwhy,
+                                 sizeof(fbwhy)) != 0) {
+               fprintf(stderr, "air fbprobe: %s rt%u %ux%u read refused: %s\n",
+                       fbptag != NULL ? fbptag : "-", fbt, fbrt->shape.width,
+                       fbrt->shape.height, fbwhy);
+               continue;
+            }
+            for (unsigned k = 0; k < 32 * 32; k++) {
+               uint8_t b = fbpx[k * 4 + 0], g = fbpx[k * 4 + 1];
+               uint8_t r = fbpx[k * 4 + 2], a = fbpx[k * 4 + 3];
+
+               sb += b; sg += g; sr += r; sa += a;
+               if (a > maxa) maxa = a;
+               if (b || g || r || a) nz++;
+            }
+            fprintf(stderr, "air fbprobe: %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
+                    fbptag != NULL ? fbptag : "-", fbt, fbrt->shape.pixel_format,
+                    fbrt->shape.width, fbrt->shape.height, sb / 1024, sg / 1024,
+                    sr / 1024, sa / 1024, maxa, nz);
+         }
+      }
+   }
    /* (hakios, air drill) what the layer texture the composite samples actually holds, once a second: a
     * coarse grid of texels read back through the same call Metal's -getBytes: uses, with the blend state
     * of the pipeline that samples it. A transparent texture means the layer was never filled; content

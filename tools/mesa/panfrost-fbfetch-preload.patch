@@ -1,0 +1,52 @@
+panfrost: framebuffer fetch reads preload their colour attachments (Bifrost/v7)
+
+A fragment shader reading its colour attachment through framebuffer fetch
+(AIR [[color(n)]], NIR load_output with fb_fetch_output, lowered to LD_TILE
+by bifrost_preprocess_nir) reads the tile buffer of that attachment, but
+Panfrost only marks a colour target in batch->draws when the draw writes it
+(panfrost_set_batch_masks_blend, from the blend state's write mask). A draw
+that reads one attachment and writes only another -- CoreAnimation's
+TimgA2S1Xhf_IsrcM0 reads rt0 and writes only rt1 (wm 0/15) -- never names
+its read target in batch->draws, and Panfrost never sets batch->read for
+colour targets at all. When the batch that fetches has to load its tiles
+from memory (the previous batch was submitted), panfrost_batch_to_fb_info()
+therefore leaves fb->rts[rt].preload false and LD_TILE reads an empty tile
+buffer (0,0,0,0). The Reduce Transparency backdrop then blends from zero and
+comes out transparent; the same loses rt1 for TcimA2Xhf_IsrcM1 and
+TbdsA2Xhf_Isup_IsrcM1 (read rt1, write rt0).
+
+Use the fragment shader's info.fs.outputs_read (already computed from NIR's
+outputs_read by pan_shader_info_init) and add each read colour attachment to
+batch->read. That is the only mask the preload condition checks besides
+draws; resolve/discard stay driven by writes, so nothing is written back
+because of a read. A batch-level clear still suppresses preload (the clear
+colour is in the tile buffer for the fetch to read).
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -2879,6 +2879,25 @@
+    struct panfrost_context *ctx = batch->ctx;
+    unsigned dirty = ctx->dirty;
+ 
++   /* A framebuffer fetch (load_output, lowered to LD_TILE) reads the tile
++    * buffer of the colour attachment named by info.fs.outputs_read, but
++    * panfrost_set_batch_masks_blend() only adds written targets to
++    * batch->draws. A draw such as TimgA2S1Xhf_IsrcM0 reads rt0 and writes
++    * only rt1 (write mask 0/15), so when its batch starts from memory
++    * neither batch->draws nor batch->read names rt0:
++    * panfrost_batch_to_fb_info() leaves preload false and LD_TILE reads an
++    * empty tile buffer. Count every attachment the fragment shader fetches
++    * from as read, which is what the preload condition checks. Resolve and
++    * discard keep following the writes (blend masks). */
++   struct panfrost_compiled_shader *fprog = ctx->prog[PIPE_SHADER_FRAGMENT];
++   if (fprog != NULL) {
++      unsigned outputs_read = fprog->info.fs.outputs_read;
++      u_foreach_bit (i, outputs_read) {
++         if (i < batch->key.nr_cbufs && batch->key.cbufs[i] != NULL)
++            batch->read |= PIPE_CLEAR_COLOR0 << i;
++      }
++   }
++
+    if (dirty & PAN_DIRTY_TLS_SIZE)
+       panfrost_batch_adjust_stack_size(batch);
+ 

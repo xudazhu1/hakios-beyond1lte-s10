@@ -1350,6 +1350,11 @@ hakiosFenceThreadStart(void *arg)
 	 * off unless mtl_fetchdbg is on the boot line. */
 	if (scion_boot_arg_set("mtl_fetchdbg"))
 		setenv("RWA_FETCHDBG", "1", 1);
+	/* (gl1155) framebuffer-fetch probe: Mesa batch preload / LD_TILE conversion
+	 * state and a read of the colour target's memory before a fetch draw. Off
+	 * unless mtl_fbprobe is on the boot line. */
+	if (scion_boot_arg_set("mtl_fbprobe"))
+		setenv("RWA_FBFETCHPROBE", "1", 1);
 	/* (hakios, metal 178) A DRILL, NOT A FIX: skip every draw whose primitive is
 	 * MTLPrimitiveTypeLine. The dashed rims and the bounding box with its diagonals are
 	 * the one thing left that the panel should not show, and this answers whether they are
@@ -6368,6 +6373,12 @@ done:
 					rw_print("hidetatc %lu: <%s>\n", htc, tlbl);
 				draw.scissor = nothing;
 			}
+		}
+		/* (gl1155) let air_metal's RWA_FBFETCHPROBE readback name this pipeline */
+		if (RWA_ENV("RWA_FBFETCHPROBE")) {
+			const char *fbl = [work->render labelString];
+
+			setenv("RWA_DRAW_TAG", fbl != NULL ? fbl : "-", 1);
 		}
 		dread = mesa.render_draw([work->render render], &draw, why, size);
 		rw_trace("runDraw: render_draw returned %d", dread);
