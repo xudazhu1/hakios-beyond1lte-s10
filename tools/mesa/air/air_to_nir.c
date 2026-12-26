@@ -3721,18 +3721,27 @@ hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
  * means the fetch read 0; any colour in R/G/B means the read was non-zero. Off
  * unless the boot line says mtl_fetchdbg. gl1150 required a texture and therefore
  * missed the untextured Bvcm materials; gl1152 covers them too.
+ *
+ * (gl1159) RWA_FETCHZERO: do not replace the colour.  Only the pixels whose
+ * framebuffer-fetch read has alpha < 0.5 are painted bright red (1,0,0,1); every
+ * other pixel is the shader's own output.  Checks rt1-writing draws too
+ * (TimgA2S1Xhf_IsrcM0 reads rt0 and writes rt1).  Off unless mtl_fzero.
  */
 static nir_def *
 hakios_fetch_debug(struct air_ctx *c, nir_def *d)
 {
-   static int on = -1;
+   static int on = -1, zero = -1;
 
    if (on < 0)
       on = getenv("RWA_FETCHDBG") != NULL;
-   if (!on || c->nir->info.stage != MESA_SHADER_FRAGMENT)
+   if (zero < 0)
+      zero = getenv("RWA_FETCHZERO") != NULL;
+   if ((!on && !zero) || c->nir->info.stage != MESA_SHADER_FRAGMENT)
       return d;
-   if (c->num_outputs != 1 || c->fetch_dbg[0] == NULL ||
-       c->outputs[0].location != FRAG_RESULT_DATA0)
+   if (c->num_outputs != 1 || c->fetch_dbg[0] == NULL)
+      return d;
+   if (c->outputs[0].location < FRAG_RESULT_DATA0 ||
+       c->outputs[0].location >= FRAG_RESULT_DATA0 + 8)
       return d;
    if (d->num_components != 4 || d->bit_size != 32)
       return d;
@@ -3742,6 +3751,17 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
       if (f->bit_size == 16)
          f = nir_f2fN(&c->b, f, 32);
       if (f->num_components < 4)
+         return d;
+      if (zero && !on) {
+         nir_def *fa = nir_channel(&c->b, f, 3);
+         nir_def *cond = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.5f));
+         nir_def *red = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
+                                 nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 1.0f));
+         return nir_bcsel(&c->b, cond, red, d);
+      }
+      if (c->outputs[0].location != FRAG_RESULT_DATA0)
          return d;
       return nir_vec4(&c->b, nir_channel(&c->b, f, 0), nir_channel(&c->b, f, 1),
                       nir_channel(&c->b, f, 3), nir_imm_float(&c->b, 1.0f));

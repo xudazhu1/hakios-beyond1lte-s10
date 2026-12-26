@@ -1350,6 +1350,10 @@ hakiosFenceThreadStart(void *arg)
 	 * off unless mtl_fetchdbg is on the boot line. */
 	if (scion_boot_arg_set("mtl_fetchdbg"))
 		setenv("RWA_FETCHDBG", "1", 1);
+	/* (gl1159) only mark pixels whose framebuffer fetch read alpha < 0.5 red;
+	 * normal colours stay untouched. Off unless mtl_fzero is on the boot line. */
+	if (scion_boot_arg_set("mtl_fzero"))
+		setenv("RWA_FETCHZERO", "1", 1);
 	/* (gl1155) framebuffer-fetch probe: Mesa batch preload / LD_TILE conversion
 	 * state and a read of the colour target's memory before a fetch draw. Off
 	 * unless mtl_fbprobe is on the boot line. */

@@ -7816,42 +7816,151 @@ rwa_fbprobe_key(const char *tag)
    return -1;
 }
 
-static void
-rwa_fbprobe_read(const struct rwa_draw *draw, const char *tag, const char *phase)
+/*
+ * (gl1159) the rectangle a draw's vertices cover, in target pixels.  The old
+ * probe read the target's centre 32x32, which misses a small panel (Control
+ * Center's 197x435, 207x459 cards): their pre/post centre values were identical.
+ * This walks the position attribute (vertex element 0) of the draw's stream,
+ * the way the air box probe does, and prefers the draw's own rectangle.
+ */
+static bool
+rwa_fbprobe_box(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
+                unsigned w, unsigned h, unsigned *bx, unsigned *by,
+                unsigned *bw, unsigned *bh)
 {
+   if (vst == NULL || vst->count == 0 || draw->vertex_streams == NULL ||
+       draw->vertex_count == 0 || vst->element[0].src_stride < 8)
+      return false;
+   const struct pipe_vertex_element *e0 = &vst->element[0];
+   unsigned bi = e0->vertex_buffer_index;
+   if (bi >= RWA_MAX_VERTEX_BUFFERS || !(vst->stream_mask & (1u << bi)) ||
+       draw->vertex_stream_count <= bi || draw->vertex_streams[bi].buffer == NULL)
+      return false;
+   const struct rwa_vertex_stream *vs = &draw->vertex_streams[bi];
+   size_t have = rwa_buffer_size(vs->buffer);
+   size_t stride = e0->src_stride;
+   size_t baseoff = vs->offset + e0->src_offset;
+   if (baseoff >= have || stride > have - baseoff)
+      return false;
+   const uint8_t *base = rwa_buffer_map(vs->buffer) + baseoff;
+   const uint8_t *ib = draw->index_buffer != NULL ? rwa_buffer_map(draw->index_buffer) : NULL;
+   unsigned isz = draw->index_type == 1 ? 4 : 2;
+   unsigned n = MIN2(draw->vertex_count, 256u);
+   float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
+   unsigned used = 0;
+
+   for (unsigned v = 0; v < n; v++) {
+      unsigned long long idx = v;
+      if (ib != NULL) {
+         size_t ioff = draw->index_buffer_offset + (size_t) v * isz;
+         if (ioff + isz > rwa_buffer_size(draw->index_buffer))
+            break;
+         idx = isz == 4 ? ((const uint32_t *) (ib + ioff))[0]
+                        : ((const uint16_t *) (ib + ioff))[0];
+         idx += (unsigned long long) (int64_t) draw->base_vertex;
+      } else {
+         idx += draw->vertex_start;
+      }
+      if (idx > (have - baseoff) / stride || (size_t) idx * stride + 8 > have - baseoff)
+         continue;
+      const float *pv = (const float *) (base + (size_t) idx * stride);
+      if (!(pv[0] == pv[0]) || !(pv[1] == pv[1]) ||
+          fabsf(pv[0]) > 1e6f || fabsf(pv[1]) > 1e6f)
+         continue;
+      mnx = MIN2(mnx, pv[0]); mxx = MAX2(mxx, pv[0]);
+      mny = MIN2(mny, pv[1]); mxy = MAX2(mxy, pv[1]);
+      used++;
+   }
+   if (used < 3 || !(mxx > mnx) || !(mxy > mny))
+      return false;
+   /* CA's vertex positions are normally pixels; accept NDC as well */
+   if (mnx >= -1.001f && mxx <= 1.001f && mny >= -1.001f && mxy <= 1.001f) {
+      float x0 = (mnx + 1.0f) * 0.5f * (float) w;
+      float x1 = (mxx + 1.0f) * 0.5f * (float) w;
+      float y0 = (mny + 1.0f) * 0.5f * (float) h;
+      float y1 = (mxy + 1.0f) * 0.5f * (float) h;
+      mnx = MIN2(x0, x1); mxx = MAX2(x0, x1);
+      mny = MIN2(y0, y1); mxy = MAX2(y0, y1);
+   }
+   float fx0 = MAX2(0.0f, floorf(mnx)), fy0 = MAX2(0.0f, floorf(mny));
+   float fx1 = MIN2((float) w, ceilf(mxx)), fy1 = MIN2((float) h, ceilf(mxy));
+   if (fx1 - fx0 < 4.0f || fy1 - fy0 < 4.0f)
+      return false;
+   *bx = (unsigned) fx0; *by = (unsigned) fy0;
+   *bw = (unsigned) (fx1 - fx0); *bh = (unsigned) (fy1 - fy0);
+   return true;
+}
+
+static void
+rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst,
+                 unsigned w, unsigned h, const char *tag, const char *phase)
+{
+   unsigned bx = 0, by = 0, bw = 0, bh = 0;
+   bool have_box = rwa_fbprobe_box(draw, vst, w, h, &bx, &by, &bw, &bh);
+
    for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
       struct rwa_texture *fbrt = draw->color[fbt];
-      uint8_t fbpx[32 * 32 * 4];
-      unsigned fborg[3], fbsz[3] = { 32, 32, 1 };
+      unsigned tw, th, sx, sy, sw, sh;
+      size_t npix;
+      uint8_t *fbpx;
+      unsigned fborg[3], fbsz[3];
       char fbwhy[120] = { 0 };
       unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
-      unsigned maxa = 0;
+      unsigned long long zero = 0, low = 0, opa = 0;
+      unsigned maxa = 0, mina = 255;
 
       if (fbrt == NULL || fbrt->shape.pixel_format != 80 ||
           fbrt->shape.width < 1000 || fbrt->shape.height < 1000)
          continue;
-      fborg[0] = fbrt->shape.width / 2 - 16;
-      fborg[1] = fbrt->shape.height / 2 - 16;
-      fborg[2] = 0;
+      tw = fbrt->shape.width;
+      th = fbrt->shape.height;
+      if (have_box && bw <= tw && bh <= th) {
+         if ((size_t) bw * bh > (size_t) 512 * 512) {
+            sw = MIN2(bw, 128u);
+            sh = MIN2(bh, 128u);
+            sx = bx + (bw - sw) / 2;
+            sy = by + (bh - sh) / 2;
+         } else {
+            sw = bw; sh = bh; sx = bx; sy = by;
+         }
+      } else {
+         sw = MIN2(tw, 32u);
+         sh = MIN2(th, 32u);
+         sx = tw / 2 - sw / 2;
+         sy = th / 2 - sh / 2;
+      }
+      if (sw == 0 || sh == 0)
+         continue;
+      npix = (size_t) sw * sh;
+      fbpx = malloc(npix * 4);
+      if (fbpx == NULL)
+         continue;
+      fborg[0] = sx; fborg[1] = sy; fborg[2] = 0;
+      fbsz[0] = sw; fbsz[1] = sh; fbsz[2] = 1;
       if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, fbpx, 0, fbwhy,
                            sizeof(fbwhy)) != 0) {
          fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u %ux%u read refused: %s\n",
-                 phase, (int) getpid(), tag, fbt, fbrt->shape.width,
-                 fbrt->shape.height, fbwhy);
+                 phase, (int) getpid(), tag, fbt, tw, th, fbwhy);
+         free(fbpx);
          continue;
       }
-      for (unsigned k = 0; k < 32 * 32; k++) {
+      for (size_t k = 0; k < npix; k++) {
          uint8_t b = fbpx[k * 4 + 0], g = fbpx[k * 4 + 1];
          uint8_t r = fbpx[k * 4 + 2], a = fbpx[k * 4 + 3];
 
          sb += b; sg += g; sr += r; sa += a;
          if (a > maxa) maxa = a;
+         if (a < mina) mina = a;
+         if (a == 0) zero++;
+         if (a < 250) low++;
+         if (a == 255) opa++;
          if (b || g || r || a) nz++;
       }
-      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
-              phase, (int) getpid(), tag, fbt, fbrt->shape.pixel_format,
-              fbrt->shape.width, fbrt->shape.height, sb / 1024, sg / 1024,
-              sr / 1024, sa / 1024, maxa, nz);
+      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu\n",
+              phase, (int) getpid(), tag, fbt, fbrt->shape.pixel_format, tw, th,
+              bw, bh, bx, by, sw, sh, sx, sy, sb / npix, sg / npix, sr / npix,
+              sa / npix, mina, maxa, zero, low, opa, nz, npix);
+      free(fbpx);
    }
 }
 
@@ -8228,7 +8337,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
       if (fbkey >= 0 && fbprobe_pre_last[fbkey] != now_fbprobe) {
          fbprobe_pre_last[fbkey] = now_fbprobe;
-         rwa_fbprobe_read(draw, fbptag, "pre");
+         rwa_fbprobe_read(draw, vst, w, h, fbptag, "pre");
       }
    }
    /* (hakios, air drill) what the layer texture the composite samples actually holds, once a second: a
@@ -9003,7 +9112,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
       if (fbkey >= 0 && fbprobe_post_last[fbkey] != now_fbprobe) {
          fbprobe_post_last[fbkey] = now_fbprobe;
-         rwa_fbprobe_read(draw, fbptag, "post");
+         rwa_fbprobe_read(draw, vst, w, h, fbptag, "post");
       }
    }
 
