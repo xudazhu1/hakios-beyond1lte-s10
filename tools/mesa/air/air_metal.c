@@ -7357,6 +7357,20 @@ rwa_render_create(struct rwa_device *device,
          nir_print_shader(fs, stderr);
       }
    }
+   {
+      static bool dumped_ds8, dumped_ds4;
+      const char *fe = render->finfo.entry_point;
+
+      if (fe != NULL && strstr(fe, "downsample_8_frag_lph") != NULL && !dumped_ds8) {
+         dumped_ds8 = true;
+         fprintf(stderr, "air nir: fragment %s:\n", fe);
+         nir_print_shader(fs, stderr);
+      } else if (fe != NULL && strstr(fe, "downsample_4_frag_lph") != NULL && !dumped_ds4) {
+         dumped_ds4 = true;
+         fprintf(stderr, "air nir: fragment %s:\n", fe);
+         nir_print_shader(fs, stderr);
+      }
+   }
    /* The vertex stage: translated when a module was supplied, generated otherwise. The
     * generated stage is the road with evidence behind it -- 255 fragment shaders drawn
     * over a hand-built quad (docs/air.md) -- and the only one this library has run end
@@ -7432,6 +7446,8 @@ rwa_render_create(struct rwa_device *device,
          static bool listed;
          if (!listed) {
             listed = true;
+            fprintf(stderr, "air nir: vertex %s:\n", vn);
+            nir_print_shader(vs, stderr);
             for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++) {
                const struct air_vertex_attribute *a = &render->vinfo.vertex_attributes[i];
                if (!a->used)
@@ -8042,6 +8058,66 @@ rwa_smallprobe_chain(const char *tag)
 }
 
 static void
+rwa_chaindraw_log(const char *tag, const struct rwa_draw *draw,
+                  const struct rwa_vertex_state *vst, unsigned w, unsigned h)
+{
+   static unsigned total;
+
+   if (tag == NULL || total >= 240)
+      return;
+   total++;
+   fprintf(stderr, "air chaindraw: pid=%d tag=%s target %ux%u prim %u verts %u base %d inst %u idx %s",
+           (int) getpid(), tag, w, h, draw->primitive, draw->vertex_count,
+           draw->base_vertex, draw->instance_count ? draw->instance_count : 1,
+           draw->index_buffer ? "yes" : "no");
+   if (draw->scissor != NULL)
+      fprintf(stderr, " scissor %d,%d,%d,%d", draw->scissor[0], draw->scissor[1],
+              draw->scissor[2], draw->scissor[3]);
+   else
+      fprintf(stderr, " scissor none");
+   fprintf(stderr, " elements %u", vst != NULL ? vst->count : 0);
+   for (unsigned e = 0; vst != NULL && e < vst->count && e < 4; e++) {
+      fprintf(stderr, " [%u buf %u off %u fmt %u stride %u]", e,
+              vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
+              vst->element[e].src_format, vst->element[e].src_stride);
+   }
+   fprintf(stderr, "\n");
+   if (vst != NULL && draw->vertex_streams != NULL) {
+      for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS; k++) {
+         const struct rwa_vertex_stream *s;
+         const float *f;
+
+         if (!(vst->stream_mask & (1u << k)) || k >= draw->vertex_stream_count)
+            continue;
+         s = &draw->vertex_streams[k];
+         if (s->buffer == NULL)
+            continue;
+         f = (const float *) (rwa_buffer_map(s->buffer) + s->offset);
+         if (f != NULL)
+            fprintf(stderr, "air chaindraw: pid=%d tag=%s stream %u off %zu stride %u bytes %u: "
+                    "%g %g %g %g | %g %g %g %g | %g %g %g %g\n",
+                    (int) getpid(), tag, k, s->offset, vst->stride[k], vst->bytes[k],
+                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+         break;
+      }
+   }
+   if (draw->vertex_buffer_table != NULL) {
+      for (unsigned b = 0; b < draw->vertex_buffer_table_count && b < 6; b++) {
+         const struct rwa_buffer_bind *bind = &draw->vertex_buffer_table[b];
+         const float *u;
+
+         if (bind->buffer == NULL || (vst != NULL && (vst->stream_mask & (1u << b))))
+            continue;
+         u = (const float *) (rwa_buffer_map(bind->buffer) + bind->offset);
+         if (u != NULL)
+            fprintf(stderr, "air chaindraw: pid=%d tag=%s varg %u off %zu: %g %g %g %g | %g %g %g %g\n",
+                    (int) getpid(), tag, b, bind->offset,
+                    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+      }
+   }
+}
+
+static void
 rwa_smallprobe_read(const struct rwa_texture *t, const char *phase,
                     const char *tag, const char *what)
 {
@@ -8051,6 +8127,8 @@ rwa_smallprobe_read(const struct rwa_texture *t, const char *phase,
    size_t npix;
    unsigned long long sb = 0, sg = 0, sr = 0, sa = 0, nz = 0;
    unsigned long long zero = 0, low = 0, opa = 0;
+   unsigned long long occ = 0;
+   unsigned x0 = 0xffffffffu, x1 = 0, y0 = 0xffffffffu, y1 = 0;
    unsigned mina = 255, maxa = 0;
 
    if (t == NULL || t->shape.pixel_format != 80 || t->shape.width == 0 ||
@@ -8080,11 +8158,28 @@ rwa_smallprobe_read(const struct rwa_texture *t, const char *phase,
       if (a == 0) zero++;
       if (a < 250) low++;
       if (a == 255) opa++;
-      if (b || g || r || a) nz++;
+      if (b || g || r || a) {
+         unsigned x = (unsigned) (k % tw), y = (unsigned) (k / tw);
+         unsigned gx = tw > 1 ? (x * 8) / tw : 0, gy = th > 1 ? (y * 8) / th : 0;
+
+         nz++;
+         if (x < x0) x0 = x;
+         if (x > x1) x1 = x;
+         if (y < y0) y0 = y;
+         if (y > y1) y1 = y;
+         if (gx > 7) gx = 7;
+         if (gy > 7) gy = 7;
+         occ |= 1ull << (gy * 8 + gx);
+      }
    }
-   fprintf(stderr, "air smallprobe %s: pid=%d tag=%s %s %ux%u fmt 80: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu\n",
-           phase, (int) getpid(), tag, what, tw, th, sb / npix, sg / npix, sr / npix,
-           sa / npix, mina, maxa, zero, low, opa, nz, npix);
+   if (nz)
+      fprintf(stderr, "air smallprobe %s: pid=%d tag=%s %s %ux%u fmt 80: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu bbox %u,%u-%u,%u occ %016llx\n",
+              phase, (int) getpid(), tag, what, tw, th, sb / npix, sg / npix, sr / npix,
+              sa / npix, mina, maxa, zero, low, opa, nz, npix, x0, y0, x1, y1, occ);
+   else
+      fprintf(stderr, "air smallprobe %s: pid=%d tag=%s %s %ux%u fmt 80: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu bbox none occ %016llx\n",
+              phase, (int) getpid(), tag, what, tw, th, sb / npix, sg / npix, sr / npix,
+              sa / npix, mina, maxa, zero, low, opa, nz, npix, occ);
    free(px);
 }
 
@@ -8785,6 +8880,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          chainprobe_total++;
          chainprobe_do = true;
          chainprobe_tag = ctag;
+         rwa_chaindraw_log(ctag, draw, vst, w, h);
          rwa_smallprobe_read(draw->color[0], "pre", ctag, "rt0");
       }
    }
@@ -8801,6 +8897,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          if (smalltex_sec != now_smalltex && smalltex_total < 120) {
             smalltex_sec = now_smalltex;
             smalltex_total++;
+            rwa_chaindraw_log(sttag, draw, vst, w, h);
             for (unsigned ti = 0; ti < draw->fragment.texture_count && ti < 4; ti++) {
                const struct rwa_texture *tx = draw->fragment.textures[ti];
 
