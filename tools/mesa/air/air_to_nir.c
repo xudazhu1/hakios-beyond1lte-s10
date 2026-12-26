@@ -3756,11 +3756,15 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
       if (zero && !on) {
          nir_def *fa = nir_channel(&c->b, f, 3);
          nir_def *cond = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.5f));
-         /* gl1162: pure magenta (1,0,1,1), not red: UI icons can be pure red
-          * and stole gl1160/gl1161's firstred detection. */
+         /* gl1162/gl1164: pure magenta (1,0,1,1) when fetch.a is 0 (tile read
+          * gave nothing); purple (1,0,0.5,1) when fetch.a is a non-zero value
+          * below 0.5 (wrong alpha/channels). */
+         nir_def *a_zero = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.001f));
+         nir_def *blue = nir_bcsel(&c->b, a_zero,
+                                   nir_imm_float(&c->b, 1.0f),
+                                   nir_imm_float(&c->b, 0.5f));
          nir_def *mag = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
-                                 nir_imm_float(&c->b, 0.0f),
-                                 nir_imm_float(&c->b, 1.0f),
+                                 nir_imm_float(&c->b, 0.0f), blue,
                                  nir_imm_float(&c->b, 1.0f));
          return nir_bcsel(&c->b, cond, mag, d);
       }
