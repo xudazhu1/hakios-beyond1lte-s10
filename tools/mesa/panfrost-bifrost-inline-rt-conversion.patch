@@ -1,0 +1,121 @@
+panfrost: Bifrost framebuffer fetch inlines its RT conversion descriptor (gl1158)
+
+On Bifrost and later the Panfrost Gallium driver lowers a fragment shader's
+framebuffer fetch (load_output, LD_TILE) to a nir_load_rt_conversion_pan
+intrinsic, then panfrost_nir_lower_sysvals turns it into a sysval UBO read.
+The value uploaded into that UBO was logged by the gl1156 probe as
+0x010ed000 for PIPE_FORMAT_B8G8R8A8_UNORM (format 54, F32), but whether the
+shader actually received it was not verified.  PanVK's verified Bifrost path
+(panvk-tile-input-attachments.patch) instead inlines the descriptor into the
+shader at compile time with GENX(pan_inline_rt_conversion) after keying the
+variant on the render-target formats.
+
+Do the same for the Gallium driver: fill panfrost_fs_key.rt_formats for all
+architectures (only Midgard keeps its internal-format -> PIPE_FORMAT_NONE
+filter), expose a per-arch vtbl entry set in panfrost_cmdstream_screen_init
+to GENX(pan_inline_rt_conversion) on PAN_ARCH >= 6, and call it in
+panfrost_shader_compile before panfrost_nir_lower_sysvals.  LD_TILE then gets
+a compile-time immediate conversion descriptor and no longer depends on the
+sysval UBO.  gl1158 also prints one unbounded pfinline: line per compiled
+variant (pid, outputs_read, rt formats, inlined=0/1) when RWA_FBFETCHPROBE is
+set, so the log can prove whether the inline happened.
+
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -28,6 +28,10 @@
+  *
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
+ #include "pan_shader.h"
+ #include "nir/tgsi_to_nir.h"
+ #include "util/u_memory.h"
+@@ -194,6 +198,30 @@
+       NIR_PASS(_, s, pan_nir_lower_static_noperspective,
+                key->vs.noperspective_varyings);
+ 
++   if (dev->arch >= 6 && s->info.stage == MESA_SHADER_FRAGMENT &&
++       s->info.outputs_read != 0 && screen->vtbl.inline_rt_conversion != NULL) {
++      /* Bifrost's framebuffer fetch (LD_TILE) takes its internal conversion
++       * descriptor as an immediate, as PanVK does, instead of reading it from
++       * the sysval UBO at draw time.  The variant key above carries the RT
++       * formats, so each format still gets its own compiled shader. */
++      bool inlined = screen->vtbl.inline_rt_conversion(s, key->fs.rt_formats);
++
++      if (getenv("RWA_FBFETCHPROBE") != NULL) {
++         /* gl1158: unbounded, one line per compiled variant, with the result:
++          * proves whether the AIR path (Gallium panfrost, panfrost_shader_compile)
++          * actually inlined the descriptor. */
++         fprintf(stderr, "pfinline: pid=%d outputs_read=0x%llx",
++                 (int) getpid(),
++                 (unsigned long long) (s->info.outputs_read >> FRAG_RESULT_DATA0));
++         for (unsigned i = 0; i < 8; i++) {
++            if (key->fs.rt_formats[i] != PIPE_FORMAT_NONE)
++               fprintf(stderr, " rt%u=fmt%u", i,
++                       (unsigned) key->fs.rt_formats[i]);
++         }
++         fprintf(stderr, " inlined=%d\n", inlined ? 1 : 0);
++      }
++   }
++
+    NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);
+ 
+    /* For now, we only allow pushing the default UBO 0, and the sysval UBO (if
+@@ -313,18 +341,19 @@
+          key->line_smooth = rast->line_smooth;
+    }
+ 
+-   if (dev->arch <= 5) {
+-      u_foreach_bit(i, (nir->info.outputs_read >> FRAG_RESULT_DATA0)) {
+-         enum pipe_format fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
++   /* The RT formats are needed for framebuffer fetches on every architecture:
++    * Midgard lowers the fetch through pan_lower_framebuffer, Bifrost and later
++    * inline the LD_TILE conversion descriptor (pan_inline_rt_conversion). */
++   u_foreach_bit(i, (nir->info.outputs_read >> FRAG_RESULT_DATA0)) {
++      enum pipe_format fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+ 
+-         if ((fb->nr_cbufs > i) && fb->cbufs[i])
+-            fmt = fb->cbufs[i]->format;
++      if ((fb->nr_cbufs > i) && fb->cbufs[i])
++         fmt = fb->cbufs[i]->format;
+ 
+-         if (panfrost_blendable_formats_v6[fmt].internal)
+-            fmt = PIPE_FORMAT_NONE;
++      if (dev->arch <= 5 && panfrost_blendable_formats_v6[fmt].internal)
++         fmt = PIPE_FORMAT_NONE;
+ 
+-         key->rt_formats[i] = fmt;
+-      }
++      key->rt_formats[i] = fmt;
+    }
+ 
+    /* Funny desktop GL varying lowering on Valhall */
+--- a/src/gallium/drivers/panfrost/pan_screen.h
++++ b/src/gallium/drivers/panfrost/pan_screen.h
+@@ -92,6 +92,9 @@
+                           struct util_dynarray *binary,
+                           struct pan_shader_info *info);
+ 
++   /* Inline the framebuffer-fetch RT conversion at compile time (arch >= 6) */
++   bool (*inline_rt_conversion)(nir_shader *s, enum pipe_format *formats);
++
+    /* Run a compute shader to get the compressed size of each superblock */
+    void (*afbc_size)(struct panfrost_batch *batch,
+                      struct panfrost_resource *src,
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -4211,6 +4211,11 @@
+    screen->vtbl.get_blend_shader = GENX(pan_blend_get_shader_locked);
+    screen->vtbl.get_compiler_options = GENX(pan_shader_get_compiler_options);
+    screen->vtbl.compile_shader = GENX(pan_shader_compile);
++#if PAN_ARCH >= 6
++   screen->vtbl.inline_rt_conversion = GENX(pan_inline_rt_conversion);
++#else
++   screen->vtbl.inline_rt_conversion = NULL;
++#endif
+    screen->vtbl.afbc_size = panfrost_afbc_size;
+    screen->vtbl.afbc_pack = panfrost_afbc_pack;
+    screen->vtbl.mtk_detile = panfrost_mtk_detile_compute;

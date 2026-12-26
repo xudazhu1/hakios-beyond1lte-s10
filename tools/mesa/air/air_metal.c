@@ -7787,6 +7787,74 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
  * thousands of calls a frame, measuring a draw that was never asked about. One getenv, and
  * the four calls happen only when RWA_TIME asked for them.
  */
+/*
+ * (gl1158) RWA_FBFETCHPROBE: the labels whose tile-buffer contents decide the
+ * transparency question.  Fixed slots, so a label can never be dropped because
+ * other labels claimed the table first (gl1157's 16-slot table was already
+ * full from the boot-time draws when the capture started).
+ */
+static int
+rwa_fbprobe_key(const char *tag)
+{
+   static const char *const names[] = {
+      "PBGRAXm_BvcmA2Xhf",
+      "PBGRAXm_TimgBvcmA2Xhf_Isup",
+      "PBGRAXm_TimgA2Xhf_Ixrg",
+      "PBGRAXm_A2Xhf",
+      "PBGRAXm_TimgBdsoA2Xhfn_Isrc",
+      "PBGRAXm_TcimBdsoA2Xhf_Ialp",
+      "PBGRAXm_TbdsA2Xhf_Isup_IsrcM1",
+      "PBGRAXm_TimgA2S1Xhf_IsrcM0",
+   };
+
+   if (tag == NULL)
+      return -1;
+   for (int i = 0; i < (int) (sizeof(names) / sizeof(names[0])); i++) {
+      if (strstr(tag, names[i]) != NULL)
+         return i;
+   }
+   return -1;
+}
+
+static void
+rwa_fbprobe_read(const struct rwa_draw *draw, const char *tag, const char *phase)
+{
+   for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
+      struct rwa_texture *fbrt = draw->color[fbt];
+      uint8_t fbpx[32 * 32 * 4];
+      unsigned fborg[3], fbsz[3] = { 32, 32, 1 };
+      char fbwhy[120] = { 0 };
+      unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
+      unsigned maxa = 0;
+
+      if (fbrt == NULL || fbrt->shape.pixel_format != 80 ||
+          fbrt->shape.width < 1000 || fbrt->shape.height < 1000)
+         continue;
+      fborg[0] = fbrt->shape.width / 2 - 16;
+      fborg[1] = fbrt->shape.height / 2 - 16;
+      fborg[2] = 0;
+      if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, fbpx, 0, fbwhy,
+                           sizeof(fbwhy)) != 0) {
+         fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u %ux%u read refused: %s\n",
+                 phase, (int) getpid(), tag, fbt, fbrt->shape.width,
+                 fbrt->shape.height, fbwhy);
+         continue;
+      }
+      for (unsigned k = 0; k < 32 * 32; k++) {
+         uint8_t b = fbpx[k * 4 + 0], g = fbpx[k * 4 + 1];
+         uint8_t r = fbpx[k * 4 + 2], a = fbpx[k * 4 + 3];
+
+         sb += b; sg += g; sr += r; sa += a;
+         if (a > maxa) maxa = a;
+         if (b || g || r || a) nz++;
+      }
+      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
+              phase, (int) getpid(), tag, fbt, fbrt->shape.pixel_format,
+              fbrt->shape.width, fbrt->shape.height, sb / 1024, sg / 1024,
+              sr / 1024, sa / 1024, maxa, nz);
+   }
+}
+
 static bool
 air_time_on(void)
 {
@@ -8141,62 +8209,26 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
-   /* (gl1155, gl1156) RWA_FBFETCHPROBE: read the colour target's memory BEFORE a
-    * framebuffer-fetch draw. The draw's shader is left alone; the question is
-    * whether the target memory already holds the scene (so an all-zero fetch
-    * is the fetch/preload path's fault) or is itself empty (so nothing was
-    * written or written back before the fetch). One probe per second for as
-    * long as the probe is on (no lifetime cap: a capture can start long after
-    * boot), for the fetch families that draw the transparency materials and
-    * the two-attachment chain, from the centre 32x32 of each fetched target.
+   /* (gl1155, gl1156, gl1157, gl1158) RWA_FBFETCHPROBE: read the colour targets'
+    * memory BEFORE and AFTER each of the key draws (a framebuffer-fetch draw,
+    * the A2Xhf background fills and the two-attachment chain), centre 32x32 of
+    * rt0/rt1.  Fixed key table (rwa_fbprobe_key), once per second per label,
+    * so the boot-time draws cannot fill the table; not limited to fbfetch
+    * draws, so A2Xhf and TimgA2Xhf_Ixrg are measured too.  The draw's shader is
+    * left alone.  The post read (after draw_vbo) shows what the draw wrote;
+    * with RWA_FETCHDBG the Bvcm output encodes fetch.a in blue: 0 -> black,
+    * 1 -> blue.
     */
-   if (render->finfo.fbfetch_targets != 0 && draw->color_count > 0 &&
-       draw->color[0] != NULL && getenv("RWA_FBFETCHPROBE") != NULL) {
-      static time_t last_fbprobe;
+   if (draw->color_count > 0 && draw->color[0] != NULL &&
+       getenv("RWA_FBFETCHPROBE") != NULL) {
+      static time_t fbprobe_pre_last[8];
       const char *fbptag = getenv("RWA_DRAW_TAG");
+      int fbkey = rwa_fbprobe_key(fbptag);
       time_t now_fbprobe = time(NULL);
 
-      if (fbptag != NULL &&
-          (strstr(fbptag, "Bvcm") != NULL || strstr(fbptag, "Bdso") != NULL ||
-           strstr(fbptag, "TmuaA2Xhf_Isrc") != NULL ||
-           strstr(fbptag, "TimgA2S1Xhf_IsrcM0") != NULL) &&
-          now_fbprobe != last_fbprobe) {
-         last_fbprobe = now_fbprobe;
-         for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
-            struct rwa_texture *fbrt = draw->color[fbt];
-            uint8_t fbpx[32 * 32 * 4];
-            unsigned fborg[3], fbsz[3] = { 32, 32, 1 };
-            char fbwhy[120] = { 0 };
-            unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
-            unsigned maxa = 0;
-
-            if (!(render->finfo.fbfetch_targets & (1u << fbt)) || fbrt == NULL ||
-                fbrt->shape.pixel_format != 80 || fbrt->shape.width < 1000 ||
-                fbrt->shape.height < 1000)
-               continue;
-            fborg[0] = fbrt->shape.width / 2 - 16;
-            fborg[1] = fbrt->shape.height / 2 - 16;
-            fborg[2] = 0;
-            if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, fbpx, 0, fbwhy,
-                                 sizeof(fbwhy)) != 0) {
-               fprintf(stderr, "air fbprobe: pid=%d %s rt%u %ux%u read refused: %s\n",
-                       (int) getpid(), fbptag, fbt, fbrt->shape.width,
-                       fbrt->shape.height, fbwhy);
-               continue;
-            }
-            for (unsigned k = 0; k < 32 * 32; k++) {
-               uint8_t b = fbpx[k * 4 + 0], g = fbpx[k * 4 + 1];
-               uint8_t r = fbpx[k * 4 + 2], a = fbpx[k * 4 + 3];
-
-               sb += b; sg += g; sr += r; sa += a;
-               if (a > maxa) maxa = a;
-               if (b || g || r || a) nz++;
-            }
-            fprintf(stderr, "air fbprobe: pid=%d %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
-                    (int) getpid(), fbptag, fbt, fbrt->shape.pixel_format,
-                    fbrt->shape.width, fbrt->shape.height, sb / 1024, sg / 1024,
-                    sr / 1024, sa / 1024, maxa, nz);
-         }
+      if (fbkey >= 0 && fbprobe_pre_last[fbkey] != now_fbprobe) {
+         fbprobe_pre_last[fbkey] = now_fbprobe;
+         rwa_fbprobe_read(draw, fbptag, "pre");
       }
    }
    /* (hakios, air drill) what the layer texture the composite samples actually holds, once a second: a
@@ -8959,6 +8991,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * is once per frame in the plug-in's -commit. Submitting per draw was what metal 108 did to step
        * around a crash that was really the surfaces being destroyed under a pending batch. */
       rc = 0;
+   }
+
+   /* (gl1158) RWA_FBFETCHPROBE post-draw read: what the key draw just wrote to rt0/rt1. */
+   if (rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
+       getenv("RWA_FBFETCHPROBE") != NULL) {
+      static time_t fbprobe_post_last[8];
+      const char *fbptag = getenv("RWA_DRAW_TAG");
+      int fbkey = rwa_fbprobe_key(fbptag);
+      time_t now_fbprobe = time(NULL);
+
+      if (fbkey >= 0 && fbprobe_post_last[fbkey] != now_fbprobe) {
+         fbprobe_post_last[fbkey] = now_fbprobe;
+         rwa_fbprobe_read(draw, fbptag, "post");
+      }
    }
 
    /* (hakios, air drill) THE ICON'S OWN BOX. For a draw that samples a ~168 pixel texture, read the region

@@ -2118,18 +2118,17 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	 * rwa_ca_nearest for these families (gl1146's black square was the nearest stand-in
 	 * TcimBpldA2Xhf_IsrgCcl -> TcimBpldA2Xhfc_Isrc).
 	 */
+	/*
+	 * (gl1157) gl1156's air fbprobe showed rt0 turned pure opaque black in the
+	 * A2Xhf -> TimgA2Xhf_Ixrg -> BvcmA2Xhf sequence; neither A2Xhf nor
+	 * TimgA2Xhf_Ixrg was in gl1149's exact white-list (gl1156 was back on the
+	 * gl1152 white-list) and both still ran the function's own module. Every
+	 * pipeline now takes its EXACT pair from pipelines.desc when both the
+	 * fragment and vertex modules exist; non-Bvcm families never fall back to
+	 * rwa_ca_nearest (gl1146's black square). The Bvcm family keeps its
+	 * label/nearest path below.
+	 */
 	BOOL is_bvcm = pipeline != nil && [pipeline rangeOfString:@"Bvcm"].location != NSNotFound;
-	BOOL is_exact = pipeline != nil &&
-	    ([pipeline rangeOfString:@"Bdso"].location != NSNotFound ||
-	     [pipeline rangeOfString:@"Tbds"].location != NSNotFound ||
-	     [pipeline rangeOfString:@"A2S1Xhf_Isrc"].location != NSNotFound ||
-	     [pipeline rangeOfString:@"IsrcM1"].location != NSNotFound);
-
-	if (!is_bvcm && !is_exact) {
-		if (!vertex)
-			rwa_choice_set(pipeline, nil);
-		return nil;
-	}
 	/*
 	 * (hakios, metal 274) A drill, by kind: every circular draw keeps its own module.
 	 * metal 256 (no variants at all) draws the icon-removal button correctly; metal 270/271
@@ -5922,7 +5921,8 @@ done:
 
 					if (lbl != NULL && at < 690 &&
 					    (strstr(lbl, "Bdso") != NULL || strstr(lbl, "Tbds") != NULL ||
-					     strstr(lbl, "A2S1Xhf_Isrc") != NULL || strstr(lbl, "IsrcM1") != NULL))
+					     strstr(lbl, "A2S1Xhf_Isrc") != NULL || strstr(lbl, "IsrcM1") != NULL ||
+					     strstr(lbl, "A2Xhf") != NULL || strstr(lbl, "Bvcm") != NULL))
 						sel = rwa_choice_get_c(lbl);
 					if (sel != nil && at < 690)
 						at += snprintf(line + at, sizeof(line) - at, "; sel %s", [sel UTF8String]);
