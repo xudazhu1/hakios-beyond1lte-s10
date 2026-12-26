@@ -2647,10 +2647,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
              * the main diagonal / odd right/bottom edges (the quads with helper
              * invocations).  Use an explicit LOD (the bias value, clamped to a
              * present level) instead of nir_texop_txb to bypass the 2x2 quad
-             * derivative path. */
+             * derivative path.  (gl1188) Use explicit LOD 0, not the bias
+             * value: CoreAnimation passes lod_bias 0.015625, and on these
+             * single-level render-target textures LOD 0.015625 selects a
+             * nonexistent level 1, so Tida/Tmap/Timg sampled all zero
+             * (gl1187 log Tida post zero 4096 with solid Tds4 input). */
             op = nir_texop_txl;
             srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
-                                          .src = nir_src_for_ssa(level) };
+                                          .src = nir_src_for_ssa(nir_imm_float(&c->b, 0.0f)) };
          } else {
             /* (gl1183) same Bifrost 2x2-quad implicit-derivative failure for the
              * zero-bias nir_texop_tex form: backgrounds are now visible with
