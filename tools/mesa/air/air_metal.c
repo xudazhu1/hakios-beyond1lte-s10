@@ -8141,24 +8141,27 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
-   /* (gl1155) RWA_FBFETCHPROBE: read the colour target's memory BEFORE a
+   /* (gl1155, gl1156) RWA_FBFETCHPROBE: read the colour target's memory BEFORE a
     * framebuffer-fetch draw. The draw's shader is left alone; the question is
     * whether the target memory already holds the scene (so an all-zero fetch
     * is the fetch/preload path's fault) or is itself empty (so nothing was
-    * written or written back before the fetch). One probe a second at most,
-    * the first 12 times, from the centre 32x32 of each fetched colour target.
+    * written or written back before the fetch). One probe per second for as
+    * long as the probe is on (no lifetime cap: a capture can start long after
+    * boot), for the fetch families that draw the transparency materials and
+    * the two-attachment chain, from the centre 32x32 of each fetched target.
     */
-   if (RWA_ENV("RWA_FBFETCHPROBE") && render->finfo.fbfetch_targets != 0 &&
-       draw->color_count > 0 && draw->color[0] != NULL) {
+   if (render->finfo.fbfetch_targets != 0 && draw->color_count > 0 &&
+       draw->color[0] != NULL && getenv("RWA_FBFETCHPROBE") != NULL) {
       static time_t last_fbprobe;
-      static unsigned told_fbprobe;
+      const char *fbptag = getenv("RWA_DRAW_TAG");
       time_t now_fbprobe = time(NULL);
 
-      if (now_fbprobe != last_fbprobe && told_fbprobe < 12) {
-         const char *fbptag = getenv("RWA_DRAW_TAG");
-
+      if (fbptag != NULL &&
+          (strstr(fbptag, "Bvcm") != NULL || strstr(fbptag, "Bdso") != NULL ||
+           strstr(fbptag, "TmuaA2Xhf_Isrc") != NULL ||
+           strstr(fbptag, "TimgA2S1Xhf_IsrcM0") != NULL) &&
+          now_fbprobe != last_fbprobe) {
          last_fbprobe = now_fbprobe;
-         told_fbprobe++;
          for (unsigned fbt = 0; fbt < draw->color_count && fbt < 2; fbt++) {
             struct rwa_texture *fbrt = draw->color[fbt];
             uint8_t fbpx[32 * 32 * 4];
@@ -8176,8 +8179,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             fborg[2] = 0;
             if (rwa_texture_read(fbrt, 0, 0, fborg, fbsz, fbpx, 0, fbwhy,
                                  sizeof(fbwhy)) != 0) {
-               fprintf(stderr, "air fbprobe: %s rt%u %ux%u read refused: %s\n",
-                       fbptag != NULL ? fbptag : "-", fbt, fbrt->shape.width,
+               fprintf(stderr, "air fbprobe: pid=%d %s rt%u %ux%u read refused: %s\n",
+                       (int) getpid(), fbptag, fbt, fbrt->shape.width,
                        fbrt->shape.height, fbwhy);
                continue;
             }
@@ -8189,8 +8192,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                if (a > maxa) maxa = a;
                if (b || g || r || a) nz++;
             }
-            fprintf(stderr, "air fbprobe: %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
-                    fbptag != NULL ? fbptag : "-", fbt, fbrt->shape.pixel_format,
+            fprintf(stderr, "air fbprobe: pid=%d %s rt%u fmt %u %ux%u center32: mean b %llu g %llu r %llu a %llu maxa %u nz %llu/1024\n",
+                    (int) getpid(), fbptag, fbt, fbrt->shape.pixel_format,
                     fbrt->shape.width, fbrt->shape.height, sb / 1024, sg / 1024,
                     sr / 1024, sa / 1024, maxa, nz);
          }
