@@ -2086,6 +2086,90 @@ rwa_ca_entry_name(NSData *bits, BOOL vertex)
 	return NULL;
 }
 
+/*
+ * (gl1174) A stand-in for a fragment variant this library does not name by the
+ * label CoreAnimation asks for at runtime (TidaA2Xhf_Isrc, TmapA2Xhf_Idst_Isr1Clm):
+ * the same shader family (the T/B/D/A/S/L groups) and the same input list (the
+ * suffix after the capability flags), differing only in the optional flags
+ * after X.  The lax rwa_ca_nearest was refused for non-Bvcm in gl1149 because a
+ * candidate with a different input list painted a black square; requiring the
+ * rest of the label and the whole input list to match rules that out.
+ */
+static NSString *
+rwa_ca_nearest_strict(NSString *frag)
+{
+	static dispatch_once_t once;
+	static NSRegularExpression *form;
+	static NSMutableDictionary *told;
+	static NSString *const prefix = @"com.apple.coreanimation.frag.";
+	NSString *best = nil;
+	NSInteger bestCost = NSIntegerMax;
+
+	if (![frag hasPrefix:prefix])
+		return nil;
+	dispatch_once(&once, ^{
+		form = [[NSRegularExpression alloc] initWithPattern:@"^(T[a-z0-9]{3})?(B[a-z]{3})?(D[a-z]{2})?(A[0-9])(S[0-9])?(L[a-z]{2})?X([a-z]*)((?:_[A-Za-z0-9]+)*)$"
+							    options:0 error:NULL];
+		told = [[NSMutableDictionary alloc] init];
+	});
+	NSString *(^part)(NSTextCheckingResult *, NSUInteger, NSString *) =
+	    ^NSString *(NSTextCheckingResult *m, NSUInteger i, NSString *of) {
+		NSRange r = [m rangeAtIndex:i];
+
+		return r.location == NSNotFound ? @"" : [of substringWithRange:r];
+	};
+	NSString *want = [frag substringFromIndex:[prefix length]];
+	NSTextCheckingResult *w = [form firstMatchInString:want options:0
+	                                             range:NSMakeRange(0, [want length])];
+
+	if (w == nil)
+		return nil;
+	for (NSString *candidate in rwa_ca_frag_vert) {
+		NSString *paired;
+		NSString *have;
+		NSTextCheckingResult *h;
+		BOOL same = YES;
+		NSInteger cost = 0;
+
+		if (![candidate hasPrefix:prefix] || rwa_ca_variants[candidate] == nil)
+			continue;
+		paired = rwa_ca_frag_vert[candidate];
+		if (paired == nil || rwa_ca_variants[paired] == nil)
+			continue;
+		have = [candidate substringFromIndex:[prefix length]];
+		h = [form firstMatchInString:have options:0
+		                       range:NSMakeRange(0, [have length])];
+		if (h == nil)
+			continue;
+		for (NSUInteger i = 1; same && i <= 6; i++)
+			same = [part(w, i, want) isEqualToString:part(h, i, have)];
+		if (!same)
+			continue;
+		if (![part(w, 8, want) isEqualToString:part(h, 8, have)])
+			continue;
+		NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+
+		for (NSUInteger i = 0; i < [wantFlags length]; i++)
+			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+		for (NSUInteger i = 0; i < [haveFlags length]; i++)
+			cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+		if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+			best = candidate;
+			bestCost = cost;
+		}
+	}
+	@synchronized (told) {
+		if (told[frag] == nil) {
+			told[frag] = @YES;
+			rw_print("CoreAnimation's %s is not in the library: strict-near %s stands in for it\n",
+			         [want UTF8String],
+			         best != nil ? [[best substringFromIndex:[prefix length]] UTF8String]
+			                     : "nothing with the same inputs");
+		}
+	}
+	return best;
+}
+
 static NSData *
 rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 {
@@ -2170,6 +2254,34 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 				chosen = vertex ? vl : frag;
 		}
 		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+		if (variant == nil) {
+			NSString *wfrag = nil;
+
+			if (!vertex && label != nil &&
+			    [label hasPrefix:@"com.apple.coreanimation.frag."]) {
+				wfrag = label;
+			} else if (pipeline != nil &&
+			           [pipeline hasPrefix:@"com.apple.coreanimation.draw."]) {
+				NSString *spec = [pipeline substringFromIndex:
+				    [@"com.apple.coreanimation.draw." length]];
+				NSRange under = [spec rangeOfString:@"_"];
+
+				if (under.location != NSNotFound)
+					wfrag = [@"com.apple.coreanimation.frag."
+					    stringByAppendingString:
+					        [spec substringFromIndex:NSMaxRange(under)]];
+			}
+			if (wfrag != nil) {
+				NSString *near = rwa_ca_nearest_strict(wfrag);
+				NSString *v = near != nil ? rwa_ca_frag_vert[near] : nil;
+
+				if (near != nil && v != nil && rwa_ca_variants[near] != nil &&
+				    rwa_ca_variants[v] != nil) {
+					chosen = vertex ? v : near;
+					variant = rwa_ca_variants[chosen];
+				}
+			}
+		}
 	} else if (label != nil && (variant = rwa_ca_variants[label]) != nil) {
 		chosen = label;
 	} else if (pipeline != nil && rwa_ca_pipelines[pipeline] != nil) {
