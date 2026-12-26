@@ -1,0 +1,23 @@
+panfrost: v7 preload AFBC-reswizzle for AFBC and u-tiled BGRA8, only linear exempt (gl1179)
+
+gl1178 proved linear BGRA8 was not the whole story: its diagnostic made
+<=256x256 targets non-AFBC, and the device showed new black/red backdrops
+during animations (instead of only transparent), with the diagonal artifact
+still visible.  The remaining targets fall back to U-interleaved tiling
+(mod=0x810000000000001, afbc=0).  gl1169 restricted the preload reswizzle to
+drm_is_afbc(), which exempts u-tiled BGRA8 too, while ordinary sampler views
+still reswizzle every format that supports AFBC.  Match the sampler view:
+reswizzle preload views for any non-linear modifier (AFBC and u-tiled) and
+only keep linear BGRA8 (mod=0) in its native format.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -1004,7 +1004,7 @@
+              * BGRA8 RT keeps its format: reswizzling it to R8G8B8A8 + (2,1,0,3)
+              * made the preload texture sample alpha 0 (gl1169). */
+             if (view->planes[0] != NULL &&
+-                drm_is_afbc(view->planes[0]->layout.modifier) &&
++                view->planes[0]->layout.modifier != DRM_FORMAT_MOD_LINEAR &&
+                 !panfrost_format_is_yuv(view->format) &&
+                 panfrost_format_supports_afbc(PAN_ARCH, view->format)) {
+                struct pan_image_view *pview = &patched_views[patched_count++];
