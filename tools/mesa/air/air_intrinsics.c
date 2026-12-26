@@ -2641,11 +2641,25 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
                                           .src = nir_src_for_ssa(level) };
          } else if (!level_is_zero) {
-            op = nir_texop_txb;
-            srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_bias,
+            /* (gl1182) Bifrost txb's implicit-derivative LOD path misbehaves in
+             * full 2x2 pixel quads: TidaA2Xhfcx_Isrc reading a solid linear Tds4
+             * returns alpha 0 for every fully-covered quad and only survives on
+             * the main diagonal / odd right/bottom edges (the quads with helper
+             * invocations).  Use an explicit LOD (the bias value, clamped to a
+             * present level) instead of nir_texop_txb to bypass the 2x2 quad
+             * derivative path. */
+            op = nir_texop_txl;
+            srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
                                           .src = nir_src_for_ssa(level) };
          } else {
-            op = nir_texop_tex;
+            /* (gl1183) same Bifrost 2x2-quad implicit-derivative failure for the
+             * zero-bias nir_texop_tex form: backgrounds are now visible with
+             * gl1182 (Tida's diagonal gone) but intermittently vanish when a
+             * plain sample() hits a fully-covered quad.  Sample an explicit LOD
+             * 0 instead of relying on quad derivatives. */
+            op = nir_texop_txl;
+            srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
+                                          .src = nir_src_for_ssa(nir_imm_float(&c->b, 0.0f)) };
          }
       }
 
