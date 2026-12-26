@@ -1,0 +1,49 @@
+panfrost: reswizzle sampler views only for AFBC; keep linear BGRA8 native (gl1181)
+
+gl1180 made <=256x256 targets truly linear (afbc=0, mod=0x0), so the
+smallprobe readback is now the real GPU image.  Tds4 (linear) reads back as
+a solid 39x39 block (alpha 94), yet Tida (a pure sample(t3, uv)/alpha shader
+sampling Tds4) reads back as only 76 nonzero pixels on a diagonal of that
+same 39x39 box.  Ordinary sampler views on v7 still call
+panfrost_texture_afbc_reswizzle for linear BGRA8 (everything that supports
+AFBC), turning the linear Tds4 into RGBA8+(2,1,0,3); gl1169 already showed
+linear BGRA8 should not be reswizzled on the preload path.  Apply the same
+AFBC-only condition to sampler views and log the first BGRA8 views.
+
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1709,11 +1709,31 @@
+       GENX(panfrost_texture_swizzle_replicate_x)(&iview);
+ #endif
+ #if PAN_ARCH == 7
+-   /* v7 requires AFBC reswizzle */
+-   if (!util_format_is_depth_or_stencil(format) &&
++   /* v7 requires AFBC reswizzle, only for AFBC resources.  A linear BGRA8
++    * resource (the Tds4/Tds8 downsample targets are fmt 54, mod=0x0) keeps
++    * its native component order; reswizzling a linear texture to
++    * RGBA8+(2,1,0,3) corrupts the GPU sample (gl1180 showed Tida reading
++    * solid Tds4 as a sparse diagonal pattern). */
++   bool afbc = drm_is_afbc(prsrc->image.layout.modifier);
++   bool reswizzle = afbc &&
++       !util_format_is_depth_or_stencil(format) &&
+        !panfrost_format_is_yuv(format) &&
+-       panfrost_format_supports_afbc(PAN_ARCH, format))
++       panfrost_format_supports_afbc(PAN_ARCH, format);
++   if (reswizzle)
+       GENX(panfrost_texture_afbc_reswizzle)(&iview);
++   if (format == PIPE_FORMAT_B8G8R8A8_UNORM) {
++      static unsigned pview_count;
++      if (pview_count < 24) {
++         pview_count++;
++         fprintf(stderr,
++                 "pfview: pid=%d fmt=%u mod=0x%llx afbc=%d reswz=%d -> fmt=%u swz=%u,%u,%u,%u\n",
++                 (int) getpid(), (unsigned) format,
++                 (unsigned long long) prsrc->image.layout.modifier, (int) afbc,
++                 (int) reswizzle, (unsigned) iview.format,
++                 iview.swizzle[0], iview.swizzle[1],
++                 iview.swizzle[2], iview.swizzle[3]);
++      }
++   }
+ #endif
+ 
+    panfrost_set_image_view_planes(&iview, texture);
