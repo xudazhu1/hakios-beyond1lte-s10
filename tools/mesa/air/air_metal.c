@@ -7907,7 +7907,7 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
       char fbwhy[120] = { 0 };
       unsigned long long sr = 0, sg = 0, sb = 0, sa = 0, nz = 0;
       unsigned long long zero = 0, low = 0, opa = 0;
-      unsigned long long red = 0, purered = 0, mag = 0, pmag = 0;
+      unsigned long long red = 0, purered = 0, mag = 0, pmag = 0, purple = 0, grn = 0;
       unsigned maxa = 0, mina = 255;
 
       if (fbrt == NULL || fbrt->shape.pixel_format != 80 ||
@@ -7959,12 +7959,15 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
          if (r >= 250 && g <= 5 && b <= 5) purered++;
          if (r >= 250 && b >= 100 && g <= 60) mag++;
          if (r >= 250 && b >= 250 && g <= 5) pmag++;
+         /* gl1168: purple marker (1,0,0.5,1) and green marker (0,1,0,1) */
+         if (r >= 245 && g <= 8 && b >= 110 && b <= 150) purple++;
+         if (r <= 8 && g >= 245 && b <= 8) grn++;
          if (b || g || r || a) nz++;
       }
-      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu nz %llu/%zu\n",
+      fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u fmt %u %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu purple %llu grn %llu nz %llu/%zu\n",
               phase, (int) getpid(), tag, fbt, fbrt->shape.pixel_format, tw, th,
               bw, bh, bx, by, sw, sh, sx, sy, sb / npix, sg / npix, sr / npix,
-              sa / npix, mina, maxa, zero, low, opa, red, purered, mag, pmag, nz, npix);
+              sa / npix, mina, maxa, zero, low, opa, red, purered, mag, pmag, purple, grn, nz, npix);
       free(fbpx);
    }
 }
@@ -7980,7 +7983,7 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
 struct rwa_fbprobe_fr {
    bool ok;
    unsigned sx, sy, sw, sh, tw, th, mina, maxa, fbt;
-   unsigned long long sb, sg, sr, sa, zero, low, opa, red, purered, mag, pmag, nz, npix;
+   unsigned long long sb, sg, sr, sa, zero, low, opa, red, purered, mag, pmag, purple, grn, nz, npix;
 };
 
 static int rwa_fbpre_done;
@@ -8053,6 +8056,8 @@ rwa_fbprobe_firstred_sample(const struct rwa_draw *draw,
          if (r >= 250 && g <= 5 && b <= 5) st[fbt].purered++;
          if (r >= 250 && b >= 100 && g <= 60) st[fbt].mag++;
          if (r >= 250 && b >= 250 && g <= 5) st[fbt].pmag++;
+         if (r >= 245 && g <= 8 && b >= 110 && b <= 150) st[fbt].purple++;
+         if (r <= 8 && g >= 245 && b <= 8) st[fbt].grn++;
          if (b || g || r || a) st[fbt].nz++;
       }
       free(px);
@@ -8063,13 +8068,13 @@ static void
 rwa_fbprobe_print_fr(const char *what, const char *tag, const struct rwa_fbprobe_fr *st,
                      unsigned bx, unsigned by, unsigned bw, unsigned bh, bool box_ok)
 {
-   fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u tgt %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu nz %llu/%llu\n",
+   fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u tgt %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu purple %llu grn %llu nz %llu/%llu\n",
            what, (int) getpid(), tag, st->fbt, st->tw, st->th,
            box_ok ? bw : 0, box_ok ? bh : 0,
            box_ok ? bx : 0, box_ok ? by : 0, st->sw, st->sh, st->sx, st->sy,
            st->sb / st->npix, st->sg / st->npix, st->sr / st->npix,
            st->sa / st->npix, st->mina, st->maxa, st->zero, st->low,
-           st->opa, st->red, st->purered, st->mag, st->pmag, st->nz, st->npix);
+           st->opa, st->red, st->purered, st->mag, st->pmag, st->purple, st->grn, st->nz, st->npix);
 }
 
 /*
@@ -8160,12 +8165,12 @@ rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state 
       return;
    rwa_fbprobe_firstred_sample(draw, vst, w, h, st, &bx, &by, &bw, &bh);
    for (unsigned fbt = 0; fbt < 2; fbt++) {
-      /* gl1163/gl1164: only magenta/purple this very draw created (pre had
-       * none).  A draw that already inherited it (e.g. TcimBdsoA2Xhf_Icir after
-       * the 64x64 off-screen icon chain) is not the source. */
-      if (!st[fbt].ok || st[fbt].mag == 0)
+      /* gl1163/gl1164/gl1168: only a pure magenta fetch.a==0 marker this very
+       * draw created (pre had none).  mag also counts normal purple UI glyphs
+       * (r>=250, g<=60, b>=100) without fetch.a==0, so use pmag. */
+      if (!st[fbt].ok || st[fbt].pmag == 0)
          continue;
-      if (!rwa_fbpre_saved[fbt].ok || rwa_fbpre_saved[fbt].mag != 0)
+      if (!rwa_fbpre_saved[fbt].ok || rwa_fbpre_saved[fbt].pmag != 0)
          continue;
       hit = true;
    }

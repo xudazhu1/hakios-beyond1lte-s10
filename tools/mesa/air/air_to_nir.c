@@ -3728,6 +3728,23 @@ hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
  * other pixel is the shader's own output.  Checks rt1-writing draws too
  * (TimgA2S1Xhf_IsrcM0 reads rt0 and writes rt1).  Off unless mtl_fzero.
  */
+/*
+ * (gl1168) RWA_FETCHZERO only marks the main-screen materials.  Small
+ * off-screen transparent targets (64x64 TmapA2Xhf_Idst_Isr1Clm /
+ * Tc3bA2Xhf_Idst, cleared to 0) legitimately fetch alpha 0, and marking them
+ * pure magenta had flooded the main screen through texture sampling.
+ */
+static bool
+rwa_fzero_tag_ok(void)
+{
+   const char *tag = getenv("RWA_DRAW_TAG");
+
+   if (tag == NULL)
+      return false;
+   return strstr(tag, "BvcmA2Xhf") != NULL || strstr(tag, "Bdso") != NULL ||
+          strstr(tag, "TbdsA2Xhf") != NULL || strstr(tag, "TimgA2S1Xhf") != NULL;
+}
+
 static nir_def *
 hakios_fetch_debug(struct air_ctx *c, nir_def *d)
 {
@@ -3738,6 +3755,8 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
    if (zero < 0)
       zero = getenv("RWA_FETCHZERO") != NULL;
    if ((!on && !zero) || c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return d;
+   if (zero && !on && !rwa_fzero_tag_ok())
       return d;
    if (c->num_outputs != 1 || c->fetch_dbg[0] == NULL)
       return d;
@@ -3783,7 +3802,15 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
                                     nir_imm_float(&c->b, 0.5f),
                                     nir_imm_float(&c->b, 1.0f));
          nir_def *out = nir_bcsel(&c->b, a_zero, a_zero_out, purple);
-         return nir_bcsel(&c->b, cond, out, d);
+         /* gl1168: an opaque fetch with an all-zero RGB is painted pure
+          * green, to tell whether the forced preload alpha=1 arrives with
+          * RGB still zero. */
+         nir_def *grn = nir_vec4(&c->b, nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 1.0f),
+                                 nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 1.0f));
+         nir_def *high_out = nir_bcsel(&c->b, rgb_zero, grn, d);
+         return nir_bcsel(&c->b, cond, out, high_out);
       }
       if (c->outputs[0].location != FRAG_RESULT_DATA0)
          return d;
