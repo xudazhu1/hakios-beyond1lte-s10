@@ -1,0 +1,22 @@
+panfrost: v7 preload reswizzles linear BGRA8 too, matching sampler views (gl1187)
+
+gl1184 (small targets linear + upstream sampler reswizzle + txb/tex->txl,
+no gl1181) is still intermittent, while gl1183's log proved a native linear
+BGRA8 sampler view reads back all zero (Tida post zero 4096 with solid 39x39
+input).  The preload path still skips reswizzle for linear targets because
+gl1179 kept the DRM_FORMAT_MOD_LINEAR exemption, so framebuffer fetches that
+stay in the tile read fine but a cross-pass preload samples linear BGRA8 in
+its native format and gets zero.  Drop the modifier test so preload views
+reswizzle every AFBC-supported, non-YUV format, exactly as ordinary sampler
+views do.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -1004,7 +1004,6 @@
+              * BGRA8 RT keeps its format: reswizzling it to R8G8B8A8 + (2,1,0,3)
+              * made the preload texture sample alpha 0 (gl1169). */
+             if (view->planes[0] != NULL &&
+-                view->planes[0]->layout.modifier != DRM_FORMAT_MOD_LINEAR &&
+                 !panfrost_format_is_yuv(view->format) &&
+                 panfrost_format_supports_afbc(PAN_ARCH, view->format)) {
+                struct pan_image_view *pview = &patched_views[patched_count++];
