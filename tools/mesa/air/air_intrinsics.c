@@ -2651,10 +2651,18 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
              * value: CoreAnimation passes lod_bias 0.015625, and on these
              * single-level render-target textures LOD 0.015625 selects a
              * nonexistent level 1, so Tida/Tmap/Timg sampled all zero
-             * (gl1187 log Tida post zero 4096 with solid Tds4 input). */
+             * (gl1187 log Tida post zero 4096 with solid Tds4 input).
+             * (gl1192) Keep the LOD a runtime value: a constant 0 here makes
+             * bi_is_simple_tex() turn the sample into Bifrost TEXS_2D with
+             * lod_mode zero_lod, which did not draw the home screen status
+             * bar's Wi-Fi/cellular icons (gl1188..gl1191); min(level, 0) is
+             * <= 0 so it still samples mip 0, and is not a NIR constant, so
+             * the sample stays on the full TEX_LOD (TEXC) path every other
+             * CoreAnimation material uses. */
             op = nir_texop_txl;
             srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_lod,
-                                          .src = nir_src_for_ssa(nir_imm_float(&c->b, 0.0f)) };
+                                          .src = nir_src_for_ssa(nir_fmin(&c->b, level,
+                                                                          nir_imm_float(&c->b, 0.0f))) };
          } else {
             /* (gl1183) same Bifrost 2x2-quad implicit-derivative failure for the
              * zero-bias nir_texop_tex form: backgrounds are now visible with
