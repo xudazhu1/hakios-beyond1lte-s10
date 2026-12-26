@@ -260,10 +260,6 @@ struct air_ctx {
       nir_variable *var;
    } *outputs;
 
-   /* (gl1150) RWA_FETCHDBG: the raw four-float framebuffer fetch for each target,
-    * kept so emit_return can show what the fetch read instead of the material. */
-   nir_def *fetch_dbg[8];
-
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */

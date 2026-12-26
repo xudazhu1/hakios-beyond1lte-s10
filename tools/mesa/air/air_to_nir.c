@@ -1724,18 +1724,6 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
          }
       }
    }
-   if (fetch != NULL) {
-      static bool told;
-      if (!told) {
-         told = true;
-         fprintf(stderr, "air vertex: %s attribute %u (%s) converts %s to float\n",
-                 c->info->entry_point ? c->info->entry_point : "vertex", index,
-                 tn ? tn : (name ? name : "unnamed"),
-                 fetch->delivered == AIR_ATTRIB_UINT ? "unsigned integer"
-                                                     : "signed integer");
-      }
-   }
-
    unsigned location = VERT_ATTRIB_GENERIC0 + index;
    const struct glsl_type *gt = (is_float && fetch == NULL)
                                    ? glsl_vec_type(comps)
@@ -2539,9 +2527,6 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
                                          .dest_type = nir_type_float32,
                                          .io_semantics = sem);
-      /* (gl1150) RWA_FETCHDBG: keep the raw read before trim/half conversion. */
-      if (n < 8)
-         c->fetch_dbg[n] = fetched;
       unsigned want = air_nir_components(t);
       if (want < 4)
          fetched = nir_trim_vector(&c->b, fetched, want);
@@ -3725,133 +3710,6 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
-/*
- * (hakios, metal 263) RWA_OPAQUE: the colour a fragment writes, with alpha forced to one.
- *
- * metal 260 tried this by building a fragment shader of its own at VARYING_SLOT_VAR0 and
- * the panel showed texture coordinates, which says the slot was a guess and a wrong one.
- * Here there is no slot to guess: this is the value the module itself stores into its
- * render target, in the module's own types, so only the alpha component changes. metal
- * 259 showed that one opaque constant colour takes away the vibrancy material's rim AND
- * its rounded corners, so both are in this colour; this keeps RGB and asks which.
- */
-static nir_def *
-hakios_opaque_alpha(struct air_ctx *c, nir_def *d)
-{
-   if (getenv("RWA_OPAQUE") == NULL || c->nir->info.stage != MESA_SHADER_FRAGMENT)
-      return d;
-   if (d->num_components != 4 || d->bit_size != 32)
-      return d;
-   return nir_vec4(&c->b, nir_channel(&c->b, d, 0), nir_channel(&c->b, d, 1),
-                   nir_channel(&c->b, d, 2), nir_imm_float(&c->b, 1.0f));
-}
-
-/*
- * (gl1150, gl1152) RWA_FETCHDBG: show what a framebuffer-fetch draw that writes
- * rt0 and reads rt0 (the Reduce Transparency material, TcimBdsoA2Xhf_Ialp, and
- * the untextured vibrancy materials BvcmA2Xhf / TcimBvcmA2Xhf_Isup / TimgBvcmA2Xhf_Isup)
- * actually READ from the target: output (fetch.r, fetch.g, fetch.a, 1). All-zero
- * means the fetch read 0; any colour in R/G/B means the read was non-zero. Off
- * unless the boot line says mtl_fetchdbg. gl1150 required a texture and therefore
- * missed the untextured Bvcm materials; gl1152 covers them too.
- *
- * (gl1159, gl1162) RWA_FETCHZERO: do not replace the colour.  Only the pixels
- * whose framebuffer-fetch read has alpha < 0.5 are painted pure magenta
- * (1,0,1,1) (gl1159 used red, which a normal red UI icon collided with); every
- * other pixel is the shader's own output.  Checks rt1-writing draws too
- * (TimgA2S1Xhf_IsrcM0 reads rt0 and writes rt1).  Off unless mtl_fzero.
- */
-/*
- * (gl1168) RWA_FETCHZERO only marks the main-screen materials.  Small
- * off-screen transparent targets (64x64 TmapA2Xhf_Idst_Isr1Clm /
- * Tc3bA2Xhf_Idst, cleared to 0) legitimately fetch alpha 0, and marking them
- * pure magenta had flooded the main screen through texture sampling.
- */
-static bool
-rwa_fzero_tag_ok(void)
-{
-   const char *tag = getenv("RWA_DRAW_TAG");
-
-   if (tag == NULL)
-      return false;
-   return strstr(tag, "BvcmA2Xhf") != NULL || strstr(tag, "Bdso") != NULL ||
-          strstr(tag, "TbdsA2Xhf") != NULL || strstr(tag, "TimgA2S1Xhf") != NULL;
-}
-
-static nir_def *
-hakios_fetch_debug(struct air_ctx *c, nir_def *d)
-{
-   static int on = -1, zero = -1;
-
-   if (on < 0)
-      on = getenv("RWA_FETCHDBG") != NULL;
-   if (zero < 0)
-      zero = getenv("RWA_FETCHZERO") != NULL;
-   if ((!on && !zero) || c->nir->info.stage != MESA_SHADER_FRAGMENT)
-      return d;
-   if (zero && !on && !rwa_fzero_tag_ok())
-      return d;
-   if (c->num_outputs != 1 || c->fetch_dbg[0] == NULL)
-      return d;
-   if (c->outputs[0].location < FRAG_RESULT_DATA0 ||
-       c->outputs[0].location >= FRAG_RESULT_DATA0 + 8)
-      return d;
-   if (d->num_components != 4 || d->bit_size != 32)
-      return d;
-   {
-      nir_def *f = c->fetch_dbg[0];
-
-      if (f->bit_size == 16)
-         f = nir_f2fN(&c->b, f, 32);
-      if (f->num_components < 4)
-         return d;
-      if (zero && !on) {
-         nir_def *fa = nir_channel(&c->b, f, 3);
-         nir_def *fr = nir_channel(&c->b, f, 0);
-         nir_def *fg = nir_channel(&c->b, f, 1);
-         nir_def *fb = nir_channel(&c->b, f, 2);
-         nir_def *cond = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.5f));
-         /* gl1162/gl1164: pure magenta (1,0,1,1) when fetch.a is 0 (tile read
-          * gave nothing); purple (1,0,0.5,1) when fetch.a is a non-zero value
-          * below 0.5 (wrong alpha/channels).
-          *
-          * gl1165: an alpha of 0 with a non-zero RGB is shown as the fetched
-          * RGB with alpha forced to 1, so the post readback can tell an
-          * all-zero fetch (full magenta, RGB also 0) from one that lost only
-          * alpha (fetched RGB matches the target). */
-         nir_def *a_zero = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.001f));
-         nir_def *rgb_max = nir_fmax(&c->b, nir_fmax(&c->b, fr, fg), fb);
-         nir_def *rgb_zero =
-            nir_flt(&c->b, rgb_max, nir_imm_float(&c->b, 0.001f));
-         nir_def *mag = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
-                                 nir_imm_float(&c->b, 0.0f),
-                                 nir_imm_float(&c->b, 1.0f),
-                                 nir_imm_float(&c->b, 1.0f));
-         nir_def *rgb = nir_vec4(&c->b, fr, fg, fb,
-                                 nir_imm_float(&c->b, 1.0f));
-         nir_def *a_zero_out = nir_bcsel(&c->b, rgb_zero, mag, rgb);
-         nir_def *purple = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
-                                    nir_imm_float(&c->b, 0.0f),
-                                    nir_imm_float(&c->b, 0.5f),
-                                    nir_imm_float(&c->b, 1.0f));
-         nir_def *out = nir_bcsel(&c->b, a_zero, a_zero_out, purple);
-         /* gl1168: an opaque fetch with an all-zero RGB is painted pure
-          * green, to tell whether the forced preload alpha=1 arrives with
-          * RGB still zero. */
-         nir_def *grn = nir_vec4(&c->b, nir_imm_float(&c->b, 0.0f),
-                                 nir_imm_float(&c->b, 1.0f),
-                                 nir_imm_float(&c->b, 0.0f),
-                                 nir_imm_float(&c->b, 1.0f));
-         nir_def *high_out = nir_bcsel(&c->b, rgb_zero, grn, d);
-         return nir_bcsel(&c->b, cond, out, high_out);
-      }
-      if (c->outputs[0].location != FRAG_RESULT_DATA0)
-         return d;
-      return nir_vec4(&c->b, nir_channel(&c->b, f, 0), nir_channel(&c->b, f, 1),
-                      nir_channel(&c->b, f, 3), nir_imm_float(&c->b, 1.0f));
-   }
-}
-
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -3913,11 +3771,6 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          /* (hakios) the varying is 32-bit (see make_io_var): widen this store */
          if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt->members[i])))
             d = nir_f2fN(&c->b, d, 32);
-         if (c->outputs[i].var->data.location >= FRAG_RESULT_DATA0 &&
-             c->outputs[i].var->data.location < FRAG_RESULT_DATA0 + 8) {
-            d = hakios_opaque_alpha(c, d);
-            d = hakios_fetch_debug(c, d);
-         }
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -3933,11 +3786,6 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       /* (hakios) same as the struct's fields above */
       if (d->bit_size == 16 && air_type_is_float(air_type_scalar(rt)))
          d = nir_f2fN(&c->b, d, 32);
-      if (c->outputs[0].var->data.location >= FRAG_RESULT_DATA0 &&
-          c->outputs[0].var->data.location < FRAG_RESULT_DATA0 + 8) {
-         d = hakios_opaque_alpha(c, d);
-         d = hakios_fetch_debug(c, d);
-      }
       nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    }
    return true;

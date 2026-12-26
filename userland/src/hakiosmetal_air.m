@@ -1407,7 +1407,6 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 	char why[256] = { 0 };
 	unsigned origin[3] = { 0, 0, 0 };
 	unsigned size[3] = { e->width, e->height, 1 };
-	static unsigned told;
 
 	if (e->base == NULL || e->row == 0 || e->width == 0 || e->height == 0)
 		return;
@@ -1420,9 +1419,6 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 		RW_ONCE("surface copy back refused for IOSurface %u: %s\n", e->sid, why);
 		return;
 	}
-	if (told++ < 60)
-		rw_print("surface copy back: IOSurface %u %ux%u row %zu\n", e->sid,
-			 e->width, e->height, e->row);
 }
 
 static void
@@ -1537,10 +1533,6 @@ rwa_surface_copy_sync_id(unsigned sid)
 	/* (hakios, metal drill) and the one that draws the icons alone, on green */
 	if (scion_boot_arg_set("mtl_icon"))
 		setenv("RWA_ICON_ONLY", "1", 1);
-	/* (hakios, metal drill) every display draw, in order, with the rectangle it covered and the
-	 * target's colour there right after it */
-	if (scion_boot_arg_set("mtl_dump"))
-		setenv("RWA_DUMP", "1", 1);
 	/* (hakios, metal drill) without CoreAnimation's EDR luma-boost pass, to see what the UI itself drew */
 	if (scion_boot_arg_set("mtl_noboost"))
 		setenv("RWA_NO_BOOST", "1", 1);
@@ -1554,23 +1546,6 @@ rwa_surface_copy_sync_id(unsigned sid)
 	 * the last line a crash leaves names the call that did not come back */
 	if (scion_boot_arg_set("mtl_trace"))
 		setenv("RWA_TRACE", "1", 1);
-	/* (hakios, metal 147) every draw with the pipeline CoreAnimation built and what it draws into
-	 * and samples, for a picture that is wrong and has to be named */
-	if (scion_boot_arg_set("mtl_drawlog"))
-		setenv("RWA_DRAWLOG", "1", 1);
-	/* (gl1150) show what the textured framebuffer-fetch draws read (TcimBdsoA2Xhf_Ialp):
-	 * off unless mtl_fetchdbg is on the boot line. */
-	if (scion_boot_arg_set("mtl_fetchdbg"))
-		setenv("RWA_FETCHDBG", "1", 1);
-	/* (gl1159) only mark pixels whose framebuffer fetch read alpha < 0.5 red;
-	 * normal colours stay untouched. Off unless mtl_fzero is on the boot line. */
-	if (scion_boot_arg_set("mtl_fzero"))
-		setenv("RWA_FETCHZERO", "1", 1);
-	/* (gl1155) framebuffer-fetch probe: Mesa batch preload / LD_TILE conversion
-	 * state and a read of the colour target's memory before a fetch draw. Off
-	 * unless mtl_fbprobe is on the boot line. */
-	if (scion_boot_arg_set("mtl_fbprobe"))
-		setenv("RWA_FBFETCHPROBE", "1", 1);
 	/* (hakios, metal 178) A DRILL, NOT A FIX: skip every draw whose primitive is
 	 * MTLPrimitiveTypeLine. The dashed rims and the bounding box with its diagonals are
 	 * the one thing left that the panel should not show, and this answers whether they are
@@ -2385,7 +2360,6 @@ rwa_ca_nearest_strict(NSString *frag)
 static NSData *
 rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 {
-	static unsigned said;
 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil;
 	NSString *label = nil, *chosen = nil;
 	NSData *own = ((NSData *(*)(id, SEL)) objc_msgSend)(function, sel_getUid("bitcodeData"));
@@ -2512,11 +2486,6 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 		chosen = frag == nil ? nil : (vertex ? rwa_ca_frag_vert[frag] : frag);
 		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
 	}
-	if (said++ < 300)
-		rw_print("variant %s (label %s, pipeline %s): %s%s\n", [name UTF8String],
-		         label ? [label UTF8String] : "none", pipeline ? [pipeline UTF8String] : "none",
-		         variant ? "chose " : "kept its own module",
-		         variant ? [chosen UTF8String] : "");
 	if (!vertex)
 		rwa_choice_set(pipeline, variant != nil ? chosen : nil);
 	return variant != nil ? variant : own;
@@ -2524,13 +2493,6 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 
 - (id)newFunctionWithName:(NSString *)name constantValues:(id)values error:(NSError **)error
 {
-	static unsigned told;
-
-	if (told < 20) {
-		told++;
-		rw_print("function %s asked for with constant values (%p)\n",
-			 name != nil ? [name UTF8String] : "(nil)", values);
-	}
 	return [self newFunctionWithName:name];
 }
 
@@ -3891,8 +3853,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				}
 			}
 			if (copy != NULL) {
-				static unsigned told_copy;
-
 				texture = copy;
 				if ((usage & 0x6) != 0) {
 					surface_copy_back = YES;
@@ -3900,12 +3860,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					surface_copy_row = row;
 					if (imported_surface == 0)
 						imported_surface = sid;
-					if (told_copy++ < 24)
-						rw_print("surface copy: IOSurface %u %ux%u fmt %lu "
-						         "row %zu usage %#x -> private 64-aligned "
-						         "render copy\n", sid, shape.width,
-						         shape.height, (unsigned long) shape.pixel_format,
-						         row, usage);
 				}
 			}
 		}
@@ -6300,85 +6254,6 @@ done:
 	}
 
 	{
-		/* (hakios, metal 147) RWA_DRAWLOG: every draw, with the pipeline CoreAnimation built and
-		 * what it draws into and samples. The three pictures still wrong (the App Library's folder
-		 * frames, Control Center's glyphs, and the opaque fill Reduce Transparency substitutes for
-		 * a backdrop) are each one pipeline of a hundred, and the names are what tell them apart.
-		 * Off unless the boot line says mtl_drawlog; at most 600 lines a second. */
-		if (RWA_ENV("RWA_DRAWLOG")) {
-			static time_t last_log;
-			static unsigned long lines;
-			time_t now_log = time(NULL);
-
-			if (now_log != last_log) {
-				last_log = now_log;
-				lines = 0;
-			}
-			if (lines++ < 600) {
-				char line[768];
-				int at = 0;
-				unsigned sid = 0, tw = 0, th = 0;
-
-				if (work->colorCount > 0 && [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
-					sid = [(HakiosMetalTexture *) work->color[0] hakiosSurfaceID];
-					tw = (unsigned) [work->color[0] width];
-					th = (unsigned) [work->color[0] height];
-				}
-				at += snprintf(line + at, sizeof(line) - at, "drawlog: %s [%s] -> surface %u %ux%u, %u colours, prim %u, %u verts, %u tex",
-					       [work->render labelString] ? [work->render labelString] : "(none)",
-					       [work->render fragmentName] ? [work->render fragmentName] : "-",
-					       sid, tw, th, work->colorCount, work->primitive,
-					       work->vertexCount, work->textureCount);
-				for (unsigned t = 0; t < work->textureCount && t < 4 && at < 560; t++) {
-					id tex = work->textures[t];
-					unsigned tsid = 0;
-
-					if (tex != nil && [tex isKindOfClass:[HakiosMetalTexture class]])
-						tsid = [(HakiosMetalTexture *) tex hakiosSurfaceID];
-					at += snprintf(line + at, sizeof(line) - at, "; t%u %lux%lu fmt %lu sid %u",
-						       t, tex != nil ? (unsigned long) [tex width] : 0,
-						       tex != nil ? (unsigned long) [tex height] : 0,
-						       tex != nil ? (unsigned long) [tex pixelFormat] : 0, tsid);
-				}
-				/* (gl1148) this draw's clear colour (the pass's loadAction=Clear is spent by its first draw) */
-				if (work->clears)
-					at += snprintf(line + at, sizeof(line) - at, "; clear %.3f %.3f %.3f %.3f",
-						       (double)work->clearColor[0], (double)work->clearColor[1],
-						       (double)work->clearColor[2], (double)work->clearColor[3]);
-				else if (at < 600)
-					at += snprintf(line + at, sizeof(line) - at, "; clear -");
-				/* (gl1150) each colour attachment's loadAction and clear colour */
-				for (unsigned a = 0; a < work->colorCount && a < 8 && at < 660; a++) {
-					if (work->attachLoad[a] == (unsigned)MTLLoadActionClear)
-						at += snprintf(line + at, sizeof(line) - at,
-						               "; a%u Clear %.3f %.3f %.3f %.3f", a,
-						               (double)work->attachClear[a][0],
-						               (double)work->attachClear[a][1],
-						               (double)work->attachClear[a][2],
-						               (double)work->attachClear[a][3]);
-					else
-						at += snprintf(line + at, sizeof(line) - at, "; a%u %s", a,
-						               work->attachLoad[a] == (unsigned)MTLLoadActionLoad ? "Load" : "DontCare");
-				}
-				/* (gl1150) which CA fragment variant this pipeline compiled, for the
-				 * framebuffer-fetch families the Reduce Transparency screenshot cares about */
-				{
-					const char *lbl = [work->render labelString];
-					NSString *sel = nil;
-
-					if (lbl != NULL && at < 690 &&
-					    (strstr(lbl, "Bdso") != NULL || strstr(lbl, "Tbds") != NULL ||
-					     strstr(lbl, "A2S1Xhf_Isrc") != NULL || strstr(lbl, "IsrcM1") != NULL ||
-					     strstr(lbl, "A2Xhf") != NULL || strstr(lbl, "Bvcm") != NULL))
-						sel = rwa_choice_get_c(lbl);
-					if (sel != nil && at < 690)
-						at += snprintf(line + at, sizeof(line) - at, "; sel %s", [sel UTF8String]);
-				}
-				rw_print("%s\n", line);
-			}
-		}
-	}
-	{
 		int dread;
 
 		if (RWA_ENV("RWA_TRACE"))
@@ -6820,12 +6695,6 @@ done:
 					rw_print("hidetatc %lu: <%s>\n", htc, tlbl);
 				draw.scissor = nothing;
 			}
-		}
-		/* (gl1155) let air_metal's RWA_FBFETCHPROBE readback name this pipeline */
-		if (RWA_ENV("RWA_FBFETCHPROBE")) {
-			const char *fbl = [work->render labelString];
-
-			setenv("RWA_DRAW_TAG", fbl != NULL ? fbl : "-", 1);
 		}
 		dread = mesa.render_draw([work->render render], &draw, why, size);
 		rw_trace("runDraw: render_draw returned %d", dread);
@@ -9181,7 +9050,6 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		      NSUInteger dstSlice, NSUInteger dstLevel, MTLOrigin dstOrigin,
 		      const char *what)
 {
-	static unsigned told, total;
 	unsigned bpp = rwa_blit_bytes_per_pixel([src pixelFormat]);
 	unsigned dbpp = rwa_blit_bytes_per_pixel([dst pixelFormat]);
 	unsigned w = (unsigned) size.width, h = (unsigned) size.height, d = (unsigned) size.depth;
@@ -9207,7 +9075,6 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		RW_ONCE("blit %s: out of memory for a %ux%u copy\n", what, w, h);
 		return;
 	}
-	total++;
 	for (unsigned z = 0; z < d; z++) {
 		unsigned so[3] = { (unsigned) srcOrigin.x, (unsigned) srcOrigin.y,
 				   (unsigned) srcOrigin.z + z };
@@ -9229,9 +9096,6 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 	}
 	free(tmp);
 	[dst hakiosMarkSurfaceDirty];
-	if (told++ < 80)
-		rw_print("blit: %s %ux%u bpp %u src surface %u -> dst surface %u (%u total)\n",
-			 what, w, h, bpp, [src hakiosSurfaceID], [dst hakiosSurfaceID], total);
 }
 
 static void *
@@ -9260,7 +9124,6 @@ rwa_blit_buf_tex(HakiosMetalWork *w)
 	NSUInteger image = w->blitSrcImage ? w->blitSrcImage : row * height;
 	unsigned char *base;
 	char why[256] = { 0 };
-	static unsigned told, total;
 
 	if (bpp == 0 || width == 0 || height == 0 || depth == 0 || depth > 64) {
 		RW_ONCE("blit buf->tex: unsupported format %lu or size %ux%ux%u\n",
@@ -9274,7 +9137,6 @@ rwa_blit_buf_tex(HakiosMetalWork *w)
 			w->blitA, (unsigned long) w->blitSrcOffset);
 		return;
 	}
-	total++;
 	for (unsigned z = 0; z < depth; z++) {
 		unsigned org[3] = { (unsigned) w->blitDstOrigin.x, (unsigned) w->blitDstOrigin.y,
 				    (unsigned) w->blitDstOrigin.z + z };
@@ -9288,9 +9150,6 @@ rwa_blit_buf_tex(HakiosMetalWork *w)
 		}
 	}
 	[d hakiosMarkSurfaceDirty];
-	if (told++ < 80)
-		rw_print("blit: buf->tex %ux%u bpp %u row %lu -> surface %u (%u total)\n",
-			 width, height, bpp, (unsigned long) row, [d hakiosSurfaceID], total);
 }
 
 static void
@@ -9304,7 +9163,6 @@ rwa_blit_tex_buf(HakiosMetalWork *w)
 	NSUInteger image = w->blitDstImage ? w->blitDstImage : row * height;
 	unsigned char *base;
 	char why[256] = { 0 };
-	static unsigned told, total;
 
 	if (bpp == 0 || width == 0 || height == 0 || depth == 0 || depth > 64) {
 		RW_ONCE("blit tex->buf: unsupported format %lu or size %ux%ux%u\n",
@@ -9318,7 +9176,6 @@ rwa_blit_tex_buf(HakiosMetalWork *w)
 			w->blitB, (unsigned long) w->blitDstOffset);
 		return;
 	}
-	total++;
 	for (unsigned z = 0; z < depth; z++) {
 		unsigned org[3] = { (unsigned) w->blitSrcOrigin.x, (unsigned) w->blitSrcOrigin.y,
 				    (unsigned) w->blitSrcOrigin.z + z };
@@ -9331,9 +9188,6 @@ rwa_blit_tex_buf(HakiosMetalWork *w)
 			break;
 		}
 	}
-	if (told++ < 80)
-		rw_print("blit: tex->buf surface %u %ux%u bpp %u row %lu (%u total)\n",
-			 [s hakiosSurfaceID], width, height, bpp, (unsigned long) row, total);
 }
 
 static void
@@ -9341,34 +9195,24 @@ rwa_blit_buf_buf(HakiosMetalWork *w)
 {
 	void *sp = rwa_blit_buffer_ptr(w->blitA, w->blitSrcOffset, w->blitLen);
 	void *dp = rwa_blit_buffer_ptr(w->blitB, w->blitDstOffset, w->blitLen);
-	static unsigned told, total;
 
-	total++;
 	if (sp == NULL || dp == NULL) {
 		RW_ONCE("blit buf->buf: source or destination outside its mapping\n");
 		return;
 	}
 	memmove(dp, sp, w->blitLen);
-	if (told++ < 80)
-		rw_print("blit: buf->buf %lu bytes (%u total)\n",
-			 (unsigned long) w->blitLen, total);
 }
 
 static void
 rwa_blit_fill_buf(HakiosMetalWork *w)
 {
 	void *p = rwa_blit_buffer_ptr(w->blitA, w->blitSrcOffset, w->blitLen);
-	static unsigned told, total;
 
-	total++;
 	if (p == NULL) {
 		RW_ONCE("blit fillBuffer: range outside the buffer mapping\n");
 		return;
 	}
 	memset(p, w->blitValue, w->blitLen);
-	if (told++ < 80)
-		rw_print("blit: fillBuffer %lu bytes with %#x (%u total)\n",
-			 (unsigned long) w->blitLen, w->blitValue, total);
 }
 
 @implementation HakiosMetalBlitCommandEncoder {

@@ -16,24 +16,11 @@ filter), expose a per-arch vtbl entry set in panfrost_cmdstream_screen_init
 to GENX(pan_inline_rt_conversion) on PAN_ARCH >= 6, and call it in
 panfrost_shader_compile before panfrost_nir_lower_sysvals.  LD_TILE then gets
 a compile-time immediate conversion descriptor and no longer depends on the
-sysval UBO.  gl1158 also prints one unbounded pfinline: line per compiled
-variant (pid, outputs_read, rt formats, inlined=0/1) when RWA_FBFETCHPROBE is
-set, so the log can prove whether the inline happened.
+sysval UBO.
 
 --- a/src/gallium/drivers/panfrost/pan_shader.c
 +++ b/src/gallium/drivers/panfrost/pan_shader.c
-@@ -28,6 +28,10 @@
-  *
-  */
- 
-+#include <stdio.h>
-+#include <stdlib.h>
-+#include <unistd.h>
-+
- #include "pan_shader.h"
- #include "nir/tgsi_to_nir.h"
- #include "util/u_memory.h"
-@@ -194,6 +198,30 @@
+@@ -194,6 +194,16 @@
        NIR_PASS(_, s, pan_nir_lower_static_noperspective,
                 key->vs.noperspective_varyings);
  
@@ -43,28 +30,14 @@ set, so the log can prove whether the inline happened.
 +       * descriptor as an immediate, as PanVK does, instead of reading it from
 +       * the sysval UBO at draw time.  The variant key above carries the RT
 +       * formats, so each format still gets its own compiled shader. */
-+      bool inlined = screen->vtbl.inline_rt_conversion(s, key->fs.rt_formats);
++      screen->vtbl.inline_rt_conversion(s, key->fs.rt_formats);
 +
-+      if (getenv("RWA_FBFETCHPROBE") != NULL) {
-+         /* gl1158: unbounded, one line per compiled variant, with the result:
-+          * proves whether the AIR path (Gallium panfrost, panfrost_shader_compile)
-+          * actually inlined the descriptor. */
-+         fprintf(stderr, "pfinline: pid=%d outputs_read=0x%llx",
-+                 (int) getpid(),
-+                 (unsigned long long) (s->info.outputs_read >> FRAG_RESULT_DATA0));
-+         for (unsigned i = 0; i < 8; i++) {
-+            if (key->fs.rt_formats[i] != PIPE_FORMAT_NONE)
-+               fprintf(stderr, " rt%u=fmt%u", i,
-+                       (unsigned) key->fs.rt_formats[i]);
-+         }
-+         fprintf(stderr, " inlined=%d\n", inlined ? 1 : 0);
-+      }
 +   }
 +
     NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);
  
     /* For now, we only allow pushing the default UBO 0, and the sysval UBO (if
-@@ -313,18 +341,19 @@
+@@ -313,18 +323,19 @@
           key->line_smooth = rast->line_smooth;
     }
  
@@ -95,7 +68,7 @@ set, so the log can prove whether the inline happened.
     /* Funny desktop GL varying lowering on Valhall */
 --- a/src/gallium/drivers/panfrost/pan_screen.h
 +++ b/src/gallium/drivers/panfrost/pan_screen.h
-@@ -92,6 +92,9 @@
+@@ -92,6 +103,9 @@
                            struct util_dynarray *binary,
                            struct pan_shader_info *info);
  
@@ -107,7 +80,7 @@ set, so the log can prove whether the inline happened.
                       struct panfrost_resource *src,
 --- a/src/gallium/drivers/panfrost/pan_cmdstream.c
 +++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
-@@ -4211,6 +4211,11 @@
+@@ -4211,6 +4225,11 @@
     screen->vtbl.get_blend_shader = GENX(pan_blend_get_shader_locked);
     screen->vtbl.get_compiler_options = GENX(pan_shader_get_compiler_options);
     screen->vtbl.compile_shader = GENX(pan_shader_compile);
