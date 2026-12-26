@@ -1,0 +1,29 @@
+panfrost: diagnostic - force <=256x256 resources linear (gl1178)
+
+gl1177 confirmed the linear-BGRA8 sampler-view reswizzle was not the cause:
+its pfview log is live on device (linear fmt 54 views now reswz=0) yet the
+Tida/Tmap chain statistics and the final fullscreen Timg draw (pre-mean 37,
+post-mean 38) are unchanged.  The backdrop chain targets (Tida/Tmap/Tc33/
+Tc3b/Tc4b, 64x64/64x128 BGRA8) are AFBC, and CPU raw readback of AFBC data
+is not a decoded image, so the sparse-diagonal "post" statistics could be an
+artifact.  This diagnostic build temporarily makes <=256x256 resources
+linear so the same chain runs without AFBC; if the backdrop comes back the
+root cause is the small-target AFBC write/sample path, and the next build
+will restore AFBC and fix that path instead of disabling it.
+
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -362,6 +362,13 @@
+    if (pres->base.width0 <= 16 && pres->base.height0 <= 16)
+       return false;
+ 
++   /* gl1178 diagnostic: small CA backdrop targets (Tds4/Tds8 downsample and
++    * the Tida/Tmap/Tc33/Tc3b/Tc4b chain) go AFBC on v7; force <=256x256
++    * resources linear for this diagnostic build to test whether the AFBC
++    * target chain is what makes the final Timg sample transparent. */
++   if (pres->base.width0 <= 256 && pres->base.height0 <= 256)
++      return false;
++
+    /* Otherwise, we'd prefer AFBC as it is dramatically more efficient
+     * than linear or usually even u-interleaved */
+    return true;
