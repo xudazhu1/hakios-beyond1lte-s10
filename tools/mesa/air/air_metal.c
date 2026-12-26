@@ -8044,6 +8044,7 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
 static const char *const rwa_smallprobe_names[] = {
    "Tds8A2Xhf_Isrc", "Tds4A2Xhf_Isrc", "TidaA2Xhf_Isrc",
    "TmpcA2Xhf_Idst", "Tc33A2Xhf_Idst", "Tc3bA2Xhf_Idst", "Tc4bA2Xhf_Idst",
+   "TmapA2Xhf",
 };
 
 static int
@@ -8062,10 +8063,25 @@ rwa_chaindraw_log(const char *tag, const struct rwa_draw *draw,
                   const struct rwa_vertex_state *vst, unsigned w, unsigned h)
 {
    static unsigned total;
+   static unsigned vshown[9];
+   static unsigned vtotal;
+   static const struct rwa_texture *slot_tgt[9];
+   const struct rwa_texture *t3 = NULL;
+   const float *u2 = NULL, *u3 = NULL;
+   int cslot = rwa_smallprobe_chain(tag);
+   unsigned slot = cslot >= 0 ? (unsigned) cslot : 8u;
+   unsigned match = 0;
 
    if (tag == NULL || total >= 240)
       return;
    total++;
+   if (draw->fragment.textures != NULL && draw->fragment.texture_count > 3)
+      t3 = draw->fragment.textures[3];
+   for (unsigned k = 0; k < 9; k++)
+      if (t3 != NULL && slot_tgt[k] == t3)
+         match |= 1u << k;
+   if (t3 != NULL && draw->color_count > 0 && t3 == draw->color[0])
+      match |= 1u << 9;
    fprintf(stderr, "air chaindraw: pid=%d tag=%s target %ux%u prim %u verts %u base %d inst %u idx %s",
            (int) getpid(), tag, w, h, draw->primitive, draw->vertex_count,
            draw->base_vertex, draw->instance_count ? draw->instance_count : 1,
@@ -8081,7 +8097,14 @@ rwa_chaindraw_log(const char *tag, const struct rwa_draw *draw,
               vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
               vst->element[e].src_format, vst->element[e].src_stride);
    }
-   fprintf(stderr, "\n");
+   fprintf(stderr, " tgt %p t3 %p t3match 0x%x\n", (void *) (draw->color_count ? draw->color[0] : NULL),
+           (void *) t3, match);
+   if (t3 != NULL) {
+      fprintf(stderr, "air chaindraw: pid=%d tag=%s textures", (int) getpid(), tag);
+      for (unsigned ti = 0; ti < draw->fragment.texture_count && ti < 4; ti++)
+         fprintf(stderr, " t%u %p", ti, (void *) draw->fragment.textures[ti]);
+      fprintf(stderr, "\n");
+   }
    if (vst != NULL && draw->vertex_streams != NULL) {
       for (unsigned k = 0; k < RWA_MAX_VERTEX_BUFFERS; k++) {
          const struct rwa_vertex_stream *s;
@@ -8109,12 +8132,84 @@ rwa_chaindraw_log(const char *tag, const struct rwa_draw *draw,
          if (bind->buffer == NULL || (vst != NULL && (vst->stream_mask & (1u << b))))
             continue;
          u = (const float *) (rwa_buffer_map(bind->buffer) + bind->offset);
-         if (u != NULL)
+         if (u == NULL)
+            continue;
+         if (b == 2) {
+            u2 = u;
+            fprintf(stderr, "air chaindraw: pid=%d tag=%s varg 2 off %zu: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",
+                    (int) getpid(), tag, bind->offset,
+                    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                    u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+         } else if (b == 3) {
+            u3 = u;
+            fprintf(stderr, "air chaindraw: pid=%d tag=%s varg 3 off %zu: %g %g %g %g | %g %g %g %g\n",
+                    (int) getpid(), tag, bind->offset,
+                    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+         } else {
             fprintf(stderr, "air chaindraw: pid=%d tag=%s varg %u off %zu: %g %g %g %g | %g %g %g %g\n",
                     (int) getpid(), tag, b, bind->offset,
                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+         }
       }
    }
+   if ((vshown[slot] < 8 || h >= 128) && vtotal < 120 && vst != NULL &&
+       vst->count > 0 && draw->vertex_streams != NULL && u2 != NULL &&
+       vst->element[0].src_format == 16) {
+      unsigned bi = vst->element[0].vertex_buffer_index;
+
+      if (bi < RWA_MAX_VERTEX_BUFFERS && bi < draw->vertex_stream_count &&
+          (vst->stream_mask & (1u << bi)) && draw->vertex_streams[bi].buffer != NULL) {
+         const struct rwa_vertex_stream *s = &draw->vertex_streams[bi];
+         const uint8_t *base = rwa_buffer_map(s->buffer);
+         unsigned stride = vst->stride[bi];
+         unsigned e0off = vst->element[0].src_offset;
+         bool has_uv = vst->count > 1 && vst->element[1].src_format == 14;
+         unsigned e1off = has_uv ? vst->element[1].src_offset : 0;
+         const uint8_t *ibuf = NULL;
+         unsigned isz = draw->index_type == 1 ? 4 : 2;
+         unsigned nshow = draw->vertex_count < 6 ? draw->vertex_count : 6;
+
+         if (base != NULL) {
+            if (draw->index_buffer != NULL)
+               ibuf = rwa_buffer_map(draw->index_buffer) + draw->index_buffer_offset;
+            vshown[slot]++;
+            vtotal++;
+            for (unsigned k = 0; k < nshow; k++) {
+               int idx = (int) draw->vertex_start + (int) k;
+               const uint8_t *vp;
+               float p[4] = { 0 }, uv[2] = { 0 }, nx, ny, tu = 0, tv = 0;
+
+               if (ibuf != NULL) {
+                  if (isz == 4) {
+                     memcpy(&idx, ibuf + (size_t) k * 4, 4);
+                  } else {
+                     uint16_t v16;
+                     memcpy(&v16, ibuf + (size_t) k * 2, 2);
+                     idx = v16;
+                  }
+                  idx += draw->base_vertex;
+               }
+               if (idx < 0)
+                  continue;
+               vp = base + (size_t) idx * stride;
+               memcpy(p, vp + e0off, sizeof(p));
+               if (has_uv)
+                  memcpy(uv, vp + e1off, sizeof(uv));
+               nx = u2[0] * p[0] + u2[4] * p[1] + u2[8] * p[2] + u2[12] * p[3];
+               ny = u2[1] * p[0] + u2[5] * p[1] + u2[9] * p[2] + u2[13] * p[3];
+               if (has_uv) {
+                  tu = u3 ? u3[0] * uv[0] + u3[2] : uv[0];
+                  tv = u3 ? u3[1] * uv[1] + u3[3] : uv[1];
+               }
+               fprintf(stderr, "air chaindraw: pid=%d tag=%s vtx %u idx %d pos %g,%g,%g,%g uv %g,%g ndc %g,%g uvT %g,%g\n",
+                       (int) getpid(), tag, k, idx, p[0], p[1], p[2], p[3], uv[0], uv[1],
+                       nx, ny, tu, tv);
+            }
+         }
+      }
+   }
+   if (slot < 9)
+      slot_tgt[slot] = draw->color_count ? draw->color[0] : NULL;
 }
 
 static void
@@ -8882,6 +8977,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          chainprobe_tag = ctag;
          rwa_chaindraw_log(ctag, draw, vst, w, h);
          rwa_smallprobe_read(draw->color[0], "pre", ctag, "rt0");
+         if (draw->fragment.textures != NULL && draw->fragment.texture_count > 3) {
+            const struct rwa_texture *tx = draw->fragment.textures[3];
+
+            if (tx != NULL && tx->shape.pixel_format == 80 &&
+                tx->shape.width > 0 && tx->shape.width <= 256 &&
+                tx->shape.height > 0 && tx->shape.height <= 256)
+               rwa_smallprobe_read(tx, "pre", ctag, "in3");
+         }
       }
    }
    /* (gl1171) RWA_FBFETCHPROBE: the texture the full-screen backdrop samples. */
