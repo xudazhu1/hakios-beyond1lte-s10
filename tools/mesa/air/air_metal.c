@@ -7973,6 +7973,78 @@ rwa_fbprobe_read(const struct rwa_draw *draw, const struct rwa_vertex_state *vst
 }
 
 /*
+ * (gl1171) RWA_FBFETCHPROBE: the full-screen backdrop (Control Center,
+ * Today View, App Library, the Reduce Transparency fill) is built on a small
+ * target: Tds8A2Xhf_Isrc downsamples the display into 64x128, Tida/Tmpc/Tc33
+ * filter it with framebuffer fetch (`_Idst`), and TimgA2Xhf_IsrcCcl
+ * composites that texture over the display.  Read one small BGRA8 target or
+ * sampled texture and print its BGRA mean, alpha range and zero/low/opaque
+ * counts, so a filter that loses alpha is visible where it occurs.
+ */
+static const char *const rwa_smallprobe_names[] = {
+   "Tds8A2Xhf_Isrc", "Tds4A2Xhf_Isrc", "TidaA2Xhf_Isrc",
+   "TmpcA2Xhf_Idst", "Tc33A2Xhf_Idst", "Tc3bA2Xhf_Idst", "Tc4bA2Xhf_Idst",
+};
+
+static int
+rwa_smallprobe_chain(const char *tag)
+{
+   if (tag == NULL)
+      return -1;
+   for (unsigned i = 0; i < sizeof(rwa_smallprobe_names) / sizeof(rwa_smallprobe_names[0]); i++)
+      if (strstr(tag, rwa_smallprobe_names[i]) != NULL)
+         return (int) i;
+   return -1;
+}
+
+static void
+rwa_smallprobe_read(const struct rwa_texture *t, const char *phase,
+                    const char *tag, const char *what)
+{
+   unsigned tw, th, org[3], sz[3];
+   char why[96] = { 0 };
+   uint8_t *px;
+   size_t npix;
+   unsigned long long sb = 0, sg = 0, sr = 0, sa = 0, nz = 0;
+   unsigned long long zero = 0, low = 0, opa = 0;
+   unsigned mina = 255, maxa = 0;
+
+   if (t == NULL || t->shape.pixel_format != 80 || t->shape.width == 0 ||
+       t->shape.height == 0 || t->shape.width > 256 || t->shape.height > 256)
+      return;
+   tw = t->shape.width; th = t->shape.height;
+   npix = (size_t) tw * th;
+   px = malloc(npix * 4);
+   if (px == NULL)
+      return;
+   org[0] = 0; org[1] = 0; org[2] = 0;
+   sz[0] = tw; sz[1] = th; sz[2] = 1;
+   if (rwa_texture_read((struct rwa_texture *) t, 0, 0, org, sz, px, 0, why,
+                        sizeof(why)) != 0) {
+      fprintf(stderr, "air smallprobe %s: pid=%d tag=%s %s %ux%u read refused: %s\n",
+              phase, (int) getpid(), tag, what, tw, th, why);
+      free(px);
+      return;
+   }
+   for (size_t k = 0; k < npix; k++) {
+      uint8_t b = px[k * 4 + 0], g = px[k * 4 + 1];
+      uint8_t r = px[k * 4 + 2], a = px[k * 4 + 3];
+
+      sb += b; sg += g; sr += r; sa += a;
+      if (a < mina) mina = a;
+      if (a > maxa) maxa = a;
+      if (a == 0) zero++;
+      if (a < 250) low++;
+      if (a == 255) opa++;
+      if (b || g || r || a) nz++;
+   }
+   fprintf(stderr, "air smallprobe %s: pid=%d tag=%s %s %ux%u fmt 80: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu nz %llu/%zu\n",
+           phase, (int) getpid(), tag, what, tw, th, sb / npix, sg / npix, sr / npix,
+           sa / npix, mina, maxa, zero, low, opa, nz, npix);
+   free(px);
+}
+
+/*
  * (gl1160) the first draw whose output carries RWA_FETCHZERO's pure red.  Only
  * framebuffer-fetch draws that read rt0 can have their fetch output rewritten
  * to red; the first one to show red pixels is the draw whose fetch read an
@@ -8575,7 +8647,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * no state change and at most 6 draws a second, 400 in all.
     */
    bool bgprobe_do = false;
+   bool chainprobe_do = false;
    const char *bgprobe_tag = NULL;
+   const char *chainprobe_tag = NULL;
    if (draw->color_count > 0 && draw->color[0] != NULL &&
        draw->color[0]->shape.pixel_format == 80 &&
        draw->color[0]->shape.width >= 1000 && draw->color[0]->shape.height >= 2000 &&
@@ -8649,6 +8723,53 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  render->finfo.entry_point ? render->finfo.entry_point : "-",
                  bgt[0] ? ", tex " : "", bgt);
          rwa_fbprobe_read(draw, vst, w, h, btag, "bgpre");
+      }
+   }
+   /* (gl1171) RWA_FBFETCHPROBE: the small-target backdrop filter chain. */
+   if (draw->color_count > 0 && draw->color[0] != NULL &&
+       draw->color[0]->shape.pixel_format == 80 &&
+       draw->color[0]->shape.width <= 256 && draw->color[0]->shape.height <= 256 &&
+       getenv("RWA_FBFETCHPROBE") != NULL) {
+      static time_t chainprobe_sec[8];
+      static unsigned chainprobe_total;
+      const char *ctag = getenv("RWA_DRAW_TAG");
+      int cslot = rwa_smallprobe_chain(ctag);
+      time_t now_chain = time(NULL);
+
+      if (cslot >= 0 && chainprobe_sec[cslot] != now_chain && chainprobe_total < 300) {
+         chainprobe_sec[cslot] = now_chain;
+         chainprobe_total++;
+         chainprobe_do = true;
+         chainprobe_tag = ctag;
+         rwa_smallprobe_read(draw->color[0], "pre", ctag, "rt0");
+      }
+   }
+   /* (gl1171) RWA_FBFETCHPROBE: the texture the full-screen backdrop samples. */
+   if (draw->color_count > 0 && draw->color[0] != NULL && w >= 1000 && h >= 1000 &&
+       getenv("RWA_FBFETCHPROBE") != NULL && draw->fragment.textures != NULL) {
+      const char *sttag = getenv("RWA_DRAW_TAG");
+
+      if (sttag != NULL && strstr(sttag, "TimgA2Xhf_IsrcCcl") != NULL) {
+         static time_t smalltex_sec;
+         static unsigned smalltex_total;
+         time_t now_smalltex = time(NULL);
+
+         if (smalltex_sec != now_smalltex && smalltex_total < 120) {
+            smalltex_sec = now_smalltex;
+            smalltex_total++;
+            for (unsigned ti = 0; ti < draw->fragment.texture_count && ti < 4; ti++) {
+               const struct rwa_texture *tx = draw->fragment.textures[ti];
+
+               if (tx != NULL && tx->shape.pixel_format == 80 &&
+                   tx->shape.width > 0 && tx->shape.width <= 256 &&
+                   tx->shape.height > 0 && tx->shape.height <= 256) {
+                  char what[16];
+
+                  snprintf(what, sizeof(what), "tex%u", ti);
+                  rwa_smallprobe_read(tx, "pre", sttag, what);
+               }
+            }
+         }
       }
    }
    /* (gl1161) save the target region before an fb&1 draw for firstred pre/post */
@@ -9435,6 +9556,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    /* (gl1170) RWA_BGPROBE post-draw read: what the full-screen draw wrote. */
    if (bgprobe_do && rc == 0)
       rwa_fbprobe_read(draw, vst, w, h, bgprobe_tag, "bgpost");
+   /* (gl1171) RWA_FBFETCHPROBE: what the small backdrop filter wrote. */
+   if (chainprobe_do && rc == 0 && draw->color_count > 0 && draw->color[0] != NULL)
+      rwa_smallprobe_read(draw->color[0], "post", chainprobe_tag, "rt0");
 
    /* (gl1160) RWA_FETCHZERO: the first draw whose output carries pure red.
     * Only a framebuffer-fetch draw that reads rt0 can be rewritten red. */
