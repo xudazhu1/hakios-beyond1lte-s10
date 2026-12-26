@@ -8160,7 +8160,8 @@ rwa_chaindraw_log(const char *tag, const struct rwa_draw *draw,
       if (bi < RWA_MAX_VERTEX_BUFFERS && bi < draw->vertex_stream_count &&
           (vst->stream_mask & (1u << bi)) && draw->vertex_streams[bi].buffer != NULL) {
          const struct rwa_vertex_stream *s = &draw->vertex_streams[bi];
-         const uint8_t *base = rwa_buffer_map(s->buffer);
+         const uint8_t *raw = rwa_buffer_map(s->buffer);
+         const uint8_t *base = raw != NULL ? raw + s->offset : NULL;
          unsigned stride = vst->stride[bi];
          unsigned e0off = vst->element[0].src_offset;
          bool has_uv = vst->count > 1 && vst->element[1].src_format == 14;
