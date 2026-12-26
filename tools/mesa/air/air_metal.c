@@ -6061,19 +6061,20 @@ build_vertex_state(const struct air_shader_info *vinfo,
       if (f->delivers != a->base_type) {
          /*
           * (hakios) Metal converts a fetched integer vertex attribute to float when the shader's attribute is
-          * float, and CoreAnimation relies on it: downsample_blur_vert_lph takes UShort3 as float2. Gallium has a
-          * SCALED format family for exactly that conversion, and panfrost maps none of it, so the value can only
-          * arrive as its integer bits read as float -- the wrong numbers, and a pipeline that exists.
+          * float, and CoreAnimation relies on it: downsample_blur_vert_lph takes UShort3 as float2. The NIR side
+          * does that conversion (air_to_nir.c translate_vertex_attribute, given the descriptor formats in
+          * air_to_nir_options::vertex_fetches), so a float attribute fetched from an integer format is loaded as
+          * an integer and converted to float in the shader instead of reading its integer bits as float.
           *
-          * It exists because the alternative is fatal: CoreAnimation treats a nil pipeline as an unrecoverable
-          * error, and backboardd exits ("Metal failed to build render pipeline", OS_REASON_COREANIMATION) with the
-          * panel never painted. So this says what it is doing and carries on rather than refusing.
+          * The pipeline is still allowed because the alternative is fatal: CoreAnimation treats a nil pipeline as
+          * an unrecoverable error, and backboardd exits ("Metal failed to build render pipeline",
+          * OS_REASON_COREANIMATION) with the panel never painted.
           */
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "air vertex: %s attribute %u is %s, which wants %s, and %s delivers %s; the integer "
-                    "bits are fetched and read as float\n", vname, a->index,
+            fprintf(stderr, "air vertex: %s attribute %u is %s, which wants %s, and %s delivers %s; the vertex "
+                    "shader converts the fetched integer to float\n", vname, a->index,
                     a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
                     attribute_type_name(a->base_type), f->name, attribute_type_name(f->delivers));
          }
@@ -7373,7 +7374,30 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *vfc;
       unsigned num_vfc =
          air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
-      const struct air_to_nir_options vopts = { .constants = vfc, .num_constants = num_vfc };
+      /* (hakios) Tell the translator which attributes the descriptor supplies
+       * as unnormalized integers, so float inputs fetched from them are loaded
+       * as integers and converted to float in NIR.
+       */
+      struct air_vertex_fetch vertex_fetches[RWA_MAX_VERTEX_ATTRIBUTES];
+      unsigned num_vertex_fetches = 0;
+      for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES; i++) {
+         if (shape->vertex_attribute[i].format == 0)
+            continue;
+         const struct rwa_vertex_format *vf =
+            vertex_format(shape->vertex_attribute[i].format);
+         if (vf != NULL && vf->delivers != AIR_ATTRIB_FLOAT) {
+            vertex_fetches[num_vertex_fetches++] = (struct air_vertex_fetch) {
+               .index = i,
+               .delivered = vf->delivers,
+            };
+         }
+      }
+      const struct air_to_nir_options vopts = {
+         .constants = vfc,
+         .num_constants = num_vfc,
+         .vertex_fetches = vertex_fetches,
+         .num_vertex_fetches = num_vertex_fetches,
+      };
       vs = air_to_nir(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                       device->nir_options, &render->vinfo, &error);
       if (!vs) {
@@ -7404,6 +7428,26 @@ rwa_render_create(struct rwa_device *device,
        */
       const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point
                                                  : "the vertex shader";
+      if (vn != NULL && strstr(vn, "downsample") != NULL) {
+         static bool listed;
+         if (!listed) {
+            listed = true;
+            for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++) {
+               const struct air_vertex_attribute *a = &render->vinfo.vertex_attributes[i];
+               if (!a->used)
+                  continue;
+               const struct rwa_vertex_attribute *d = &shape->vertex_attribute[a->index];
+               const struct rwa_vertex_format *vf =
+                  d->format ? vertex_format(d->format) : NULL;
+               fprintf(stderr, "air vertex: %s attribute %u is %s (base %s) bits %u; descriptor format %u "
+                       "%s delivers %s\n", vn, a->index,
+                       a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
+                       attribute_type_name(a->base_type), a->bit_size, d->format,
+                       vf ? vf->name : "(none)",
+                       vf ? attribute_type_name(vf->delivers) : "(none)");
+            }
+         }
+      }
       unsigned fetched = 0;
       for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++)
          fetched += render->vinfo.vertex_attributes[i].used ? 1 : 0;

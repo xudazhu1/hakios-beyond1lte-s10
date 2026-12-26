@@ -1708,9 +1708,38 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
       return true;
    }
 
+   /* (hakios) A float input fetched from an unnormalized integer vertex format
+    * (CoreAnimation's downsample_blur_vert_lph takes UShort3 as float2). Metal
+    * converts the fetched integer components to float; panfrost would hand the
+    * raw integer bits to a float load. Load the integer here instead and
+    * convert explicitly below.
+    */
+   const struct air_vertex_fetch *fetch = NULL;
+   if (is_float && c->options != NULL) {
+      for (unsigned i = 0; i < c->options->num_vertex_fetches; i++) {
+         const struct air_vertex_fetch *f = &c->options->vertex_fetches[i];
+         if (f->index == index && f->delivered != AIR_ATTRIB_FLOAT) {
+            fetch = f;
+            break;
+         }
+      }
+   }
+   if (fetch != NULL) {
+      static bool told;
+      if (!told) {
+         told = true;
+         fprintf(stderr, "air vertex: %s attribute %u (%s) converts %s to float\n",
+                 c->info->entry_point ? c->info->entry_point : "vertex", index,
+                 tn ? tn : (name ? name : "unnamed"),
+                 fetch->delivered == AIR_ATTRIB_UINT ? "unsigned integer"
+                                                     : "signed integer");
+      }
+   }
+
    unsigned location = VERT_ATTRIB_GENERIC0 + index;
-   const struct glsl_type *gt = is_float ? glsl_vec_type(comps)
-                                         : glsl_vector_type(GLSL_TYPE_INT, comps);
+   const struct glsl_type *gt = (is_float && fetch == NULL)
+                                   ? glsl_vec_type(comps)
+                                   : glsl_vector_type(GLSL_TYPE_INT, comps);
    nir_variable *var = nir_variable_create(c->nir, nir_var_shader_in, gt,
                                            name ? name : "attr");
    var->data.location = location;
@@ -1729,6 +1758,10 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
    c->nir->info.inputs_read |= BITFIELD64_BIT(location);
 
    nir_def *v = nir_load_var(&c->b, var);
+   if (fetch != NULL) {
+      v = fetch->delivered == AIR_ATTRIB_UINT ? nir_u2fN(&c->b, v, 32)
+                                              : nir_i2fN(&c->b, v, 32);
+   }
    if (bits != 32) {
       /* The fetch delivered a full register; the shader asked for a narrower
        * type. For an integer this is a truncation and the same instruction for

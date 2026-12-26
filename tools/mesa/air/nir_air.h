@@ -531,6 +531,17 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
                                  struct air_stitch_function **out,
                                  char *error, size_t esize);
 
+/* (hakios) What the pipeline's vertex descriptor delivers for one attribute
+ * whose format is an unnormalized integer one (UShort3, UChar4, ...) while
+ * the shader input is floating point. Metal converts the fetched integers to
+ * float, as Gallium's *_SCALED family would; panfrost maps none of those, so
+ * the translator loads the integer and converts it in NIR instead.
+ */
+struct air_vertex_fetch {
+   unsigned index;                         /* Metal attribute index */
+   enum air_attribute_base_type delivered; /* AIR_ATTRIB_UINT or AIR_ATTRIB_INT */
+};
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
@@ -538,6 +549,13 @@ struct air_to_nir_options {
    /* (hakios, metal 304) air.fwidth is the triangle's plane derivative for this stage
     * (see rwa_render_shape) */
    bool fwidth_analytic;
+
+   /* (hakios) The pipeline's integer vertex formats, so a float shader input
+    * fetched from one is loaded as an integer and converted to float. NULL/0
+    * leaves the module's declared input types alone (compute, tests).
+    */
+   const struct air_vertex_fetch *vertex_fetches;
+   unsigned num_vertex_fetches;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the
