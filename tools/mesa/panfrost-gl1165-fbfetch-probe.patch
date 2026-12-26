@@ -1,0 +1,141 @@
+panfrost: preload and LD_TILE probes for TcimBvcm framebuffer fetch (gl1165)
+
+gl1164's log proved PBGRAXm_TcimBvcmA2Xhf_Icir has batch_read=0x4,
+preload=1 and its shader inlines rt0=fmt54, yet the fbfetch reads alpha=0
+(pure magenta: pmag == mag == 10532) while the pre readback is fully
+opaque.  RWA_FETCHZERO now prints the fetched RGB when alpha is 0 and RGB
+is not; these two probes say whether the v7 preload frame shader was
+given rt0 (and with which format/swizzle) and whether the LD_TILE
+instruction really got the inlined conversion descriptor.
+
+Only prints when RWA_FBFETCHPROBE and RWA_DRAW_TAG containing TcimBvcm
+are set; a few lines total.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -27,6 +27,9 @@
+ 
+ #include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ #include "compiler/nir/nir_builder.h"
+ #include "util/u_math.h"
+ #include "pan_blend.h"
+@@ -964,9 +967,28 @@
+             if (!panfrost_format_is_yuv(view->format) &&
+                 panfrost_format_supports_afbc(PAN_ARCH, view->format)) {
+                struct pan_image_view *pview = &patched_views[patched_count++];
++               unsigned ofmt = (unsigned) view->format;
+                *pview = *view;
+                GENX(panfrost_texture_afbc_reswizzle)(pview);
+                view = pview;
++
++#if PAN_ARCH == 7
++               {
++                  static int rsw_done;
++                  const char *tag = getenv("RWA_DRAW_TAG");
++
++                  if (!rsw_done && tag != NULL &&
++                      strstr(tag, "TcimBvcm") != NULL) {
++                     rsw_done = 1;
++                     fprintf(stderr,
++                             "pfreswz: pid=%d tag=%s rt%u fmt %u->%u swz %u,%u,%u,%u\n",
++                             (int) getpid(), tag, i, ofmt,
++                             (unsigned) pview->format, pview->swizzle[0],
++                             pview->swizzle[1], pview->swizzle[2],
++                             pview->swizzle[3]);
++                  }
++               }
++#endif
+             }
+ #endif
+             views[tex_count++] = view;
+@@ -1100,6 +1122,42 @@
+    struct pan_image_view patched_s;
+ 
+    struct pan_preload_views views = pan_preload_get_views(fb, zs, &patched_s);
++
++   /* gl1165: RWA_FBFETCHPROBE: what the preload shader was given for a
++    * TcimBvcm batch: which colour targets are preloaded, the view format and
++    * swizzle, how many textures it samples and the pre-frame mode. */
++   {
++      static int pfp_probe = -1;
++      static int pfp_lines;
++      const char *tag = getenv("RWA_DRAW_TAG");
++
++      if (pfp_probe < 0)
++         pfp_probe = getenv("RWA_FBFETCHPROBE") != NULL;
++      if (pfp_probe && !zs && tag != NULL && strstr(tag, "TcimBvcm") != NULL &&
++          pfp_lines < 6) {
++         unsigned mask = 0;
++
++         for (unsigned i = 0; i < fb->rt_count && i < 8; i++)
++            if (fb->rts[i].preload)
++               mask |= 1u << i;
++         pfp_lines++;
++         fprintf(stderr,
++                 "pfpreload: pid=%d tag=%s rt_count=%u preload_mask=0x%x views=%u tex_count=%u mode0=%d\n",
++                 (int) getpid(), tag, fb->rt_count, mask, views.rt_count,
++                 tex_count, (int) fb->bifrost.pre_post.modes[0]);
++         for (unsigned i = 0; i < fb->rt_count && i < 8; i++) {
++            const struct pan_image_view *v = views.rts[i];
++
++            if (!fb->rts[i].preload || v == NULL)
++               continue;
++            fprintf(stderr,
++                    "pfpreload: pid=%d tag=%s rt%u fmt=%u swz=%u,%u,%u,%u samples=%u plane=%d\n",
++                    (int) getpid(), tag, i, (unsigned) v->format,
++                    v->swizzle[0], v->swizzle[1], v->swizzle[2], v->swizzle[3],
++                    v->nr_samples, v->planes[0] != NULL);
++         }
++      }
++   }
+ 
+ #if PAN_ARCH <= 7
+    pan_pack(out, DRAW, cfg) {
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -25,6 +25,11 @@
+  *      Alyssa Rosenzweig <alyssa.rosenzweig@collabora.com>
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
+ #include "compiler/glsl/glsl_to_nir.h"
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -1705,6 +1710,29 @@
+    assert(loc >= FRAG_RESULT_DATA0);
+    unsigned rt = (loc - FRAG_RESULT_DATA0);
+ 
++
++   /* gl1165: RWA_FBFETCHPROBE: the inlined framebuffer-fetch conversion and
++    * register format that this LD_TILE is actually built from. */
++   {
++      static int ldt_probe = -1;
++      const char *tag = getenv("RWA_DRAW_TAG");
++
++      if (ldt_probe < 0)
++         ldt_probe = getenv("RWA_FBFETCHPROBE") != NULL;
++      if (ldt_probe && tag != NULL && strstr(tag, "TcimBvcm") != NULL) {
++         static int ldt_done;
++
++         if (!ldt_done) {
++            ldt_done = 1;
++            fprintf(stderr,
++                    "pfldtile: pid=%d tag=%s rt=%u regfmt=%u ncomp=%u bits=%u conv=0x%08x is_const=%d\n",
++                    (int) getpid(), tag, rt, (unsigned) regfmt, nr, size,
++                    nir_src_is_const(instr->src[0])
++                       ? nir_src_as_uint(instr->src[0]) : 0,
++                    (int) nir_src_is_const(instr->src[0]));
++         }
++      }
++   }
+    bi_ld_tile_to(b, dest, bi_pixel_indices(b, rt), bi_coverage(b),
+                  bi_src_index(&instr->src[0]), regfmt, nr - 1);
+    bi_emit_cached_split(b, dest, size * nr);

@@ -3755,18 +3755,35 @@ hakios_fetch_debug(struct air_ctx *c, nir_def *d)
          return d;
       if (zero && !on) {
          nir_def *fa = nir_channel(&c->b, f, 3);
+         nir_def *fr = nir_channel(&c->b, f, 0);
+         nir_def *fg = nir_channel(&c->b, f, 1);
+         nir_def *fb = nir_channel(&c->b, f, 2);
          nir_def *cond = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.5f));
          /* gl1162/gl1164: pure magenta (1,0,1,1) when fetch.a is 0 (tile read
           * gave nothing); purple (1,0,0.5,1) when fetch.a is a non-zero value
-          * below 0.5 (wrong alpha/channels). */
+          * below 0.5 (wrong alpha/channels).
+          *
+          * gl1165: an alpha of 0 with a non-zero RGB is shown as the fetched
+          * RGB with alpha forced to 1, so the post readback can tell an
+          * all-zero fetch (full magenta, RGB also 0) from one that lost only
+          * alpha (fetched RGB matches the target). */
          nir_def *a_zero = nir_flt(&c->b, fa, nir_imm_float(&c->b, 0.001f));
-         nir_def *blue = nir_bcsel(&c->b, a_zero,
-                                   nir_imm_float(&c->b, 1.0f),
-                                   nir_imm_float(&c->b, 0.5f));
+         nir_def *rgb_max = nir_fmax(&c->b, nir_fmax(&c->b, fr, fg), fb);
+         nir_def *rgb_zero =
+            nir_flt(&c->b, rgb_max, nir_imm_float(&c->b, 0.001f));
          nir_def *mag = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
-                                 nir_imm_float(&c->b, 0.0f), blue,
+                                 nir_imm_float(&c->b, 0.0f),
+                                 nir_imm_float(&c->b, 1.0f),
                                  nir_imm_float(&c->b, 1.0f));
-         return nir_bcsel(&c->b, cond, mag, d);
+         nir_def *rgb = nir_vec4(&c->b, fr, fg, fb,
+                                 nir_imm_float(&c->b, 1.0f));
+         nir_def *a_zero_out = nir_bcsel(&c->b, rgb_zero, mag, rgb);
+         nir_def *purple = nir_vec4(&c->b, nir_imm_float(&c->b, 1.0f),
+                                    nir_imm_float(&c->b, 0.0f),
+                                    nir_imm_float(&c->b, 0.5f),
+                                    nir_imm_float(&c->b, 1.0f));
+         nir_def *out = nir_bcsel(&c->b, a_zero, a_zero_out, purple);
+         return nir_bcsel(&c->b, cond, out, d);
       }
       if (c->outputs[0].location != FRAG_RESULT_DATA0)
          return d;

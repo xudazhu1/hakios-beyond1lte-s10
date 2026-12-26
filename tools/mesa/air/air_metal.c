@@ -8072,6 +8072,31 @@ rwa_fbprobe_print_fr(const char *what, const char *tag, const struct rwa_fbprobe
            st->opa, st->red, st->purered, st->mag, st->pmag, st->nz, st->npix);
 }
 
+/*
+ * (gl1165) one independent pre/post sample for each of the two TcimBvcm
+ * materials that read rt0: TcimBvcmA2Xhf_Icir and TcimBvcmA2Xhf_Isup.  Unlike
+ * firstred this runs once per material whatever its colours look like, so the
+ * log shows whether Isup's fetch also reads zero and what Icir writes when the
+ * fetched RGB is kept instead of being replaced by the marker.
+ */
+static int rwa_tcim_pre_done[2];
+static int rwa_tcim_post_done[2];
+static struct rwa_fbprobe_fr rwa_tcim_saved[2][2];
+static unsigned rwa_tcim_box[2][4];
+static bool rwa_tcim_have_box[2];
+
+static int
+rwa_tcim_slot(const char *tag)
+{
+   if (tag == NULL)
+      return -1;
+   if (strstr(tag, "TcimBvcmA2Xhf_Icir") != NULL)
+      return 0;
+   if (strstr(tag, "TcimBvcmA2Xhf_Isup") != NULL)
+      return 1;
+   return -1;
+}
+
 /* (gl1161) the same region BEFORE the draw, saved for the first red draw */
 static void
 rwa_fbprobe_firstred_pre(const struct rwa_draw *draw,
@@ -8079,13 +8104,26 @@ rwa_fbprobe_firstred_pre(const struct rwa_draw *draw,
                          unsigned w, unsigned h)
 {
    unsigned bx = 0, by = 0, bw = 0, bh = 0;
+   int tcim = rwa_tcim_slot(getenv("RWA_DRAW_TAG"));
 
    rwa_fbpre_have = false;
-   if (rwa_fbpre_done || getenv("RWA_FBFETCHPROBE") == NULL ||
+   if (getenv("RWA_FBFETCHPROBE") == NULL ||
        draw == NULL || draw->color_count == 0 || draw->color[0] == NULL)
       return;
-   rwa_fbprobe_firstred_sample(draw, vst, w, h, rwa_fbpre_saved, &bx, &by, &bw, &bh);
-   rwa_fbpre_have = rwa_fbpre_saved[0].ok || rwa_fbpre_saved[1].ok;
+   if (!rwa_fbpre_done) {
+      rwa_fbprobe_firstred_sample(draw, vst, w, h, rwa_fbpre_saved, &bx, &by, &bw, &bh);
+      rwa_fbpre_have = rwa_fbpre_saved[0].ok || rwa_fbpre_saved[1].ok;
+   }
+   if (tcim >= 0 && !rwa_tcim_pre_done[tcim]) {
+      rwa_fbprobe_firstred_sample(draw, vst, w, h, rwa_tcim_saved[tcim],
+                                  &bx, &by, &bw, &bh);
+      if (rwa_tcim_saved[tcim][0].ok || rwa_tcim_saved[tcim][1].ok) {
+         rwa_tcim_pre_done[tcim] = 1;
+         rwa_tcim_box[tcim][0] = bx; rwa_tcim_box[tcim][1] = by;
+         rwa_tcim_box[tcim][2] = bw; rwa_tcim_box[tcim][3] = bh;
+         rwa_tcim_have_box[tcim] = (bw > 0 && bh > 0);
+      }
+   }
 }
 
 static void
@@ -8096,12 +8134,30 @@ rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state 
    struct rwa_fbprobe_fr st[2];
    bool hit = false;
    const char *tag;
+   int tcim;
 
-   if (rwa_fbpre_done || getenv("RWA_FBFETCHPROBE") == NULL)
+   if (getenv("RWA_FBFETCHPROBE") == NULL)
       return;
    tag = getenv("RWA_DRAW_TAG");
    if (tag == NULL)
       tag = "-";
+   tcim = rwa_tcim_slot(tag);
+   if (tcim >= 0 && rwa_tcim_pre_done[tcim] && !rwa_tcim_post_done[tcim]) {
+      rwa_fbprobe_firstred_sample(draw, vst, w, h, st, &bx, &by, &bw, &bh);
+      rwa_tcim_post_done[tcim] = 1;
+      for (unsigned fbt = 0; fbt < 2; fbt++)
+         if (rwa_tcim_saved[tcim][fbt].ok)
+            rwa_fbprobe_print_fr("firstprobe pre", tag, &rwa_tcim_saved[tcim][fbt],
+                                 rwa_tcim_box[tcim][0], rwa_tcim_box[tcim][1],
+                                 rwa_tcim_box[tcim][2], rwa_tcim_box[tcim][3],
+                                 rwa_tcim_have_box[tcim]);
+      for (unsigned fbt = 0; fbt < 2; fbt++)
+         if (st[fbt].ok)
+            rwa_fbprobe_print_fr("firstprobe post", tag, &st[fbt], bx, by, bw, bh,
+                                 bw > 0 && bh > 0);
+   }
+   if (rwa_fbpre_done)
+      return;
    rwa_fbprobe_firstred_sample(draw, vst, w, h, st, &bx, &by, &bw, &bh);
    for (unsigned fbt = 0; fbt < 2; fbt++) {
       /* gl1163/gl1164: only magenta/purple this very draw created (pre had
