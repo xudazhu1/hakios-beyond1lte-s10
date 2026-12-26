@@ -8565,6 +8565,92 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          rwa_fbprobe_read(draw, vst, w, h, fbptag, "pre");
       }
    }
+   /* (gl1170) RWA_BGPROBE: the whole-screen background (Control Center, Today
+    * View, App Library, the opaque fill Reduce Transparency substitutes for a
+    * backdrop) is not one of the eight fixed fbprobe labels.  For every draw
+    * on a display-sized BGRA8 target whose own vertex box covers at least 30%
+    * of the target -- and, once per label within a second, when no box can be
+    * read -- print the label, box, pipeline shape and the target's rt0/rt1
+    * before and after the draw.  Only inside RWA_FBFETCHPROBE (mtl_fbprobe);
+    * no state change and at most 6 draws a second, 400 in all.
+    */
+   bool bgprobe_do = false;
+   const char *bgprobe_tag = NULL;
+   if (draw->color_count > 0 && draw->color[0] != NULL &&
+       draw->color[0]->shape.pixel_format == 80 &&
+       draw->color[0]->shape.width >= 1000 && draw->color[0]->shape.height >= 2000 &&
+       getenv("RWA_FBFETCHPROBE") != NULL) {
+      static time_t bgprobe_sec;
+      static unsigned bgprobe_in_sec, bgprobe_total;
+      static char bgprobe_seen[6][64];
+      static unsigned bgprobe_seen_n;
+      time_t now_bg = time(NULL);
+      unsigned bx = 0, by = 0, bw = 0, bh = 0;
+      bool box_ok = rwa_fbprobe_box(draw, vst, w, h, &bx, &by, &bw, &bh);
+      const char *btag = getenv("RWA_DRAW_TAG");
+      unsigned area_pct = 0;
+      bool want = false;
+
+      if (btag == NULL)
+         btag = "-";
+      if (now_bg != bgprobe_sec) {
+         bgprobe_sec = now_bg;
+         bgprobe_in_sec = 0;
+         bgprobe_seen_n = 0;
+      }
+      if (box_ok)
+         area_pct = (unsigned) ((unsigned long long) bw * bh * 100 /
+                                ((unsigned long long) w * h));
+      if (box_ok && area_pct >= 30)
+         want = true;
+      else if (!box_ok && bgprobe_seen_n < 6) {
+         unsigned k;
+
+         for (k = 0; k < bgprobe_seen_n; k++)
+            if (strncmp(bgprobe_seen[k], btag, sizeof(bgprobe_seen[0])) == 0)
+               break;
+         if (k == bgprobe_seen_n) {
+            snprintf(bgprobe_seen[bgprobe_seen_n], sizeof(bgprobe_seen[0]), "%s", btag);
+            bgprobe_seen_n++;
+            want = true;
+         }
+      }
+      if (want && bgprobe_in_sec < 6 && bgprobe_total < 400) {
+         const struct rwa_color_blend *bgb =
+            render->shape.color_blend_count > 0 ? &render->shape.color_blend[0] : NULL;
+         const struct rwa_color_blend *bg1 =
+            render->shape.color_blend_count > 1 ? &render->shape.color_blend[1] : NULL;
+         char bgt[160] = "";
+         unsigned bgat = 0;
+
+         bgprobe_do = true;
+         bgprobe_tag = btag;
+         bgprobe_in_sec++;
+         bgprobe_total++;
+         for (unsigned t = 0; t < draw->fragment.texture_count && t < 4; t++) {
+            const struct rwa_texture *tx = draw->fragment.textures != NULL
+                                              ? draw->fragment.textures[t] : NULL;
+
+            if (tx == NULL)
+               continue;
+            bgat += snprintf(bgt + bgat, sizeof(bgt) - bgat, "%s%u:%ux%u/%u",
+                             bgat ? " " : "", t, tx->shape.width, tx->shape.height,
+                             (unsigned) tx->shape.pixel_format);
+            if (bgat >= sizeof(bgt))
+               bgat = sizeof(bgt) - 1;
+         }
+         fprintf(stderr, "air bgprobe: pid=%d %s rt %u wm %u/%u blend %u/%u fb %#x colors %u fmt %u/%u target %ux%u box %ux%u+%u+%u area %u%% clear %d entry %s%s%s\n",
+                 (int) getpid(), btag, w, bgb ? bgb->write_mask : 0,
+                 bg1 ? bg1->write_mask : 0, bgb ? bgb->blending_enabled : 0,
+                 bg1 ? bg1->blending_enabled : 0, render->finfo.fbfetch_targets,
+                 render->shape.color_count, render->shape.color_format[0],
+                 render->shape.color_count > 1 ? render->shape.color_format[1] : 0,
+                 w, h, bw, bh, bx, by, area_pct, draw->clear_color != NULL,
+                 render->finfo.entry_point ? render->finfo.entry_point : "-",
+                 bgt[0] ? ", tex " : "", bgt);
+         rwa_fbprobe_read(draw, vst, w, h, btag, "bgpre");
+      }
+   }
    /* (gl1161) save the target region before an fb&1 draw for firstred pre/post */
    if (draw->color_count > 0 && draw->color[0] != NULL &&
        getenv("RWA_FBFETCHPROBE") != NULL &&
@@ -9346,6 +9432,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          rwa_fbprobe_read(draw, vst, w, h, fbptag, "post");
       }
    }
+   /* (gl1170) RWA_BGPROBE post-draw read: what the full-screen draw wrote. */
+   if (bgprobe_do && rc == 0)
+      rwa_fbprobe_read(draw, vst, w, h, bgprobe_tag, "bgpost");
 
    /* (gl1160) RWA_FETCHZERO: the first draw whose output carries pure red.
     * Only a framebuffer-fetch draw that reads rt0 can be rewritten red. */
