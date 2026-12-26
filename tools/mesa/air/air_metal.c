@@ -8063,8 +8063,9 @@ static void
 rwa_fbprobe_print_fr(const char *what, const char *tag, const struct rwa_fbprobe_fr *st,
                      unsigned bx, unsigned by, unsigned bw, unsigned bh, bool box_ok)
 {
-   fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu nz %llu/%llu\n",
-           what, (int) getpid(), tag, st->fbt, box_ok ? bw : 0, box_ok ? bh : 0,
+   fprintf(stderr, "air fbprobe %s: pid=%d %s rt%u tgt %ux%u box %ux%u+%u+%u sample %ux%u+%u+%u: mean b %llu g %llu r %llu a %llu mina %u maxa %u zero %llu low %llu opa %llu red %llu purered %llu mag %llu pmag %llu nz %llu/%llu\n",
+           what, (int) getpid(), tag, st->fbt, st->tw, st->th,
+           box_ok ? bw : 0, box_ok ? bh : 0,
            box_ok ? bx : 0, box_ok ? by : 0, st->sw, st->sh, st->sx, st->sy,
            st->sb / st->npix, st->sg / st->npix, st->sr / st->npix,
            st->sa / st->npix, st->mina, st->maxa, st->zero, st->low,
@@ -8102,9 +8103,16 @@ rwa_fbprobe_firstred(const struct rwa_draw *draw, const struct rwa_vertex_state 
    if (tag == NULL)
       tag = "-";
    rwa_fbprobe_firstred_sample(draw, vst, w, h, st, &bx, &by, &bw, &bh);
-   for (unsigned fbt = 0; fbt < 2; fbt++)
-      if (st[fbt].ok && st[fbt].pmag > 0)
-         hit = true;
+   for (unsigned fbt = 0; fbt < 2; fbt++) {
+      /* gl1163: only magenta this very draw created (pre had none).  A draw
+       * that already inherited magenta (e.g. TcimBdsoA2Xhf_Icir after the 64x64
+       * off-screen icon chain) is not the source. */
+      if (!st[fbt].ok || st[fbt].pmag == 0)
+         continue;
+      if (!rwa_fbpre_saved[fbt].ok || rwa_fbpre_saved[fbt].pmag != 0)
+         continue;
+      hit = true;
+   }
    if (!hit)
       return;
    rwa_fbpre_done = 1;
