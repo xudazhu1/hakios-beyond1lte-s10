@@ -1,0 +1,65 @@
+panfrost: drop forced preload alpha, reswizzle only AFBC preloads (gl1169)
+
+gl1170 showed that after gl1168's main-screen tag gate no pure magenta,
+purple or green marker remains while gl1167's forced preload alpha=1 is
+active: the preload texture read the right RGB but alpha 0.  On v7
+pan_preload_emit_textures applied panfrost_texture_afbc_reswizzle to every
+format that merely supports AFBC, including linear BGRA8 render targets
+(pfreswz: rt0 fmt 54->53 swz 2,1,0,3).  Restrict that reswizzle to AFBC
+resources so a linear BGRA8 RT is sampled through its native format, remove
+gl1167's forced alpha=1 so the real preload alpha is observed again, and
+print the plane modifier / afbc flag in pfpreload.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -571,18 +571,8 @@
+       nir_def *res = &tex->def;
+ 
+       if (key->surfaces[i].loc >= FRAG_RESULT_DATA0) {
+-         /* gl1167: RWA_FBFETCHPROBE: force the preload shader's rt0 colour
+-          * output alpha to 1, so the following draw's LD_TILE can tell whether
+-          * the preload value reached the tile buffer (the gl1166 log still
+-          * fetched four zero channels). */
+-         if (i == 0 && key->surfaces[i].loc == FRAG_RESULT_DATA0 &&
+-             key->surfaces[i].type == nir_type_float32 &&
+-             getenv("RWA_FBFETCHPROBE") != NULL) {
+-            res = nir_vec4(&b, nir_channel(&b, res, 0),
+-                           nir_channel(&b, res, 1),
+-                           nir_channel(&b, res, 2),
+-                           nir_imm_float(&b, 1.0f));
+-         }
++         /* gl1169: gl1167's forced alpha=1 is removed; the preload shader
++          * writes the sampled colour unchanged again. */
+          nir_store_output(
+             &b, res, nir_imm_int(&b, 0), .base = active_count,
+             .src_type = key->surfaces[i].type,
+@@ -994,8 +984,12 @@
+          if (fb->rts[i].preload) {
+             const struct pan_image_view *view = fb->rts[i].view;
+ #if PAN_ARCH == 7
+-            /* v7 requires AFBC reswizzle. */
+-            if (!panfrost_format_is_yuv(view->format) &&
++            /* v7 requires AFBC reswizzle, only for AFBC resources.  A linear
++             * BGRA8 RT keeps its format: reswizzling it to R8G8B8A8 + (2,1,0,3)
++             * made the preload texture sample alpha 0 (gl1169). */
++            if (view->planes[0] != NULL &&
++                drm_is_afbc(view->planes[0]->layout.modifier) &&
++                !panfrost_format_is_yuv(view->format) &&
+                 panfrost_format_supports_afbc(PAN_ARCH, view->format)) {
+                struct pan_image_view *pview = &patched_views[patched_count++];
+                unsigned ofmt = (unsigned) view->format;
+@@ -1182,10 +1176,12 @@
+             if (!fb->rts[i].preload || v == NULL)
+                continue;
+             fprintf(stderr,
+-                    "pfpreload: pid=%d tag=%s rt%u fmt=%u swz=%u,%u,%u,%u samples=%u plane=%d\n",
++                    "pfpreload: pid=%d tag=%s rt%u fmt=%u swz=%u,%u,%u,%u samples=%u plane=%d mod=0x%llx afbc=%d\n",
+                     (int) getpid(), tag, i, (unsigned) v->format,
+                     v->swizzle[0], v->swizzle[1], v->swizzle[2], v->swizzle[3],
+-                    v->nr_samples, v->planes[0] != NULL);
++                    v->nr_samples, v->planes[0] != NULL,
++                    v->planes[0] ? (unsigned long long) v->planes[0]->layout.modifier : 0,
++                    v->planes[0] && drm_is_afbc(v->planes[0]->layout.modifier));
+          }
+       }
+    }
