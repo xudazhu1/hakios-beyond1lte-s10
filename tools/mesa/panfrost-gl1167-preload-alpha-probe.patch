@@ -1,0 +1,35 @@
+panfrost: force preload shader rt0 output alpha to 1 (gl1167)
+
+gl1166's pfmode/pffbd log showed the pre-frame shader is requested
+(mode0=2 INTERSECT, frame_shader_dcds non-zero) yet LD_TILE still reads
+four zero channels.  With RWA_FBFETCHPROBE on, make the preload shader
+store the sampled rt0 colour with alpha forced to 1.  If the following
+draw then stops fetching alpha 0 (firstprobe post has no pure magenta),
+the preload shader ran and reached the tile buffer and the fault is in
+the preload texture read; if it still fetches all zero, the preload
+never ran or never landed in the tile.
+
+Only affects the rt0 float32 colour preload output while RWA_FBFETCHPROBE
+is set.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -571,6 +571,18 @@
+       nir_def *res = &tex->def;
+ 
+       if (key->surfaces[i].loc >= FRAG_RESULT_DATA0) {
++         /* gl1167: RWA_FBFETCHPROBE: force the preload shader's rt0 colour
++          * output alpha to 1, so the following draw's LD_TILE can tell whether
++          * the preload value reached the tile buffer (the gl1166 log still
++          * fetched four zero channels). */
++         if (i == 0 && key->surfaces[i].loc == FRAG_RESULT_DATA0 &&
++             key->surfaces[i].type == nir_type_float32 &&
++             getenv("RWA_FBFETCHPROBE") != NULL) {
++            res = nir_vec4(&b, nir_channel(&b, res, 0),
++                           nir_channel(&b, res, 1),
++                           nir_channel(&b, res, 2),
++                           nir_imm_float(&b, 1.0f));
++         }
+          nir_store_output(
+             &b, res, nir_imm_int(&b, 0), .base = active_count,
+             .src_type = key->surfaces[i].type,
