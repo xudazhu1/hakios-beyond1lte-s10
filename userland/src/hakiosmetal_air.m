@@ -4138,6 +4138,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		static uint32_t (*surface_fourcc)(void *);
 		static void *(*base_of)(void *);
 		static void *(*base_of_plane)(void *, size_t);
+		static size_t (*plane_count_of)(void *);
+		static size_t (*row_bytes_of_plane)(void *, size_t);
 		uint32_t id = surface_id(s);
 		size_t row = surface_row_bytes(s);
 		unsigned offset = 0;
@@ -4150,6 +4152,28 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			base_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
 			base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT,
 									 "IOSurfaceGetBaseAddressOfPlane");
+			plane_count_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+			row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
+									      "IOSurfaceGetBytesPerRowOfPlane");
+		}
+		/* (gl1235) Multi-planar surfaces (including 'y420' I420 and '420v'/'420f'):
+		 * always fetch per-plane row stride and byte offset, even for plane 0. */
+		if (plane_count_of != NULL && plane_count_of(s) > 0) {
+			if (row_bytes_of_plane != NULL) {
+				size_t prow = row_bytes_of_plane(s, (size_t)p);
+				if (prow != 0)
+					row = prow;
+			}
+			if (base_of_plane != NULL && base_of != NULL) {
+				void *surface_base = base_of(s);
+				void *plane_base = base_of_plane(s, (size_t)p);
+
+				if (plane_base != NULL && surface_base != NULL &&
+				    (uintptr_t)plane_base >= (uintptr_t)surface_base) {
+					offset = (unsigned)((uintptr_t)plane_base -
+							    (uintptr_t)surface_base);
+				}
+			}
 		}
 		if (surface_fourcc != NULL) {
 			fourcc = surface_fourcc(s);
@@ -4254,10 +4278,17 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		static void *(*base_of_plane)(void *, size_t);
 		static size_t (*row_bytes_of)(void *);
 		static size_t (*row_bytes_of_plane)(void *, size_t);
+		static size_t (*plane_count_of)(void *);
+		static int (*lock_fn)(void *, uint32_t, uint32_t *);
+		static int (*unlock_fn)(void *, uint32_t, uint32_t *);
 		void *base = NULL;
 		size_t row = 0;
+		size_t pcount = 0;
+		int locked = 0;
+		char import_why[256];
 		unsigned sid = imported_surface;
 
+		snprintf(import_why, sizeof(import_why), "%s", why);
 		if (sid == 0 && surface_id != NULL)
 			sid = surface_id(s);
 		if (base_of == NULL) {
@@ -4267,8 +4298,15 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			row_bytes_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
 			row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
 									      "IOSurfaceGetBytesPerRowOfPlane");
+			plane_count_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+			lock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+			unlock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
 		}
-		if (p != 0 && base_of_plane != NULL && row_bytes_of_plane != NULL) {
+		if (plane_count_of != NULL)
+			pcount = plane_count_of(s);
+		if (lock_fn != NULL && lock_fn(s, 1u /* kIOSurfaceLockReadOnly */, NULL) == 0)
+			locked = 1;
+		if ((pcount > 0 || p != 0) && base_of_plane != NULL && row_bytes_of_plane != NULL) {
 			base = base_of_plane(s, p);
 			row = row_bytes_of_plane(s, p);
 		} else if (base_of != NULL && row_bytes_of != NULL) {
@@ -4279,7 +4317,14 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		    mesa.texture_create != NULL && shape.type == 2 && shape.sample_count <= 1 &&
 		    shape.mip_levels <= 1 && shape.depth <= 1 && shape.array_length <= 1) {
 			struct rwa_texture *copy;
+			static unsigned planar_copy_log;
 
+			if (pcount > 0 && planar_copy_log++ < 3) {
+				rw_print("surface_copy fallback: fourcc '%c%c%c%c' p=%u %ux%u row=%zu (from_surface: %s)\n",
+					 (char)(diag_fcc >> 24), (char)(diag_fcc >> 16),
+					 (char)(diag_fcc >> 8), (char)diag_fcc,
+					 (unsigned)p, shape.width, shape.height, row, import_why);
+			}
 			/* an earlier private copy over this surface must land in the
 			 * IOSurface before we read its pixels */
 			diag_path = "surface_copy";
@@ -4306,6 +4351,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				}
 			}
 		}
+		if (locked && unlock_fn != NULL)
+			unlock_fn(s, 1u, NULL);
 		if (texture == NULL) {
 			RW_AGAIN("no drawable: %s\n", why);
 			rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
