@@ -3240,7 +3240,14 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * "refused by name" discipline unobservable from a boot: one pipeline
 		 * specification was declined 80 times over 42 lives of backboardd before the
 		 * vertex layout existed, and that number had to be counted by hand. */
-		RW_AGAIN("this render pipeline is refused: %s\n", why);
+		static unsigned render_refused_log;
+
+		if (render_refused_log < 24 || (render_refused_log & (render_refused_log - 1)) == 0) {
+			rw_print("this render pipeline is refused (%s / %s): %s\n",
+				 vert_entry != NULL ? vert_entry : "(generated)",
+				 frag_entry != NULL ? frag_entry : "(none)", why);
+		}
+		render_refused_log++;
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	{
@@ -3883,10 +3890,18 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 	char why[512] = { 0 };
 	struct rwa_compute_info info = { 0 };
+	const char *comp_entry = [function name] != nil ? [[function name] UTF8String] : NULL;
 	struct rwa_compute *compute = mesa.compute_create(_mesa, [air bytes], [air length],
-							  [[function name] UTF8String], &info,
+							  comp_entry, &info,
 							  why, sizeof(why));
 	if (compute == NULL) {
+		static unsigned compute_refused_log;
+
+		if (compute_refused_log < 24 || (compute_refused_log & (compute_refused_log - 1)) == 0) {
+			rw_print("this compute pipeline is refused (%s): %s\n",
+				 comp_entry != NULL ? comp_entry : "(none)", why);
+		}
+		compute_refused_log++;
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];

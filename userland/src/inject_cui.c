@@ -423,7 +423,10 @@ metal_log_to_console(void)
 	const char *setting;
 	int console;
 
-	if (getprogname() == NULL || strcmp(getprogname(), "bili-universal") != 0) {
+	const char *prog = getprogname();
+
+	/* gl1232: also route Aweme stdout to /dev/console for Metal driver logs */
+	if (prog == NULL || (strcmp(prog, "bili-universal") != 0 && strcmp(prog, "Aweme") != 0)) {
 		return;
 	}
 	setting = getenv("HAKIOS_METAL_LOG");
