@@ -4920,6 +4920,13 @@ app_glBindTexture(void *context, GLenum target, GLuint texture)
 		e->bound[e->unit] = texture;
 		if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
 			image->used = e->frames + 1;
+			if (!image->shared && !image->target &&
+			    IOSurfaceGetSeed(image->surface) != image->seed) {
+				surface_to_texture(e, image);
+				e->image_counts.refills++;
+				e->image_counts.refill_bytes +=
+				    IOSurfaceGetBytesPerRow(image->surface) * (size_t)image->height;
+			}
 		}
 	}
 	EAGL_LEAVE(context, 0x30);

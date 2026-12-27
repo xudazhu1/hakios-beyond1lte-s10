@@ -1215,10 +1215,17 @@ struct gem_close { uint32_t handle, pad; };
 	void *_surfaceCopyBase;
 	size_t _surfaceCopyRow;
 	BOOL _surfaceCopyDirty;
+	/* (gl1225) Biplanar 420f/420v IOSurface converted on CPU to a private BGRA
+	 * texture: track IOSurface seed so pooled video/camera surfaces refresh on
+	 * every new frame even when CoreAnimation caches the MTLTexture. */
+	int _yuvRange;             /* -1: not a converted YUV copy; 0: 420f, 1: 420v */
+	uint32_t _yuvSeed;
 }
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
 - (BOOL)hakiosIsSurfaceCopy;
 - (void)hakiosMarkSurfaceDirty;
+- (void)hakiosSetYUVRange:(int)range seed:(uint32_t)seed;
+- (void)hakiosRefreshYUVIfNeeded;
 - (unsigned)hakiosSurfaceID;
 - (void)hakiosSetSurfaceID:(unsigned)surface;
 /* (hakios, metal 143) -iosurface and -iosurfacePlane answer the surface this texture was asked for.
@@ -1624,41 +1631,49 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
  * (R = Y, G = B = 0).  420f uses BT.601 full range (what CA's ycbcr_matrix0
  * uses), 420v BT.601 video range.
  */
-static struct rwa_texture *
-rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
-		   const struct rwa_texture_shape *shape, int video_range,
-		   char *why, size_t why_size)
+static int
+rwa_yuv420_upload_to_texture(struct rwa_texture *tex, void *s,
+			     unsigned w, unsigned h, int video_range,
+			     uint32_t *seed_out, char *why, size_t why_size)
 {
-	void *(*base_of_plane)(void *, size_t) =
-	    (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
-	size_t (*row_of_plane)(void *, size_t) =
-	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
-	size_t (*w_of_plane)(void *, size_t) =
-	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
-	size_t (*h_of_plane)(void *, size_t) =
-	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+	static void *(*base_of_plane)(void *, size_t);
+	static size_t (*row_of_plane)(void *, size_t);
+	static size_t (*w_of_plane)(void *, size_t);
+	static size_t (*h_of_plane)(void *, size_t);
+	static int (*lock_fn)(void *, uint32_t, uint32_t *);
+	static int (*unlock_fn)(void *, uint32_t, uint32_t *);
 	const unsigned char *yp, *cp;
 	size_t yr, cr;
-	unsigned w, h, cw, ch, x, y;
+	unsigned cw, ch, x, y;
 	unsigned char *buf;
 	size_t outrow;
-	struct rwa_texture_shape cs;
-	struct rwa_texture *tex;
 	unsigned origin[3] = { 0, 0, 0 };
 	unsigned size[3];
-	double m[4];
+	uint32_t seed = 0;
+	int locked = 0;
+	int rc;
 
-	if (dev == NULL || s == NULL || shape == NULL || mesa.texture_create == NULL ||
-	    mesa.texture_write == NULL || base_of_plane == NULL || row_of_plane == NULL) {
-		snprintf(why, why_size, "yuv420: surface plane accessors or texture calls missing");
-		return NULL;
+	if (base_of_plane == NULL) {
+		base_of_plane = (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		row_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		w_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+		h_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+		lock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+		unlock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
 	}
-	w = shape->width;
-	h = shape->height;
+	if (tex == NULL || s == NULL || mesa.texture_write == NULL ||
+	    base_of_plane == NULL || row_of_plane == NULL) {
+		if (why != NULL && why_size > 0)
+			snprintf(why, why_size, "yuv420: surface plane accessors or texture calls missing");
+		return -1;
+	}
 	if (w == 0 || h == 0 || w > 8192 || h > 8192) {
-		snprintf(why, why_size, "yuv420: unsupported size %ux%u", w, h);
-		return NULL;
+		if (why != NULL && why_size > 0)
+			snprintf(why, why_size, "yuv420: unsupported size %ux%u", w, h);
+		return -1;
 	}
+	if (lock_fn != NULL && lock_fn(s, 1u /* kIOSurfaceLockReadOnly */, &seed) == 0)
+		locked = 1;
 	yp = base_of_plane(s, 0);
 	cp = base_of_plane(s, 1);
 	yr = row_of_plane(s, 0);
@@ -1666,15 +1681,21 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	cw = w_of_plane != NULL ? (unsigned) w_of_plane(s, 1) : (w + 1) / 2;
 	ch = h_of_plane != NULL ? (unsigned) h_of_plane(s, 1) : (h + 1) / 2;
 	if (yp == NULL || cp == NULL || yr == 0 || cr == 0 || cw == 0 || ch == 0) {
-		snprintf(why, why_size, "yuv420: plane 0/1 not readable (y %p/%zu c %p/%zu %ux%u)",
-			 (const void *) yp, yr, (const void *) cp, cr, cw, ch);
-		return NULL;
+		if (locked && unlock_fn != NULL)
+			unlock_fn(s, 1u, NULL);
+		if (why != NULL && why_size > 0)
+			snprintf(why, why_size, "yuv420: plane 0/1 not readable (y %p/%zu c %p/%zu %ux%u)",
+				 (const void *) yp, yr, (const void *) cp, cr, cw, ch);
+		return -1;
 	}
 	outrow = (size_t) w * 4;
 	buf = (unsigned char *) malloc(outrow * h);
 	if (buf == NULL) {
-		snprintf(why, why_size, "yuv420: out of memory for %ux%u BGRA", w, h);
-		return NULL;
+		if (locked && unlock_fn != NULL)
+			unlock_fn(s, 1u, NULL);
+		if (why != NULL && why_size > 0)
+			snprintf(why, why_size, "yuv420: out of memory for %ux%u BGRA", w, h);
+		return -1;
 	}
 	for (y = 0; y < h; y++) {
 		const unsigned char *yrow = yp + (size_t) y * yr;
@@ -1711,12 +1732,29 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 			out[x * 4 + 3] = 255;
 		}
 	}
-	if (rwa_pixel_means(80, buf, outrow, w, h, m)) {
-		static unsigned told;
+	if (locked && unlock_fn != NULL)
+		unlock_fn(s, 1u, NULL);
+	size[0] = w;
+	size[1] = h;
+	size[2] = 1;
+	rc = mesa.texture_write(tex, 0, 0, origin, size, buf, outrow, why, why_size);
+	free(buf);
+	if (rc == 0 && seed_out != NULL)
+		*seed_out = seed;
+	return rc;
+}
 
-		if (told++ < 8)
-			rw_print("yuv420 -> bgra: IOSurface %p %s %ux%u cpu mean b %.1f g %.1f r %.1f a %.1f\n",
-				 s, video_range ? "420v" : "420f", w, h, m[2], m[1], m[0], m[3]);
+static struct rwa_texture *
+rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
+		   const struct rwa_texture_shape *shape, int video_range,
+		   uint32_t *seed_out, char *why, size_t why_size)
+{
+	struct rwa_texture_shape cs;
+	struct rwa_texture *tex;
+
+	if (dev == NULL || s == NULL || shape == NULL || mesa.texture_create == NULL) {
+		snprintf(why, why_size, "yuv420: device or texture_create missing");
+		return NULL;
 	}
 	cs = *shape;
 	cs.pixel_format = 80;       /* BGRA8Unorm */
@@ -1726,19 +1764,13 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	cs.mip_levels = 1;
 	cs.sample_count = 1;
 	tex = mesa.texture_create(dev, &cs, why, why_size);
-	if (tex == NULL) {
-		free(buf);
+	if (tex == NULL)
 		return NULL;
-	}
-	size[0] = w;
-	size[1] = h;
-	size[2] = 1;
-	if (mesa.texture_write(tex, 0, 0, origin, size, buf, outrow, why, why_size) != 0) {
-		free(buf);
+	if (rwa_yuv420_upload_to_texture(tex, s, shape->width, shape->height,
+					 video_range, seed_out, why, why_size) != 0) {
 		mesa.texture_destroy(tex);
 		return NULL;
 	}
-	free(buf);
 	return tex;
 }
 
@@ -4056,6 +4088,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
 	uint32_t imported_surface = 0;
+	int converted_yuv_range = -1;
+	uint32_t converted_yuv_seed = 0;
 	/* (gl1200 diagnostic, temporary) */
 	uint32_t diag_fcc = 0;
 	unsigned diag_orig_fmt = (unsigned)[d pixelFormat];
@@ -4162,14 +4196,17 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			}
 		}
 		if (yuv_range >= 0 && p == 0) {
+			uint32_t yuv_seed = 0;
 			struct rwa_texture *rgb = rwa_yuv420_to_bgra(_mesa, s, &shape,
-								     yuv_range == 1, why,
-								     sizeof(why));
+								     yuv_range == 1, &yuv_seed,
+								     why, sizeof(why));
 			if (rgb != NULL) {
 				texture = rgb;
 				shape.pixel_format = 80;
 				diag_path = "yuv_to_bgra";
 				converted_yuv = YES;
+				converted_yuv_range = yuv_range;
+				converted_yuv_seed = yuv_seed;
 			}
 		}
 		if (!converted_yuv)
@@ -4271,6 +4308,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	/* (hakios, metal 143) and the surface itself, for -iosurface and -iosurfacePlane: a copied
 	 * read-only surface is still the surface CoreAnimation asked this texture to be over. */
 	[made hakiosSetSurface:s plane:p];
+	if (converted_yuv_range >= 0)
+		[made hakiosSetYUVRange:converted_yuv_range seed:converted_yuv_seed];
 	if (surface_copy_back)
 		[made hakiosSetSurfaceCopyBase:surface_copy_base row:surface_copy_row];
 	rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
@@ -4774,6 +4813,35 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	_surfaceCopyDirty = YES;
 	rwa_surface_copy_mark(self);
 }
+- (void)hakiosSetYUVRange:(int)range seed:(uint32_t)seed
+{
+	if (range < 0 || _surface == NULL)
+		return;
+	if (_yuvRange < 0)
+		CFRetain((CFTypeRef)_surface);
+	_yuvRange = range;
+	_yuvSeed = seed;
+}
+- (void)hakiosRefreshYUVIfNeeded
+{
+	static uint32_t (*get_seed)(void *);
+	uint32_t now_seed;
+	char why[128] = { 0 };
+
+	if (_yuvRange < 0 || _surface == NULL || _texture == NULL)
+		return;
+	if (get_seed == NULL)
+		get_seed = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
+	if (get_seed == NULL)
+		return;
+	now_seed = get_seed(_surface);
+	if (now_seed == _yuvSeed)
+		return;
+	if (rwa_yuv420_upload_to_texture(_texture, _surface, _shape.width, _shape.height,
+					 _yuvRange == 1, &now_seed, why, sizeof(why)) == 0) {
+		_yuvSeed = now_seed;
+	}
+}
 
 + (void)load
 {
@@ -4809,6 +4877,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	_owner = device;
 	_texture = texture;
 	_shape = *shape;
+	_yuvRange = -1;
 	return self;
 }
 
@@ -4818,6 +4887,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	AP_TIME_START_DESTROY();
 	if (_surfaceCopy)
 		rwa_surface_copy_unregister(self);
+	if (_yuvRange >= 0 && _surface != NULL) {
+		CFRelease((CFTypeRef)_surface);
+		_surface = NULL;
+		_yuvRange = -1;
+	}
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
 	}
@@ -6128,6 +6202,7 @@ enum {
 			}
 		}
 		for (unsigned i = 0; i < work->textureCount; i++) {
+			[work->textures[i] hakiosRefreshYUVIfNeeded];
 			textures[i] = [work->textures[i] mesaTexture];
 		}
 		for (unsigned i = 0; i < work->samplerCount; i++) {
@@ -6600,6 +6675,7 @@ done:
 		}
 	}
 	for (unsigned i = 0; i < work->textureCount; i++) {
+		[work->textures[i] hakiosRefreshYUVIfNeeded];
 		fragment_textures[i] = [work->textures[i] mesaTexture];
 	}
 	for (unsigned i = 0; i < work->samplerCount; i++) {
@@ -9554,6 +9630,7 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 				    (unsigned) dstOrigin.z + z };
 		unsigned sz[3] = { w, h, 1 };
 
+		[src hakiosRefreshYUVIfNeeded];
 		if (mesa.texture_read([src mesaTexture], (unsigned) srcLevel, (unsigned) srcSlice,
 				      so, sz, tmp, 0, why, sizeof(why)) != 0) {
 			RW_ONCE("blit %s: reading the source refused: %s\n", what, why);
@@ -9653,6 +9730,7 @@ rwa_blit_tex_buf(HakiosMetalWork *w)
 				    (unsigned) w->blitSrcOrigin.z + z };
 		unsigned sz[3] = { width, height, 1 };
 
+		[s hakiosRefreshYUVIfNeeded];
 		if (mesa.texture_read([s mesaTexture], (unsigned) w->blitSrcLevel,
 				      (unsigned) w->blitSrcSlice, org, sz,
 				      base + (size_t) z * image, row, why, sizeof(why)) != 0) {

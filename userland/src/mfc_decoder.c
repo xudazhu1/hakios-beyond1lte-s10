@@ -209,6 +209,9 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 	}
 	CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(format);
 
+	if (size.width < 320 || size.height < 320) {
+		return ERR_COULD_NOT_FIND;
+	}
 	d->width = size.width;
 	d->height = size.height;
 	d->zc = true;                   /* (if the kernel has mfc_zc=1; it says) */
