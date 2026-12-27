@@ -1541,33 +1541,29 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 		    const char *path, int ok, const char *why)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static struct { void *s; unsigned p; } told[256];
 	static char keys[128][128];
-	static unsigned ntold, nkeys;
-	unsigned i;
+	static unsigned nkeys, all_calls, big_calls;
+	unsigned i, call_no = 0, big_no = 0;
 	char mean[220] = "";
 	char key[128];
 	char line[900];
-	int shape_new = 0;
+	int shape_new = 0, big_now = 0;
 
 	if (s == NULL)
 		return;
 	snprintf(key, sizeof(key), "%08x/%u/%u/%u/%u/%u/%s", fourcc, p, width, height,
 		 orig_fmt, shape_fmt, path != NULL ? path : "-");
 	pthread_mutex_lock(&lock);
-	for (i = 0; i < ntold; i++) {
-		if (told[i].s == s && told[i].p == p) {
-			pthread_mutex_unlock(&lock);
-			return;
-		}
+	all_calls++;
+	call_no = all_calls;
+	if (width >= 640 || height >= 360 || fourcc == 0x34323066u || fourcc == 0x34323076u) {
+		big_calls++;
+		big_no = big_calls;
+		if (big_no <= 40 || (big_no % 120) == 0)
+			big_now = 1;
 	}
-	if (ntold == 256) {
-		pthread_mutex_unlock(&lock);
-		return;
-	}
-	told[ntold].s = s;
-	told[ntold].p = p;
-	ntold++;
+	if ((call_no % 480) == 0)
+		big_now = 1;
 	for (i = 0; i < nkeys; i++)
 		if (strcmp(keys[i], key) == 0)
 			break;
@@ -1577,6 +1573,11 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 		shape_new = 1;
 	}
 	pthread_mutex_unlock(&lock);
+	if (big_now)
+		rw_print("surface call #%u (big #%u): IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s\n",
+			 call_no, big_no, s, p, (char)(fourcc >> 24), (char)(fourcc >> 16),
+			 (char)(fourcc >> 8), (char)fourcc, width, height, orig_fmt,
+			 shape_fmt, path != NULL ? path : "-", ok ? "ok" : "failed");
 	if (!shape_new)
 		return;
 	{

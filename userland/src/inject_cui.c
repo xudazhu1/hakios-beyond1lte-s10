@@ -5,9 +5,14 @@
  * and WebKit do not switch to 10-bit surfaces.
  * Address verified on iOS 16.5 (20F66) dyld_shared_cache_arm64.
  */
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -77,11 +82,40 @@ try_hook(void)
 	hooked = 1;
 }
 
+static int
+app_probe_loaded(const char *path)
+{
+	void *h = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
+	int yes = h != NULL;
+
+	if (h != NULL) {
+		dlclose(h);
+	}
+	return yes;
+}
+
 static void
 image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
-	(void)mh;
+	/* (gl1204 diagnostic, temporary: which graphics libraries an app loads) */
+	static const char *const watched[] = {
+		"/Metal.framework/", "/OpenGLES.framework/", "/QuartzCore.framework/",
+		"libhakios.gl.dylib", "libhakiosair.dylib"
+	};
+	static unsigned said[sizeof(watched) / sizeof(watched[0])];
+	Dl_info info;
+
 	(void)vmaddr_slide;
+	if (dladdr((const void *)mh, &info) != 0 && info.dli_fname != NULL) {
+		for (unsigned i = 0; i < sizeof(watched) / sizeof(watched[0]); i++) {
+			if (!said[i] && strstr(info.dli_fname, watched[i]) != NULL) {
+				said[i] = 1;
+				dprintf(2, "hakios-cui[%d %s]: loaded %s\n", (int)getpid(), getprogname(),
+				    info.dli_fname);
+				break;
+			}
+		}
+	}
 	if (!hooked) {
 		try_hook();
 	}
@@ -93,8 +127,13 @@ hakios_cui_init(void)
 {
 	size_t length = 0;
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+	dprintf(2, "hakios-cui[%d %s]: app probe metal=%d gles=%d quartz=%d ourgl=%d air=%d\n",
+	    (int)getpid(), getprogname(),
+	    app_probe_loaded("/System/Library/Frameworks/Metal.framework/Metal"),
+	    app_probe_loaded("/System/Library/Frameworks/OpenGLES.framework/OpenGLES"),
+	    app_probe_loaded("/System/Library/Frameworks/QuartzCore.framework/QuartzCore"),
+	    app_probe_loaded("/redwood/lib/libhakios.gl.dylib"),
+	    app_probe_loaded("/redwood/lib/libhakiosair.dylib"));
 	try_hook();
-	if (!hooked) {
-		_dyld_register_func_for_add_image(image_added);
-	}
+	_dyld_register_func_for_add_image(image_added);
 }
