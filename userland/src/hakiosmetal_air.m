@@ -1470,6 +1470,89 @@ rwa_surface_copy_sync_id(unsigned sid)
 	}
 }
 
+/*
+ * (gl1200 diagnostic, temporary) One line the first time a YCbCr or non-zero
+ * plane IOSurface is imported: the FourCC, plane, requested and mapped pixel
+ * formats, geometry, which import path produced the texture and, when the
+ * CPU mapping is readable, the plane's sampled byte means (so a red snapshot
+ * can be told apart from a red sample of a normal plane).
+ */
+static void
+rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
+		    unsigned shape_fmt, unsigned width, unsigned height,
+		    const char *path, int ok, const char *why)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static struct { void *s; unsigned p; } told[32];
+	static unsigned ntold;
+	unsigned i;
+	char mean[160] = "";
+	char line[720];
+
+	if (s == NULL ||
+	    (fourcc != 0x34323066u && fourcc != 0x34323076u && p == 0 && orig_fmt < 500))
+		return;
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < ntold; i++) {
+		if (told[i].s == s && told[i].p == p) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	}
+	if (ntold == 32) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	told[ntold].s = s;
+	told[ntold].p = p;
+	ntold++;
+	pthread_mutex_unlock(&lock);
+	{
+		void *(*base_of_plane)(void *, size_t) =
+		    (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+		size_t (*row_of_plane)(void *, size_t) =
+		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+		size_t (*w_of_plane)(void *, size_t) =
+		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+		size_t (*h_of_plane)(void *, size_t) =
+		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+		unsigned char *pb = base_of_plane != NULL ? base_of_plane(s, p) : NULL;
+		size_t row = row_of_plane != NULL ? row_of_plane(s, p) : 0;
+		unsigned pw = w_of_plane != NULL ? (unsigned) w_of_plane(s, p) : 0;
+		unsigned ph = h_of_plane != NULL ? (unsigned) h_of_plane(s, p) : 0;
+		unsigned bpp = shape_fmt == 30 ? 2 : 1;
+
+		if (pb != NULL && row > 0 && pw > 0 && ph > 0) {
+			unsigned long long sum[2] = { 0, 0 }, cnt = 0;
+			unsigned stepx = pw > 32 ? pw / 32 : 1;
+			unsigned stepy = ph > 32 ? ph / 32 : 1;
+			unsigned yy, xx;
+
+			for (yy = 0; yy < ph; yy += stepy) {
+				for (xx = 0; xx < pw; xx += stepx) {
+					unsigned char *q = pb + (size_t) yy * row + (size_t) xx * bpp;
+
+					sum[0] += q[0];
+					if (bpp == 2)
+						sum[1] += q[1];
+					cnt++;
+				}
+			}
+			snprintf(mean, sizeof(mean), " cpu mean r %.1f g %.1f bytes %llu",
+				 cnt ? (double) sum[0] / cnt : 0.0,
+				 (double) sum[1] / cnt, cnt);
+		}
+	}
+	snprintf(line, sizeof(line),
+		 "surface import: IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s%s%s%s\n",
+		 s, p, (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
+		 (char)fourcc, width, height, orig_fmt, shape_fmt, path,
+		 ok ? "ok" : "failed",
+		 (why != NULL && why[0] != 0) ? " why: " : "",
+		 (why != NULL && why[0] != 0) ? why : "", mean);
+	rw_print("%s", line);
+}
+
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -2430,6 +2513,31 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 		if (frag != nil && rwa_ca_variants[frag] != nil) {
 			chosen = vertex ? rwa_ca_frag_vert[frag] : frag;
 			variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+		}
+	}
+	/*
+	 * (gl1200 diagnostic, temporary) Which module the YCbCr (SplashBoard
+	 * snapshot) pipelines end up with: the requested label, the variant
+	 * chosen or own when no exact variant exists.
+	 */
+	if (!vertex && pipeline != nil &&
+	    ([pipeline rangeOfString:@"Iybr"].location != NSNotFound ||
+	     [pipeline rangeOfString:@"Iyuv"].location != NSNotFound ||
+	     [pipeline rangeOfString:@"Iy3p"].location != NSNotFound)) {
+		static dispatch_once_t yuv_once;
+		static NSMutableSet *yuv_told;
+
+		dispatch_once(&yuv_once, ^{
+			yuv_told = [[NSMutableSet alloc] init];
+		});
+		@synchronized (yuv_told) {
+			if ([yuv_told count] < 16 && ![yuv_told containsObject:pipeline]) {
+				[yuv_told addObject:pipeline];
+				rw_print("yuv pipeline: %s label %s -> %s\n",
+				         [pipeline UTF8String],
+				         label != nil ? [label UTF8String] : "-",
+				         variant != nil && chosen != nil ? [chosen UTF8String] : "own");
+			}
 		}
 	}
 	if (!vertex)
@@ -3641,6 +3749,18 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	shape.sample_count = (unsigned)[d sampleCount];
 	shape.usage = (unsigned)[d usage];
 	uint32_t imported_surface = 0;
+	/* (gl1200 diagnostic, temporary) */
+	uint32_t diag_fcc = 0;
+	unsigned diag_orig_fmt = (unsigned)[d pixelFormat];
+	const char *diag_path = "refused";
+	{
+		static uint32_t (*diag_fourcc)(void *);
+
+		if (diag_fourcc == NULL)
+			diag_fourcc = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+		if (diag_fourcc != NULL)
+			diag_fcc = diag_fourcc(s);
+	}
 
 	/*
 	 * (hakios) Without an Adreno the surface comes the other road: rwa_texture_from_surface takes its ID, the shim
@@ -3658,6 +3778,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 	if (_gpu == IO_OBJECT_NULL && mesa.texture_from_surface != NULL && surface_id != NULL &&
 	    surface_row_bytes != NULL) {
+		diag_path = "texture_from_surface";
 		static uint32_t (*surface_fourcc)(void *);
 		static void *(*base_of)(void *);
 		static void *(*base_of_plane)(void *, size_t);
@@ -3734,6 +3855,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 						    sizeof(why));
 		imported_surface = id;
 	} else {
+		diag_path = "rwd_texture_for_surface";
 		texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
 						  &took, why, sizeof(why));
 	}
@@ -3786,6 +3908,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 			/* an earlier private copy over this surface must land in the
 			 * IOSurface before we read its pixels */
+			diag_path = "surface_copy";
 			rwa_surface_copy_sync_id(sid);
 			copy = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 			if (copy != NULL) {
@@ -3811,6 +3934,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		}
 		if (texture == NULL) {
 			RW_AGAIN("no drawable: %s\n", why);
+			rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
+					    shape.pixel_format, shape.width, shape.height,
+					    diag_path, 0, why);
 			return nil;
 		}
 	}
@@ -3825,6 +3951,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	[made hakiosSetSurface:s plane:p];
 	if (surface_copy_back)
 		[made hakiosSetSurfaceCopyBase:surface_copy_base row:surface_copy_row];
+	rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
+			    shape.pixel_format, shape.width, shape.height,
+			    diag_path, 1, "");
 	AP_TIME_STOP_CREATE();
 	return made;
 }
