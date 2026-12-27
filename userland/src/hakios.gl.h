@@ -7,8 +7,11 @@
 
 struct hakios_gl;
 
-struct hakios_gl *hakios_gl_create(int version);              /* a context of OpenGL ES 2 or 3; NULL: none to be had */
+struct hakios_gl *hakios_gl_create(int version);              /* a context of OpenGL ES 1, 2 or 3; NULL: none to be had */
+struct hakios_gl *hakios_gl_create_shared(int version, struct hakios_gl *share);  /* ... sharing share's objects */
 int hakios_gl_make_current(struct hakios_gl *gl);             /* ... the calling thread's (NULL: none); 0 on failure */
+int hakios_gl_has_current(void);                               /* a context is the calling thread's now */
+int hakios_gl_is_current(const struct hakios_gl *gl);         /* ... and it is this one, by serial, not address */
 void hakios_gl_destroy(struct hakios_gl *gl);
 const char *hakios_gl_library(void);                           /* for the log */
 
@@ -19,6 +22,14 @@ const char *hakios_gl_library(void);                           /* for the log */
  * done; the texture is to be filled and read back with OpenGL ES calls.
  */
 int hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface);
+
+/*
+ * The picture of a renderbuffer of the current context copied by the GPU into a texture of it, turned
+ * over or not, with nothing of the context's state touched -- in any version of OpenGL ES (version 1
+ * has no glBlitFramebuffer). 0: not done (no such objects, or a library that cannot).
+ */
+int hakios_gl_copy(struct hakios_gl *gl, unsigned renderbuffer, unsigned texture, int flip);
+void hakios_gl_frame_done(void);
 /*
  * The frame just drawn into the surface's texture (hakios_gl_surface_texture) is shown by the host
  * itself, in a window of its own: 1 when it is (nothing to copy back for the display), 0 when the

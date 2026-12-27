@@ -515,6 +515,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhi.dylib src/inject_installd.m
 		# CoreUI sRGB->P3 asset fallback for third-party apps (src/inject_cui.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhc.dylib -lobjc \
+			-framework CoreFoundation -framework CoreVideo \
 			-o obj/libhc.dylib src/inject_cui.c
 		# our library for inside stock Darwin programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc \
