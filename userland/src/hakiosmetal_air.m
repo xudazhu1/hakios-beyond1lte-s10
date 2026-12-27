@@ -1471,11 +1471,69 @@ rwa_surface_copy_sync_id(unsigned sid)
 }
 
 /*
- * (gl1200 diagnostic, temporary) One line the first time a YCbCr or non-zero
- * plane IOSurface is imported: the FourCC, plane, requested and mapped pixel
- * formats, geometry, which import path produced the texture and, when the
- * CPU mapping is readable, the plane's sampled byte means (so a red snapshot
- * can be told apart from a red sample of a normal plane).
+ * (gl1201 diagnostic, temporary) Sample means of a linear pixel buffer for
+ * the formats a Metal texture of ours is handed: R8, RG8, RGBA8 and BGRA8.
+ * out[] is R, G, B, A in that order (unset channels are 0).
+ */
+static int
+rwa_pixel_means(unsigned fmt, const unsigned char *p, size_t stride,
+		unsigned w, unsigned h, double out[4])
+{
+	unsigned bpp, cr = 0, cg = 0, cb = 0, ca = 0;
+	unsigned long long sum[4] = { 0, 0, 0, 0 }, cnt = 0;
+	unsigned stepx, stepy, yy, xx;
+
+	out[0] = out[1] = out[2] = out[3] = 0.0;
+	if (p == NULL || stride == 0 || w == 0 || h == 0)
+		return 0;
+	switch (fmt) {
+	case 70: case 71:       /* RGBA8Unorm / sRGB */
+		bpp = 4; cr = 0; cg = 1; cb = 2; ca = 3; break;
+	case 80: case 81:       /* BGRA8Unorm / sRGB */
+		bpp = 4; cr = 2; cg = 1; cb = 0; ca = 3; break;
+	case 10: case 11:       /* R8Unorm / sRGB */
+		bpp = 1; cr = 0; cg = 0; cb = 0; ca = 0; break;
+	case 30:                /* RG8Unorm */
+		bpp = 2; cr = 0; cg = 1; cb = 0; ca = 0; break;
+	default:
+		return 0;
+	}
+	stepx = w > 32 ? w / 32 : 1;
+	stepy = h > 32 ? h / 32 : 1;
+	for (yy = 0; yy < h; yy += stepy) {
+		for (xx = 0; xx < w; xx += stepx) {
+			const unsigned char *q = p + (size_t) yy * stride + (size_t) xx * bpp;
+
+			if (bpp == 1) {
+				sum[0] += q[0];
+			} else if (bpp == 2) {
+				sum[0] += q[0];
+				sum[1] += q[1];
+			} else {
+				sum[0] += q[cr];
+				sum[1] += q[cg];
+				sum[2] += q[cb];
+				sum[3] += q[ca];
+			}
+			cnt++;
+		}
+	}
+	if (cnt == 0)
+		return 0;
+	out[0] = (double) sum[0] / (double) cnt;
+	out[1] = (double) sum[1] / (double) cnt;
+	out[2] = (double) sum[2] / (double) cnt;
+	out[3] = (double) sum[3] / (double) cnt;
+	return 1;
+}
+
+/*
+ * (gl1201 diagnostic, temporary) One line the first time a surface shape is
+ * imported (limited to 96 shapes, 256 surfaces): the FourCC, plane, requested
+ * and mapped pixel formats, geometry, which import path produced the texture
+ * and, when the CPU mapping is readable, the plane's sampled pixel means.
+ * gl1200 printed only 420f/YUV surfaces; this covers every IOSurface so a
+ * snapshot or card surface that is already red on the CPU is visible too.
  */
 static void
 rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
@@ -1483,15 +1541,19 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 		    const char *path, int ok, const char *why)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static struct { void *s; unsigned p; } told[32];
-	static unsigned ntold;
+	static struct { void *s; unsigned p; } told[256];
+	static char keys[128][128];
+	static unsigned ntold, nkeys;
 	unsigned i;
-	char mean[160] = "";
-	char line[720];
+	char mean[220] = "";
+	char key[128];
+	char line[900];
+	int shape_new = 0;
 
-	if (s == NULL ||
-	    (fourcc != 0x34323066u && fourcc != 0x34323076u && p == 0 && orig_fmt < 500))
+	if (s == NULL)
 		return;
+	snprintf(key, sizeof(key), "%08x/%u/%u/%u/%u/%u/%s", fourcc, p, width, height,
+		 orig_fmt, shape_fmt, path != NULL ? path : "-");
 	pthread_mutex_lock(&lock);
 	for (i = 0; i < ntold; i++) {
 		if (told[i].s == s && told[i].p == p) {
@@ -1499,14 +1561,24 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 			return;
 		}
 	}
-	if (ntold == 32) {
+	if (ntold == 256) {
 		pthread_mutex_unlock(&lock);
 		return;
 	}
 	told[ntold].s = s;
 	told[ntold].p = p;
 	ntold++;
+	for (i = 0; i < nkeys; i++)
+		if (strcmp(keys[i], key) == 0)
+			break;
+	if (i == nkeys && nkeys < 128) {
+		snprintf(keys[nkeys], sizeof(keys[nkeys]), "%s", key);
+		nkeys++;
+		shape_new = 1;
+	}
 	pthread_mutex_unlock(&lock);
+	if (!shape_new)
+		return;
 	{
 		void *(*base_of_plane)(void *, size_t) =
 		    (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
@@ -1520,37 +1592,116 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 		size_t row = row_of_plane != NULL ? row_of_plane(s, p) : 0;
 		unsigned pw = w_of_plane != NULL ? (unsigned) w_of_plane(s, p) : 0;
 		unsigned ph = h_of_plane != NULL ? (unsigned) h_of_plane(s, p) : 0;
-		unsigned bpp = shape_fmt == 30 ? 2 : 1;
+		double m[4];
 
-		if (pb != NULL && row > 0 && pw > 0 && ph > 0) {
-			unsigned long long sum[2] = { 0, 0 }, cnt = 0;
-			unsigned stepx = pw > 32 ? pw / 32 : 1;
-			unsigned stepy = ph > 32 ? ph / 32 : 1;
-			unsigned yy, xx;
-
-			for (yy = 0; yy < ph; yy += stepy) {
-				for (xx = 0; xx < pw; xx += stepx) {
-					unsigned char *q = pb + (size_t) yy * row + (size_t) xx * bpp;
-
-					sum[0] += q[0];
-					if (bpp == 2)
-						sum[1] += q[1];
-					cnt++;
-				}
-			}
-			snprintf(mean, sizeof(mean), " cpu mean r %.1f g %.1f bytes %llu",
-				 cnt ? (double) sum[0] / cnt : 0.0,
-				 (double) sum[1] / cnt, cnt);
-		}
+		if (pw == 0)
+			pw = width;
+		if (ph == 0)
+			ph = height;
+		if (pb != NULL && row > 0 && rwa_pixel_means(shape_fmt, pb, row, pw, ph, m))
+			snprintf(mean, sizeof(mean), " cpu mean b %.1f g %.1f r %.1f a %.1f",
+				 m[2], m[1], m[0], m[3]);
+		snprintf(line, sizeof(line),
+			 "surface import: IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s plane %ux%u row %zu%s%s%s\n",
+			 s, p, (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
+			 (char)fourcc, width, height, orig_fmt, shape_fmt, path,
+			 ok ? "ok" : "failed", pw, ph, row,
+			 (why != NULL && why[0] != 0) ? " why: " : "",
+			 (why != NULL && why[0] != 0) ? why : "", mean);
+		rw_print("%s", line);
 	}
-	snprintf(line, sizeof(line),
-		 "surface import: IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s%s%s%s\n",
-		 s, p, (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
-		 (char)fourcc, width, height, orig_fmt, shape_fmt, path,
-		 ok ? "ok" : "failed",
-		 (why != NULL && why[0] != 0) ? " why: " : "",
-		 (why != NULL && why[0] != 0) ? why : "", mean);
-	rw_print("%s", line);
+}
+
+/* (gl1201 diagnostic, temporary) Every Metal texture shape created once. */
+static void
+rwa_tex_shape_note(const char *what, unsigned fmt, unsigned w, unsigned h,
+		   unsigned usage, unsigned type)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static char keys[96][96];
+	static unsigned n;
+	unsigned i;
+	char key[96];
+
+	if (w == 0 || h == 0)
+		return;
+	snprintf(key, sizeof(key), "%s/%u/%ux%u/u%x/t%u", what, fmt, w, h, usage, type);
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < n; i++)
+		if (strcmp(keys[i], key) == 0) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	if (n == 96) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	snprintf(keys[n], sizeof(keys[n]), "%s", key);
+	n++;
+	pthread_mutex_unlock(&lock);
+	rw_print("texture %s: fmt %u %ux%u usage %#x type %u\n", what, fmt, w, h, usage, type);
+}
+
+/* (gl1201 diagnostic, temporary) First replaceRegion per shape and its CPU mean. */
+static void
+rwa_tex_bytes_note(unsigned fmt, unsigned w, unsigned h, const unsigned char *bytes,
+		   size_t stride, unsigned rw, unsigned rh)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static char keys[96][96];
+	static unsigned n;
+	unsigned i;
+	char key[96], mean[200] = "";
+	double m[4];
+
+	if (bytes == NULL || rw == 0 || rh == 0)
+		return;
+	snprintf(key, sizeof(key), "%u/%ux%u/%ux%u", fmt, w, h, rw, rh);
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < n; i++)
+		if (strcmp(keys[i], key) == 0) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	if (n == 96) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	snprintf(keys[n], sizeof(keys[n]), "%s", key);
+	n++;
+	pthread_mutex_unlock(&lock);
+	if (rwa_pixel_means(fmt, bytes, stride, rw, rh, m))
+		snprintf(mean, sizeof(mean), " cpu mean b %.1f g %.1f r %.1f a %.1f",
+			 m[2], m[1], m[0], m[3]);
+	rw_print("texture replace: fmt %u tex %ux%u region %ux%u stride %zu%s\n",
+		 fmt, w, h, rw, rh, stride, mean);
+}
+
+/* (gl1201 diagnostic, temporary) First blit of each operation and format shape. */
+static void
+rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
+	      unsigned long long extra)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static struct { unsigned op, fa, fb, w, h; } told[64];
+	static unsigned n;
+	unsigned i;
+
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < n; i++)
+		if (told[i].op == op && told[i].fa == fa && told[i].fb == fb &&
+		    told[i].w == w && told[i].h == h) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	if (n == 64) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	told[n].op = op; told[n].fa = fa; told[n].fb = fb; told[n].w = w; told[n].h = h;
+	n++;
+	pthread_mutex_unlock(&lock);
+	rw_print("blit note: op %u fmt %u->%u %ux%u extra %llu\n", op, fa, fb, w, h, extra);
 }
 
 @implementation HakiosMetalDevice
@@ -2540,6 +2691,28 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 			}
 		}
 	}
+	/*
+	 * (gl1201 diagnostic, temporary) Every fragment pipeline once: the
+	 * label asked for and the module selected -- a library variant, a
+	 * strict-near stand-in, or own (the function's own module).
+	 */
+	if (!vertex && pipeline != nil) {
+		static dispatch_once_t pv_once;
+		static NSMutableSet *pv_told;
+
+		dispatch_once(&pv_once, ^{
+			pv_told = [[NSMutableSet alloc] init];
+		});
+		@synchronized (pv_told) {
+			if ([pv_told count] < 400 && ![pv_told containsObject:pipeline]) {
+				[pv_told addObject:pipeline];
+				rw_print("pipeline variant: %s label %s -> %s\n",
+				         [pipeline UTF8String],
+				         label != nil ? [label UTF8String] : "-",
+				         variant != nil && chosen != nil ? [chosen UTF8String] : "own");
+			}
+		}
+	}
 	if (!vertex)
 		rwa_choice_set(pipeline, variant != nil ? chosen : nil);
 	return variant != nil ? variant : own;
@@ -3118,6 +3291,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
+	rwa_tex_shape_note("create", shape.pixel_format, shape.width, shape.height,
+			   shape.usage, shape.type);
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 
 	if (texture == NULL) {
@@ -4564,6 +4739,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			     (unsigned)region.size.depth };
 
 	(void)image;
+	rwa_tex_bytes_note(_shape.pixel_format, (unsigned)[self width], (unsigned)[self height],
+			   (const unsigned char *)bytes, stride, (unsigned)region.size.width,
+			   (unsigned)region.size.height);
 	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
 		rw_print("writing texels: %s\n", why);
@@ -6132,6 +6310,8 @@ done:
 			RW_ONCE("blit tex->tex: source or destination is not a texture of this driver\n");
 			break;
 		}
+		rwa_blit_note(1, (unsigned)[s pixelFormat], (unsigned)[d pixelFormat],
+			      (unsigned)w->blitSize.width, (unsigned)w->blitSize.height, 0);
 		rwa_blit_texture_copy(s, w->blitSrcSlice, w->blitSrcLevel, w->blitSrcOrigin,
 				      w->blitSize, d, w->blitDstSlice, w->blitDstLevel,
 				      w->blitDstOrigin, "tex->tex");
@@ -6144,6 +6324,8 @@ done:
 			RW_ONCE("blit buf->tex: destination is not a texture of this driver\n");
 			break;
 		}
+		rwa_blit_note(2, 0, (unsigned)[d pixelFormat], (unsigned)w->blitSize.width,
+			      (unsigned)w->blitSize.height, (unsigned long long)w->blitSrcRow);
 		rwa_blit_buf_tex(w);
 		break;
 	}
@@ -6154,13 +6336,17 @@ done:
 			RW_ONCE("blit tex->buf: source is not a texture of this driver\n");
 			break;
 		}
+		rwa_blit_note(3, (unsigned)[s pixelFormat], 0, (unsigned)w->blitSize.width,
+			      (unsigned)w->blitSize.height, (unsigned long long)w->blitDstRow);
 		rwa_blit_tex_buf(w);
 		break;
 	}
 	case RWA_BLIT_BUF_BUF:
+		rwa_blit_note(4, 0, 0, 0, 0, (unsigned long long)w->blitLen);
 		rwa_blit_buf_buf(w);
 		break;
 	case RWA_BLIT_FILL_BUF:
+		rwa_blit_note(5, w->blitValue, 0, 0, 0, (unsigned long long)w->blitLen);
 		rwa_blit_fill_buf(w);
 		break;
 	default:
