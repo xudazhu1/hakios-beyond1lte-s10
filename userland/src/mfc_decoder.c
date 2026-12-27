@@ -65,6 +65,7 @@ struct mfc_decoder {
 	bool drained;                   /* the block has finished this instance: the next key frame opens it again */
 	uint32_t width, height;
 	bool zc;                        /* frames decoded straight into the pool's surfaces (mfc_zc=1) */
+	bool decode_order;              /* H.264 without EnableTemporalProcessing: emit in decode order */
 	uint32_t zc_stride, zc_rows;
 	CVPixelBufferRef slots[32];     /* zero copy: the frames the firmware keeps; each given back when it has let go */
 	bool first_done;                /* zero copy: a first frame has gone in: too late to go back to copies */
@@ -167,7 +168,7 @@ open_block(struct mfc_decoder *d)
 	request.codec = d->codec;
 	request.header = (uint64_t)(uintptr_t)d->header;
 	request.header_bytes = (uint32_t)d->header_bytes;
-	request.flags = d->zc ? HAKIOS_MFC_ZERO_COPY : 0;
+	request.flags = (d->zc ? HAKIOS_MFC_ZERO_COPY : 0) | (d->decode_order ? HAKIOS_MFC_DECODE_ORDER : 0);
 	if (ioctl(d->fd, HAKIOS_MFC_OPEN, &request) != 0) {
 		return false;
 	}
@@ -214,12 +215,7 @@ start_session(void *decoder, void *session, CMVideoFormatDescriptionRef format)
 	}
 	d->width = size.width;
 	d->height = size.height;
-	d->zc = true;                   /* (if the kernel has mfc_zc=1; it says) */
-	/* the block is asked now, not at the first frame: a session refused here goes on to the software decoder (too large a stream: no memory) */
-	if (!open_block(d)) {
-		say("hakios: mfc: the block refuses a %dx%d stream: software\n", size.width, size.height);
-		return ERR_COULD_NOT_FIND;
-	}
+	d->zc = false;                  /* open on first decode_frame once flags are known (no reopen before drain) */
 	CFBooleanRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
 	int32_t pixel = (full != NULL && CFBooleanGetValue(full)) ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 	int32_t width = size.width, height = size.height;
@@ -386,9 +382,19 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	uint8_t *source = malloc(total + 1);
 	OSStatus status;
 
-	(void)flags;
+	if (!d->opened) {
+		d->decode_order = (d->codec == HAKIOS_MFC_H264) && ((flags & (1u << 3)) == 0);
+		say("hakios: mfc: first decode_frame codec=%s flags=%#x decode_order=%d\n",
+		    d->codec == HAKIOS_MFC_H264 ? "H.264" : "HEVC", flags, (int)d->decode_order);
+		if (!open_block(d)) {
+			say("hakios: mfc: open_block failed on first frame (errno=%d)\n", errno);
+			free(source);
+			VTDecoderSessionEmitDecodedFrame_(d->session, frame, ERR_MALFUNCTION, 0, NULL);
+			return noErr;
+		}
+	}
 	if (info != NULL) {
-		*info = 1;              /* kVTDecodeInfo_Asynchronous: a frame may come after this returns */
+		*info = d->decode_order ? 0 : 1;
 	}
 	if (source == NULL || CMBlockBufferCopyDataBytes(block, 0, total, source) != kCMBlockBufferNoErr) {
 		free(source);
@@ -550,6 +556,11 @@ create(uint32_t codec, CFAllocatorRef allocator, void **out)
 	OSStatus status;
 
 	if (fd < 0) {
+		static int open_err_log;
+
+		if (open_err_log++ < 8) {
+			say("hakios: mfc: open /dev/hakios-mfc failed: errno=%d\n", errno);
+		}
 		return ERR_COULD_NOT_FIND;      /* VideoToolbox goes on to the software decoder */
 	}
 	status = CMDerivedObjectCreate_(allocator, &vtable, VTVideoDecoderGetClassID_(), &object);

@@ -147,6 +147,7 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define ERROR_CODE              0xF074
 #define D_CRC_CTRL              0xF0B0
 #define D_DEC_OPTIONS           0xF0B4
+#define D_DISPLAY_DELAY         0xF0B8
 #define D_SEI_ENABLE            0xF0C4
 #define D_MIN_NUM_DPB           0xF0F0
 #define D_MIN_FIRST_PLANE       0xF0F4
@@ -514,6 +515,7 @@ static struct {
 	uint32_t codec, inst, width, height, crop_x, crop_y, crop_w, crop_h, stride, plane0, plane1, slots, mv_count, mv_size, scratch;
 	uint8_t *cpb, *slot[MAX_SLOTS];
 	bool zc;                        /* frames are in the client's surfaces */
+	bool decode_order;              /* H.264 display_delay = 0: emit in decode order */
 	uint32_t rows;                  /* zero copy: the rows the client's surfaces must have */
 	uint32_t slot_y[MAX_SLOTS], slot_uv[MAX_SLOTS]; /* each slot's latest plane addresses */
 	uint32_t used;                  /* slots the firmware still references */
@@ -585,6 +587,10 @@ inst_header(uint32_t bytes, uint32_t *consumed)
 
 	/* D_DEC_OPTIONS: concealment mode 4 at bit 8, realloc at bit 13, parse everything including the PPS at bit 15 */
 	options = (0x4u << 8) | (1u << 13) | (1u << 15);
+	if (I.decode_order && I.codec == CODEC_H264) {
+		options |= (1u << 3);   /* S5P_FIMV_D_OPT_DDELAY_EN_SHIFT_V6 */
+		W(D_DISPLAY_DELAY, 0);
+	}
 	W(D_DEC_OPTIONS, options);
 	W(PIXEL_FORMAT, 0);
 	W(D_SEI_ENABLE, 1u << 2);
@@ -1198,6 +1204,7 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 		uint32_t consumed = 0;
 
 		I.zc = false;
+		I.decode_order = false;
 		/* A second open from the client. After a drain the firmware's instance has finished, so closing it is safe. */
 		inst_close();
 		if (dead) {
@@ -1218,6 +1225,7 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 		}
 		__builtin_arm_dsb(15);
 		I.zc = zero_copy && (o->flags & HAKIOS_MFC_ZERO_COPY) != 0;
+		I.decode_order = (o->codec == HAKIOS_MFC_H264) && ((o->flags & HAKIOS_MFC_DECODE_ORDER) != 0);
 		if ((error = inst_header(o->header_bytes, &consumed)) != 0) {
 			inst_close();
 			break;
@@ -1230,7 +1238,7 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 		}
 		o->width = I.crop_w;
 		o->height = I.crop_h;
-		o->flags = I.zc ? HAKIOS_MFC_ZERO_COPY : 0;
+		o->flags = (I.zc ? HAKIOS_MFC_ZERO_COPY : 0) | (I.decode_order ? HAKIOS_MFC_DECODE_ORDER : 0);
 		o->stride = I.stride;
 		o->rows = I.rows;
 		break;
