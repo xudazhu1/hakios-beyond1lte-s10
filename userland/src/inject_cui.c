@@ -436,11 +436,8 @@ metal_log_to_console(void)
 	}
 	if (dup2(console, STDOUT_FILENO) >= 0) {
 		setvbuf(stdout, NULL, _IONBF, 0);
+		say("stdout to /dev/console for the Metal driver's log\n");
 	}
-	if (dup2(console, STDERR_FILENO) >= 0) {
-		setvbuf(stderr, NULL, _IONBF, 0);
-	}
-	say("stdout+stderr to /dev/console for the Metal driver's log\n");
 	close(console);
 }
 
@@ -448,9 +445,10 @@ metal_log_to_console(void)
  * gl1208 diagnostic: the crashes of Bilibili's own background threads (SIGABRT inside CoreGraphics
  * from YYTextLayout, SIGSEGV elsewhere) left no stack on the serial console. Install handlers for the
  * fatal signals that write the fault address, PC/LR/FP/SP and a frame-pointer backtrace, naming the
- * image each address belongs to, to fd 2 (now /dev/console), and then die of the same signal as
- * before. sigaction is interposed so that a handler installed later by the application or a library
- * keeps these handlers in place. Only bili-universal is touched.
+ * image each address belongs to, to a /dev/console fd of our own (the application's stderr is left
+ * alone), and then die of the same signal as before. sigaction is interposed so that a handler
+ * installed later by the application or a library keeps these handlers in place. Only
+ * bili-universal is touched.
  */
 #define CRASH_IMAGES 768
 #define CRASH_NAME   160
@@ -463,6 +461,7 @@ struct crash_image {
 static struct crash_image crash_images[CRASH_IMAGES];
 static int crash_image_count;
 static int crash_diag_on;
+static int crash_console_fd = -1;
 static int (*crash_real_sigaction)(int, const struct sigaction *, struct sigaction *);
 
 static int
@@ -472,64 +471,86 @@ crash_is_bili(void)
 }
 
 static void
+crash_image_add(const struct mach_header_64 *h, intptr_t slide_i, const char *path)
+{
+	const struct load_command *lc;
+	const char *base;
+	uint64_t vmaddr = 0, vmsize = 0;
+	uintptr_t start, end;
+	int count, known = 0;
+
+	if (h == NULL || h->magic != MH_MAGIC_64 || path == NULL) {
+		return;
+	}
+	count = __atomic_load_n(&crash_image_count, __ATOMIC_ACQUIRE);
+	if (count >= CRASH_IMAGES) {
+		return;
+	}
+	lc = (const struct load_command *)((const char *)h + sizeof(*h));
+	for (uint32_t c = 0; c < h->ncmds; c++) {
+		if (lc->cmdsize < sizeof(struct load_command)) {
+			break;
+		}
+		if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+
+			if (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0) {
+				vmaddr = seg->vmaddr;
+				vmsize = seg->vmsize;
+				break;
+			}
+		}
+		lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+	}
+	if (vmaddr == 0 || vmsize == 0) {
+		return;
+	}
+	start = (uintptr_t)(vmaddr + (uint64_t)slide_i);
+	end = start + (uintptr_t)vmsize;
+	for (int k = 0; k < count; k++) {
+		if (crash_images[k].start == start) {
+			known = 1;
+			break;
+		}
+	}
+	if (known) {
+		return;
+	}
+	base = strrchr(path, '/');
+	base = base != NULL ? base + 1 : path;
+	crash_images[count].start = start;
+	crash_images[count].end = end;
+	strlcpy(crash_images[count].name, base, sizeof(crash_images[count].name));
+	__atomic_store_n(&crash_image_count, count + 1, __ATOMIC_RELEASE);
+}
+
+static void
 crash_images_refresh(void)
 {
 	uint32_t n = _dyld_image_count();
 
 	for (uint32_t i = 0; i < n; i++) {
-		const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
-		const char *path = _dyld_get_image_name(i);
-		const struct load_command *lc;
-		const char *base;
-		intptr_t slide_i;
-		uint64_t vmaddr = 0, vmsize = 0;
-		uintptr_t start, end;
-		int count, known = 0;
+		crash_image_add((const struct mach_header_64 *)_dyld_get_image_header(i),
+		    _dyld_get_image_vmaddr_slide(i), _dyld_get_image_name(i));
+	}
+}
 
-		if (h == NULL || h->magic != MH_MAGIC_64 || path == NULL) {
-			continue;
-		}
-		count = __atomic_load_n(&crash_image_count, __ATOMIC_ACQUIRE);
-		if (count >= CRASH_IMAGES) {
-			break;
-		}
-		lc = (const struct load_command *)((const char *)h + sizeof(*h));
-		for (uint32_t c = 0; c < h->ncmds; c++) {
-			if (lc->cmdsize < sizeof(struct load_command)) {
-				break;
-			}
-			if (lc->cmd == LC_SEGMENT_64) {
-				const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+/* Called from image_added for the one image dyld just loaded: no full walk of the list there. */
+static void
+crash_images_add_one(const struct mach_header *mh)
+{
+	uint32_t n;
 
-				if (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0) {
-					vmaddr = seg->vmaddr;
-					vmsize = seg->vmsize;
-					break;
-				}
-			}
-			lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+	if (mh == NULL) {
+		return;
+	}
+	n = _dyld_image_count();
+	for (uint32_t i = 0; i < n; i++) {
+		if (_dyld_get_image_header(i) == mh) {
+			crash_image_add((const struct mach_header_64 *)mh, _dyld_get_image_vmaddr_slide(i),
+			    _dyld_get_image_name(i));
+			return;
 		}
-		if (vmaddr == 0 || vmsize == 0) {
-			continue;
-		}
-		slide_i = _dyld_get_image_vmaddr_slide(i);
-		start = (uintptr_t)(vmaddr + (uint64_t)slide_i);
-		end = start + (uintptr_t)vmsize;
-		for (int k = 0; k < count; k++) {
-			if (crash_images[k].start == start) {
-				known = 1;
-				break;
-			}
-		}
-		if (known) {
-			continue;
-		}
-		base = strrchr(path, '/');
-		base = base != NULL ? base + 1 : path;
-		crash_images[count].start = start;
-		crash_images[count].end = end;
-		strlcpy(crash_images[count].name, base, sizeof(crash_images[count].name));
-		__atomic_store_n(&crash_image_count, count + 1, __ATOMIC_RELEASE);
 	}
 }
 
@@ -588,6 +609,7 @@ crash_handler(int sig, siginfo_t *info, void *context)
 	uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
 	const char *name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" :
 	    sig == SIGBUS ? "SIGBUS" : sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "signal";
+	int fd = crash_console_fd >= 0 ? crash_console_fd : STDERR_FILENO;
 
 #if defined(__arm64__) || defined(__aarch64__)
 	if (uc != NULL && uc->uc_mcontext != NULL) {
@@ -618,7 +640,7 @@ crash_handler(int sig, siginfo_t *info, void *context)
 	crash_put(line, &n, sizeof(line), " sp=");
 	crash_hex(line, &n, sizeof(line), sp);
 	crash_put(line, &n, sizeof(line), "\n");
-	(void)write(STDERR_FILENO, line, n);
+	(void)write(fd, line, n);
 
 	for (unsigned frame = 0; frame < 24 && fp != 0; frame++) {
 		uintptr_t next, ret;
@@ -641,7 +663,7 @@ crash_handler(int sig, siginfo_t *info, void *context)
 		crash_put(line, &n, sizeof(line), " fp=");
 		crash_hex(line, &n, sizeof(line), fp);
 		crash_put(line, &n, sizeof(line), "\n");
-		(void)write(STDERR_FILENO, line, n);
+		(void)write(fd, line, n);
 		if (next <= fp) {
 			break;
 		}
@@ -707,6 +729,7 @@ crash_diag_init(void)
 		return;
 	}
 	crash_images_refresh();
+	crash_console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = crash_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -715,7 +738,8 @@ crash_diag_init(void)
 		crash_real_sigaction(sigs[i], &sa, NULL);
 	}
 	crash_diag_on = 1;
-	say("crash diagnostic installed (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP, %d images)\n", crash_image_count);
+	say("crash diagnostic installed (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP, %d images, console fd %d)\n",
+	    crash_image_count, crash_console_fd);
 }
 
 static IMP
@@ -729,10 +753,9 @@ fr_hook(Class cls, const char *name, IMP imp)
 static void
 image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
-	(void)mh;
 	(void)vmaddr_slide;
 	if (crash_diag_on) {
-		crash_images_refresh();
+		crash_images_add_one(mh);
 	}
 	if (!hooked) {
 		try_hook();
