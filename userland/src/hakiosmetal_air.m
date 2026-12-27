@@ -7397,47 +7397,20 @@ done:
 	[scheduled release];
 }
 
-/* (hakios, present) A queue without a completion queue (an application's own command queue)
- * hands its drawables back from the fence thread while the application's display link is on
- * the main thread asking the layer for the next one; two threads in the layer's image queue at
- * once left QuartzCore reading a freed drawable. The array owns the only retain taken for a
+/* Present the drawables of a completed command buffer, or just release them if it failed.
+ * (gl1213) Presented in place on the delivering thread, before the completed handlers run
+ * (and so before an application waiting on one can ask the layer for its next drawable).
+ * Deferring this to the main queue let a semaphore wait wake the display link and take the
+ * next drawable before this one was presented: the layer kept making new drawables and
+ * QuartzCore crashed in nextDrawable. Apple's driver presents from the command buffer's
+ * completion thread for the same order. The array owns the only retain taken for a
  * presentDrawable:, and is released once after the presents. */
-typedef struct HakiosPresentJob {
-	NSMutableArray *drawables;
-	BOOL failed;
-} HakiosPresentJob;
-
-static void
-hakiosPresentJobRun(void *context)
-{
-	HakiosPresentJob *job = context;
-
-	for (id drawable in job->drawables) {
-		if (!job->failed) {
-			[(id)drawable present];
-		}
-	}
-	[job->drawables release];
-	free(job);
-}
-
-/* Present the drawables of a completed command buffer, or just release them if it failed. */
 - (void)hakiosPresentDrawables:(NSMutableArray *)drawables
 {
 	BOOL failed = _status == RW_CB_ERROR;
 
 	if (drawables == nil) {
 		return;
-	}
-	if ([_queue hakiosCompletionQueue] == nil && pthread_main_np() == 0) {
-		HakiosPresentJob *job = malloc(sizeof(*job));
-
-		if (job != NULL) {
-			job->drawables = drawables;
-			job->failed = failed;
-			dispatch_async_f(dispatch_get_main_queue(), job, hakiosPresentJobRun);
-			return;
-		}
 	}
 	for (id drawable in drawables) {
 		if (!failed) {
