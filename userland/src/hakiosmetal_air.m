@@ -2170,78 +2170,6 @@ rwa_ca_load(void)
 	});
 }
 
-static NSString *
-rwa_ca_nearest(NSString *frag)
-{
-	static NSMutableDictionary *told;
-	static NSRegularExpression *form;
-	static NSString *const prefix = @"com.apple.coreanimation.frag.";
-	NSString *best = nil;
-	NSInteger bestCost = NSIntegerMax;
-
-	if (![frag hasPrefix:prefix])
-		return nil;
-	static dispatch_once_t once;
-
-	dispatch_once(&once, ^{
-		form = [[NSRegularExpression alloc] initWithPattern:@"^(T[a-z0-9]{3})?(B[a-z]{3})?(D[a-z]{2})?(A[0-9])(S[0-9])?(L[a-z]{2})?X([a-z]*)((?:_[A-Za-z0-9]+)*)$"
-							    options:0 error:NULL];
-		told = [[NSMutableDictionary alloc] init];
-	});
-	NSString *(^part)(NSTextCheckingResult *, NSUInteger, NSString *) =
-	    ^NSString *(NSTextCheckingResult *m, NSUInteger i, NSString *of) {
-		NSRange r = [m rangeAtIndex:i];
-
-		return r.location == NSNotFound ? @"" : [of substringWithRange:r];
-	};
-	NSString *want = [frag substringFromIndex:[prefix length]];
-	NSTextCheckingResult *w = [form firstMatchInString:want options:0
-	                                             range:NSMakeRange(0, [want length])];
-
-	if (w == nil)
-		return nil;
-	for (NSString *candidate in rwa_ca_frag_vert) {
-		if (![candidate hasPrefix:prefix] || rwa_ca_variants[candidate] == nil)
-			continue;
-		NSString *have = [candidate substringFromIndex:[prefix length]];
-		NSTextCheckingResult *h = [form firstMatchInString:have options:0
-		                                             range:NSMakeRange(0, [have length])];
-		BOOL same = h != nil;
-		NSInteger cost = 0;
-
-		for (NSUInteger i = 1; same && i <= 6; i++)
-			same = [part(w, i, want) isEqualToString:part(h, i, have)];
-		if (!same)
-			continue;
-		NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
-		NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"];
-		NSArray *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-
-		if ([wantIn count] != [haveIn count])
-			continue;
-		for (NSUInteger i = 0; i < [wantIn count]; i++)
-			cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0
-			        : 100 + labs((long) [haveIn[i] length] - (long) [wantIn[i] length]);
-		for (NSUInteger i = 0; i < [wantFlags length]; i++)
-			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
-		for (NSUInteger i = 0; i < [haveFlags length]; i++)
-			cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
-		if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
-			best = candidate;
-			bestCost = cost;
-		}
-	}
-	@synchronized (told) {
-		if (told[frag] == nil) {
-			told[frag] = @YES;
-			rw_print("CoreAnimation's %s is not in the library: %s stands in for it\n",
-			         [want UTF8String],
-			         best != nil ? [[best substringFromIndex:[prefix length]] UTF8String] : "nothing of the same kind");
-		}
-	}
-	return best;
-}
-
 /*
  * (hakios, metal 269) The entry point a chosen variant carries.
  *
@@ -2481,10 +2409,14 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 		NSString *frag = under.location != NSNotFound ?
 		    [@"com.apple.coreanimation.frag." stringByAppendingString:[spec substringFromIndex:NSMaxRange(under)]] : nil;
 
-		if (frag != nil && rwa_ca_variants[frag] == nil)
-			frag = rwa_ca_nearest(frag);
-		chosen = frag == nil ? nil : (vertex ? rwa_ca_frag_vert[frag] : frag);
-		variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+		/* (gl1196) An exact variant only: rwa_ca_nearest() used to stand in a
+		 * different input list here (TmuaBvcmA2Xhf_Iwht_Isup became
+		 * TmuaBvcmA2Xhfcx_Isrc_Isqr), and the replacement read lod_bias buffer 2
+		 * and a texture where CoreAnimation bound 2 buffers and 0 textures. */
+		if (frag != nil && rwa_ca_variants[frag] != nil) {
+			chosen = vertex ? rwa_ca_frag_vert[frag] : frag;
+			variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
+		}
 	}
 	if (!vertex)
 		rwa_choice_set(pipeline, variant != nil ? chosen : nil);

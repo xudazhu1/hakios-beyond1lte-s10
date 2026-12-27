@@ -2129,7 +2129,10 @@ rwa_texture_destroy(struct rwa_texture *texture)
          device->bound.colour_count = 0;
          device->bound.depth = NULL;
       }
-      device->pipe->surface_destroy(device->pipe, texture->surface);
+      /* (gl1196) Drop this texture's reference, not the object: pending panfrost batches
+       * hold pipe_surface references of their own in batch->key, and freeing the surface
+       * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
+      pipe_surface_reference(&texture->surface, NULL);
    }
    pipe_resource_reference(&texture->res, NULL);
    free(texture);
@@ -8348,8 +8351,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!surf[i]) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
-         for (unsigned j = 0; j < i; j++)
-            pipe->surface_destroy(pipe, surf[j]);
+         for (unsigned j = 0; j < i; j++) {
+            struct rwa_texture *t = draw->color[j];
+
+            if (t != NULL)
+               pipe_surface_reference(&t->surface, NULL);
+         }
          return -1;
       }
       fb.cbufs[i] = surf[i];
@@ -8362,8 +8369,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
-         for (unsigned j = 0; j < draw->color_count; j++)
-            pipe->surface_destroy(pipe, surf[j]);
+         for (unsigned j = 0; j < draw->color_count; j++) {
+            struct rwa_texture *t = draw->color[j];
+
+            if (t != NULL)
+               pipe_surface_reference(&t->surface, NULL);
+         }
          return -1;
       }
       fb.zsbuf = zsurf;
