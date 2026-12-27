@@ -1195,11 +1195,26 @@ static bool
 surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
+	bool eligible = share_surfaces && !image->invert && !image->alpha_first &&
+	    image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE && image->plane == 0 &&
+	    (size_t)image->width == IOSurfaceGetWidth(surface) &&
+	    (size_t)image->height == IOSurfaceGetHeight(surface);
+	bool library_refused = eligible && !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface));
 
-	if (!share_surfaces || image->invert || image->alpha_first || image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ||
-	    image->plane != 0 || (size_t)image->width != IOSurfaceGetWidth(surface) ||
-	    (size_t)image->height != IOSurfaceGetHeight(surface) ||
-	    !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface))) {
+	if (!eligible || library_refused) {
+		if (library_refused) {
+			static unsigned told_refused;
+
+			if (told_refused++ < 12) {
+				size_t row = IOSurfaceGetBytesPerRow(surface);
+
+				say("hakios-gl: surface %u ('%.4s' %zu x %zu) shared refused by library: row %zu (mod 64 %zu), width*4 %zu, format %#x type %#x\n",
+				    IOSurfaceGetID(surface),
+				    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) },
+				    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), row, row & 63,
+				    (size_t)image->width * 4, (unsigned)image->format, (unsigned)image->type);
+			}
+		}
 		/* why a surface is copied rather than its memory used: the first ones of a run, for the copies to be made fewer */
 		if (e->refused < 40) {
 			say("hakios-gl: surface %u ('%.4s' %zu x %zu) copied, not shared: %s%s%s%s%s%s\n", IOSurfaceGetID(surface),
@@ -1395,6 +1410,8 @@ target_to_surface(struct eagl *e, struct image *image)
 	glBindFramebuffer(GL_FRAMEBUFFER, e->reader);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
 	if (IOSurfaceLock(surface, 0, NULL) == 0) {
+		static unsigned told_copies;
+
 		base = IOSurfaceGetBaseAddress(surface);
 		glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(row / 4));
 		glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -1406,6 +1423,10 @@ target_to_surface(struct eagl *e, struct image *image)
 			}
 		}
 		glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+		if (told_copies++ < 12) {
+			say("hakios-gl: surface %u (%dx%d row %zu) copied back to its IOSurface\n",
+			    IOSurfaceGetID(surface), image->width, image->height, row);
+		}
 		IOSurfaceUnlock(surface, 0, NULL);
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
@@ -1962,6 +1983,36 @@ count_spans(struct eagl *e, GLenum mode, GLsizei count)
 	}
 }
 
+/*
+ * (gl1212) A texture made by -texImageIOSurface: can be drawn into as well as drawn with:
+ * a CVPixelBuffer's BGRA surface an application renders a frame into through an FBO. It
+ * was a source only (target false), so when the surface could not be shared and a copy
+ * was made instead, whatever was drawn into the copy never reached the IOSurface.
+ */
+static void
+image_as_target(struct eagl *e, struct image *image, const char *why)
+{
+	static unsigned told;
+
+	(void)e;
+	if (image == NULL || image->target || image->surface == NULL) {
+		return;
+	}
+	/* planar (420v/420f) surfaces are read as planes, never drawn into */
+	if (image->plane != 0 || IOSurfaceGetPlaneCount(image->surface) != 0) {
+		return;
+	}
+	image->target = true;
+	if (told++ < 16) {
+		size_t row = IOSurfaceGetBytesPerRow(image->surface);
+
+		say("hakios-gl: surface %u (%dx%d, format %#x type %#x row %zu mod64 %zu) %s: render target, %s\n",
+		    IOSurfaceGetID(image->surface), image->width, image->height,
+		    (unsigned)image->format, (unsigned)image->type, row, row & 63, why,
+		    image->shared ? "its memory" : "copied back at the frame's end");
+	}
+}
+
 /* Something is about to be drawn into the framebuffer that is bound. */
 static void
 drawing(struct eagl *e)
@@ -1969,16 +2020,21 @@ drawing(struct eagl *e)
 	struct image *image;
 
 	frame_begin(e);
-	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL && image->target) {
-		image->drawn = image->painted = true;
-		if (frame_lines && image->width >= 1000 && image->height >= 2000) {
-			/* the display's picture (a surface of its size): where this frame first draws into it */
-			e->line.into_display++;
-			if (!e->line.taken) {
-				e->line.taken = true;
-				e->line.boxed = glIsEnabled(GL_SCISSOR_TEST);
-				glGetIntegerv(GL_SCISSOR_BOX, e->line.box);
-				e->line.surface = IOSurfaceGetID(image->surface);
+	if (e->framebuffer != 0 && e->colour != 0 && (image = image_of(e, e->colour)) != NULL) {
+		if (!image->target) {
+			image_as_target(e, image, "drawn into");
+		}
+		if (image->target) {
+			image->drawn = image->painted = true;
+			if (frame_lines && image->width >= 1000 && image->height >= 2000) {
+				/* the display's picture (a surface of its size): where this frame first draws into it */
+				e->line.into_display++;
+				if (!e->line.taken) {
+					e->line.taken = true;
+					e->line.boxed = glIsEnabled(GL_SCISSOR_TEST);
+					glGetIntegerv(GL_SCISSOR_BOX, e->line.box);
+					e->line.surface = IOSurfaceGetID(image->surface);
+				}
 			}
 		}
 	}
@@ -4381,6 +4437,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	clear_now(e);
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;
+		if (texture != 0 && e->image_count != 0) {
+			image_as_target(e, image_of(e, texture), "framebuffer colour attachment");
+		}
 	}
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
