@@ -5796,6 +5796,8 @@ enum {
 		}
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
+			rw_print("fence busy: the completion thread could not be started (cb %p)\n",
+			         (void *) self);
 			[self failWith:"the completion thread could not be started"];
 			goto done;
 		}
@@ -6737,7 +6739,14 @@ done:
 			}
 		}
 		if (dread != 0) {
-			rw_print("the draw failed: %s\n", why);
+			const char *plbl = [work->render labelString];
+			const char *fnam = [work->render fragmentName];
+			NSString *sel = rwa_choice_get_c(plbl);
+
+			rw_print("the draw failed: %s [pipeline %s variant %s frag %s bufs %u tex %u]\n",
+			         why, plbl != NULL ? plbl : "-",
+			         sel != nil ? [sel UTF8String] : "-",
+			         fnam != NULL ? fnam : "-", work->count, work->textureCount);
 			[self failWith:why];
 			return NO;
 		}

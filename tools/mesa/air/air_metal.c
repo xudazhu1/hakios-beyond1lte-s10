@@ -32,6 +32,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdint.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <sys/ucontext.h>
+#endif
 
 #include "air_metal.h"
 
@@ -118,14 +124,122 @@ static bool rwa_trace_handler_installed;
  * driver is linked into libOSMesa (which has no air library) or when the panfrost tree is re-extracted. */
 void (*pan_trace_fn)(const char *fmt, ...);
 
+/* (gl1195) diagnostic: name the image and offset behind a faulting PC/LR/frame. */
+#if defined(__APPLE__)
+#define RWA_SIG_IMAGES 256
+struct rwa_sig_image {
+   uintptr_t start, end;
+   int64_t slide;
+   const char *name;
+};
+static struct rwa_sig_image rwa_sig_images[RWA_SIG_IMAGES];
+static int rwa_sig_image_count;
+static int64_t rwa_sig_primary_slide;
+
+static void
+rwa_sig_images_init(void)
+{
+   uint32_t n = _dyld_image_count();
+
+   rwa_sig_primary_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
+   for (uint32_t i = 0; i < n && rwa_sig_image_count < RWA_SIG_IMAGES; i++) {
+      const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+      const struct load_command *lc;
+      uint64_t lo = ~0ull, hi = 0;
+
+      if (h == NULL || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64)
+         continue;
+      lc = (const struct load_command *)(h + 1);
+      for (uint32_t c = 0; c < h->ncmds; c++) {
+         if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *s = (const struct segment_command_64 *)lc;
+
+            if (s->vmaddr < lo)
+               lo = s->vmaddr;
+            if (s->vmaddr + s->vmsize > hi)
+               hi = s->vmaddr + s->vmsize;
+         }
+         lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+      }
+      if (hi <= lo)
+         continue;
+      rwa_sig_images[rwa_sig_image_count].start = (uintptr_t)h;
+      rwa_sig_images[rwa_sig_image_count].end = (uintptr_t)h + (hi - lo);
+      rwa_sig_images[rwa_sig_image_count].slide = (int64_t)_dyld_get_image_vmaddr_slide(i);
+      rwa_sig_images[rwa_sig_image_count].name = _dyld_get_image_name(i);
+      rwa_sig_image_count++;
+   }
+}
+
+static const struct rwa_sig_image *
+rwa_sig_image_of(uintptr_t addr)
+{
+   for (int i = 0; i < rwa_sig_image_count; i++)
+      if (addr >= rwa_sig_images[i].start && addr < rwa_sig_images[i].end)
+         return &rwa_sig_images[i];
+   return NULL;
+}
+#endif
+
+static void
+rwa_sig_puts(char *b, size_t *n, size_t cap, const char *s)
+{
+   while (*s && *n + 1 < cap)
+      b[(*n)++] = *s++;
+}
+
+static void
+rwa_sig_hex(char *b, size_t *n, size_t cap, uint64_t v)
+{
+   static const char d[] = "0123456789abcdef";
+   char t[16];
+   int k = 0;
+
+   rwa_sig_puts(b, n, cap, "0x");
+   if (v == 0) {
+      rwa_sig_puts(b, n, cap, "0");
+      return;
+   }
+   while (v != 0 && k < 16) {
+      t[k++] = d[v & 15];
+      v >>= 4;
+   }
+   while (k > 0 && *n + 1 < cap)
+      b[(*n)++] = t[--k];
+}
+
+static void
+rwa_sig_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
+{
+   rwa_sig_puts(b, n, cap, label);
+   rwa_sig_hex(b, n, cap, (uint64_t)a);
+#if defined(__APPLE__)
+   {
+      const struct rwa_sig_image *im = rwa_sig_image_of(a);
+
+      if (im != NULL) {
+         rwa_sig_puts(b, n, cap, "=");
+         rwa_sig_hex(b, n, cap, (uint64_t)(a - im->start));
+         rwa_sig_puts(b, n, cap, "@");
+         rwa_sig_puts(b, n, cap, im->name != NULL ? im->name : "?");
+      }
+   }
+#endif
+}
+
+static void
+rwa_sig_write(const char *b, size_t n)
+{
+   if (n > 0)
+      (void)write(2, b, n);
+}
+
 static void
 rwa_trace_signal(int sig, siginfo_t *info, void *context)
 {
    unsigned count = rwa_trace_head < RWA_TRACE_RING ? rwa_trace_head : RWA_TRACE_RING;
    unsigned first = rwa_trace_head - count;
 
-   (void) info;
-   (void) context;
    for (unsigned i = first; i < rwa_trace_head; i++) {
       const char *line = rwa_trace_ring[i % RWA_TRACE_RING];
       size_t len = strnlen(line, RWA_TRACE_LINE);
@@ -133,6 +247,56 @@ rwa_trace_signal(int sig, siginfo_t *info, void *context)
       if (len > 0)
          (void) write(2, line, len);
    }
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+   {
+      ucontext_t *uc = context;
+      uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
+      char line[512];
+      size_t n = 0;
+
+      if (uc != NULL && uc->uc_mcontext != NULL) {
+         pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+         lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+         fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+         sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+      }
+      rwa_sig_puts(line, &n, sizeof(line), "SIGNAL ");
+      rwa_sig_puts(line, &n, sizeof(line), sig == SIGSEGV ? "SIGSEGV" :
+                   sig == SIGBUS ? "SIGBUS" : "sig");
+      rwa_sig_puts(line, &n, sizeof(line), " fault=");
+      rwa_sig_hex(line, &n, sizeof(line), info != NULL ? (uintptr_t)info->si_addr : 0);
+      rwa_sig_addr(line, &n, sizeof(line), " pc", pc);
+      rwa_sig_addr(line, &n, sizeof(line), " lr", lr);
+      rwa_sig_puts(line, &n, sizeof(line), " fp=");
+      rwa_sig_hex(line, &n, sizeof(line), fp);
+      rwa_sig_puts(line, &n, sizeof(line), " sp=");
+      rwa_sig_hex(line, &n, sizeof(line), sp);
+      rwa_sig_puts(line, &n, sizeof(line), " slide=");
+      rwa_sig_hex(line, &n, sizeof(line), (uint64_t)rwa_sig_primary_slide);
+      rwa_sig_puts(line, &n, sizeof(line), "\n");
+      rwa_sig_write(line, n);
+
+      for (unsigned i = 0; i < 12 && fp >= sp && fp >= 0x1000 && (fp & 7) == 0; i++) {
+         uintptr_t next = ((const uintptr_t *)fp)[0];
+         uintptr_t ret = ((const uintptr_t *)fp)[1];
+
+         if (ret == 0)
+            break;
+         n = 0;
+         rwa_sig_puts(line, &n, sizeof(line), "SIGNAL frame ");
+         rwa_sig_hex(line, &n, sizeof(line), i);
+         rwa_sig_addr(line, &n, sizeof(line), " ret", ret);
+         rwa_sig_puts(line, &n, sizeof(line), " fp=");
+         rwa_sig_hex(line, &n, sizeof(line), fp);
+         rwa_sig_puts(line, &n, sizeof(line), "\n");
+         rwa_sig_write(line, n);
+         fp = next > fp ? next : 0;
+      }
+   }
+#else
+   (void) info;
+   (void) context;
+#endif
    (void) write(2, "TRACE: segv, re-raising\n", 24);
    /* the process still dies of the fault it took: put the old disposition back and take it again */
    sigaction(sig, &rwa_trace_old_segv, NULL);
@@ -196,6 +360,9 @@ rwa_trace_init(void)
    rwa_trace_on = RWA_ENV("RWA_TRACE");
    rwa_trace_console = RWA_ENV("RWA_TRACE_CONSOLE");
    pan_trace_fn = rwa_trace_mark;
+#if defined(__APPLE__)
+   rwa_sig_images_init();
+#endif
    rwa_trace_install();
 }
 
