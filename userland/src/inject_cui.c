@@ -425,12 +425,43 @@ image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	gl_lazy_hooks();
 }
 
+/*
+ * gl1207 diagnostic: the Metal driver (userland/src/hakiosmetal_air.m) logs through stdout, which a
+ * third-party application's launchd job does not connect to the console. Give Bilibili's process the
+ * console on fd 1 so the driver's refusals and failures reach the serial log. HAKIOS_METAL_LOG=0
+ * leaves stdout as it was.
+ */
+static void
+metal_log_to_console(void)
+{
+	const char *setting;
+	int console;
+
+	if (getprogname() == NULL || strcmp(getprogname(), "bili-universal") != 0) {
+		return;
+	}
+	setting = getenv("HAKIOS_METAL_LOG");
+	if (setting != NULL && strcmp(setting, "0") == 0) {
+		return;
+	}
+	console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (console < 0) {
+		return;
+	}
+	if (dup2(console, STDOUT_FILENO) >= 0) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		say("stdout to /dev/console for the Metal driver's log\n");
+	}
+	close(console);
+}
+
 __attribute__((constructor))
 static void
 hakios_cui_init(void)
 {
 	size_t length = 0;
 
+	metal_log_to_console();
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	try_hook();
 	_dyld_register_func_for_add_image(image_added);

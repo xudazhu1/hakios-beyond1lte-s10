@@ -1065,6 +1065,7 @@ struct gem_close { uint32_t handle, pad; };
 - (id)device;
 - (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosDeliverScheduledOnly;
+- (void)hakiosDeliverCompletedOnly;
 - (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why;
 - (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why;
 @end
@@ -2123,6 +2124,8 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 		_fenceCB = nil;
 		pthread_cond_broadcast(&_fenceCond);
 		pthread_mutex_unlock(&_fenceLock);
+		/* Delivered after unlocking: a handler may commit again, which takes this lock. */
+		[(HakiosMetalCommandBuffer *) cb hakiosDeliverCompletedOnly];
 		[cb release];
 	}
 }
@@ -5777,6 +5780,7 @@ enum {
 	BOOL _owesSlot;                 /* this buffer holds one of the queue's slots */
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_presented;                /* addPresentedHandler:, delivered after the fence */
+	NSMutableArray *_presentedDrawables;       /* presentDrawable:, presented after the fence */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 	/* (hakios, async) the bytes setVertexBytes/setFragmentBytes/setBytes bind live here for
 	 * this command buffer alone, and go back to the device's arena pool once its fence is paid. */
@@ -5881,6 +5885,11 @@ enum {
 	[_error release];
 	[_scheduled release];
 	[_completed release];
+	[_presented release];
+	for (id drawable in _presentedDrawables) {
+		[drawable release];
+	}
+	[_presentedDrawables release];
 	[_queue release];
 	AP_TIME_STOP_DESTROY();
 	[super dealloc];
@@ -7245,8 +7254,9 @@ done:
  * answered here at all: the inherited entry is one of _MTLCommandBuffer's abstract ones on this release.
  * A client that presents that way -- SpringBoard's own layer does -- was either aborting or quietly doing
  * nothing, and an unlock transition that waits for a frame to be shown would never be told that it was.
- * The drawable presents itself in this driver (-[HakiosDrawable present]), so the command buffer records
- * the request, says so once, and delivers the presented handlers after the fence in Metal's order.
+ * The drawable is kept and, once the GPU work has completed, -present is sent before the completed
+ * handlers run (see hakiosPresentDrawables:). A failed command buffer releases it without presenting,
+ * so that the layer gets its drawable back instead of losing that slot for good.
  */
 - (void)presentDrawable:(id<MTLDrawable>)drawable
 {
@@ -7257,6 +7267,18 @@ done:
 		rw_print("a drawable was presented through the command buffer%s\n",
 		         drawable != nil ? "" : " (nil)");
 	}
+	if (drawable == nil) {
+		return;
+	}
+	if (![(id)drawable respondsToSelector:@selector(present)]) {
+		RW_ONCE("refused: -presentDrawable: of a %s, which does not answer -present; nothing is presented\n",
+		        class_getName(object_getClass((id)drawable)));
+		return;
+	}
+	if (_presentedDrawables == nil) {
+		_presentedDrawables = [[NSMutableArray alloc] init];
+	}
+	[_presentedDrawables addObject:(id)drawable];
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
@@ -7363,22 +7385,40 @@ done:
 }
 
 /* (hakios, async) commit delivers scheduled handlers as soon as the work is submitted; the
- * completed and presented ones wait for the fence and are delivered by hakiosFinishWithOK. */
+ * completed and presented ones wait for the fence and are delivered by hakiosDeliverCompletedOnly. */
 - (void)hakiosDeliverScheduledOnly
 {
-	NSArray *scheduled = _scheduled;
+	NSArray *scheduled;
 
-	_scheduled = nil;
+	@synchronized (self) {
+		scheduled = _scheduled;
+		_scheduled = nil;
+	}
 	for (id handler in scheduled) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
 	[scheduled release];
 }
 
+/* Present the drawables of a completed command buffer, or just release them if it failed. */
+- (void)hakiosPresentDrawables:(NSMutableArray *)drawables
+{
+	BOOL failed = _status == RW_CB_ERROR;
+
+	for (id drawable in drawables) {
+		if (!failed) {
+			[(id)drawable present];
+		}
+		[drawable release];
+	}
+	[drawables release];
+}
+
 /* (hakios, async) called on the device's completion thread once the fence has been paid.
- * The handlers are dispatched at once when the queue has a completion queue (the window
- * server sets one); without one they remain for the application's own thread, which
- * hakiosFinishWithOK at the next commit or waitUntilCompleted delivers. */
+ * The status and the GPU work are settled here under the device's fence lock; the handlers
+ * and the drawables are delivered after that lock has been released (hakiosFenceThreadMain),
+ * so that a handler may commit again without meeting the lock, and an application waiting on
+ * its completed handler hears as soon as the GPU is done, not at its next command buffer. */
 - (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why
 {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
@@ -7404,20 +7444,24 @@ done:
 		_arenaSize = 0;
 		_arenaUsed = 0;
 	}
-	if ([_queue hakiosCompletionQueue] != nil) {
-		[self hakiosDeliverCompletedOnly];
-	}
 }
 
 - (void)hakiosDeliverCompletedOnly
 {
-	NSArray *scheduled = _scheduled;
-	NSArray *completed = _completed;
-	NSArray *presented = _presented;
+	NSArray *scheduled, *completed, *presented;
+	NSMutableArray *drawables;
 
-	_scheduled = nil;
-	_completed = nil;
-	_presented = nil;
+	@synchronized (self) {
+		scheduled = _scheduled;
+		completed = _completed;
+		presented = _presented;
+		drawables = _presentedDrawables;
+		_scheduled = nil;
+		_completed = nil;
+		_presented = nil;
+		_presentedDrawables = nil;
+	}
+	[self hakiosPresentDrawables:drawables];
 	for (id handler in scheduled) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
@@ -7464,11 +7508,19 @@ done:
  * the fence, then completed. */
 - (void)hakiosDeliverHandlers
 {
-	NSArray *scheduled = _scheduled;
-	NSArray *completed = _completed;
+	NSArray *scheduled, *completed, *presented;
+	NSMutableArray *drawables;
 
-	_scheduled = nil;
-	_completed = nil;
+	@synchronized (self) {
+		scheduled = _scheduled;
+		completed = _completed;
+		presented = _presented;
+		drawables = _presentedDrawables;
+		_scheduled = nil;
+		_completed = nil;
+		_presented = nil;
+		_presentedDrawables = nil;
+	}
 	for (id handler in scheduled) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
@@ -7478,17 +7530,17 @@ done:
 		 * handler will read. */
 		[self waitUntilCompleted];
 	}
+	[self hakiosPresentDrawables:drawables];
 	for (id handler in completed) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
 	/* Metal's order: scheduled, completed, presented. */
-	for (id handler in _presented) {
+	for (id handler in presented) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
-	[_presented release];
-	_presented = nil;
 	[scheduled release];
 	[completed release];
+	[presented release];
 }
 
 /* -commitWithDeadline: is an abstract entry of _MTLCommandBuffer, so inheriting it aborts

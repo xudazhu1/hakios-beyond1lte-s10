@@ -956,7 +956,7 @@ image_orphaned(const struct image *image)
 static bool
 image_idle(const struct eagl *e, const struct image *image)
 {
-	if (image->texture == e->colour || image->used == e->frames + 1) {
+	if (image->texture == e->colour || (!app_role && image->used == e->frames + 1)) {
 		return false;
 	}
 	for (unsigned unit = 0; unit < sizeof(e->bound) / sizeof(e->bound[0]); unit++) {
@@ -1051,8 +1051,12 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 		image_remove(e, image);         /* the same texture, another surface (or the same one again): made anew */
 	}
 	if (!image_room(e, bytes)) {
-		say("hakios-gl: more textures with IOSurfaces than there is room for (%u, %llu MB of surfaces), "
-		    "and none can be let go of: texture %u is copied once\n", e->image_count, e->image_bytes >> 20, texture);
+		static unsigned room_said;
+
+		if (room_said++ < 8) {
+			say("hakios-gl: more textures with IOSurfaces than there is room for (%u, %llu MB of surfaces), "
+			    "and none can be let go of: texture %u is copied once\n", e->image_count, e->image_bytes >> 20, texture);
+		}
 		return NULL;
 	}
 	at = image_slot(e, texture, &found);
@@ -4799,6 +4803,66 @@ app_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
 	}
 	glScissor(x, y, width, height);
 	EAGL_LEAVE(context, 0x07e0);
+}
+
+/*
+ * An application's glActiveTexture and glBindTexture: keep e->unit and e->bound[] in step, so the IOSurface table's
+ * eviction (image_idle()) knows what is bound, and mark the texture as used. glDeleteTextures forgets the textures
+ * the application (or CoreVideo's texture cache) lets go of, so the table does not fill up with every video frame.
+ */
+static void
+app_glActiveTexture(void *context, GLenum unit)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(context, 0xab8);
+	if (unit >= 0x84c0 && unit < 0x84c0 + 8) {
+		e->unit = unit - 0x84c0;
+	}
+	glActiveTexture(unit);
+	EAGL_LEAVE(context, 0xab8);
+}
+
+static void
+app_glBindTexture(void *context, GLenum target, GLuint texture)
+{
+	struct eagl *e = context;
+	struct image *image;
+
+	EAGL_ENTER(context, 0x30);
+	glBindTexture(target, texture);
+	if (target == GL_TEXTURE_2D && e->unit < sizeof(e->bound) / sizeof(e->bound[0])) {
+		e->bound[e->unit] = texture;
+		if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
+			image->used = e->frames + 1;
+		}
+	}
+	EAGL_LEAVE(context, 0x30);
+}
+
+static void
+app_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(context, 0x01e0);
+	if (textures != NULL) {
+		for (GLsizei i = 0; i < n; i++) {
+			GLuint name = textures[i];
+
+			if (name == 0) {
+				continue;
+			}
+			for (unsigned unit = 0; unit < sizeof(e->bound) / sizeof(e->bound[0]); unit++) {
+				if (e->bound[unit] == name) {
+					e->bound[unit] = 0;
+				}
+			}
+			image_forget(e, name);
+		}
+	}
+	glDeleteTextures(n, textures);
+	EAGL_LEAVE(context, 0x01e0);
 }
 
 /*
