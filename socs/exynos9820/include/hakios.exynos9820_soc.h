@@ -252,8 +252,29 @@
 /* GPU */
 #define EXYNOS_MALI_PA                          0x18500000UL     /* M */
 
-/* Video */
-#define EXYNOS_MFC_PA                         0x188D0000UL   /* M */
+/* Video: Exynos 9820 MFC (ip_ver 0x1300), from Samsung's exynos9820 DTS, cmucal-sfr.c and flexpmu_cal_local_exynos9820.h. */
+#define EXYNOS_MFC_PA                         0x188D0000UL   /* M: mfc0@188d0000 */
+#define EXYNOS_CMU_MFC_PA                     0x18800000UL   /* cmucal-sfr.c: CMU_MFC */
+#define EXYNOS_CMU_BUSC_PA                    0x1A200000UL   /* cmucal-sfr.c: CMU_BUSC */
+#define EXYNOS_MFC_PMU_CONFIG                 0x2600         /* pd-mfc@15862600 */
+#define EXYNOS_MFC_PMU_STATUS                 0x2604
+#define EXYNOS_MFC_PD_ON                      0x1u           /* flexpmu_cal_local_exynos9820.h: mfc_on bit 0 */
+#define EXYNOS_MFC_TOP_MUX                    0x109C         /* CLK_CON_MUX_MUX_CLKCMU_MFC_MFC */
+#define EXYNOS_MFC_TOP_DIV                    0x188C         /* CLK_CON_DIV_CLKCMU_MFC_MFC */
+#define EXYNOS_MFC_TOP_GATE                   0x20A8         /* CLK_CON_GAT_GATE_CLKCMU_MFC_MFC */
+#define EXYNOS_MFC_MFC_QCH_FIRST              0x300C         /* QCH_CON_BTM_MFCD0_QCH */
+#define EXYNOS_MFC_MFC_QCH_LAST               0x3060         /* QCH_CON_WFD_QCH */
+#define EXYNOS_MFC_BUSC_QCH0                  0x3104         /* QCH_CON_LHM_AXI_D0_MFC_QCH */
+#define EXYNOS_MFC_BUSC_QCH1                  0x3110         /* QCH_CON_LHM_AXI_D1_MFC_QCH */
+#define EXYNOS_MFC_BUSC_QCH2                  0x315C         /* QCH_CON_LHS_AXI_P_MFC_QCH */
+#define EXYNOS_MFC_SYSMMU0_PA                 0x18890000UL   /* sysmmu_mfc0 = /sysmmu@18890000 */
+#define EXYNOS_MFC_SYSMMU1_PA                 0x188B0000UL   /* sysmmu_mfc1 = /sysmmu@188B0000 */
+#define EXYNOS_MFC_DTZPC_MFC                  0x18820204u    /* pd-mfc need_smc */
+#define EXYNOS_MFC_DTZPC_GROUP                2u             /* RUNTIME_PM_TZPC_GROUP (same as 9820 G3D) */
+#define EXYNOS_MFC_MFC_INTID                  (338 + 32)     /* mfc0 interrupts = <0 0x152 0> */
+#define EXYNOS_MFC_MEM_PA                     0xC2000000ULL  /* 128 MB below S10 UEFI framebuffer (0xCA000000) */
+#define EXYNOS_MFC_MEM_END                    0xCA000000ULL
+#define EXYNOS_MFC_NO_MIF_LOOK                1
 
 /*
  * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates

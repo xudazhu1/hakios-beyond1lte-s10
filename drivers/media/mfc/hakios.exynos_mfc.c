@@ -73,7 +73,11 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define PMU_SIZE                0x5000UL
 #define PMU_CONFIG              EXYNOS_MFC_PMU_CONFIG
 #define PMU_STATUS              EXYNOS_MFC_PMU_STATUS
+#ifdef EXYNOS_MFC_PD_ON
+#define PD_ON                   EXYNOS_MFC_PD_ON
+#else
 #define PD_ON                   0xFu
+#endif
 #define CMU_TOP_PA              EXYNOS_CMU_TOP_PA
 #define CMU_BUSC_PA             EXYNOS_CMU_BUSC_PA
 #define CMU_MFC_PA              EXYNOS_CMU_MFC_PA
@@ -87,6 +91,15 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define MFC_BUS_USER            0x0100
 #define MFC_QCH_FIRST           EXYNOS_MFC_MFC_QCH_FIRST
 #define MFC_QCH_LAST            EXYNOS_MFC_MFC_QCH_LAST
+#ifdef EXYNOS_MFC_BUSC_QCH0
+#define BUSC_QCH0               EXYNOS_MFC_BUSC_QCH0
+#define BUSC_QCH1               EXYNOS_MFC_BUSC_QCH1
+#define BUSC_QCH2               EXYNOS_MFC_BUSC_QCH2
+#else
+#define BUSC_QCH0               0x30EC
+#define BUSC_QCH1               0x30F8
+#define BUSC_QCH2               0x314C
+#endif
 #define QCH_REQ                 (1u << 1)
 #define SYSMMU0_PA              EXYNOS_MFC_SYSMMU0_PA
 #define SYSMMU1_PA              EXYNOS_MFC_SYSMMU1_PA
@@ -96,6 +109,19 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define DTZPC_SMC               0x82000410u
 #define DTZPC_RESTORE           1
 #define DTZPC_MFC               EXYNOS_MFC_DTZPC_MFC
+#ifdef EXYNOS_MFC_DTZPC_GROUP
+#define DTZPC_GROUP             EXYNOS_MFC_DTZPC_GROUP
+#else
+#define DTZPC_GROUP             0u
+#endif
+#ifdef EXYNOS_MFC_MEM_PA
+#define MFC_MEM_PA              EXYNOS_MFC_MEM_PA
+#define MFC_MEM_END             EXYNOS_MFC_MEM_END
+#else
+#define MFC_MEM_PA              EXYNOS9810_MEM_MFC_PA
+#define MFC_MEM_END             EXYNOS9810_MEM_MFC_END
+#endif
+#define MFC_MEM_SIZE            (MFC_MEM_END - MFC_MEM_PA)
 
 /*
  * Register offsets from MFC_PA, names and values as in s5p_mfc_regs_v10.h. The 0xF000 range is the firmware's
@@ -245,7 +271,7 @@ static inline uint32_t rd(volatile uint8_t *b, uint32_t off) { return *(volatile
 static inline void wr(volatile uint8_t *b, uint32_t off, uint32_t v) { *(volatile uint32_t *)(b + off) = v; __builtin_arm_dsb(15); }
 #define R(off)          rd(regs, (off))
 #define W(off, v)       wr(regs, (off), (v))
-#define PA(p)           ((uint32_t)(EXYNOS9810_MEM_MFC_PA + (uint64_t)((uint8_t *)(p) - mem)))
+#define PA(p)           ((uint32_t)(MFC_MEM_PA + (uint64_t)((uint8_t *)(p) - mem)))
 
 static uint64_t
 smc(uint64_t function, uint64_t first, uint64_t second, uint64_t third)
@@ -289,15 +315,15 @@ static uint32_t zero_copy;
 static uint32_t
 carve_floor(void)
 {
-	return n_carved != 0 ? carved[n_carved - 1].at : (uint32_t)EXYNOS9810_MEM_SIZE(MFC);
+	return n_carved != 0 ? carved[n_carved - 1].at : (uint32_t)MFC_MEM_SIZE;
 }
 
 int
 hakios_mfc_carve(uint64_t bytes, uint64_t *phys)
 {
-	uint32_t top = (uint32_t)EXYNOS9810_MEM_SIZE(MFC), need, i;
+	uint32_t top = (uint32_t)MFC_MEM_SIZE, need, i;
 
-	if (mem == NULL || carve_lock == NULL || !zero_copy || bytes == 0 || bytes > EXYNOS9810_MEM_SIZE(MFC)) {
+	if (mem == NULL || carve_lock == NULL || !zero_copy || bytes == 0 || bytes > MFC_MEM_SIZE) {
 		return -1;
 	}
 	need = ROUND_UP((uint32_t)bytes, 4096);
@@ -316,7 +342,7 @@ hakios_mfc_carve(uint64_t bytes, uint64_t *phys)
 	carved[i].at = top - need;
 	carved[i].bytes = need;
 	n_carved++;
-	*phys = EXYNOS9810_MEM_MFC_PA + carved[i].at;
+	*phys = MFC_MEM_PA + carved[i].at;
 	lck_mtx_unlock(carve_lock);
 	return 0;
 }
@@ -324,7 +350,7 @@ hakios_mfc_carve(uint64_t bytes, uint64_t *phys)
 int
 hakios_mfc_carved(uint64_t phys)
 {
-	return zero_copy && phys >= EXYNOS9810_MEM_MFC_PA && phys < EXYNOS9810_MEM_MFC_END;
+	return zero_copy && phys >= MFC_MEM_PA && phys < MFC_MEM_END;
 }
 
 void
@@ -335,7 +361,7 @@ hakios_mfc_uncarve(uint64_t phys)
 	}
 	lck_mtx_lock(carve_lock);
 	for (uint32_t i = 0; i < n_carved; i++) {
-		if (EXYNOS9810_MEM_MFC_PA + carved[i].at == phys) {
+		if (MFC_MEM_PA + carved[i].at == phys) {
 			memmove(&carved[i], &carved[i + 1], (n_carved - i - 1) * sizeof(carved[0]));
 			n_carved--;
 			break;
@@ -771,12 +797,12 @@ inst_frame(uint32_t bytes, uint32_t offset, uint32_t tag, bool last, uint32_t y_
 	if ((r->status & 7) == 1 || (r->status & 7) == 2) {
 		uint32_t y = R(D_DISPLAY_FIRST), uv = R(D_DISPLAY_SECOND);
 
-		if (y < EXYNOS9810_MEM_MFC_PA || y >= EXYNOS9810_MEM_MFC_END || uv < EXYNOS9810_MEM_MFC_PA || uv >= EXYNOS9810_MEM_MFC_END) {
+		if (y < MFC_MEM_PA || y >= MFC_MEM_END || uv < MFC_MEM_PA || uv >= MFC_MEM_END) {
 			say("exynos_mfc: a frame shown at %#x and %#x: not ours\n", y, uv);
 			return EIO;
 		}
-		r->y = mem + (y - EXYNOS9810_MEM_MFC_PA);
-		r->uv = mem + (uv - EXYNOS9810_MEM_MFC_PA);
+		r->y = mem + (y - MFC_MEM_PA);
+		r->uv = mem + (uv - MFC_MEM_PA);
 		r->shown = true;
 		for (uint32_t i = 0; i < I.slots; i++) {
 			if (I.slot_y[i] == y) {
@@ -799,9 +825,9 @@ inst_frame(uint32_t bytes, uint32_t offset, uint32_t tag, bool last, uint32_t y_
 static void
 look(const char *when)
 {
-	say("exynos_mfc: %s: pd-mfc config %#x, status %#x (0xf: on); CMU_TOP CLKCMU_MFC_BUS mux %#x, divider %#x, gate %#x; "
-	    "CMU_BUSC Q-channels D0 %#x, D1 %#x, P %#x\n", when, rd(pmu, PMU_CONFIG), rd(pmu, PMU_STATUS), rd(cmu_top, TOP_MUX),
-	    rd(cmu_top, TOP_DIV), rd(cmu_top, TOP_GATE), rd(cmu_busc, 0x30EC), rd(cmu_busc, 0x30F8), rd(cmu_busc, 0x314C));
+	say("exynos_mfc: %s: pd-mfc config %#x, status %#x (%#x: on); CMU_TOP CLKCMU_MFC_BUS mux %#x, divider %#x, gate %#x; "
+	    "CMU_BUSC Q-channels D0 %#x, D1 %#x, P %#x\n", when, rd(pmu, PMU_CONFIG), rd(pmu, PMU_STATUS), PD_ON, rd(cmu_top, TOP_MUX),
+	    rd(cmu_top, TOP_DIV), rd(cmu_top, TOP_GATE), rd(cmu_busc, BUSC_QCH0), rd(cmu_busc, BUSC_QCH1), rd(cmu_busc, BUSC_QCH2));
 }
 
 /*
@@ -816,6 +842,10 @@ look(const char *when)
 static void
 mif_look(const char *when)
 {
+#ifdef EXYNOS_MFC_NO_MIF_LOOK
+	(void)when;
+	return;
+#else
 	static volatile uint8_t *cmu_mif;
 	uint32_t con0, m, p, s;
 
@@ -834,6 +864,7 @@ mif_look(const char *when)
 	    p ? (uint32_t)(26ULL * m / ((uint64_t)p << s)) : 0, con0 & (1u << 31) ? "enabled" : "off",
 	    con0 & (1u << 29) ? "stable" : "not stable", rd(cmu_mif, 0x1000), rd(cmu_mif, 0x1810), rd(cmu_mif, 0x1800),
 	    rd(cmu_top, 0x10a8));
+#endif
 }
 
 static bool
@@ -848,8 +879,8 @@ block_on(void)
 			say("exynos_mfc: 2: the domain did not come on: status %#x\n", rd(pmu, PMU_STATUS));
 			return false;
 		}
-		answer = smc(DTZPC_SMC, DTZPC_RESTORE, DTZPC_MFC, 0);
-		say("exynos_mfc: 2: the domain on; SMC %#x (1, %#x), the DTZPC restore, returned %#llx\n", DTZPC_SMC, DTZPC_MFC, answer);
+		answer = smc(DTZPC_SMC, DTZPC_RESTORE, DTZPC_MFC, DTZPC_GROUP);
+		say("exynos_mfc: 2: the domain on; SMC %#x (1, %#x, %u), the DTZPC restore, returned %#llx\n", DTZPC_SMC, DTZPC_MFC, DTZPC_GROUP, answer);
 		if ((uint32_t)answer != 0) {
 			say("exynos_mfc: 2: the protection was not restored: nothing of the block is touched\n");
 			return false;
@@ -918,18 +949,18 @@ firmware_start(void)
 	 * The loader keeps this range out of XNU's memory when mfc= is on the command line. If XNU owns a page in it, the range is
 	 * not ours and is left alone.
 	 */
-	if (pmap_valid_page((ppnum_t)atop_64(EXYNOS9810_MEM_MFC_PA)) || pmap_valid_page((ppnum_t)atop_64(EXYNOS9810_MEM_MFC_END - 4096))) {
-		say("exynos_mfc: 3: %#llx-%#llx is XNU's RAM (a loader without mfc='s keep-out?): not taken\n", EXYNOS9810_MEM_MFC_PA,
-		    EXYNOS9810_MEM_MFC_END);
+	if (pmap_valid_page((ppnum_t)atop_64(MFC_MEM_PA)) || pmap_valid_page((ppnum_t)atop_64(MFC_MEM_END - 4096))) {
+		say("exynos_mfc: 3: %#llx-%#llx is XNU's RAM (a loader without mfc='s keep-out?): not taken\n", MFC_MEM_PA,
+		    MFC_MEM_END);
 		return false;
 	}
-	mem = (uint8_t *)hakios_physmap_wc(EXYNOS9810_MEM_MFC_PA, EXYNOS9810_MEM_SIZE(MFC));
+	mem = (uint8_t *)hakios_physmap_wc(MFC_MEM_PA, MFC_MEM_SIZE);
 	if (mem == NULL) {
 		say("exynos_mfc: 3: mfc's memory could not be mapped\n");
 		return false;
 	}
-	*(volatile uint32_t *)(mem + EXYNOS9810_MEM_SIZE(MFC) - 4) = 0x4D464321;
-	if (*(volatile uint32_t *)(mem + EXYNOS9810_MEM_SIZE(MFC) - 4) != 0x4D464321) {
+	*(volatile uint32_t *)(mem + MFC_MEM_SIZE - 4) = 0x4D464321;
+	if (*(volatile uint32_t *)(mem + MFC_MEM_SIZE - 4) != 0x4D464321) {
 		say("exynos_mfc: 3: mfc's memory does not read back\n");
 		return false;
 	}
@@ -1233,8 +1264,8 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 			 */
 			if (hakios_surface_mfc_frame(d->surface, &y, &uv, &y_stride, &uv_stride, &y_bytes, &uv_bytes) != 0 || y_stride != I.stride ||
 			    uv_stride != I.stride || y_bytes < I.plane0 || uv_bytes < I.plane1 || (y & 0xFF) != 0 || (uv & 0xFF) != 0 ||
-			    !mfc_inside(y, y_bytes, EXYNOS9810_MEM_MFC_PA, EXYNOS9810_MEM_MFC_END) ||
-			    !mfc_inside(uv, uv_bytes, EXYNOS9810_MEM_MFC_PA, EXYNOS9810_MEM_MFC_END)) {
+			    !mfc_inside(y, y_bytes, MFC_MEM_PA, MFC_MEM_END) ||
+			    !mfc_inside(uv, uv_bytes, MFC_MEM_PA, MFC_MEM_END)) {
 				static int told;
 
 				if (told++ < 4) {
