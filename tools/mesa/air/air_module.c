@@ -112,6 +112,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -124,10 +125,12 @@ enum {
    FUNC_CODE_INST_PHI = 16,
    FUNC_CODE_INST_ALLOCA = 19,
    FUNC_CODE_INST_LOAD = 20,
+   FUNC_CODE_INST_STORE_OLD = 24,
    FUNC_CODE_INST_EXTRACTVAL = 26,
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -1200,17 +1203,25 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+   case FUNC_CODE_INST_GEP:
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD: {
+      bool is_old = e->id != FUNC_CODE_INST_GEP;
+      bool inbounds = is_old ? (e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD) : (take(&rc) & 1);
+      const struct air_type *src = is_old ? NULL : type_by_id(r, take(&rc));
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if ((!is_old && !src) || n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (is_old) {
+         if (pt->kind != AIR_TYPE_POINTER || !pt->elem)
+            return fail(r, "old GEP of non-pointer");
+         src = pt->elem;
+      }
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       memcpy(in->operand_ids, ids, n * sizeof(unsigned));
       in->inbounds = inbounds;
@@ -1441,9 +1452,10 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in->is_volatile = take(&rc);
       break;
    }
-   case FUNC_CODE_INST_STORE: {
+   case FUNC_CODE_INST_STORE:
+   case FUNC_CODE_INST_STORE_OLD: {
       a = take_value_type(r, &rc); /* the pointer */
-      b = take_value_type(r, &rc); /* the value */
+      b = e->id == FUNC_CODE_INST_STORE_OLD ? take_value(r, &rc) : take_value_type(r, &rc); /* the value */
       in = new_inst(r, AIR_OP_STORE, NULL, 2);
       in->operand_ids[0] = b; /* value first, as LLVM orders them */
       in->operand_ids[1] = a;
