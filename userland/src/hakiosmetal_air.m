@@ -2202,47 +2202,6 @@ rwa_ca_entry_name(NSData *bits, BOOL vertex)
 }
 
 /*
- * (gl1198) Runtime labels CoreAnimation asks for that this image's pipelinelib
- * does not carry in any family/input form rwa_ca_nearest_strict() can find.
- * Each maps to a library variant with the same resource layout (so the buffers
- * and textures CA binds stay valid) and a close visual role; falling through
- * to own is the 48-line fixed_frag_lph_cph passthrough, which paints a
- * full-screen flat colour during the Maps launch animation.
- *
- * The map is a static pointer in a non-ARC translation unit: retain the
- * dictionary literal so it outlives the autorelease pool (gl1197 stored the
- * autoreleased literal and later table lookups sent objectForKeyedSubscript:
- * to freed/reused memory, crashing backboardd).
- */
-static NSString *
-rwa_ca_known_standin(NSString *frag)
-{
-	static dispatch_once_t once;
-	static NSDictionary *map;
-	static NSString *const prefix = @"com.apple.coreanimation.frag.";
-
-	if (![frag hasPrefix:prefix])
-		return nil;
-	dispatch_once(&once, ^{
-		map = [@{
-			/* Ired -> Ixrg: same Tmua/Icir circle-mask shader, RGB instead of red channel. */
-			@"TmuaA2Xhf_Ired_Icir": @"TmuaA2Xhf_Ixrg_Icir",
-			/* Keep S1 (second colour attachment) and Isqr; Isrc is the source-alpha input. */
-			@"TmuaA2S1Xhf_Ixrg_Isqr": @"TmuaA2S1Xhfcx_Isrc_Isqr",
-			/* Exact same input list, from the Timg family (the Tcim clip variant is absent). */
-			@"TcimA2Xhf_IxrgN3Oc3c4nlXq": @"TimgA2Xhfcx_IxrgN3Oc3c4nlXq",
-			/* Same TcimBdso family; both procedural, buffer 1 only and no texture. */
-			@"TcimBdsoA2Xhf_Icir": @"TcimBdsoA2Xhfcx_Isup",
-			/* Same Bvcm family, support (Isup) only; CA binds 2 buffers and 0 textures. */
-			@"TmuaBvcmA2Xhf_Iwht_Isup": @"TimgBvcmA2Xhf_Isup",
-		} retain];
-	});
-	NSString *have = map[[frag substringFromIndex:[prefix length]]];
-
-	return have != nil ? [prefix stringByAppendingString:have] : nil;
-}
-
-/*
  * (gl1174) A stand-in for a fragment variant this library does not name by the
  * label CoreAnimation asks for at runtime (TidaA2Xhf_Isrc, TmapA2Xhf_Idst_Isr1Clm):
  * the same shader family (the T/B/D/A/S/L groups) and the same input list (the
@@ -2250,6 +2209,13 @@ rwa_ca_known_standin(NSString *frag)
  * after X.  The lax rwa_ca_nearest was refused for non-Bvcm in gl1149 because a
  * candidate with a different input list painted a black square; requiring the
  * rest of the label and the whole input list to match rules that out.
+ *
+ * (gl1199) Only the two backdrop-chain labels gl1174 needed are allowed; the
+ * other strict-near replacements (Ccl, Bdso, Isqr, Ixrg, LlnXhf, ...) were
+ * full-screen layers and made app launch animations flash a flat colour
+ * (regression bisected to gl1174; gl1173 kept them on their own module).
+ * The gl1197/1198 known stand-in table is removed for the same reason: the
+ * own-module fallback is not the flash source.
  */
 static NSString *
 rwa_ca_nearest_strict(NSString *frag)
@@ -2279,6 +2245,9 @@ rwa_ca_nearest_strict(NSString *frag)
 	                                             range:NSMakeRange(0, [want length])];
 
 	if (w == nil)
+		return nil;
+	if (![want isEqualToString:@"TidaA2Xhf_Isrc"] &&
+	    ![want isEqualToString:@"TmapA2Xhf_Idst_Isr1Clm"])
 		return nil;
 	for (NSString *candidate in rwa_ca_frag_vert) {
 		NSString *paired;
@@ -2314,23 +2283,12 @@ rwa_ca_nearest_strict(NSString *frag)
 			bestCost = cost;
 		}
 	}
-	BOOL fromKnown = NO;
-
-	if (best == nil) {
-		NSString *known = rwa_ca_known_standin(frag);
-
-		if (known != nil && rwa_ca_variants[known] != nil) {
-			best = known;
-			fromKnown = YES;
-		}
-	}
 	@synchronized (told) {
 		if (told[frag] == nil) {
 			told[frag] = @YES;
 			if (best != nil)
-				rw_print("CoreAnimation's %s is not in the library: %s %s stands in for it\n",
+				rw_print("CoreAnimation's %s is not in the library: strict-near %s stands in for it\n",
 				         [want UTF8String],
-				         fromKnown ? "known stand-in" : "strict-near",
 				         [[best substringFromIndex:[prefix length]] UTF8String]);
 			else
 				rw_print("CoreAnimation's %s is not in the library: strict-near nothing with the same inputs stands in for it\n",
@@ -2467,29 +2425,8 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 		/* (gl1196) No rwa_ca_nearest() here: it used to stand in a different input
 		 * list (TmuaBvcmA2Xhf_Iwht_Isup became TmuaBvcmA2Xhfcx_Isrc_Isqr), and the
 		 * replacement read lod_bias buffer 2 and a texture where CoreAnimation
-		 * bound 2 buffers and 0 textures. (gl1198) Missing labels now use the
-		 * resource-compatible table in rwa_ca_known_standin(). */
-		if (frag != nil && rwa_ca_variants[frag] == nil) {
-			NSString *known = rwa_ca_known_standin(frag);
-
-			if (known != nil && rwa_ca_variants[known] != nil) {
-				static dispatch_once_t told_once;
-				static NSMutableDictionary *told;
-
-				dispatch_once(&told_once, ^{
-					told = [[NSMutableDictionary alloc] init];
-				});
-				@synchronized (told) {
-					if (told[frag] == nil) {
-						told[frag] = @YES;
-						rw_print("CoreAnimation's %s is not in the library: known stand-in %s stands in for it\n",
-						         [[frag substringFromIndex:[@"com.apple.coreanimation.frag." length]] UTF8String],
-						         [[known substringFromIndex:[@"com.apple.coreanimation.frag." length]] UTF8String]);
-					}
-				}
-				frag = known;
-			}
-		}
+		 * bound 2 buffers and 0 textures. (gl1199) The gl1197/1198 known stand-in
+		 * table is removed too: missing labels keep the function's own module. */
 		if (frag != nil && rwa_ca_variants[frag] != nil) {
 			chosen = vertex ? rwa_ca_frag_vert[frag] : frag;
 			variant = chosen != nil ? rwa_ca_variants[chosen] : nil;
