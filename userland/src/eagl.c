@@ -118,6 +118,7 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_PACK_ALIGNMENT               0x0d05
 #define GL_TEXTURE_2D                   0x0de1
 #define GL_UNSIGNED_BYTE                0x1401
+#define GL_UNSIGNED_INT_8_8_8_8_REV     0x8367
 #define GL_RGBA                         0x1908
 #define GL_VENDOR                       0x1f00
 #define GL_RENDERER                     0x1f01
@@ -1169,7 +1170,8 @@ surface_mirrored(struct eagl *e, struct image *image)
 	GLint bound = 0;
 
 	if (!blit_targets || !share_surfaces || !image->target || image->alpha_first ||
-	    image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE || image->plane != 0 ||
+	    image->format != GL_BGRA ||
+	    (image->type != GL_UNSIGNED_BYTE && image->type != GL_UNSIGNED_INT_8_8_8_8_REV) || image->plane != 0 ||
 	    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface)) {
 		return false;
 	}
@@ -1195,13 +1197,30 @@ static bool
 surface_shared(struct eagl *e, struct image *image)
 {
 	IOSurfaceRef surface = image->surface;
-	bool eligible = share_surfaces && !image->invert && !image->alpha_first &&
-	    image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE && image->plane == 0 &&
-	    (size_t)image->width == IOSurfaceGetWidth(surface) &&
+	/* (gl1214) BGRA8 bytes in memory can be asked for as GL_UNSIGNED_BYTE or as the packed
+	 * GL_UNSIGNED_INT_8_8_8_8_REV (0x8367, Apple's CVOpenGLESTextureCache uses that for some
+	 * CVPixelBuffers); both mean the same B,G,R,A bytes and can share the IOSurface's memory. */
+	bool bgra_bytes = image->format == GL_BGRA &&
+	    (image->type == GL_UNSIGNED_BYTE || image->type == GL_UNSIGNED_INT_8_8_8_8_REV);
+	bool eligible = share_surfaces && !image->invert && !image->alpha_first && bgra_bytes &&
+	    image->plane == 0 && (size_t)image->width == IOSurfaceGetWidth(surface) &&
 	    (size_t)image->height == IOSurfaceGetHeight(surface);
 	bool library_refused = eligible && !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface));
 
 	if (!eligible || library_refused) {
+		if (!eligible && !library_refused && IOSurfaceGetPixelFormat(surface) == 0x42475241u /* 'BGRA' */) {
+			static unsigned told_other;
+
+			if (told_other++ < 24) {
+				say("hakios-gl: surface %u ('%.4s' %zu x %zu) not shared: format %#x type %#x plane %u size %dx%d invert %d alpha_first %d share %d\n",
+				    IOSurfaceGetID(surface),
+				    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) },
+				    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+				    (unsigned)image->format, (unsigned)image->type, (unsigned)image->plane,
+				    image->width, image->height, image->invert ? 1 : 0, image->alpha_first ? 1 : 0,
+				    share_surfaces ? 1 : 0);
+			}
+		}
 		if (library_refused) {
 			static unsigned told_refused;
 
@@ -1221,7 +1240,7 @@ surface_shared(struct eagl *e, struct image *image)
 			    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) }, IOSurfaceGetWidth(surface),
 			    IOSurfaceGetHeight(surface), !share_surfaces ? "sharing off; " : "", image->invert ? "turned over; " : "",
 			    image->alpha_first ? "alpha first; " : "",
-			    image->format != GL_BGRA || image->type != GL_UNSIGNED_BYTE ? "not BGRA bytes; " : "",
+			    !bgra_bytes ? "not BGRA bytes; " : "",
 			    image->plane != 0 ? "a plane; " : "",
 			    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface) ?
 			    "a part of it; " : "(the library refused)");
@@ -1331,8 +1350,15 @@ surface_to_texture(struct eagl *e, struct image *image)
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / pixel));
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
-	    image->format, image->type, base);
+	{
+		/* (gl1214) the memory's B,G,R,A bytes uploaded as GL_UNSIGNED_BYTE give the same
+		 * texels as the packed GL_BGRA + GL_UNSIGNED_INT_8_8_8_8_REV asked for. */
+		GLenum upload_type = image->type == GL_UNSIGNED_INT_8_8_8_8_REV &&
+		    image->format == GL_BGRA ? GL_UNSIGNED_BYTE : image->type;
+
+		glTexImage2D(image->to, 0, (GLint)internal_format(image->internal, image->format), image->width, image->height, 0,
+		    image->format, upload_type, base);
+	}
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
 	if (trace_placing) {
