@@ -766,7 +766,36 @@ read_metadata_block(struct reader *r)
       case METADATA_GLOBAL_DECL_ATTACHMENT:
          break; /* for lazy loading and global attachments; nothing AIR needs */
       case METADATA_OLD_NODE:
-      case METADATA_OLD_FN_NODE:
+      case METADATA_OLD_FN_NODE: {
+         /* LLVM pre-3.6 (module version 1): [n x (type_id, value_id)] */
+         if (e.num_ops % 2 != 0)
+            return fail(r, "METADATA_OLD_NODE of odd operand count %u", e.num_ops);
+         unsigned n = e.num_ops / 2;
+         md = new_md(r, AIR_MD_NODE);
+         md->num_ops = n;
+         md->ops = rzalloc_array(r->m, struct air_md *, MAX2(n, 1));
+         md->pending = rzalloc_array(r->m, unsigned, MAX2(n, 1));
+         for (unsigned k = 0; k < n; k++) {
+            const struct air_type *vt = type_by_id(r, e.ops[2 * k]);
+            uint64_t vid = e.ops[2 * k + 1];
+            if (!vt)
+               return false;
+            if (vt->kind == AIR_TYPE_VOID) {
+               /* null operand */
+            } else if (vt->kind == AIR_TYPE_METADATA) {
+               md->pending[k] = (unsigned)vid + 1;
+            } else {
+               /* inline value: do not allocate an r->md[] slot so !N numbering stays intact */
+               struct air_md *vmd = rzalloc(r->m, struct air_md);
+               vmd->kind = AIR_MD_VALUE;
+               vmd->value_type = vt;
+               vmd->value_id = (unsigned)vid;
+               vmd->function_local = r->cur_fn != NULL;
+               md->ops[k] = vmd;
+            }
+         }
+         break;
+      }
       case METADATA_ARG_LIST:
          return fail(r, "unsupported metadata record %u", e.id);
       default:
@@ -805,9 +834,18 @@ resolve_md_values(struct reader *r, unsigned first)
 {
    for (unsigned i = first; i < r->num_md; i++) {
       struct air_md *md = r->md[i];
-      if (md->kind == AIR_MD_VALUE && !md->value)
+      if (md->kind == AIR_MD_VALUE && !md->value) {
          if (!(md->value = value_by_id(r, md->value_id)))
             return false;
+      } else if (md->kind == AIR_MD_NODE) {
+         for (unsigned k = 0; k < md->num_ops; k++) {
+            struct air_md *sub = md->ops[k];
+            if (sub && sub->kind == AIR_MD_VALUE && !sub->value) {
+               if (!(sub->value = value_by_id(r, sub->value_id)))
+                  return false;
+            }
+         }
+      }
    }
    return true;
 }
