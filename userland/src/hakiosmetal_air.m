@@ -1598,7 +1598,9 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 			pw = width;
 		if (ph == 0)
 			ph = height;
-		if (pb != NULL && row > 0 && rwa_pixel_means(shape_fmt, pb, row, pw, ph, m))
+		if (pb != NULL && row > 0 &&
+		    !(shape_fmt == 80 && (fourcc == 0x34323066u || fourcc == 0x34323076u)) &&
+		    rwa_pixel_means(shape_fmt, pb, row, pw, ph, m))
 			snprintf(mean, sizeof(mean), " cpu mean b %.1f g %.1f r %.1f a %.1f",
 				 m[2], m[1], m[0], m[3]);
 		snprintf(line, sizeof(line),
@@ -1610,6 +1612,132 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 			 (why != NULL && why[0] != 0) ? why : "", mean);
 		rw_print("%s", line);
 	}
+}
+
+/*
+ * (gl1202) Convert a biplanar 420f/420v IOSurface into an ordinary
+ * BGRA8Unorm texture.  CoreAnimation asks for MTLPixelFormatYCBCR8_420_2P
+ * (500) and its compositor shader samples the texture expecting RGB; giving
+ * it only the Y plane as R8Unorm made every 420f snapshot draw red
+ * (R = Y, G = B = 0).  420f uses BT.601 full range (what CA's ycbcr_matrix0
+ * uses), 420v BT.601 video range.
+ */
+static struct rwa_texture *
+rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
+		   const struct rwa_texture_shape *shape, int video_range,
+		   char *why, size_t why_size)
+{
+	void *(*base_of_plane)(void *, size_t) =
+	    (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
+	size_t (*row_of_plane)(void *, size_t) =
+	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+	size_t (*w_of_plane)(void *, size_t) =
+	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
+	size_t (*h_of_plane)(void *, size_t) =
+	    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
+	const unsigned char *yp, *cp;
+	size_t yr, cr;
+	unsigned w, h, cw, ch, x, y;
+	unsigned char *buf;
+	size_t outrow;
+	struct rwa_texture_shape cs;
+	struct rwa_texture *tex;
+	unsigned origin[3] = { 0, 0, 0 };
+	unsigned size[3];
+	double m[4];
+
+	if (dev == NULL || s == NULL || shape == NULL || mesa.texture_create == NULL ||
+	    mesa.texture_write == NULL || base_of_plane == NULL || row_of_plane == NULL) {
+		snprintf(why, why_size, "yuv420: surface plane accessors or texture calls missing");
+		return NULL;
+	}
+	w = shape->width;
+	h = shape->height;
+	if (w == 0 || h == 0 || w > 8192 || h > 8192) {
+		snprintf(why, why_size, "yuv420: unsupported size %ux%u", w, h);
+		return NULL;
+	}
+	yp = base_of_plane(s, 0);
+	cp = base_of_plane(s, 1);
+	yr = row_of_plane(s, 0);
+	cr = row_of_plane(s, 1);
+	cw = w_of_plane != NULL ? (unsigned) w_of_plane(s, 1) : (w + 1) / 2;
+	ch = h_of_plane != NULL ? (unsigned) h_of_plane(s, 1) : (h + 1) / 2;
+	if (yp == NULL || cp == NULL || yr == 0 || cr == 0 || cw == 0 || ch == 0) {
+		snprintf(why, why_size, "yuv420: plane 0/1 not readable (y %p/%zu c %p/%zu %ux%u)",
+			 (const void *) yp, yr, (const void *) cp, cr, cw, ch);
+		return NULL;
+	}
+	outrow = (size_t) w * 4;
+	buf = (unsigned char *) malloc(outrow * h);
+	if (buf == NULL) {
+		snprintf(why, why_size, "yuv420: out of memory for %ux%u BGRA", w, h);
+		return NULL;
+	}
+	for (y = 0; y < h; y++) {
+		const unsigned char *yrow = yp + (size_t) y * yr;
+		unsigned cy = y / 2;
+		const unsigned char *crow;
+		unsigned char *out = buf + (size_t) y * outrow;
+
+		if (cy >= ch)
+			cy = ch - 1;
+		crow = cp + (size_t) cy * cr;
+		for (x = 0; x < w; x++) {
+			unsigned cx = x / 2;
+			int yy = yrow[x];
+			int cb, crv, r, g, b;
+
+			if (cx >= cw)
+				cx = cw - 1;
+			cb = crow[cx * 2] - 128;
+			crv = crow[cx * 2 + 1] - 128;
+			if (video_range) {
+				int c = 298 * (yy - 16) + 128;
+
+				r = (c + 409 * crv) >> 8;
+				g = (c - 100 * cb - 208 * crv) >> 8;
+				b = (c + 516 * cb) >> 8;
+			} else {
+				r = yy + ((359 * crv + 128) >> 8);
+				g = yy - ((88 * cb + 183 * crv) >> 8);
+				b = yy + ((454 * cb + 128) >> 8);
+			}
+			out[x * 4 + 0] = (unsigned char) (b < 0 ? 0 : b > 255 ? 255 : b);
+			out[x * 4 + 1] = (unsigned char) (g < 0 ? 0 : g > 255 ? 255 : g);
+			out[x * 4 + 2] = (unsigned char) (r < 0 ? 0 : r > 255 ? 255 : r);
+			out[x * 4 + 3] = 255;
+		}
+	}
+	if (rwa_pixel_means(80, buf, outrow, w, h, m)) {
+		static unsigned told;
+
+		if (told++ < 8)
+			rw_print("yuv420 -> bgra: IOSurface %p %s %ux%u cpu mean b %.1f g %.1f r %.1f a %.1f\n",
+				 s, video_range ? "420v" : "420f", w, h, m[2], m[1], m[0], m[3]);
+	}
+	cs = *shape;
+	cs.pixel_format = 80;       /* BGRA8Unorm */
+	cs.type = 2;
+	cs.depth = 1;
+	cs.array_length = 1;
+	cs.mip_levels = 1;
+	cs.sample_count = 1;
+	tex = mesa.texture_create(dev, &cs, why, why_size);
+	if (tex == NULL) {
+		free(buf);
+		return NULL;
+	}
+	size[0] = w;
+	size[1] = h;
+	size[2] = 1;
+	if (mesa.texture_write(tex, 0, 0, origin, size, buf, outrow, why, why_size) != 0) {
+		free(buf);
+		mesa.texture_destroy(tex);
+		return NULL;
+	}
+	free(buf);
+	return tex;
 }
 
 /* (gl1201 diagnostic, temporary) Every Metal texture shape created once. */
@@ -3961,6 +4089,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		size_t row = surface_row_bytes(s);
 		unsigned offset = 0;
 		uint32_t fourcc = 0;
+		int yuv_range = -1;
+		BOOL converted_yuv = NO;
 
 		if (surface_fourcc == NULL) {
 			surface_fourcc = (uint32_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
@@ -3990,6 +4120,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				if (fourcc != yuv[k].fourcc)
 					continue;
 				yuv_surface = true;
+				yuv_range = (int) k;
 				shape.pixel_format = yuv[k].format[p < 2 ? p : 0];
 				if (base_of_plane != NULL && base_of != NULL) {
 					void *surface_base = base_of(s);
@@ -4026,8 +4157,20 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				}
 			}
 		}
-		texture = mesa.texture_from_surface(_mesa, &shape, (int)id, offset, (unsigned)row, why,
-						    sizeof(why));
+		if (yuv_range >= 0 && p == 0) {
+			struct rwa_texture *rgb = rwa_yuv420_to_bgra(_mesa, s, &shape,
+								     yuv_range == 1, why,
+								     sizeof(why));
+			if (rgb != NULL) {
+				texture = rgb;
+				shape.pixel_format = 80;
+				diag_path = "yuv_to_bgra";
+				converted_yuv = YES;
+			}
+		}
+		if (!converted_yuv)
+			texture = mesa.texture_from_surface(_mesa, &shape, (int)id, offset,
+							    (unsigned)row, why, sizeof(why));
 		imported_surface = id;
 	} else {
 		diag_path = "rwd_texture_for_surface";
