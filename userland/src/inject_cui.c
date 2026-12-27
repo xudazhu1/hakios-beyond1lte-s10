@@ -18,6 +18,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/sysctl.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
@@ -397,6 +399,8 @@ gl_bundle_function(CFBundleRef bundle, CFStringRef name)
 	return p;
 }
 
+static int hakios_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact);
+
 /* (dyld's interposing: this library is inserted, DYLD_INSERT_LIBRARIES) */
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *replacement, *original;
@@ -404,32 +408,14 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	{ (const void *)cv_cache_create, (const void *)CVOpenGLESTextureCacheCreate },
 	{ (const void *)gl_bundle_with_identifier, (const void *)CFBundleGetBundleWithIdentifier },
 	{ (const void *)gl_bundle_function, (const void *)CFBundleGetFunctionPointerForName },
+	{ (const void *)hakios_sigaction, (const void *)sigaction },
 };
-
-static IMP
-fr_hook(Class cls, const char *name, IMP imp)
-{
-	Method m = class_getInstanceMethod(cls, sel_registerName(name));
-
-	return m != NULL ? method_setImplementation(m, imp) : NULL;
-}
-
-static void
-image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
-{
-	(void)mh;
-	(void)vmaddr_slide;
-	if (!hooked) {
-		try_hook();
-	}
-	gl_lazy_hooks();
-}
 
 /*
  * gl1207 diagnostic: the Metal driver (userland/src/hakiosmetal_air.m) logs through stdout, which a
  * third-party application's launchd job does not connect to the console. Give Bilibili's process the
- * console on fd 1 so the driver's refusals and failures reach the serial log. HAKIOS_METAL_LOG=0
- * leaves stdout as it was.
+ * console on fd 1 and fd 2 so the driver's messages and the air SIGSEGV handler's SIGNAL lines reach
+ * the serial log. HAKIOS_METAL_LOG=0 leaves stdout and stderr as they were.
  */
 static void
 metal_log_to_console(void)
@@ -450,9 +436,308 @@ metal_log_to_console(void)
 	}
 	if (dup2(console, STDOUT_FILENO) >= 0) {
 		setvbuf(stdout, NULL, _IONBF, 0);
-		say("stdout to /dev/console for the Metal driver's log\n");
 	}
+	if (dup2(console, STDERR_FILENO) >= 0) {
+		setvbuf(stderr, NULL, _IONBF, 0);
+	}
+	say("stdout+stderr to /dev/console for the Metal driver's log\n");
 	close(console);
+}
+
+/*
+ * gl1208 diagnostic: the crashes of Bilibili's own background threads (SIGABRT inside CoreGraphics
+ * from YYTextLayout, SIGSEGV elsewhere) left no stack on the serial console. Install handlers for the
+ * fatal signals that write the fault address, PC/LR/FP/SP and a frame-pointer backtrace, naming the
+ * image each address belongs to, to fd 2 (now /dev/console), and then die of the same signal as
+ * before. sigaction is interposed so that a handler installed later by the application or a library
+ * keeps these handlers in place. Only bili-universal is touched.
+ */
+#define CRASH_IMAGES 768
+#define CRASH_NAME   160
+
+struct crash_image {
+	uintptr_t start, end;
+	char name[CRASH_NAME];
+};
+
+static struct crash_image crash_images[CRASH_IMAGES];
+static int crash_image_count;
+static int crash_diag_on;
+static int (*crash_real_sigaction)(int, const struct sigaction *, struct sigaction *);
+
+static int
+crash_is_bili(void)
+{
+	return getprogname() != NULL && strcmp(getprogname(), "bili-universal") == 0;
+}
+
+static void
+crash_images_refresh(void)
+{
+	uint32_t n = _dyld_image_count();
+
+	for (uint32_t i = 0; i < n; i++) {
+		const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		const char *path = _dyld_get_image_name(i);
+		const struct load_command *lc;
+		const char *base;
+		intptr_t slide_i;
+		uint64_t vmaddr = 0, vmsize = 0;
+		uintptr_t start, end;
+		int count, known = 0;
+
+		if (h == NULL || h->magic != MH_MAGIC_64 || path == NULL) {
+			continue;
+		}
+		count = __atomic_load_n(&crash_image_count, __ATOMIC_ACQUIRE);
+		if (count >= CRASH_IMAGES) {
+			break;
+		}
+		lc = (const struct load_command *)((const char *)h + sizeof(*h));
+		for (uint32_t c = 0; c < h->ncmds; c++) {
+			if (lc->cmdsize < sizeof(struct load_command)) {
+				break;
+			}
+			if (lc->cmd == LC_SEGMENT_64) {
+				const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+
+				if (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0) {
+					vmaddr = seg->vmaddr;
+					vmsize = seg->vmsize;
+					break;
+				}
+			}
+			lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+		}
+		if (vmaddr == 0 || vmsize == 0) {
+			continue;
+		}
+		slide_i = _dyld_get_image_vmaddr_slide(i);
+		start = (uintptr_t)(vmaddr + (uint64_t)slide_i);
+		end = start + (uintptr_t)vmsize;
+		for (int k = 0; k < count; k++) {
+			if (crash_images[k].start == start) {
+				known = 1;
+				break;
+			}
+		}
+		if (known) {
+			continue;
+		}
+		base = strrchr(path, '/');
+		base = base != NULL ? base + 1 : path;
+		crash_images[count].start = start;
+		crash_images[count].end = end;
+		strlcpy(crash_images[count].name, base, sizeof(crash_images[count].name));
+		__atomic_store_n(&crash_image_count, count + 1, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+crash_put(char *line, size_t *n, size_t cap, const char *s)
+{
+	while (*s != '\0' && *n + 1 < cap) {
+		line[(*n)++] = *s++;
+	}
+}
+
+static void
+crash_hex(char *line, size_t *n, size_t cap, uint64_t v)
+{
+	static const char digits[] = "0123456789abcdef";
+	char tmp[16];
+	int k = 0;
+
+	if (v == 0) {
+		tmp[k++] = '0';
+	} else {
+		while (v != 0 && k < (int)sizeof(tmp)) {
+			tmp[k++] = digits[v & 15];
+			v >>= 4;
+		}
+	}
+	crash_put(line, n, cap, "0x");
+	while (k > 0 && *n + 1 < cap) {
+		line[(*n)++] = tmp[--k];
+	}
+}
+
+static void
+crash_addr(char *line, size_t *n, size_t cap, uintptr_t addr)
+{
+	int count = __atomic_load_n(&crash_image_count, __ATOMIC_ACQUIRE);
+
+	crash_hex(line, n, cap, addr);
+	for (int i = count - 1; i >= 0; i--) {
+		if (addr >= crash_images[i].start && addr < crash_images[i].end) {
+			crash_put(line, n, cap, "@");
+			crash_put(line, n, cap, crash_images[i].name);
+			crash_put(line, n, cap, "+");
+			crash_hex(line, n, cap, addr - crash_images[i].start);
+			break;
+		}
+	}
+}
+
+static void
+crash_handler(int sig, siginfo_t *info, void *context)
+{
+	char line[1024];
+	size_t n = 0;
+	ucontext_t *uc = (ucontext_t *)context;
+	uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
+	const char *name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" :
+	    sig == SIGBUS ? "SIGBUS" : sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "signal";
+
+#if defined(__arm64__) || defined(__aarch64__)
+	if (uc != NULL && uc->uc_mcontext != NULL) {
+		pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+		lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+		fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+		sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+	}
+#else
+	(void)uc;
+#endif
+	crash_put(line, &n, sizeof(line), "hakios: bili-universal[");
+	crash_hex(line, &n, sizeof(line), (uint64_t)getpid());
+	crash_put(line, &n, sizeof(line), "]: crash ");
+	crash_put(line, &n, sizeof(line), name);
+	crash_put(line, &n, sizeof(line), " sig=");
+	crash_hex(line, &n, sizeof(line), (uint64_t)sig);
+	crash_put(line, &n, sizeof(line), " fault=");
+	crash_hex(line, &n, sizeof(line), info != NULL ? (uintptr_t)info->si_addr : 0);
+	crash_put(line, &n, sizeof(line), " code=");
+	crash_hex(line, &n, sizeof(line), info != NULL ? (uint64_t)info->si_code : 0);
+	crash_put(line, &n, sizeof(line), " pc=");
+	crash_addr(line, &n, sizeof(line), pc);
+	crash_put(line, &n, sizeof(line), " lr=");
+	crash_addr(line, &n, sizeof(line), lr);
+	crash_put(line, &n, sizeof(line), " fp=");
+	crash_hex(line, &n, sizeof(line), fp);
+	crash_put(line, &n, sizeof(line), " sp=");
+	crash_hex(line, &n, sizeof(line), sp);
+	crash_put(line, &n, sizeof(line), "\n");
+	(void)write(STDERR_FILENO, line, n);
+
+	for (unsigned frame = 0; frame < 24 && fp != 0; frame++) {
+		uintptr_t next, ret;
+
+		if (fp < sp || fp < 0x1000 || (fp & 7) != 0 || fp > sp + (32u << 20)) {
+			break;
+		}
+		next = ((const uintptr_t *)fp)[0];
+		ret = ((const uintptr_t *)fp)[1];
+		if (ret == 0) {
+			break;
+		}
+		n = 0;
+		crash_put(line, &n, sizeof(line), "hakios: bili-universal[");
+		crash_hex(line, &n, sizeof(line), (uint64_t)getpid());
+		crash_put(line, &n, sizeof(line), "]:   frame ");
+		crash_hex(line, &n, sizeof(line), frame);
+		crash_put(line, &n, sizeof(line), " ret=");
+		crash_addr(line, &n, sizeof(line), ret);
+		crash_put(line, &n, sizeof(line), " fp=");
+		crash_hex(line, &n, sizeof(line), fp);
+		crash_put(line, &n, sizeof(line), "\n");
+		(void)write(STDERR_FILENO, line, n);
+		if (next <= fp) {
+			break;
+		}
+		fp = next;
+	}
+	{
+		struct sigaction dfl = { 0 };
+
+		dfl.sa_handler = SIG_DFL;
+		if (crash_real_sigaction != NULL && (void *)crash_real_sigaction != (void *)hakios_sigaction) {
+			crash_real_sigaction(sig, &dfl, NULL);
+		}
+		raise(sig);
+	}
+	_exit(128 + sig);
+}
+
+static void
+crash_resolve(void)
+{
+	void *p;
+
+	if (crash_real_sigaction != NULL) {
+		return;
+	}
+	p = dlsym(RTLD_NEXT, "sigaction");
+	if (p == NULL || p == (void *)hakios_sigaction) {
+		p = dlsym(RTLD_DEFAULT, "__sigaction");
+	}
+	crash_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))p;
+}
+
+static int
+hakios_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact)
+{
+	crash_resolve();
+	if (crash_real_sigaction == NULL || (void *)crash_real_sigaction == (void *)hakios_sigaction) {
+		return -1;
+	}
+	if (crash_diag_on && act != NULL &&
+	    (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP)) {
+		struct sigaction mine = *act;
+
+		mine.sa_sigaction = crash_handler;
+		mine.sa_flags = (mine.sa_flags | SA_SIGINFO | SA_ONSTACK);
+		return crash_real_sigaction(sig, &mine, oldact);
+	}
+	return crash_real_sigaction(sig, act, oldact);
+}
+
+static void
+crash_diag_init(void)
+{
+	static const int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGTRAP };
+	struct sigaction sa;
+
+	if (!crash_is_bili()) {
+		return;
+	}
+	crash_resolve();
+	if (crash_real_sigaction == NULL || (void *)crash_real_sigaction == (void *)hakios_sigaction) {
+		say("crash diagnostic: sigaction not found\n");
+		return;
+	}
+	crash_images_refresh();
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = crash_handler;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigemptyset(&sa.sa_mask);
+	for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+		crash_real_sigaction(sigs[i], &sa, NULL);
+	}
+	crash_diag_on = 1;
+	say("crash diagnostic installed (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP, %d images)\n", crash_image_count);
+}
+
+static IMP
+fr_hook(Class cls, const char *name, IMP imp)
+{
+	Method m = class_getInstanceMethod(cls, sel_registerName(name));
+
+	return m != NULL ? method_setImplementation(m, imp) : NULL;
+}
+
+static void
+image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh;
+	(void)vmaddr_slide;
+	if (crash_diag_on) {
+		crash_images_refresh();
+	}
+	if (!hooked) {
+		try_hook();
+	}
+	gl_lazy_hooks();
 }
 
 __attribute__((constructor))
@@ -462,6 +747,7 @@ hakios_cui_init(void)
 	size_t length = 0;
 
 	metal_log_to_console();
+	crash_diag_init();
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	try_hook();
 	_dyld_register_func_for_add_image(image_added);

@@ -2124,8 +2124,14 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 		_fenceCB = nil;
 		pthread_cond_broadcast(&_fenceCond);
 		pthread_mutex_unlock(&_fenceLock);
-		/* Delivered after unlocking: a handler may commit again, which takes this lock. */
-		[(HakiosMetalCommandBuffer *) cb hakiosDeliverCompletedOnly];
+		/* Delivered after unlocking, in a pool of its own: a handler may commit again, which
+		 * takes this lock, and presentDrawable: reaches QuartzCore and the application. */
+		{
+			NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+
+			[(HakiosMetalCommandBuffer *) cb hakiosDeliverCompletedOnly];
+			[pool drain];
+		}
 		[cb release];
 	}
 }
