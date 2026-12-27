@@ -4908,6 +4908,25 @@ app_glActiveTexture(void *context, GLenum unit)
 	EAGL_LEAVE(context, 0xab8);
 }
 
+static struct image *
+app_image_of(struct eagl *e, GLuint texture)
+{
+	struct image *image = e->image_count != 0 ? image_of(e, texture) : NULL;
+
+	if (image != NULL || e->sharegroup == nil) {
+		return image;
+	}
+	for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
+		struct eagl *other = contexts[i];
+
+		if (other != NULL && other != e && other->sharegroup == e->sharegroup &&
+		    other->image_count != 0 && (image = image_of(other, texture)) != NULL) {
+			return image;
+		}
+	}
+	return NULL;
+}
+
 static void
 app_glBindTexture(void *context, GLenum target, GLuint texture)
 {
@@ -4918,7 +4937,7 @@ app_glBindTexture(void *context, GLenum target, GLuint texture)
 	glBindTexture(target, texture);
 	if (target == GL_TEXTURE_2D && e->unit < sizeof(e->bound) / sizeof(e->bound[0])) {
 		e->bound[e->unit] = texture;
-		if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL) {
+		if (texture != 0 && (image = app_image_of(e, texture)) != NULL) {
 			image->used = e->frames + 1;
 			if (!image->shared && !image->target &&
 			    IOSurfaceGetSeed(image->surface) != image->seed) {
@@ -4930,6 +4949,17 @@ app_glBindTexture(void *context, GLenum target, GLuint texture)
 		}
 	}
 	EAGL_LEAVE(context, 0x30);
+}
+
+static void
+app_glFlush(void *context)
+{
+	EAGL_ENTER(context, 0x2d8);
+	/* (gl1226) An application may render into a shared BGRA IOSurface through OpenGL ES
+	 * and hand it straight to Metal on another HakiosMali user client; finish so the
+	 * GPU's writes have landed before Metal samples the surface. */
+	glFinish();
+	EAGL_LEAVE(context, 0x2d8);
 }
 
 static void
@@ -4951,6 +4981,15 @@ app_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 				}
 			}
 			image_forget(e, name);
+			if (e->sharegroup != nil) {
+				for (unsigned k = 0; k < sizeof(contexts) / sizeof(contexts[0]); k++) {
+					struct eagl *other = contexts[k];
+
+					if (other != NULL && other != e && other->sharegroup == e->sharegroup) {
+						image_forget(other, name);
+					}
+				}
+			}
 		}
 	}
 	glDeleteTextures(n, textures);
