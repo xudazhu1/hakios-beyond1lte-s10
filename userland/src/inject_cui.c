@@ -11,6 +11,7 @@
  * xiongnemo/hakios-alioth devices/redmi-k40/overlays/userland/src/inject_ui.c (MIT).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -399,8 +400,6 @@ gl_bundle_function(CFBundleRef bundle, CFStringRef name)
 	return p;
 }
 
-static int hakios_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact);
-
 /* (dyld's interposing: this library is inserted, DYLD_INSERT_LIBRARIES) */
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *replacement, *original;
@@ -408,14 +407,15 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	{ (const void *)cv_cache_create, (const void *)CVOpenGLESTextureCacheCreate },
 	{ (const void *)gl_bundle_with_identifier, (const void *)CFBundleGetBundleWithIdentifier },
 	{ (const void *)gl_bundle_function, (const void *)CFBundleGetFunctionPointerForName },
-	{ (const void *)hakios_sigaction, (const void *)sigaction },
 };
+
+static int crash_console_fd = -1;       /* /dev/console, kept for the crash handler and stdout */
 
 /*
  * gl1207 diagnostic: the Metal driver (userland/src/hakiosmetal_air.m) logs through stdout, which a
  * third-party application's launchd job does not connect to the console. Give Bilibili's process the
- * console on fd 1 and fd 2 so the driver's messages and the air SIGSEGV handler's SIGNAL lines reach
- * the serial log. HAKIOS_METAL_LOG=0 leaves stdout and stderr as they were.
+ * console on fd 1 so the driver's messages reach the serial log; the same console fd is kept for the
+ * crash handler. HAKIOS_METAL_LOG=0 leaves stdout as it was.
  */
 static void
 metal_log_to_console(void)
@@ -436,19 +436,24 @@ metal_log_to_console(void)
 	}
 	if (dup2(console, STDOUT_FILENO) >= 0) {
 		setvbuf(stdout, NULL, _IONBF, 0);
+		crash_console_fd = console;
+		console = -1;                   /* kept: the crash handler writes here */
 		say("stdout to /dev/console for the Metal driver's log\n");
 	}
-	close(console);
+	if (console >= 0) {
+		close(console);
+	}
 }
 
 /*
- * gl1208 diagnostic: the crashes of Bilibili's own background threads (SIGABRT inside CoreGraphics
+ * gl1210 diagnostic: the crashes of Bilibili's own background threads (SIGABRT inside CoreGraphics
  * from YYTextLayout, SIGSEGV elsewhere) left no stack on the serial console. Install handlers for the
  * fatal signals that write the fault address, PC/LR/FP/SP and a frame-pointer backtrace, naming the
- * image each address belongs to, to a /dev/console fd of our own (the application's stderr is left
- * alone), and then die of the same signal as before. sigaction is interposed so that a handler
- * installed later by the application or a library keeps these handlers in place. Only
- * bili-universal is touched.
+ * image each address belongs to, to the console fd, and then die of the same signal as before.
+ * The handler is installed once in the constructor and again about two seconds later on a global
+ * queue (after the application and its libraries have installed their own). sigaction is not
+ * interposed and image_added does no dyld lookups; both were found to freeze Bilibili in gl1209.
+ * Only bili-universal is touched.
  */
 #define CRASH_IMAGES 768
 #define CRASH_NAME   160
@@ -461,7 +466,7 @@ struct crash_image {
 static struct crash_image crash_images[CRASH_IMAGES];
 static int crash_image_count;
 static int crash_diag_on;
-static int crash_console_fd = -1;
+static volatile sig_atomic_t crash_in_handler;
 static int (*crash_real_sigaction)(int, const struct sigaction *, struct sigaction *);
 
 static int
@@ -535,25 +540,6 @@ crash_images_refresh(void)
 	}
 }
 
-/* Called from image_added for the one image dyld just loaded: no full walk of the list there. */
-static void
-crash_images_add_one(const struct mach_header *mh)
-{
-	uint32_t n;
-
-	if (mh == NULL) {
-		return;
-	}
-	n = _dyld_image_count();
-	for (uint32_t i = 0; i < n; i++) {
-		if (_dyld_get_image_header(i) == mh) {
-			crash_image_add((const struct mach_header_64 *)mh, _dyld_get_image_vmaddr_slide(i),
-			    _dyld_get_image_name(i));
-			return;
-		}
-	}
-}
-
 static void
 crash_put(char *line, size_t *n, size_t cap, const char *s)
 {
@@ -609,7 +595,13 @@ crash_handler(int sig, siginfo_t *info, void *context)
 	uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
 	const char *name = sig == SIGSEGV ? "SIGSEGV" : sig == SIGABRT ? "SIGABRT" :
 	    sig == SIGBUS ? "SIGBUS" : sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "signal";
-	int fd = crash_console_fd >= 0 ? crash_console_fd : STDERR_FILENO;
+	int fd;
+
+	if (crash_in_handler != 0) {
+		_exit(128 + sig);               /* never hang in a nested fault */
+	}
+	crash_in_handler = 1;
+	fd = crash_console_fd >= 0 ? crash_console_fd : STDERR_FILENO;
 
 #if defined(__arm64__) || defined(__aarch64__)
 	if (uc != NULL && uc->uc_mcontext != NULL) {
@@ -673,7 +665,7 @@ crash_handler(int sig, siginfo_t *info, void *context)
 		struct sigaction dfl = { 0 };
 
 		dfl.sa_handler = SIG_DFL;
-		if (crash_real_sigaction != NULL && (void *)crash_real_sigaction != (void *)hakios_sigaction) {
+		if (crash_real_sigaction != NULL) {
 			crash_real_sigaction(sig, &dfl, NULL);
 		}
 		raise(sig);
@@ -684,52 +676,21 @@ crash_handler(int sig, siginfo_t *info, void *context)
 static void
 crash_resolve(void)
 {
-	void *p;
-
-	if (crash_real_sigaction != NULL) {
-		return;
+	if (crash_real_sigaction == NULL) {
+		crash_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))
+		    dlsym(RTLD_NEXT, "sigaction");
 	}
-	p = dlsym(RTLD_NEXT, "sigaction");
-	if (p == NULL || p == (void *)hakios_sigaction) {
-		p = dlsym(RTLD_DEFAULT, "__sigaction");
-	}
-	crash_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))p;
-}
-
-static int
-hakios_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact)
-{
-	crash_resolve();
-	if (crash_real_sigaction == NULL || (void *)crash_real_sigaction == (void *)hakios_sigaction) {
-		return -1;
-	}
-	if (crash_diag_on && act != NULL &&
-	    (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP)) {
-		struct sigaction mine = *act;
-
-		mine.sa_sigaction = crash_handler;
-		mine.sa_flags = (mine.sa_flags | SA_SIGINFO | SA_ONSTACK);
-		return crash_real_sigaction(sig, &mine, oldact);
-	}
-	return crash_real_sigaction(sig, act, oldact);
 }
 
 static void
-crash_diag_init(void)
+crash_install_handlers(void)
 {
 	static const int sigs[] = { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGTRAP };
 	struct sigaction sa;
 
-	if (!crash_is_bili()) {
+	if (crash_real_sigaction == NULL) {
 		return;
 	}
-	crash_resolve();
-	if (crash_real_sigaction == NULL || (void *)crash_real_sigaction == (void *)hakios_sigaction) {
-		say("crash diagnostic: sigaction not found\n");
-		return;
-	}
-	crash_images_refresh();
-	crash_console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = crash_handler;
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -737,7 +698,40 @@ crash_diag_init(void)
 	for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
 		crash_real_sigaction(sigs[i], &sa, NULL);
 	}
+}
+
+/* Two seconds after launch, once the application and its libraries installed their own handlers. */
+static void
+crash_rearm(void *context)
+{
+	(void)context;
+	if (!crash_diag_on) {
+		return;
+	}
+	crash_install_handlers();
+	crash_images_refresh();
+	say("crash diagnostic re-armed (%d images)\n", crash_image_count);
+}
+
+static void
+crash_diag_init(void)
+{
+	if (!crash_is_bili()) {
+		return;
+	}
+	crash_resolve();
+	if (crash_real_sigaction == NULL) {
+		say("crash diagnostic: sigaction not found\n");
+		return;
+	}
+	crash_images_refresh();
+	if (crash_console_fd < 0) {
+		crash_console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	}
 	crash_diag_on = 1;
+	crash_install_handlers();
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * 1000000000LL)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), NULL, crash_rearm);
 	say("crash diagnostic installed (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP, %d images, console fd %d)\n",
 	    crash_image_count, crash_console_fd);
 }
@@ -753,10 +747,8 @@ fr_hook(Class cls, const char *name, IMP imp)
 static void
 image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
+	(void)mh;
 	(void)vmaddr_slide;
-	if (crash_diag_on) {
-		crash_images_add_one(mh);
-	}
 	if (!hooked) {
 		try_hook();
 	}
