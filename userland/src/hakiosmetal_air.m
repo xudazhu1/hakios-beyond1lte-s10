@@ -3013,7 +3013,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			NSArray *e = [rw_pipeline_cache objectAtIndex:i];
 
 			if ([e objectAtIndex:0] == pipe_key || [[e objectAtIndex:0] isEqual:pipe_key]) {
-				id pipe = [e objectAtIndex:1];
+				id pipe = [[e objectAtIndex:1] retain];
 
 				pthread_mutex_unlock(&rw_pipeline_lock);
 				AP_TIME_STOP_CREATE();
@@ -6244,7 +6244,14 @@ enum {
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
 	 * per draw and made this slower than the CPU renderer.
 	 */
-	if ([dev hakiosAsync] && mesa.submit != NULL && mesa.fence_wait != NULL) {
+	BOOL use_async = [dev hakiosAsync] && mesa.submit != NULL && mesa.fence_wait != NULL;
+	if (use_async && _presentedDrawables != nil && [_presentedDrawables count] > 0) {
+		const char *prog = getprogname();
+
+		if (prog == NULL || strcmp(prog, "backboardd") != 0)
+			use_async = NO;
+	}
+	if (use_async) {
 		/* (hakios, async) One frame in flight. While this frame was encoded, the
 		 * previous frame's GPU work ran and the device's completion thread waited for its
 		 * fence, then delivered its handlers as soon as the GPU was done. Wait only until
@@ -6281,6 +6288,7 @@ enum {
 		}
 		deferred = YES;
 	} else if (mesa.finish != NULL) {
+		[dev hakiosWaitFenceIdle];
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
 		static unsigned long long finish_ns;
 		static unsigned long finish_count;
