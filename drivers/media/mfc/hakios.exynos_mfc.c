@@ -587,7 +587,7 @@ inst_header(uint32_t bytes, uint32_t *consumed)
 
 	/* D_DEC_OPTIONS: concealment mode 4 at bit 8, realloc at bit 13, parse everything including the PPS at bit 15 */
 	options = (0x4u << 8) | (1u << 13) | (1u << 15);
-	if (I.decode_order && I.codec == CODEC_H264) {
+	if (I.decode_order) {
 		options |= (1u << 3);   /* S5P_FIMV_D_OPT_DDELAY_EN_SHIFT_V6 */
 		W(D_DISPLAY_DELAY, 0);
 	}
@@ -1225,7 +1225,7 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 		}
 		__builtin_arm_dsb(15);
 		I.zc = zero_copy && (o->flags & HAKIOS_MFC_ZERO_COPY) != 0;
-		I.decode_order = (o->codec == HAKIOS_MFC_H264) && ((o->flags & HAKIOS_MFC_DECODE_ORDER) != 0);
+		I.decode_order = (o->flags & HAKIOS_MFC_DECODE_ORDER) != 0;
 		if ((error = inst_header(o->header_bytes, &consumed)) != 0) {
 			inst_close();
 			break;

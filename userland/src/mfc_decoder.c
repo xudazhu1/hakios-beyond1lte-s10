@@ -383,7 +383,7 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 	OSStatus status;
 
 	if (!d->opened) {
-		d->decode_order = (d->codec == HAKIOS_MFC_H264) && ((flags & (1u << 3)) == 0);
+		d->decode_order = (flags & (1u << 3)) == 0;
 		say("hakios: mfc: first decode_frame codec=%s flags=%#x decode_order=%d\n",
 		    d->codec == HAKIOS_MFC_H264 ? "H.264" : "HEVC", flags, (int)d->decode_order);
 		if (!open_block(d)) {
