@@ -1022,7 +1022,7 @@ rw_fc_named_index(id function, NSDictionary *declared, NSString *name, unsigned 
 }
 
 static NSData *
-rw_fc_from_values(id function, id values)
+rw_fc_from_values(id function, id values, bool verbose)
 {
 	NSMutableData *out = [[NSMutableData alloc] init];
 	NSArray *indexed = nil, *named = nil;
@@ -1104,6 +1104,28 @@ rw_fc_from_values(id function, id values)
 			struct rw_fc_value value = { .index = index, .bits = 0 };
 
 			memcpy(&value.bits, bytes, size);
+			if (verbose) {
+				static unsigned printed;
+
+				if (printed < 64) {
+					const char *vname = "?";
+					id nmobj;
+
+					if ([v respondsToSelector:sel_registerName("name")]) {
+						nmobj = ((id (*)(id, SEL))objc_msgSend)(v,
+						    sel_registerName("name"));
+						if ([nmobj isKindOfClass:[NSString class]])
+							vname = [nmobj UTF8String];
+					}
+					printed++;
+					rw_print("[hakiosair] fcin %s %s idx=%u type=%lu "
+					         "size=%u bits=%llx name=%s\n",
+					         rw_function_name(function),
+					         group ? "named" : "indexed", index,
+					         (unsigned long)type, size,
+					         (unsigned long long)value.bits, vname);
+				}
+			}
 			[out appendBytes:&value length:sizeof(value)];
 		}
 	}
@@ -1116,6 +1138,145 @@ rw_fc_from_values(id function, id values)
 		return nil;
 	}
 	return out;
+}
+
+/* (gl1267) THE PHOTOS FUNCTION CONSTANTS, THE OTHER HALF OF THE EQUATION.
+ *
+ * gl1266 sent PhotosUICore's constantValues calls to rw_vk_make_function, which
+ * builds the function from the library's PLAIN newFunctionWithName:. That
+ * function's bitcodeData is the unspecialised AIR: PhotosUICore's fragment_main
+ * takes metal::array<texture2d,3>/texture3d arguments as generic pointers and
+ * copies them with llvm.memcpy, and the air frontend refuses the load through
+ * that texture pointer (block 0, instruction 13, opcode 17). The pipeline was
+ * refused and Photos aborted (SIGABRT).
+ *
+ * gl1265's Apple original implementation returned a function whose bitcodeData
+ * the frontend can translate (the constants specialisation removes that path),
+ * but the constants themselves never reached our compiler, so shader_flags was
+ * zero and the ARGB->RGBA conversion was skipped (the colour shift).
+ *
+ * So for Photos callers: let Apple's original method build the specialised
+ * function, then decode the same MTLFunctionConstantValues into our
+ * rw_fc_value array and attach it to that function for rwa_render_create_fc.
+ * Only if Apple's original returns nil does the plain path stand in. VectorKit
+ * keeps its old path, CoreAnimation and everything else stay on Apple's.
+ */
+static const char *
+rw_image_name(void *address)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fname == NULL)
+		return "?";
+	return info.dli_fname;
+}
+
+static bool
+rw_image_is_vectorkit(void *address)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fname == NULL)
+		return false;
+	return strstr(info.dli_fname, "VectorKit.framework") != NULL;
+}
+
+static bool
+rw_image_is_photos(void *address)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fname == NULL)
+		return false;
+	static const char *const images[] = {
+		"PhotosUICore.framework",
+		"PhotosUIPrivate.framework",
+		"Photos.framework",
+		"PhotosUI.framework",
+		"PhotosUIApps.framework",
+		"PhotoLibraryServices.framework",
+		"MobileSlideShow.app",
+	};
+	for (size_t i = 0; i < sizeof(images) / sizeof(images[0]); i++)
+		if (strstr(info.dli_fname, images[i]) != NULL)
+			return true;
+	return false;
+}
+
+/* (gl1267) temporary: a constantValues call from outside VectorKit/Photos, so a
+ * missing framework is diagnosed from one boot's log. */
+static void
+rw_fc_miss_note(void *caller, NSString *name)
+{
+	static char seen[16][320];
+	static unsigned nseen;
+	const char *img = rw_image_name(caller);
+	const char *fn = name != nil ? [name UTF8String] : "?";
+	char key[320];
+
+	snprintf(key, sizeof(key), "%s|%s", img, fn);
+	for (unsigned i = 0; i < nseen; i++)
+		if (strcmp(seen[i], key) == 0)
+			return;
+	if (nseen >= 16)
+		return;
+	snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
+	rw_print("[hakiosair] fcs ignored caller=%s fn=%s\n", img, fn);
+}
+
+static void
+rw_fc_attach_photos(id function, id values, void *caller, NSString *name)
+{
+	static char seen[32][512];
+	static unsigned nseen;
+	const char *fname = name != nil ? [name UTF8String] : "?";
+	const char *caller_image = rw_image_name(caller);
+	NSData *constants;
+	NSData *bitcode = nil;
+	unsigned long bc_len = 0;
+	const struct rw_fc_value *fv;
+	unsigned fn = 0, off = 0;
+	char sig[160];
+	char key[512];
+	bool dup = false;
+
+	if (function == nil || values == nil)
+		return;
+	constants = rw_fc_from_values(function, values, true);
+	if (constants != nil && [constants length] > 0)
+		objc_setAssociatedObject(function, &rw_fc_key, constants,
+					 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if ([function respondsToSelector:sel_registerName("bitcodeData")]) {
+		bitcode = ((NSData *(*)(id, SEL))objc_msgSend)(function,
+		    sel_registerName("bitcodeData"));
+		if (bitcode != nil && [bitcode isKindOfClass:[NSData class]])
+			bc_len = (unsigned long)[bitcode length];
+	}
+	if (constants != nil) {
+		fv = [constants bytes];
+		fn = (unsigned)([constants length] / sizeof(struct rw_fc_value));
+	}
+	for (unsigned k = 0; k < fn && off < sizeof(sig) - 24; k++) {
+		if (fv[k].bits == 0)
+			continue;
+		off += snprintf(sig + off, sizeof(sig) - off, "%s%u=%llx", off ? "," : "",
+		                fv[k].index, (unsigned long long)fv[k].bits);
+	}
+	sig[off] = '\0';
+	snprintf(key, sizeof(key), "%s|%s|%lu|%s|%s", caller_image, fname, bc_len,
+		 constants == nil ? "nil" : "ok", sig);
+	for (unsigned k = 0; k < nseen; k++)
+		if (strcmp(seen[k], key) == 0) {
+			dup = true;
+			break;
+		}
+	if (!dup && nseen < 32) {
+		snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
+		rw_print("[hakiosair] fcp %s n=%u caller=%s bc=%lu%s%s%s\n", fname, fn,
+		         caller_image, bc_len, constants == nil ? " decode=nil" : "",
+		         sig[0] ? " nz=" : "", sig);
+	}
+	[constants release];
 }
 
 /* A VectorKit function: the library's plain _MTLFunction from the AIR, with the values
@@ -1142,7 +1303,7 @@ rw_vk_make_function(id library, NSString *name, id values, NSError **error)
 		return nil;
 	}
 	if (values != nil) {
-		constants = rw_fc_from_values(function, values);
+		constants = rw_fc_from_values(function, values, false);
 		if (constants != nil)
 			count = (unsigned)([constants length] / sizeof(struct rw_fc_value));
 		if (constants != nil && [constants length] > 0)
@@ -1220,16 +1381,6 @@ rw_vk_fn_values_async(id self, SEL cmd, NSString *name, id values,
 	function = rw_vk_make_function(self, name, values, &error);
 	if (handler != NULL)
 		handler(function, error);
-}
-
-static bool
-rw_image_is_vectorkit(void *address)
-{
-	Dl_info info;
-
-	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fname == NULL)
-		return false;
-	return strstr(info.dli_fname, "VectorKit.framework") != NULL;
 }
 
 static bool
@@ -1366,8 +1517,22 @@ static void *rw_lib_orig_fn_values_async;
 static id
 rw_lib_fn_values(id self, SEL cmd, NSString *name, id values, NSError **error)
 {
-	if (rw_image_is_vectorkit(__builtin_return_address(0)))
+	void *caller = __builtin_return_address(0);
+
+	if (rw_image_is_vectorkit(caller))
 		return rw_vk_make_function(self, name, values, error);
+	if (rw_image_is_photos(caller)) {
+		id function = ((id (*)(id, SEL, NSString *, id, NSError **))
+		    rw_lib_orig_fn_values)(self, cmd, name, values, error);
+
+		if (function != nil) {
+			rw_fc_attach_photos(function, values, caller, name);
+			return function;
+		}
+		return rw_vk_make_function(self, name, values, error);
+	}
+	if (values != nil)
+		rw_fc_miss_note(caller, name);
 	return ((id (*)(id, SEL, NSString *, id, NSError **))rw_lib_orig_fn_values)(
 	    self, cmd, name, values, error);
 }
@@ -1376,8 +1541,23 @@ static id
 rw_lib_fn_values_pipeline(id self, SEL cmd, NSString *name, id values, id pipelineLibrary,
 			  NSError **error)
 {
-	if (rw_image_is_vectorkit(__builtin_return_address(0)))
+	void *caller = __builtin_return_address(0);
+
+	if (rw_image_is_vectorkit(caller))
 		return rw_vk_make_function(self, name, values, error);
+	if (rw_image_is_photos(caller)) {
+		id function = ((id (*)(id, SEL, NSString *, id, id, NSError **))
+		    rw_lib_orig_fn_values_pipeline)(self, cmd, name, values, pipelineLibrary,
+						    error);
+
+		if (function != nil) {
+			rw_fc_attach_photos(function, values, caller, name);
+			return function;
+		}
+		return rw_vk_make_function(self, name, values, error);
+	}
+	if (values != nil)
+		rw_fc_miss_note(caller, name);
 	return ((id (*)(id, SEL, NSString *, id, id, NSError **))
 	    rw_lib_orig_fn_values_pipeline)(self, cmd, name, values, pipelineLibrary, error);
 }
@@ -1386,10 +1566,27 @@ static void
 rw_lib_fn_values_async(id self, SEL cmd, NSString *name, id values,
 		       void (^handler)(id, NSError *))
 {
-	if (rw_image_is_vectorkit(__builtin_return_address(0))) {
+	void *caller = __builtin_return_address(0);
+
+	if (rw_image_is_vectorkit(caller)) {
 		rw_vk_fn_values_async(self, cmd, name, values, handler);
 		return;
 	}
+	if (rw_image_is_photos(caller)) {
+		NSError *error = nil;
+		id function = ((id (*)(id, SEL, NSString *, id, NSError **))
+		    rw_lib_orig_fn_values)(self, cmd, name, values, &error);
+
+		if (function != nil)
+			rw_fc_attach_photos(function, values, caller, name);
+		else
+			function = rw_vk_make_function(self, name, values, &error);
+		if (handler != NULL)
+			handler(function, error);
+		return;
+	}
+	if (values != nil)
+		rw_fc_miss_note(caller, name);
 	((void (*)(id, SEL, NSString *, id, void (^)(id, NSError *)))
 	    rw_lib_orig_fn_values_async)(self, cmd, name, values, handler);
 }
