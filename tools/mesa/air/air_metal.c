@@ -2353,9 +2353,20 @@ rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
       return -1;
    }
    if (src->res->format != dst->res->format) {
-      say(why, why_size, "a resolve from %s into %s: the two have to be the same format",
-          src->format_name, dst->format_name);
-      return -1;
+      /* (gl1259) VectorKit resolves a BGRA8Unorm_sRGB MSAA attachment into a
+       * BGRA8Unorm texture (and the other sRGB/linear counterparts likewise). The
+       * underlying formats are the same, so the blit below can convert the samples;
+       * only pairs that are not the same base format stay refused. */
+      enum pipe_format slin = util_format_linear(src->res->format);
+      enum pipe_format dlin = util_format_linear(dst->res->format);
+      bool srgb_pair = util_format_is_srgb(src->res->format) !=
+                       util_format_is_srgb(dst->res->format);
+
+      if (!srgb_pair || slin != dlin) {
+         say(why, why_size, "a resolve from %s into %s: the two have to be the same format",
+             src->format_name, dst->format_name);
+         return -1;
+      }
    }
    if (src->shape.width != dst->shape.width || src->shape.height != dst->shape.height) {
       say(why, why_size, "a resolve from %ux%u into %ux%u: a resolve does not scale",
@@ -4215,6 +4226,13 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       case AIR_RESOURCE_DEVICE_BUFFER: {
          struct rwa_buffer *b = mbuffer;
 
+         /* (gl1259) A declared buffer the translated shader never references is not
+          * one the application has to bind (Grid::grid_vertex declares transform at
+          * buffer 2 but its NIR loads only buffer 1; SolidRibbon::solidRibbon_fragment
+          * declares tileClipping at buffer 1 but its NIR loads only buffer 0). */
+         if (!member && !r->ir_used)
+            break;
+
          if (!member) {
             if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
@@ -4460,6 +4478,15 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       struct rwa_texture *t = NULL;
       struct rwa_sampler *sm = NULL;
       size_t boffset = 0;
+
+      /* (gl1259) same rule as check_bindings: a direct buffer the IR never references
+       * is left unbound; binding it would dereference a NULL rwa_buffer the
+       * application never supplied. Argument-buffer members are not direct and are
+       * resolved through their set below. */
+      if (r->argbuf_set == ~0u && !r->ir_used &&
+          (r->kind == AIR_RESOURCE_CONSTANT_BUFFER ||
+           r->kind == AIR_RESOURCE_DEVICE_BUFFER))
+         continue;
 
       /* A member of an argument buffer comes from the encoder's record; everything
        * below binds it exactly as a direct argument, at the index the frontend gave it.

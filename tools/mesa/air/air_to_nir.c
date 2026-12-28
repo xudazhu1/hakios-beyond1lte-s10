@@ -6490,35 +6490,65 @@ device_writes_from_ir(nir_shader *nir, struct air_shader_info *info)
 
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             unsigned src;
+            bool ubo = false;
+            bool store;
             switch (intr->intrinsic) {
             case nir_intrinsic_store_ssbo:
                src = 1;
+               store = true;
                break;
             case nir_intrinsic_ssbo_atomic:
             case nir_intrinsic_ssbo_atomic_swap:
                src = 0;
+               store = true;
+               break;
+            case nir_intrinsic_load_ubo:
+               src = 0;
+               ubo = true;
+               store = false;
+               break;
+            case nir_intrinsic_load_ssbo:
+               src = 0;
+               store = false;
                break;
             default:
                continue;
             }
 
+            /* (gl1259) Record that the IR really references this buffer binding. A
+             * declared buffer the translated body never touches (Grid::grid_vertex's
+             * buffer 2, SolidRibbon::solidRibbon_fragment's buffer 1) is not bound by
+             * VectorKit and must not be demanded by check_bindings: Metal's compiler
+             * drops unused declarations the same way. A dynamic binding cannot name
+             * one resource, so it marks all of that kind -- the conservative reading
+             * device_writes_from_ir already takes for ir_write.
+             */
             bool named = false;
             if (nir_src_is_const(intr->src[src])) {
                unsigned binding = nir_src_as_uint(intr->src[src]);
                for (unsigned i = 0; i < info->num_resources; i++) {
                   struct air_resource *r = &info->resources[i];
-                  if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->index == binding) {
-                     r->ir_write = true;
+                  if ((ubo ? r->kind == AIR_RESOURCE_CONSTANT_BUFFER
+                           : r->kind == AIR_RESOURCE_DEVICE_BUFFER) &&
+                      r->index == binding) {
+                     r->ir_used = true;
+                     if (store)
+                        r->ir_write = true;
                      named = true;
                   }
                }
             }
-            if (named)
-               continue;
-
-            for (unsigned i = 0; i < info->num_resources; i++)
-               if (info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER)
-                  info->resources[i].ir_write = true;
+            if (!named) {
+               for (unsigned i = 0; i < info->num_resources; i++) {
+                  struct air_resource *r = &info->resources[i];
+                  if (ubo ? r->kind == AIR_RESOURCE_CONSTANT_BUFFER
+                          : r->kind == AIR_RESOURCE_DEVICE_BUFFER) {
+                     r->ir_used = true;
+                     if (store)
+                        r->ir_write = true;
+                  }
+               }
+            }
          }
       }
    }

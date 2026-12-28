@@ -153,6 +153,16 @@ struct air_resource {
     */
    bool ir_write;
 
+   /* (gl1259) Whether the TRANSLATED SHADER actually references this buffer binding
+    * (load/store/atomic in the NIR). A declared buffer whose IR never reads it is not
+    * something the application has to bind: Metal's compiler drops unused declarations
+    * and VectorKit leaves those slots empty (Grid::grid_vertex's transform buffer 2,
+    * SolidRibbon::solidRibbon_fragment's tileClipping buffer 1). Only ever set for
+    * AIR_RESOURCE_CONSTANT_BUFFER and AIR_RESOURCE_DEVICE_BUFFER; argument-buffer
+    * members are resolved through their set and do not use this flag.
+    */
+   bool ir_used;
+
    /* A TEXTURE SLOT THE SHADER ASKED FOR AND THE APPLICATION DOES NOT BIND: the
     * null texture (`air.get_null_texture_2d` and its fifteen siblings), which a
     * Metal shader asks for when a pipeline bound no image. There is no index
