@@ -398,6 +398,8 @@ class HakiosMaliUserClient : public IOUserClient
 	uint64_t                fPerfCachedNs, fPerfEnqueueNs, fPerfTailNs, fPerfWrittenNs;
 	uint64_t                fPerfCreateNs, fPerfCreateBytes;
 	uint64_t                fPerfCloseNs, fPerfCloseWaitNs;
+	/* (gl1274, temporary) what the displayRead wait met: written / unmarked handle, sampled skipped, longest */
+	uint32_t                fPerfDwN, fPerfDwW, fPerfDwNone, fPerfDwSkip, fPerfDwMaxUs;
 
 	struct mali_buffer * buffer(uint32_t handle);
 	void perfMaybePrint(void);
@@ -450,6 +452,7 @@ HakiosMaliUserClient::start(IOService * provider)
 	fPerfCachedNs = fPerfEnqueueNs = fPerfTailNs = fPerfWrittenNs = 0;
 	fPerfCreateNs = fPerfCreateBytes = 0;
 	fPerfCloseNs = fPerfCloseWaitNs = 0;
+	fPerfDwN = fPerfDwW = fPerfDwNone = fPerfDwSkip = fPerfDwMaxUs = 0;
 	return fBuffers != NULL;
 }
 
@@ -482,11 +485,13 @@ HakiosMaliUserClient::perfMaybePrint(void)
 	ms = mali_ns_between(fPerfAt, now) / 1000000;
 	if (fPerfSubmits != 0 || fPerfCreates != 0 || fPerfCloses != 0) {
 		hakios_say("mali perf: client %u: %llu ms; submit n=%u total=%llu us copyin=%llu displaywait=%llu "
+		    "dw(n=%u W=%u N=%u skipS=%u max=%u us) "
 		    "flush=%llu us (%llu surfaces %llu MB) cached=%llu enqueue=%llu tail=%llu written=%llu; "
 		    "create n=%u %llu us %llu MB; close n=%u %llu us (wait %llu us)\n",
 		    fOwner, (unsigned long long)ms,
 		    fPerfSubmits, (unsigned long long)(fPerfSubNs / 1000),
 		    (unsigned long long)(fPerfCopyinNs / 1000), (unsigned long long)(fPerfDisplayNs / 1000),
+		    fPerfDwN, fPerfDwW, fPerfDwNone, fPerfDwSkip, fPerfDwMaxUs,
 		    (unsigned long long)(fPerfFlushNs / 1000), (unsigned long long)fPerfFlushCount,
 		    (unsigned long long)(fPerfFlushBytes >> 20),
 		    (unsigned long long)(fPerfCachedNs / 1000), (unsigned long long)(fPerfEnqueueNs / 1000),
@@ -503,6 +508,7 @@ HakiosMaliUserClient::perfMaybePrint(void)
 	fPerfCachedNs = fPerfEnqueueNs = fPerfTailNs = fPerfWrittenNs = 0;
 	fPerfCreateNs = fPerfCreateBytes = 0;
 	fPerfCloseNs = fPerfCloseWaitNs = 0;
+	fPerfDwN = fPerfDwW = fPerfDwNone = fPerfDwSkip = fPerfDwMaxUs = 0;
 }
 
 struct mali_buffer *
@@ -983,7 +989,8 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	/* (gl1100) A surface the display is still waiting for or copying out is not overwritten by
 	 * the next frame: wait (bounded, as SWAP_GPU_MS) until the display drops its hold. */
 	if (count != 0) {
-		uint64_t started = mach_absolute_time(), waited_ns = 0;
+		uint64_t started = mach_absolute_time(), waited_ns = 0, dwNs;
+		uint32_t dwKind = 0, dwSkip = 0;
 
 		t0 = mach_absolute_time();
 		while (waited_ns < 500ull * NSEC_PER_MSEC) {
@@ -996,11 +1003,19 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 				 * reading. A sampled-only surface (kMaliSubmitSampled) is read by the GPU and the
 				 * display at the same time, which is no conflict; waiting on it serialised every
 				 * submission behind show() (gl1272 mali perf: displaywait was 95% of submit time). */
-				if (b != NULL && b->surface != NULL && b->surface->displayRead > 0 &&
-				    !(handles[i] & kMaliSubmitSampled)) {
-					displaying = true;
-					break;
+				if (b == NULL || b->surface == NULL || b->surface->displayRead <= 0) {
+					continue;
 				}
+				if (handles[i] & kMaliSubmitSampled) {
+					dwSkip = 1;
+					continue;
+				}
+				/* (gl1274, temporary) which kind of handle kept this submission waiting */
+				if (dwKind == 0) {
+					dwKind = (handles[i] & kMaliSubmitWritten) ? 1 : 2;
+				}
+				displaying = true;
+				break;
 			}
 			IOLockUnlock(gMaliLock);
 			if (!displaying) {
@@ -1009,7 +1024,22 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			delay_for_interval(20, NSEC_PER_USEC);
 			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
 		}
-		fPerfDisplayNs += mali_ns_between(t0, mach_absolute_time());
+		dwNs = mali_ns_between(t0, mach_absolute_time());
+		fPerfDisplayNs += dwNs;
+		if (dwKind != 0) {
+			fPerfDwN++;
+			if (dwKind == 1) {
+				fPerfDwW++;
+			} else {
+				fPerfDwNone++;
+			}
+			if (dwNs >= 1000 && dwNs / 1000 > fPerfDwMaxUs) {
+				fPerfDwMaxUs = (uint32_t) (dwNs / 1000);
+			}
+		}
+		if (dwSkip) {
+			fPerfDwSkip++;
+		}
 	}
 	/* first what the processors wrote into the surfaces it names, out to memory (flushSurface), a few at a time */
 	t0 = mach_absolute_time();
