@@ -740,10 +740,29 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "insert_bits")) {
       r = nir_bitfield_insert(&c->b, a[0], a[1], nir_u2u32(&c->b, a[2]),
                               nir_u2u32(&c->b, a[3]));
-   } else if (!strcmp(op, "dfdx")) {
-      r = nir_ddx(&c->b, a[0]);
-   } else if (!strcmp(op, "dfdy")) {
-      r = nir_ddy(&c->b, a[0]);
+   } else if (!strcmp(op, "dfdx") || !strcmp(op, "dfdy")) {
+      /*
+       * (gl1265) the analytic plane derivative, for dfdx and dfdy alone.
+       *
+       * The hardware fine derivative is CLPER with lane_op=xor, the same
+       * instruction the fwidth comment above records as unreliable on this
+       * G76, and VectorKit's SolidRibbon asks for air.dfdx and air.dfdy of
+       * its texcoord.y to pick the alphaTexture mip level (lod = log2(max(1,
+       * length(ddx, ddy) * 102.4))). A derivative that lands on its own lane
+       * is zero, so the lod collapses to 0 and the shader samples mip 0 of
+       * the sharp diagonal alpha mask instead of the blurred high mip the
+       * ribbon's anti-aliasing depends on: every road fill gets hairline
+       * diagonal seams where the sharp mask cuts it. Same neighbour-at-offset
+       * evaluation as fwidth, one axis at a time.
+       */
+      if (c->options != NULL && c->options->fwidth_analytic &&
+          c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         nir_def *nb = !strcmp(op, "dfdx") ? neighbor_at(c, a[0], 1.0f, 0.0f)
+                                           : neighbor_at(c, a[0], 0.0f, 1.0f);
+         r = nir_fsub(&c->b, nb, a[0]);
+      } else {
+         r = !strcmp(op, "dfdx") ? nir_ddx(&c->b, a[0]) : nir_ddy(&c->b, a[0]);
+      }
    } else if (!strcmp(op, "fwidth")) {
       /*
        * (hakios, metal 304) The plane derivative, from neighbor_expr, where the

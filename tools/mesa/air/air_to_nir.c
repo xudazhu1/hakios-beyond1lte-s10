@@ -2740,6 +2740,24 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * asked for, and nothing in this tree can check a vertex clip distance
     * numerically.
     */
+   /* (gl1265) a clip distance output arrives as an array ([1 x float] in
+    * VectorKit's SinglePassRouteLine vertex shader, the navigation route line).
+    * Bifrost has no user clip planes and panfrost never reads
+    * VARYING_SLOT_CLIP_DIST0, and in this shader the clip plane is only active
+    * under Ribbon::ribbonGlobeClippingEnabled (fc 7), which is zero for the
+    * flat map. Accept the output and drop it, with a note, rather than refusing
+    * the whole pipeline (which hid the route line completely). */
+   if (t->kind == AIR_TYPE_ARRAY && md_key(node, "air.clip_distance") >= 0) {
+      c->outputs[field].location = location;
+      c->outputs[field].index = index;
+      c->outputs[field].var = NULL;
+      c->outputs[field].ignored = true;
+      air_note(c, "the vertex shader's clip distance output (%s[%u]) is not written: "
+                  "this GPU has no user clip planes", name ? name : "unnamed",
+               (unsigned)t->count);
+      return true;
+   }
+
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -3808,6 +3826,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].ignored)
+            continue;   /* clip_distance, accepted and dropped (gl1265) */
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)

@@ -4220,16 +4220,18 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 	if (render == NULL) {
 		if (vertex_fc_count != 0 || fragment_fc_count != 0) {
-			if (vk_ground_note && ground_pipe_notes++ < 32)
+			/* (gl1265) refusals get their own generous budget: the shared 12-line
+			 * created/refused note was exhausted before VectorKit's SinglePassRouteLine
+			 * (the navigation route line) was refused, so the reason never reached the
+			 * log and the missing route could not be attributed. */
+			static unsigned vk_refused_notes;
+			if (vk_refused_notes < 96) {
+				vk_refused_notes++;
 				rw_print("[hakiosair] VectorKit pipeline refused: %s / %s "
 				         "(fc %u/%u): %s\n",
 				         rw_function_name(vertex), rw_function_name(fragment),
 				         vertex_fc_count, fragment_fc_count, why);
-			else
-				rw_note_limited(&rw_pipe_note_count, 12,
-				    "VectorKit pipeline refused: %s / %s (fc %u/%u): %s",
-				    rw_function_name(vertex), rw_function_name(fragment),
-				    vertex_fc_count, fragment_fc_count, why);
+			}
 		}
 		/* PRINTED as well as returned, and RW_AGAIN because the same specification
 		 * is asked for over and over: -fail: puts the sentence in an NSError and

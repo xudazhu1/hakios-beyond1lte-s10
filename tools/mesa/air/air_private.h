@@ -258,6 +258,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool ignored;           /* accepted and dropped (clip_distance, gl1265) */
    } *outputs;
 
    unsigned scratch_size;
