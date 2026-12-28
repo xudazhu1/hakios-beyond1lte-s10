@@ -582,10 +582,31 @@ struct air_plugin_stat {
 	unsigned long long sum_ns, max_ns;
 };
 
+/* (gl1269, temporary) Per-second timing for the two apps whose frame rate is being
+ * brought to 60: MobileSlideShow and Maps report once a second (ap_commit.n is commits,
+ * i.e. frames) whether or not mtl_time was set at boot.  Remove with the temporary
+ * diagnostics once the frame rate is confirmed. */
+static unsigned long rwa_surface_copy_gpu_ok;
+static unsigned long rwa_surface_copy_cpu_fallback;
+
+static int
+air_perf_target(void)
+{
+	static int target = -1;
+
+	if (target < 0) {
+		const char *prog = getprogname();
+
+		target = prog != NULL && (strcmp(prog, "MobileSlideShow") == 0 ||
+					  strcmp(prog, "Maps") == 0);
+	}
+	return target;
+}
+
 static int
 air_plugin_time_on(void)
 {
-	return RWA_ENV("RWA_TIME");
+	return RWA_ENV("RWA_TIME") || air_perf_target();
 }
 
 static unsigned long long
@@ -604,7 +625,7 @@ air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
 		st->max_ns = ns;
 }
 
-static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_record, ap_state, ap_encoder, ap_create, ap_destroy;
+static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_finish, ap_record, ap_state, ap_encoder, ap_create, ap_destroy;
 static struct timespec ap_last;
 
 /* (hakios, gl1128/gl1132) CA encode-side calls the plugin sees outside -commit: the set* bindings,
@@ -636,24 +657,36 @@ air_plugin_tick(void)
 	}
 	if (air_plugin_ns(&ap_last, &now) < 1000000000ull)
 		return;
+	unsigned long long dt_ns = air_plugin_ns(&ap_last, &now);
 	ap_last = now;
 	if (ap_commit.n != 0) {
-		rw_print("air plugin: %lu commits, commit avg/max %llu/%llu us, runDraw avg/max %llu/%llu us, "
-		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, record %lu calls avg/max %llu/%llu us, "
+		rw_print("air plugin: %llu ms, %lu commits (%.1f/s), commit avg/max %llu/%llu us, "
+		         "runDraw %lu calls total %llu avg/max %llu/%llu us, "
+		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, "
+		         "finish %lu calls avg/max %llu/%llu us, "
+		         "record %lu calls avg/max %llu/%llu us, "
 		         "state %lu calls avg/max %llu/%llu us, encoder %lu calls avg/max %llu/%llu us, "
-		         "create %lu calls avg/max %llu/%llu us, destroy %lu calls avg/max %llu/%llu us\n",
-		         ap_commit.n, ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
+		         "create %lu calls avg/max %llu/%llu us, destroy %lu calls avg/max %llu/%llu us, "
+		         "copy gpu=%lu cpu=%lu\n",
+		         dt_ns / 1000000, ap_commit.n,
+		         dt_ns ? (double) ap_commit.n * 1e9 / (double) dt_ns : 0.0,
+		         ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
+		         ap_run.n, ap_run.sum_ns / 1000,
 		         ap_run.n ? ap_run.sum_ns / ap_run.n / 1000 : 0, ap_run.max_ns / 1000,
 		         ap_wait.n ? ap_wait.sum_ns / ap_wait.n / 1000 : 0, ap_wait.max_ns / 1000,
 		         ap_submit.n ? ap_submit.sum_ns / ap_submit.n / 1000 : 0, ap_submit.max_ns / 1000,
+		         ap_finish.n, ap_finish.n ? ap_finish.sum_ns / ap_finish.n / 1000 : 0, ap_finish.max_ns / 1000,
 		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000,
 		         ap_state.n, ap_state.n ? ap_state.sum_ns / ap_state.n / 1000 : 0, ap_state.max_ns / 1000,
 		         ap_encoder.n, ap_encoder.n ? ap_encoder.sum_ns / ap_encoder.n / 1000 : 0, ap_encoder.max_ns / 1000,
 		         ap_create.n, ap_create.n ? ap_create.sum_ns / ap_create.n / 1000 : 0, ap_create.max_ns / 1000,
-		         ap_destroy.n, ap_destroy.n ? ap_destroy.sum_ns / ap_destroy.n / 1000 : 0, ap_destroy.max_ns / 1000);
+		         ap_destroy.n, ap_destroy.n ? ap_destroy.sum_ns / ap_destroy.n / 1000 : 0, ap_destroy.max_ns / 1000,
+		         rwa_surface_copy_gpu_ok, rwa_surface_copy_cpu_fallback);
 	}
-	ap_commit = ap_run = ap_wait = ap_submit = ap_record = ap_state = ap_encoder = ap_create = ap_destroy =
-	    (struct air_plugin_stat) { 0 };
+	ap_commit = ap_run = ap_wait = ap_submit = ap_finish = ap_record = ap_state = ap_encoder = ap_create =
+	    ap_destroy = (struct air_plugin_stat) { 0 };
+	rwa_surface_copy_gpu_ok = 0;
+	rwa_surface_copy_cpu_fallback = 0;
 }
 
 /* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
@@ -714,6 +747,10 @@ static struct {
 	struct rwa_texture *(*texture_from_surface)(struct rwa_device *,
 						    const struct rwa_texture_shape *, int, unsigned,
 						    unsigned, char *, size_t);
+	/* (gl1269) SSBO container over a raw IOSurface block whose row pitch panfrost
+	 * cannot import as an image; used by the GPU copy-back path */
+	struct rwa_texture *(*surface_target)(struct rwa_device *, int, unsigned, unsigned,
+					      unsigned, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			     const unsigned[3], const void *, size_t, char *, size_t);
 	int (*texture_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -812,6 +849,8 @@ mesa_available(void)
 	/* looked up like the rest but allowed to be absent, like drawing: whether the GPU is the Mali is the branch
 	 * that decides, and a library without the call is one that only knows the Adreno's road */
 	*(void **)&mesa.texture_from_surface = dlsym(mesa.handle, "rwa_texture_from_surface");
+	/* (gl1269) optional: an older library falls back to the CPU copy-back */
+	*(void **)&mesa.surface_target = dlsym(mesa.handle, "rwa_texture_surface_target");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
@@ -2255,6 +2294,10 @@ struct rwa_surface_copy {
 	BOOL dirty;
 };
 static struct rwa_surface_copy rwa_surface_copies[RWA_SURFACE_COPY_SLOTS];
+/* (gl1269) at least one copy-back was queued as a GPU compute blit whose fence has not
+ * been waited for yet: before the CPU reads an IOSurface's bytes again (rwa_surface_copy_sync_id
+ * at re-import) the pending GPU write has to be finished. */
+static int rwa_surface_gpu_pending;
 static pthread_mutex_t rwa_surface_copies_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t *rwa_rot_scratch;
 static size_t rwa_rot_scratch_bytes;
@@ -2391,19 +2434,31 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 
 	if (e->base == NULL || e->row == 0 || e->width == 0 || e->height == 0)
 		return;
+	/* (gl1269) ALL copy-back surfaces take the GPU compute blit when their target
+	 * import exists: rotated ones into the physical IOSurface import (gl1252),
+	 * unrotated ones into the whole-block R8 SSBO target (rwa_texture_surface_target).
+	 * The blit joins this frame's GPU batch; only a refused import or blit falls
+	 * back to the CPU readback below. */
+	if ((e->rot == 0 || e->rot == 1 || e->rot == 3) &&
+	    e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
+		if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
+					      why, sizeof(why)) == 0) {
+			rwa_surface_gpu_pending = 1;
+			rwa_surface_copy_gpu_ok++;
+			return;
+		}
+		if (e->rot == 0)
+			RW_ONCE("GPU surface copy refused for IOSurface %u: %s\n", e->sid, why);
+		else
+			RW_ONCE("GPU rotated blit (rot %u) refused for IOSurface %u: %s\n",
+				e->rot, e->sid, why);
+	}
 	if (mesa.texture_read == NULL) {
 		RW_ONCE("surface copy back needs rwa_texture_read, which this library lacks\n");
 		return;
 	}
+	rwa_surface_copy_cpu_fallback++;
 	if (e->rot == 1 || e->rot == 3) {
-		if (e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
-			if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
-						      why, sizeof(why)) != 0) {
-				RW_ONCE("GPU rotated blit (rot %u) refused for IOSurface %u: %s\n",
-					e->rot, e->sid, why);
-			}
-			return;
-		}
 		size_t need = (size_t)e->width * (size_t)e->height * 4;
 		pthread_mutex_lock(&rwa_rot_scratch_lock);
 		uint32_t *tmp = rwa_rot_scratch_get(need);
@@ -5583,6 +5638,15 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			 * IOSurface before we read its pixels */
 			diag_path = is_rotated_bgra ? "surface_copy_rot" : "surface_copy";
 			rwa_surface_copy_sync_id(sid);
+			/* (gl1269) a GPU copy-back queued by the previous frame has not been
+			 * waited for when the commit is asynchronous; the CPU is about to read
+			 * the IOSurface bytes back below, so wait for it to land first. */
+			if (rwa_surface_gpu_pending && mesa.finish != NULL) {
+				char fwhy[128] = { 0 };
+
+				mesa.finish(_mesa, fwhy, sizeof(fwhy));
+				rwa_surface_gpu_pending = 0;
+			}
 			struct rwa_texture_shape copy_shape = shape;
 			if (is_rotated_bgra)
 				copy_shape.usage |= 0x1; /* MTLTextureUsageShaderRead for GPU rotated blit */
@@ -5591,18 +5655,32 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				unsigned size[3] = { shape.width, shape.height, 1 };
 				unsigned origin[3] = { 0, 0, 0 };
 
-				if (is_rotated_bgra) {
-					if ((usage & 0x6) != 0 && mesa.texture_from_surface != NULL &&
-					    mesa.texture_blit_rotated != NULL && sid != 0) {
+				/* (gl1269) a render-target surface whose copy-back runs on the
+				 * GPU keeps an import of the IOSurface as the compute blit's SSBO
+				 * target: rotated physical import when the layout is rotated,
+				 * whole-block R8 target otherwise (rwa_texture_surface_target,
+				 * because panfrost refuses the 4512-byte row of a 1125-wide
+				 * BGRA8 image as a texture). */
+				if ((usage & 0x6) != 0 && sid != 0 && shape.pixel_format == 80 &&
+				    mesa.texture_blit_rotated != NULL) {
+					char phys_why[128] = { 0 };
+
+					if (is_rotated_bgra && mesa.texture_from_surface != NULL) {
 						struct rwa_texture_shape phys_shape = shape;
-						char phys_why[128] = { 0 };
+
 						phys_shape.width = (unsigned)sw;
 						phys_shape.height = (unsigned)sh;
 						phys_shape.usage = 0x4;
 						surface_copy_phys = mesa.texture_from_surface(
 						    _mesa, &phys_shape, (int)sid, 0, (unsigned)row,
 						    phys_why, sizeof(phys_why));
+					} else if (!is_rotated_bgra && mesa.surface_target != NULL) {
+						surface_copy_phys = mesa.surface_target(
+						    _mesa, (int)sid, 0, (unsigned)row,
+						    shape.height, phys_why, sizeof(phys_why));
 					}
+				}
+				if (is_rotated_bgra) {
 					if ((usage & 0x4) == 0) {
 						size_t need = (size_t)shape.width * (size_t)shape.height * 4;
 						pthread_mutex_lock(&rwa_rot_scratch_lock);
@@ -7887,7 +7965,16 @@ enum {
 	if (use_async && _presentedDrawables != nil && [_presentedDrawables count] > 0) {
 		const char *prog = getprogname();
 
-		if (prog == NULL || strcmp(prog, "backboardd") != 0)
+		/* (gl1269) gl1228 serialised every non-backboardd process's present to
+		 * keep a GL+Metal app (a shared BGRA IOSurface rendered by OpenGL ES and
+		 * sampled by Metal) from interleaving GPU submissions.  MobileSlideShow
+		 * and Maps are pure Metal and were paying the whole CPU/GPU serialisation
+		 * for nothing: let those two keep the asynchronous path (one frame in
+		 * flight) while every other process keeps gl1228's synchronous finish. */
+		if (prog == NULL ||
+		    (strcmp(prog, "backboardd") != 0 &&
+		     strcmp(prog, "MobileSlideShow") != 0 &&
+		     strcmp(prog, "Maps") != 0))
 			use_async = NO;
 	}
 	if (use_async && ![dev hakiosEnsureFenceThread]) {
@@ -7958,6 +8045,11 @@ enum {
 		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
 			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
 		finish_count++;
+		if (air_plugin_time_on())
+			air_plugin_add(&ap_finish, (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
+						   (unsigned long long) (f1.tv_nsec - f0.tv_nsec));
+		/* (gl1269) the fence was just paid for, so a queued GPU copy-back has landed */
+		rwa_surface_gpu_pending = 0;
 		{
 			time_t now = time(NULL);
 

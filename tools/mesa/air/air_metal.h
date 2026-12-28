@@ -219,11 +219,26 @@ int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *
 			size_t why_size);
 
 /*
- * GPU-accelerated 90/270-degree rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
+ * GPU-accelerated rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
  * src (W x H) into physical dst (H x W), queued on the device context with zero CPU readback.
+ * (gl1269) rot=0 is the unrotated copy-back: dst is a surface target made by
+ * rwa_texture_surface_target, the image is src's W x H, and dst->linear_stride is the
+ * surface's real bytes-per-row.
  */
 int rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
 			     unsigned rot, char *why, size_t why_size);
+
+/*
+ * (gl1269) A GPU-writable SSBO container over a raw IOSurface block whose row pitch is
+ * not 64-byte aligned, so panfrost cannot import it as a BGRA8 image.  The pages are
+ * imported as a one-row R8 UNORM image covering the rounded-up whole block; the resource
+ * is only ever bound as a shader buffer by rwa_texture_blit_rotated(..., rot=0), never
+ * sampled or rendered to.  rwa_texture_destroy gives it back.  NULL and a sentence on
+ * refusal.
+ */
+struct rwa_texture *rwa_texture_surface_target(struct rwa_device *device, int surface_id,
+					       unsigned offset, unsigned row_bytes,
+					       unsigned height, char *why, size_t why_size);
 
 /*
  * What a depth/stencil texture holds, by aspect, which is the reading rwa_texture_read

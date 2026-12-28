@@ -2155,6 +2155,60 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    return t;
 }
 
+/*
+ * (gl1269) The GPU copy-back target for an IOSurface whose rows panfrost will not import
+ * as an image: BGRA8 1125x2436 has 4512 bytes a row, and Mali v7 requires linear image
+ * rows to be 64-byte aligned (4512 % 64 = 32), so rwa_texture_from_surface refuses it.
+ * The whole surface block is imported instead as a one-row R8 UNORM image with the total
+ * size rounded up to 64 bytes.  That resource is never sampled or rendered to: the compute
+ * shader of rwa_texture_blit_rotated(rot=0) binds it as an SSBO and writes each row at the
+ * real pitch kept in linear_stride.  The IOSurface allocator rounds its allocation to pages,
+ * so the up-to-63-byte rounding stays inside the imported buffer.
+ */
+struct rwa_texture *
+rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned offset,
+                           unsigned row_bytes, unsigned height, char *why, size_t why_size)
+{
+   RWA_LOCK(device);
+   if (surface_id <= 0) {
+      say(why, why_size, "IOSurface %d is not a surface: an ID of zero is what a surface "
+                         "that was never made shareable answers, and there is nothing for "
+                         "the kernel to look up", surface_id);
+      return NULL;
+   }
+   if (row_bytes == 0 || height == 0) {
+      say(why, why_size, "IOSurface %d is %u bytes a row by %u rows, which has no pixels",
+          surface_id, row_bytes, height);
+      return NULL;
+   }
+   uint64_t total = (uint64_t) row_bytes * height;
+   uint64_t padded = (total + 63ull) & ~63ull;
+   if (padded == 0 || padded > UINT32_MAX) {
+      say(why, why_size, "IOSurface %d is %u bytes a row by %u rows, too large to address "
+                         "as one R8 image", surface_id, row_bytes, height);
+      return NULL;
+   }
+   struct rwa_texture_shape shape = {
+      .pixel_format = 10,  /* MTLPixelFormatR8Unorm -> PIPE_FORMAT_R8_UNORM */
+      .type = 2,           /* MTLTextureType2D */
+      .width = (unsigned) padded,
+      .height = 1,
+      .depth = 1,
+      .array_length = 1,
+      .mip_levels = 1,
+      .sample_count = 1,
+      .usage = 0,
+   };
+   const struct rwa_surface_import import = {
+      .id = surface_id, .offset = offset, .row_bytes = (unsigned) padded };
+   struct rwa_texture *t = texture_of_shape(device, &shape, &import, why, why_size);
+   if (t == NULL)
+      return NULL;
+   t->linear_stride = row_bytes;
+   t->linear_offset = offset;
+   return t;
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -9504,10 +9558,17 @@ rot_compute_shader(const struct nir_shader_compiler_options *options)
    nir_def *in_bounds = nir_iand(&b, nir_ult(&b, dx, dst_w), nir_ult(&b, dy, dst_h));
    nir_push_if(&b, in_bounds);
    {
+      /* (gl1269) rot=0 is the plain copy-back: sx=dx, sy=dy.  rot=1/3 keep the
+       * rotated mappings below. */
+      nir_def *is_rot0 = nir_ieq_imm(&b, rot_u, 0);
       nir_def *is_rot1 = nir_ieq_imm(&b, rot_u, 1);
       nir_def *one = nir_imm_int(&b, 1);
-      nir_def *sx = nir_bcsel(&b, is_rot1, dy, nir_isub(&b, nir_isub(&b, dst_h, one), dy));
-      nir_def *sy = nir_bcsel(&b, is_rot1, nir_isub(&b, nir_isub(&b, dst_w, one), dx), dx);
+      nir_def *sx = nir_bcsel(&b, is_rot0, dx,
+                              nir_bcsel(&b, is_rot1, dy,
+                                        nir_isub(&b, nir_isub(&b, dst_h, one), dy)));
+      nir_def *sy = nir_bcsel(&b, is_rot0, dy,
+                              nir_bcsel(&b, is_rot1,
+                                        nir_isub(&b, nir_isub(&b, dst_w, one), dx), dx));
 
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
       tex->op = nir_texop_txf;
@@ -9554,11 +9615,26 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       say(why, why_size, "rotated blit textures belong to different devices");
       return -1;
    }
-   if (rot != 1 && rot != 3) {
-      say(why, why_size, "rotated blit expects rotation 1 or 3, got %u", rot);
+   if (rot != 0 && rot != 1 && rot != 3) {
+      say(why, why_size, "blit expects rotation 0, 1 or 3, got %u", rot);
       return -1;
    }
-   if (dst->shape.width != src->shape.height || dst->shape.height != src->shape.width) {
+   if (rot == 0) {
+      /* (gl1269) Unrotated copy-back into an rwa_texture_surface_target pseudo R8
+       * row: the image is src's W x H and the destination rows are
+       * dst->linear_stride bytes apart. */
+      if (dst->shape.pixel_format != 10 || dst->linear_stride == 0 ||
+          src->shape.width == 0 || src->shape.height == 0 ||
+          dst->linear_stride < src->shape.width * 4 ||
+          (uint64_t) dst->linear_stride * src->shape.height >
+             (uint64_t) dst->shape.width * dst->shape.height) {
+         say(why, why_size, "surface target blit mismatch: src %ux%u row %u dst %ux%u fmt %u row %u",
+             src->shape.width, src->shape.height, dst->linear_stride,
+             dst->shape.width, dst->shape.height, dst->shape.pixel_format, dst->linear_stride);
+         return -1;
+      }
+   } else if (dst->shape.width != src->shape.height ||
+              dst->shape.height != src->shape.width) {
       say(why, why_size, "rotated blit size mismatch: src %ux%u dst %ux%u",
           src->shape.width, src->shape.height, dst->shape.width, dst->shape.height);
       return -1;
@@ -9605,8 +9681,8 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       }
    }
 
-   unsigned w = dst->shape.width;
-   unsigned h = dst->shape.height;
+   unsigned w = rot == 0 ? src->shape.width : dst->shape.width;
+   unsigned h = rot == 0 ? src->shape.height : dst->shape.height;
    unsigned dst_stride = dst->linear_stride ? dst->linear_stride : (w * 4);
    uint32_t params[4] = { w, h, dst_stride, rot };
    pipe_buffer_write(pipe, device->rot_ubo, 0, sizeof(params), params);
