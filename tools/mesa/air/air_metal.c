@@ -9368,14 +9368,15 @@ rot_fragment_shader(const struct nir_shader_compiler_options *options)
    out->data.driver_location = 0;
 
    nir_def *uv = nir_trim_vector(&b, nir_load_var(&b, in_uv), 2);
-   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
-   tex->op = nir_texop_tex;
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txl;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->coord_components = 2;
    tex->dest_type = nir_type_float32;
    tex->texture_index = 0;
    tex->sampler_index = 0;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
 

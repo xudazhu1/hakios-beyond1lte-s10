@@ -4360,7 +4360,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			 * IOSurface before we read its pixels */
 			diag_path = is_rotated_bgra ? "surface_copy_rot" : "surface_copy";
 			rwa_surface_copy_sync_id(sid);
-			copy = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+			struct rwa_texture_shape copy_shape = shape;
+			if (is_rotated_bgra)
+				copy_shape.usage |= 0x1; /* MTLTextureUsageShaderRead for GPU rotated blit */
+			copy = mesa.texture_create(_mesa, &copy_shape, why, sizeof(why));
 			if (copy != NULL) {
 				unsigned size[3] = { shape.width, shape.height, 1 };
 				unsigned origin[3] = { 0, 0, 0 };
