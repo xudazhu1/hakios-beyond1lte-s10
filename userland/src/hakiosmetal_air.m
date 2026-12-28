@@ -635,6 +635,11 @@ static struct {
 	struct rwa_compute *(*compute_create)(struct rwa_device *, const void *, size_t,
 					      const char *, struct rwa_compute_info *, char *,
 					      size_t);
+	/* (gl1256) compute_create with the function constants the function was specialized with */
+	struct rwa_compute *(*compute_create_fc)(struct rwa_device *, const void *, size_t,
+						 const char *, const uint32_t *,
+						 const uint64_t *, unsigned,
+						 struct rwa_compute_info *, char *, size_t);
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
@@ -677,6 +682,14 @@ static struct {
 					    const char *, const void *, size_t, const char *,
 					    const struct rwa_render_shape *,
 					    struct rwa_render_info *, char *, size_t);
+	/* (gl1256) render_create with vertex and fragment function constants */
+	struct rwa_render *(*render_create_fc)(struct rwa_device *, const void *, size_t,
+					       const char *, const uint32_t *,
+					       const uint64_t *, unsigned,
+					       const void *, size_t, const char *,
+					       const uint32_t *, const uint64_t *, unsigned,
+					       const struct rwa_render_shape *,
+					       struct rwa_render_info *, char *, size_t);
 	void (*render_destroy)(struct rwa_render *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
 	void (*device_flush)(struct rwa_device *);
@@ -687,6 +700,8 @@ static struct {
 	int (*finish)(struct rwa_device *, char *, size_t);
 	int (*submit)(struct rwa_device *, char *, size_t);
 	int (*fence_wait)(struct rwa_device *, char *, size_t);
+	/* (gl1256) AIR function constant lookup by name */
+	int (*function_constant_index)(const void *, size_t, const char *, unsigned *);
 } mesa;
 
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
@@ -725,6 +740,7 @@ mesa_available(void)
 	*(void **)&mesa.buffer_size = dlsym(mesa.handle, "rwa_buffer_size");
 	*(void **)&mesa.buffer_destroy = dlsym(mesa.handle, "rwa_buffer_destroy");
 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
+	*(void **)&mesa.compute_create_fc = dlsym(mesa.handle, "rwa_compute_create_fc");
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
 	/* looked up like the rest but allowed to be absent, like drawing: whether the GPU is the Mali is the branch
@@ -756,6 +772,7 @@ mesa_available(void)
 	 * yet draw is a real state of this work, and the driver says so when asked to draw
 	 * rather than refusing to exist. */
 	*(void **)&mesa.render_create = dlsym(mesa.handle, "rwa_render_create");
+	*(void **)&mesa.render_create_fc = dlsym(mesa.handle, "rwa_render_create_fc");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
@@ -768,6 +785,7 @@ mesa_available(void)
 	/* optional: a library without them keeps the old synchronous -commit */
 	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.function_constant_index = dlsym(mesa.handle, "rwa_function_constant_index");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
 		/* rwa_dispatch's arguments changed when textures were added to the contract, so
@@ -781,6 +799,393 @@ mesa_available(void)
 		return false;
 	}
 	return true;
+}
+
+/* (gl1256) FUNCTION CONSTANTS FOR VECTORKIT'S MAP SHADERS.
+ *
+ * VectorKit loads its default.metallib from its bundle and asks for every map shader with
+ * -newFunctionWithName:constantValues:pipelineLibrary:error:. On this port Apple's
+ * _MTLLibrary sends that request to its nil compiler and returns nil before the air plug-in
+ * sees the function. CoreAnimation instead relies on QuartzCore's pre-specialised
+ * pipelinelib variants, and its library methods must stay exactly as Apple's: only the
+ * library object that came from VectorKit's bundle gets a subclass here with the
+ * specialization methods, so no other client's class or call path changes.
+ */
+struct rw_fc_value {
+	uint32_t index;
+	uint64_t bits;
+};
+static char rw_fc_key;
+static pthread_mutex_t rw_vk_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+static int rw_lib_note_count, rw_spec_note_count, rw_pipe_note_count;
+
+static void
+rw_note_limited(int *count, int max, const char *fmt, ...)
+{
+	int n = __sync_fetch_and_add(count, 1);
+	char buf[512];
+	va_list ap;
+
+	if (n >= max)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	NSLog(@"[hakiosair] %s", buf);
+}
+
+static const char *
+rw_function_name(id function)
+{
+	NSString *name;
+
+	if (function == nil || ![function respondsToSelector:sel_registerName("name")])
+		return "?";
+	name = ((NSString *(*)(id, SEL))objc_msgSend)(function, sel_registerName("name"));
+	return name != nil ? [name UTF8String] : "?";
+}
+
+static const struct rw_fc_value *
+rw_fc_get(id function, unsigned *count)
+{
+	NSData *data = function != nil ?
+	    objc_getAssociatedObject(function, &rw_fc_key) : nil;
+
+	if (data == nil || [data length] < sizeof(struct rw_fc_value)) {
+		if (count != NULL)
+			*count = 0;
+		return NULL;
+	}
+	if (count != NULL)
+		*count = (unsigned)([data length] / sizeof(struct rw_fc_value));
+	return (const struct rw_fc_value *)[data bytes];
+}
+
+static void
+rw_fc_append(NSMutableString *key, const char *tag, id function)
+{
+	unsigned count = 0;
+	const struct rw_fc_value *values = rw_fc_get(function, &count);
+
+	[key appendFormat:@"|%s=%u", tag, count];
+	for (unsigned i = 0; i < count; i++)
+		[key appendFormat:@",%u:%llx", values[i].index,
+		 (unsigned long long)values[i].bits];
+}
+
+static bool
+rw_fc_split(const struct rw_fc_value *values, unsigned count, uint32_t **index,
+	    uint64_t **bits)
+{
+	*index = NULL;
+	*bits = NULL;
+	if (values == NULL || count == 0)
+		return false;
+	*index = malloc((size_t)count * sizeof(uint32_t));
+	*bits = malloc((size_t)count * sizeof(uint64_t));
+	if (*index == NULL || *bits == NULL) {
+		free(*index);
+		free(*bits);
+		*index = NULL;
+		*bits = NULL;
+		return false;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		(*index)[i] = values[i].index;
+		(*bits)[i] = values[i].bits;
+	}
+	return true;
+}
+
+/* Bytes of one MTLDataType in the ABI of setConstantValue:type:...: each scalar family
+ * numbers its 1- to 4-lane types consecutively, and a 3-lane value's three lanes come
+ * first whether the caller's container is packed or padded. Zero for what the front
+ * end's one 64-bit word cannot carry.
+ */
+static unsigned
+rw_fc_type_bytes(MTLDataType type)
+{
+	static const struct { unsigned first, scalar; } families[] = {
+		{ MTLDataTypeFloat, 4 }, { MTLDataTypeHalf, 2 },
+		{ MTLDataTypeInt, 4 }, { MTLDataTypeUInt, 4 },
+		{ MTLDataTypeShort, 2 }, { MTLDataTypeUShort, 2 },
+		{ MTLDataTypeChar, 1 }, { MTLDataTypeUChar, 1 },
+		{ MTLDataTypeBool, 1 }, { MTLDataTypeLong, 8 },
+		{ MTLDataTypeULong, 8 },
+	};
+
+	for (unsigned f = 0; f < sizeof(families) / sizeof(families[0]); f++)
+		if ((unsigned)type >= families[f].first &&
+		    (unsigned)type < families[f].first + 4)
+			return ((unsigned)type - families[f].first + 1) * families[f].scalar;
+	return 0;
+}
+
+/* A named constant's index: the function's own dictionary first, then the module's AIR
+ * air.function_constants through libhakiosair. */
+static bool
+rw_fc_named_index(id function, NSDictionary *declared, NSString *name, unsigned *out)
+{
+	id constant = declared != nil && name != nil ? [declared objectForKey:name] : nil;
+
+	if (constant != nil && [constant respondsToSelector:sel_registerName("index")]) {
+		NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(constant,
+		    sel_registerName("index"));
+
+		if (idx <= 0xffffffffUL) {
+			*out = (unsigned)idx;
+			return true;
+		}
+	}
+	if (name != nil && mesa.function_constant_index != NULL &&
+	    [function respondsToSelector:sel_registerName("bitcodeData")]) {
+		NSData *bitcode = ((NSData *(*)(id, SEL))objc_msgSend)(function,
+		    sel_registerName("bitcodeData"));
+		unsigned idx;
+
+		if (bitcode != nil && [bitcode length] > 0 &&
+		    mesa.function_constant_index([bitcode bytes], [bitcode length],
+						 [name UTF8String], &idx)) {
+			*out = idx;
+			return true;
+		}
+	}
+	return false;
+}
+
+static NSData *
+rw_fc_from_values(id function, id values)
+{
+	NSMutableData *out = [[NSMutableData alloc] init];
+	NSArray *indexed = nil, *named = nil;
+	NSDictionary *declared = nil;
+	SEL selIndexed = sel_registerName("newIndexedConstantArray");
+	SEL selNamed = sel_registerName("newNamedConstantArray");
+	bool ok = true;
+
+	if (values == nil) {
+		[out release];
+		return nil;
+	}
+	/* These two private arrays are the complete view of the constants, including a copy
+	 * made by a descriptor (a copied MTLFunctionConstantValues never calls the setters). */
+	if (![values respondsToSelector:selIndexed] || ![values respondsToSelector:selNamed]) {
+		rw_note_limited(&rw_spec_note_count, 8,
+		    "function constants: %s: values have no indexed/named arrays",
+		    rw_function_name(function));
+		[out release];
+		return nil;
+	}
+	if ([function respondsToSelector:sel_registerName("functionConstantsDictionary")])
+		declared = ((NSDictionary *(*)(id, SEL))objc_msgSend)(function,
+		    sel_registerName("functionConstantsDictionary"));
+	indexed = ((NSArray *(*)(id, SEL))objc_msgSend)(values, selIndexed);
+	named = ((NSArray *(*)(id, SEL))objc_msgSend)(values, selNamed);
+	for (unsigned group = 0; group < 2 && ok; group++) {
+		NSArray *array = group ? named : indexed;
+
+		if (array == nil)
+			continue;
+		for (id v in array) {
+			MTLDataType type = MTLDataTypeNone;
+			const void *bytes = NULL;
+			unsigned index = 0, size;
+
+			if (![v respondsToSelector:sel_registerName("dataType")] ||
+			    ![v respondsToSelector:sel_registerName("data")]) {
+				ok = false;
+				break;
+			}
+			type = (MTLDataType)((NSUInteger (*)(id, SEL))objc_msgSend)(v,
+			    sel_registerName("dataType"));
+			bytes = ((const void *(*)(id, SEL))objc_msgSend)(v,
+			    sel_registerName("data"));
+			if (group == 0) {
+				if (![v respondsToSelector:sel_registerName("index")]) {
+					ok = false;
+					break;
+				}
+				index = (unsigned)((NSUInteger (*)(id, SEL))objc_msgSend)(v,
+				    sel_registerName("index"));
+			} else {
+				NSString *name = nil;
+
+				if (![v respondsToSelector:sel_registerName("name")]) {
+					ok = false;
+					break;
+				}
+				name = ((NSString *(*)(id, SEL))objc_msgSend)(v,
+				    sel_registerName("name"));
+				if (![name isKindOfClass:[NSString class]] ||
+				    !rw_fc_named_index(function, declared, name, &index)) {
+					rw_note_limited(&rw_spec_note_count, 8,
+					    "function constants: %s: named %s not in the module",
+					    rw_function_name(function),
+					    [name isKindOfClass:[NSString class]] ?
+					    [name UTF8String] : "(?)");
+					continue;
+				}
+			}
+			size = rw_fc_type_bytes(type);
+			if (bytes == NULL || size == 0 || size > sizeof(uint64_t)) {
+				rw_note_limited(&rw_spec_note_count, 8,
+				    "function constants: %s: constant %u type %lu size %u unsupported",
+				    rw_function_name(function), index, (unsigned long)type, size);
+				continue;
+			}
+			struct rw_fc_value value = { .index = index, .bits = 0 };
+
+			memcpy(&value.bits, bytes, size);
+			[out appendBytes:&value length:sizeof(value)];
+		}
+	}
+	if (indexed != nil)
+		[indexed release];
+	if (named != nil)
+		[named release];
+	if (!ok) {
+		[out release];
+		return nil;
+	}
+	return out;
+}
+
+/* A VectorKit function: the library's plain _MTLFunction from the AIR, with the values
+ * it was specialized with attached for the pipeline compiler. The pipeline library is
+ * Apple-GPU machine code and is ignored, as the plain path already does.
+ */
+static id
+rw_vk_make_function(id library, NSString *name, id values, NSError **error)
+{
+	id function;
+	NSData *constants = nil;
+	unsigned count = 0;
+
+	if (error != NULL)
+		*error = nil;
+	if (name == nil)
+		return nil;
+	function = ((id (*)(id, SEL, NSString *))objc_msgSend)(library,
+	    sel_registerName("newFunctionWithName:"), name);
+	if (function == nil) {
+		rw_note_limited(&rw_spec_note_count, 8,
+		    "VectorKit function %s: plain newFunctionWithName: returned nil",
+		    [name UTF8String]);
+		return nil;
+	}
+	if (values != nil) {
+		constants = rw_fc_from_values(function, values);
+		if (constants != nil)
+			count = (unsigned)([constants length] / sizeof(struct rw_fc_value));
+		if (constants != nil && [constants length] > 0)
+			objc_setAssociatedObject(function, &rw_fc_key, constants,
+						 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		rw_note_limited(&rw_spec_note_count, 8,
+		    "VectorKit function %s: %u constants%s",
+		    [name UTF8String], count, constants == nil ? " (not decoded)" : "");
+		[constants release];
+	}
+	return function;
+}
+
+static id
+rw_vk_fn_values(id self, SEL cmd, NSString *name, id values, NSError **error)
+{
+	(void)cmd;
+	return rw_vk_make_function(self, name, values, error);
+}
+
+static id
+rw_vk_fn_values_pipeline(id self, SEL cmd, NSString *name, id values, id pipelineLibrary,
+			 NSError **error)
+{
+	(void)cmd;
+	(void)pipelineLibrary;
+	return rw_vk_make_function(self, name, values, error);
+}
+
+static void
+rw_vk_fn_values_async(id self, SEL cmd, NSString *name, id values,
+		      void (^handler)(id, NSError *))
+{
+	NSError *error = nil;
+	id function;
+
+	(void)cmd;
+	function = rw_vk_make_function(self, name, values, &error);
+	if (handler != NULL)
+		handler(function, error);
+}
+
+static bool
+rw_image_is_vectorkit(void *address)
+{
+	Dl_info info;
+
+	if (address == NULL || dladdr(address, &info) == 0 || info.dli_fname == NULL)
+		return false;
+	return strstr(info.dli_fname, "VectorKit.framework") != NULL;
+}
+
+static bool
+rw_bundle_is_vectorkit(NSBundle *bundle)
+{
+	NSString *identifier, *path;
+
+	if (bundle == nil)
+		return false;
+	identifier = [bundle bundleIdentifier];
+	if (identifier != nil && [identifier isEqualToString:@"com.apple.VectorKit"])
+		return true;
+	path = [bundle bundlePath];
+	return path != nil && [path rangeOfString:@"VectorKit.framework"].location != NSNotFound;
+}
+
+/* Give one VectorKit library object a subclass with the specialization methods; every
+ * other library, CoreAnimation's included, keeps Apple's class and methods untouched. */
+static void
+rw_vector_library_subclass(id library, const char *why)
+{
+	static Class vk_subclass;
+	static Class vk_base;
+	Class base, sub;
+	char name[64];
+	static unsigned serial;
+
+	if (library == nil)
+		return;
+	pthread_mutex_lock(&rw_vk_lib_lock);
+	base = object_getClass(library);
+	if (vk_subclass != Nil && base == vk_subclass) {
+		pthread_mutex_unlock(&rw_vk_lib_lock);
+		return;
+	}
+	if (vk_subclass == Nil || base != vk_base) {
+		snprintf(name, sizeof(name), "HakiosVectorKitLibrary%u", ++serial);
+		sub = objc_allocateClassPair(base, name, 0);
+		if (sub == Nil) {
+			pthread_mutex_unlock(&rw_vk_lib_lock);
+			rw_note_limited(&rw_lib_note_count, 4,
+			    "VectorKit library: objc_allocateClassPair failed");
+			return;
+		}
+		class_addMethod(sub, sel_registerName("newFunctionWithName:constantValues:error:"),
+				(IMP)rw_vk_fn_values, "@@:@@^@");
+		class_addMethod(sub,
+				sel_registerName("newFunctionWithName:constantValues:pipelineLibrary:error:"),
+				(IMP)rw_vk_fn_values_pipeline, "@@:@@@^@");
+		class_addMethod(sub,
+				sel_registerName("newFunctionWithName:constantValues:completionHandler:"),
+				(IMP)rw_vk_fn_values_async, "v@:@@@?");
+		objc_registerClassPair(sub);
+		vk_subclass = sub;
+		vk_base = base;
+	}
+	object_setClass(library, vk_subclass);
+	pthread_mutex_unlock(&rw_vk_lib_lock);
+	rw_note_limited(&rw_lib_note_count, 4,
+	    "VectorKit library subclassed (%s, base %s)", why,
+	    vk_base != Nil ? class_getName(vk_base) : "?");
 }
 
 /*
@@ -839,6 +1244,9 @@ mesa_available(void)
  * which is precisely the invitation this file accepts. */
 @interface _MTLDevice : NSObject
 - (instancetype)init;
+/* (gl1256) the two library entry points VectorKit uses; implemented by Apple's class */
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error;
+- (id)newLibraryWithData:(NSData *)data error:(NSError **)error;
 @end
 
 /* The private bases this driver stands on. Only what is used of each is declared, and
@@ -1886,6 +2294,29 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 + (void)load
 {
 	ensure_spi(self);
+}
+
+/* (gl1256) The library creation entries VectorKit uses. Only its own library object is
+ * subclassed; its callers see the same _MTLLibrary layout and all other clients keep
+ * Apple's class. */
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error
+{
+	BOOL vk = rw_bundle_is_vectorkit(bundle);
+	id library = [super newDefaultLibraryWithBundle:bundle error:error];
+
+	if (library != nil && vk)
+		rw_vector_library_subclass(library, "bundle");
+	return library;
+}
+
+- (id)newLibraryWithData:(NSData *)data error:(NSError **)error
+{
+	BOOL vk = rw_image_is_vectorkit(__builtin_return_address(0));
+	id library = [super newLibraryWithData:data error:error];
+
+	if (library != nil && vk)
+		rw_vector_library_subclass(library, "data");
+	return library;
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -2967,6 +3398,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	 vertex != nil ? [vertex name] : @"-", [fragment name],
 	 [descriptor label] != nil ? [descriptor label] : @"-",
 	 (unsigned long)[descriptor sampleCount]];
+	rw_fc_append(k, "vf", vertex);
+	rw_fc_append(k, "ff", fragment);
 	for (unsigned i = 0; i < 8; i++) {
 		id a = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 
@@ -3263,15 +3696,47 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				rw_print("solidbvcm: %s -> one colour\n", [plabel UTF8String]);
 		}
 	}
-	struct rwa_render *render = mesa.render_create(_mesa,
-	    vertex_air != nil ? [vertex_air bytes] : NULL,
-	    vertex_air != nil ? [vertex_air length] : 0,
-	    vert_entry,
-	    [fragment_air bytes], [fragment_air length], frag_entry,
-	    &shape, &info, why, sizeof(why));
+	unsigned vertex_fc_count = 0, fragment_fc_count = 0;
+	const struct rw_fc_value *vertex_fc = rw_fc_get(vertex, &vertex_fc_count);
+	const struct rw_fc_value *fragment_fc = rw_fc_get(fragment, &fragment_fc_count);
+	uint32_t *vertex_fc_index = NULL, *fragment_fc_index = NULL;
+	uint64_t *vertex_fc_bits = NULL, *fragment_fc_bits = NULL;
+	bool vertex_fc_ok = rw_fc_split(vertex_fc, vertex_fc_count, &vertex_fc_index,
+					&vertex_fc_bits);
+	bool fragment_fc_ok = rw_fc_split(fragment_fc, fragment_fc_count, &fragment_fc_index,
+					  &fragment_fc_bits);
+	struct rwa_render *render;
+
+	if (mesa.render_create_fc != NULL) {
+		render = mesa.render_create_fc(_mesa,
+		    vertex_air != nil ? [vertex_air bytes] : NULL,
+		    vertex_air != nil ? [vertex_air length] : 0,
+		    vert_entry,
+		    vertex_fc_index, vertex_fc_bits, vertex_fc_ok ? vertex_fc_count : 0,
+		    [fragment_air bytes], [fragment_air length], frag_entry,
+		    fragment_fc_index, fragment_fc_bits,
+		    fragment_fc_ok ? fragment_fc_count : 0,
+		    &shape, &info, why, sizeof(why));
+	} else {
+		render = mesa.render_create(_mesa,
+		    vertex_air != nil ? [vertex_air bytes] : NULL,
+		    vertex_air != nil ? [vertex_air length] : 0,
+		    vert_entry,
+		    [fragment_air bytes], [fragment_air length], frag_entry,
+		    &shape, &info, why, sizeof(why));
+	}
+	free(vertex_fc_index);
+	free(vertex_fc_bits);
+	free(fragment_fc_index);
+	free(fragment_fc_bits);
 	rw_trace("pipeline: render_create returned %p", (void *) render);
 
 	if (render == NULL) {
+		if (vertex_fc_count != 0 || fragment_fc_count != 0)
+			rw_note_limited(&rw_pipe_note_count, 12,
+			    "VectorKit pipeline refused: %s / %s (fc %u/%u): %s",
+			    rw_function_name(vertex), rw_function_name(fragment),
+			    vertex_fc_count, fragment_fc_count, why);
 		/* PRINTED as well as returned, and RW_AGAIN because the same specification
 		 * is asked for over and over: -fail: puts the sentence in an NSError and
 		 * nothing more, and whether anyone ever sees it is then the caller's
@@ -3282,6 +3747,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * vertex layout existed, and that number had to be counted by hand. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
+	if (vertex_fc_count != 0 || fragment_fc_count != 0)
+		rw_note_limited(&rw_pipe_note_count, 12,
+		    "VectorKit pipeline created: %s / %s (fc %u/%u)",
+		    rw_function_name(vertex), rw_function_name(fragment),
+		    vertex_fc_count, fragment_fc_count);
 	{
 		HakiosMetalRenderPipeline *pipe =
 		    [[HakiosMetalRenderPipeline alloc] initWithHakiosDevice:self
@@ -3954,14 +4424,37 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	char why[512] = { 0 };
 	struct rwa_compute_info info = { 0 };
 	const char *comp_entry = [function name] != nil ? [[function name] UTF8String] : NULL;
-	struct rwa_compute *compute = mesa.compute_create(_mesa, [air bytes], [air length],
-							  comp_entry, &info,
-							  why, sizeof(why));
+	unsigned fc_count = 0;
+	const struct rw_fc_value *fc = rw_fc_get(function, &fc_count);
+	uint32_t *fc_index = NULL;
+	uint64_t *fc_bits = NULL;
+	bool fc_ok = rw_fc_split(fc, fc_count, &fc_index, &fc_bits);
+	struct rwa_compute *compute;
+
+	if (mesa.compute_create_fc != NULL) {
+		compute = mesa.compute_create_fc(_mesa, [air bytes], [air length],
+						 comp_entry, fc_index, fc_bits,
+						 fc_ok ? fc_count : 0, &info,
+						 why, sizeof(why));
+	} else {
+		compute = mesa.compute_create(_mesa, [air bytes], [air length],
+					      comp_entry, &info, why, sizeof(why));
+	}
+	free(fc_index);
+	free(fc_bits);
 	if (compute == NULL) {
+		if (fc_count != 0)
+			rw_note_limited(&rw_pipe_note_count, 12,
+			    "VectorKit compute pipeline refused: %s (fc %u): %s",
+			    comp_entry != NULL ? comp_entry : "(none)", fc_count, why);
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
+	if (fc_count != 0)
+		rw_note_limited(&rw_pipe_note_count, 12,
+		    "VectorKit compute pipeline created: %s (fc %u)",
+		    comp_entry != NULL ? comp_entry : "(none)", fc_count);
 	return [[HakiosMetalComputePipeline alloc] initWithHakiosDevice:self
 								 compute:compute
 								    info:&info

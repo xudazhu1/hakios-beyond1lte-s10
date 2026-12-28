@@ -1314,6 +1314,53 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
    return num;
 }
 
+/* (gl1256) The inverse of function_constant_decl: the index of the constant
+ * named NAME in the module's air.function_constants metadata. Used for the
+ * named form of MTLFunctionConstantValues when the function's own dictionary
+ * does not answer. Returns 1 and *index when found, 0 otherwise.
+ */
+int
+air_function_constant_index_by_name(const void *bitcode, size_t size,
+                                    const char *name, unsigned *index)
+{
+   void *ctx = ralloc_context(NULL);
+   const char *err;
+   struct air_module *m = air_module_read(ctx, bitcode, size, &err);
+   int found = 0;
+
+   if (!m || !name || !index) {
+      ralloc_free(ctx);
+      return 0;
+   }
+   const struct air_named_md *n = named_md(m, "air.function_constants");
+   for (unsigned i = 0; n && i < n->num_ops && !found; i++) {
+      const struct air_md *node = n->ops[i];
+      const char *last = NULL;
+
+      if (!node || node->kind != AIR_MD_NODE)
+         continue;
+      /* !{ptr @g, !"uint", !"name", i32 index, i1 required}: the name is the
+       * last string before the first integer, as in function_constant_decl. */
+      for (unsigned k = 0; k < node->num_ops; k++) {
+         const char *s = md_str(node, k);
+         if (s) {
+            last = s;
+            continue;
+         }
+         uint64_t idx;
+         if (!md_int(node, k, &idx))
+            continue;
+         if (last && strcmp(last, name) == 0) {
+            *index = (unsigned)idx;
+            found = 1;
+         }
+         break;
+      }
+   }
+   ralloc_free(ctx);
+   return found;
+}
+
 /* -- the interface ------------------------------------------------------ */
 
 /* AIR's names for what NIR calls system values */

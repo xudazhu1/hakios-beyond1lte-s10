@@ -3542,10 +3542,49 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
    }
 }
 
+/* (gl1256) Put the values a Metal function was specialized with into the list
+ * air_module_function_constants() read out of the module: the same override the Bifrost
+ * path makes in air_bifrost.c, by index, marking the constant as supplied so
+ * air.is_function_constant_defined sees the pipeline's answer.
+ */
+static void
+rwa_apply_fc(struct air_constant_value *constants, unsigned num_constants,
+             const uint32_t *fc_index, const uint64_t *fc_bits, unsigned fc_count)
+{
+   if (!constants || !fc_index || !fc_bits)
+      return;
+   for (unsigned i = 0; i < fc_count; i++) {
+      for (unsigned k = 0; k < num_constants; k++) {
+         if (constants[k].index == fc_index[i]) {
+            constants[k].bits = fc_bits[i];
+            constants[k].supplied = true;
+            break;
+         }
+      }
+   }
+}
+
+int
+rwa_function_constant_index(const void *bitcode, size_t size, const char *name,
+                            unsigned *index)
+{
+   return air_function_constant_index_by_name(bitcode, size, name, index);
+}
+
 struct rwa_compute *
 rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                    const char *entry, struct rwa_compute_info *info,
                    char *why, size_t why_size)
+{
+   return rwa_compute_create_fc(device, bitcode, size, entry, NULL, NULL, 0,
+                                info, why, why_size);
+}
+
+struct rwa_compute *
+rwa_compute_create_fc(struct rwa_device *device, const void *bitcode, size_t size,
+                      const char *entry, const uint32_t *fc_index,
+                      const uint64_t *fc_bits, unsigned fc_count,
+                      struct rwa_compute_info *info, char *why, size_t why_size)
 {
    RWA_LOCK(device);
    if (!bitcode || size < 4) {
@@ -3561,15 +3600,12 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
    compute->device = device;
    compute->mem_ctx = ralloc_context(NULL);
 
-   /* Function constants are taken as zero. There is nothing to take them from: Metal's
-    * specialization goes through -[MTLFunction newFunctionWithConstantValues:], which
-    * is one of the methods that run inside Metal's own classes through a nil compiler
-    * and return nil before a driver sees them (docs/metal.md 10.7). A module that needs
-    * real values will say so -- the translator refuses what it cannot fold.
-    */
+   /* (gl1256) The module's declared constants, with the values the Metal function was
+    * specialized with applied by index. */
    struct air_constant_value *constants;
    unsigned num_constants =
       air_module_function_constants(compute->mem_ctx, bitcode, size, &constants);
+   rwa_apply_fc(constants, num_constants, fc_index, fc_bits, fc_count);
 
    /* library_wrapper is false, unlike air_run --library: a wrapped air.visible function
     * is a shader made up to be measurable, not a pipeline anyone can dispatch. Metal
@@ -7247,6 +7283,25 @@ rwa_render_create(struct rwa_device *device,
                   const struct rwa_render_shape *shape,
                   struct rwa_render_info *info, char *why, size_t why_size)
 {
+   return rwa_render_create_fc(device, vertex_bitcode, vertex_size, vertex_entry,
+                               NULL, NULL, 0,
+                               fragment_bitcode, fragment_size, fragment_entry,
+                               NULL, NULL, 0, shape, info, why, why_size);
+}
+
+struct rwa_render *
+rwa_render_create_fc(struct rwa_device *device,
+                     const void *vertex_bitcode, size_t vertex_size,
+                     const char *vertex_entry,
+                     const uint32_t *vertex_fc_index, const uint64_t *vertex_fc_bits,
+                     unsigned vertex_fc_count,
+                     const void *fragment_bitcode, size_t fragment_size,
+                     const char *fragment_entry,
+                     const uint32_t *fragment_fc_index, const uint64_t *fragment_fc_bits,
+                     unsigned fragment_fc_count,
+                     const struct rwa_render_shape *shape,
+                     struct rwa_render_info *info, char *why, size_t why_size)
+{
    RWA_LOCK(device);
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
@@ -7434,6 +7489,7 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *ffc;
       unsigned num_ffc =
          air_module_function_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
+      rwa_apply_fc(ffc, num_ffc, fragment_fc_index, fragment_fc_bits, fragment_fc_count);
       const struct air_to_nir_options fopts = {
          .constants = ffc,
          .num_constants = num_ffc,
@@ -7572,6 +7628,7 @@ rwa_render_create(struct rwa_device *device,
       struct air_constant_value *vfc;
       unsigned num_vfc =
          air_module_function_constants(render->mem_ctx, vertex_bitcode, vertex_size, &vfc);
+      rwa_apply_fc(vfc, num_vfc, vertex_fc_index, vertex_fc_bits, vertex_fc_count);
       /* (hakios) Tell the translator which attributes the descriptor supplies
        * as unnormalized integers, so float inputs fetched from them are loaded
        * as integers and converted to float in NIR.

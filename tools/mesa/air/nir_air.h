@@ -624,6 +624,12 @@ nir_shader *air_to_nir(void *mem_ctx, const void *bitcode, size_t size,
 unsigned air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
                                        struct air_constant_value **out);
 
+/* (gl1256) The index of the function constant called NAME in the module's
+ * air.function_constants metadata; 1 and *index when found, 0 otherwise.
+ */
+int air_function_constant_index_by_name(const void *bitcode, size_t size,
+                                        const char *name, unsigned *index);
+
 /* What the module is, without translating it: the stage from its metadata
  * (MESA_SHADER_NONE for visible functions, -1 when unknown) and the air.*
  * functions it calls, NUL-separated in *calls.

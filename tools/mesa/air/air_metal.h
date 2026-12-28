@@ -101,7 +101,17 @@ void rwa_buffer_destroy(struct rwa_buffer *buffer);
 struct rwa_compute *rwa_compute_create(struct rwa_device *device, const void *bitcode,
 				       size_t size, const char *entry,
 				       struct rwa_compute_info *info, char *why, size_t why_size);
+/* (gl1256) The same with the values a Metal function was specialized with: fc_index/fc_bits
+ * are the function constants the pipeline supplied (index -> bits of its MTLDataType). */
+struct rwa_compute *rwa_compute_create_fc(struct rwa_device *device, const void *bitcode,
+					  size_t size, const char *entry,
+					  const uint32_t *fc_index, const uint64_t *fc_bits,
+					  unsigned fc_count,
+					  struct rwa_compute_info *info, char *why, size_t why_size);
 void rwa_compute_destroy(struct rwa_compute *compute);
+/* (gl1256) Look up the index of a named function constant in an AIR module; 1 found, 0 not. */
+int rwa_function_constant_index(const void *bitcode, size_t size, const char *name,
+				unsigned *index);
 
 /*
  * A texture. The shape comes from Metal's own descriptor, in Metal's own terms, because that
@@ -1130,6 +1140,22 @@ struct rwa_render *rwa_render_create(struct rwa_device *device,
 				     const char *fragment_entry,
 				     const struct rwa_render_shape *shape,
 				     struct rwa_render_info *info, char *why, size_t why_size);
+/* (gl1256) The same with the values the vertex and fragment MTLFunctions were
+ * specialized with (index -> bits of its MTLDataType); NULL/0 leaves a stage's constants
+ * at the defaults air_module_function_constants() reads from the AIR. */
+struct rwa_render *rwa_render_create_fc(struct rwa_device *device,
+					const void *vertex_bitcode, size_t vertex_size,
+					const char *vertex_entry,
+					const uint32_t *vertex_fc_index,
+					const uint64_t *vertex_fc_bits,
+					unsigned vertex_fc_count,
+					const void *fragment_bitcode, size_t fragment_size,
+					const char *fragment_entry,
+					const uint32_t *fragment_fc_index,
+					const uint64_t *fragment_fc_bits,
+					unsigned fragment_fc_count,
+					const struct rwa_render_shape *shape,
+					struct rwa_render_info *info, char *why, size_t why_size);
 void rwa_render_destroy(struct rwa_render *render);
 
 /*
