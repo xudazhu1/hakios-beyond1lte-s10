@@ -997,23 +997,6 @@ rw_fc_from_values(id function, id values)
 	SEL selIndexed = sel_registerName("newIndexedConstantArray");
 	SEL selNamed = sel_registerName("newNamedConstantArray");
 	bool ok = true;
-	/* (gl1261) temporary: print every constant VectorKit hands DaVinci::ground_fragment */
-	bool dump_ground = false;
-	static int ground_fc_dumped;
-
-	if (!ground_fc_dumped && function != nil) {
-		SEL selName = sel_registerName("name");
-		NSString *fn = nil;
-
-		if ([function respondsToSelector:selName])
-			fn = ((NSString *(*)(id, SEL))objc_msgSend)(function, selName);
-		if ([fn isKindOfClass:[NSString class]] &&
-		    strcmp([fn UTF8String], "DaVinci::ground_fragment") == 0) {
-			dump_ground = true;
-			ground_fc_dumped = 1;
-			rw_print("[hakiosair] DaVinci::ground_fragment constants:\n");
-		}
-	}
 
 	if (values == nil) {
 		[out release];
@@ -1041,7 +1024,6 @@ rw_fc_from_values(id function, id values)
 		for (id v in array) {
 			MTLDataType type = MTLDataTypeNone;
 			const void *bytes = NULL;
-			NSString *vname = nil;
 			unsigned index = 0, size;
 
 			if (![v respondsToSelector:sel_registerName("dataType")] ||
@@ -1069,7 +1051,6 @@ rw_fc_from_values(id function, id values)
 				}
 				name = ((NSString *(*)(id, SEL))objc_msgSend)(v,
 				    sel_registerName("name"));
-				vname = name;
 				if (![name isKindOfClass:[NSString class]] ||
 				    !rw_fc_named_index(function, declared, name, &index)) {
 					rw_note_limited(&rw_spec_note_count, 8,
@@ -1091,11 +1072,6 @@ rw_fc_from_values(id function, id values)
 
 			memcpy(&value.bits, bytes, size);
 			[out appendBytes:&value length:sizeof(value)];
-			if (dump_ground)
-				rw_print("[hakiosair] ground fc %s idx=%u type=%u size=%u bits=%llx\n",
-				         vname != nil ? [vname UTF8String] : "(indexed)",
-				         index, (unsigned)type, size,
-				         (unsigned long long)value.bits);
 		}
 	}
 	if (indexed != nil)
@@ -1139,16 +1115,42 @@ rw_vk_make_function(id library, NSString *name, id values, NSError **error)
 		if (constants != nil && [constants length] > 0)
 			objc_setAssociatedObject(function, &rw_fc_key, constants,
 						 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		/* (gl1261) temporary: ground functions always visible despite the 8-line lid */
+		/* (gl1262) temporary: every distinct VectorKit function specialization and its
+		 * nonzero function constants (the ones VectorKit sets true in the 64-entry table) */
 		{
 			const char *fname = [name UTF8String];
-			static unsigned ground_fn_notes;
 
-			if (fname != NULL && strstr(fname, "ground") != NULL &&
-			    ground_fn_notes++ < 12)
-				rw_print("[hakiosair] VectorKit function %s: %u constants%s\n",
-				         fname, count,
-				         constants == nil ? " (not decoded)" : "");
+			if (constants != nil && fname != NULL && strstr(fname, "::") != NULL) {
+				static char seen[64][192];
+				static unsigned seen_n;
+				char sig[150];
+				char key[192];
+				unsigned off = 0;
+				const struct rw_fc_value *fv = [constants bytes];
+				unsigned fn = (unsigned)([constants length] /
+				                         sizeof(struct rw_fc_value));
+				bool dup = false;
+
+				for (unsigned k = 0; k < fn && off < sizeof(sig) - 24; k++) {
+					if (fv[k].bits == 0)
+						continue;
+					off += snprintf(sig + off, sizeof(sig) - off, "%s%u=%llx",
+					                off ? "," : "", fv[k].index,
+					                (unsigned long long)fv[k].bits);
+				}
+				sig[off] = '\0';
+				snprintf(key, sizeof(key), "%s|%s", fname, sig);
+				for (unsigned k = 0; k < seen_n; k++)
+					if (strcmp(seen[k], key) == 0) {
+						dup = true;
+						break;
+					}
+				if (!dup && seen_n < 64) {
+					snprintf(seen[seen_n++], sizeof(seen[0]), "%s", key);
+					rw_print("[hakiosair] vk fcs %s n=%u%s%s\n", fname, fn,
+					         sig[0] ? " nz=" : "", sig);
+				}
+			}
 		}
 		rw_note_limited(&rw_spec_note_count, 8,
 		    "VectorKit function %s: %u constants%s",
@@ -6486,6 +6488,49 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		snprintf(_vert, sizeof(_vert), "%s", vert != nil && [vert name] != nil
 			 ? [[vert name] UTF8String] : "(generated)");
 	}
+	/* (gl1262) temporary: VectorKit pipeline descriptors and their vertex layouts */
+	if (strstr(_frag, "::") != NULL) {
+		static unsigned vkpipe_notes;
+
+		if (vkpipe_notes++ < 48) {
+			id ca0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
+			id vd = [descriptor vertexDescriptor];
+			char ab[384], lb[256];
+			unsigned ao = 0, lo = 0;
+
+			ab[0] = lb[0] = '\0';
+			if (vd != nil) {
+				for (unsigned i = 0; i < 31; i++) {
+					id a = [[vd attributes] objectAtIndexedSubscript:i];
+
+					if (a == nil || (unsigned long)[a format] == 0)
+						continue;
+					ao += snprintf(ab + ao, sizeof(ab) - ao,
+					               "%s%u:%lu/%lu/%lu", ao ? "," : "", i,
+					               (unsigned long)[a format],
+					               (unsigned long)[a offset],
+					               (unsigned long)[a bufferIndex]);
+				}
+				for (unsigned i = 0; i < 31; i++) {
+					id l = [[vd layouts] objectAtIndexedSubscript:i];
+
+					if (l == nil || (unsigned long)[l stride] == 0)
+						continue;
+					lo += snprintf(lb + lo, sizeof(lb) - lo,
+					               "%s%u:%lu/%lu/%lu", lo ? "," : "", i,
+					               (unsigned long)[l stride],
+					               (unsigned long)[l stepFunction],
+					               (unsigned long)[l stepRate]);
+				}
+			}
+			rw_print("vkpipe: %s / %s samples=%lu c0fmt=%lu c0blend=%d "
+			         "depthfmt=%lu va=[%s] vl=[%s]\n",
+			         _vert, _frag, (unsigned long)[descriptor sampleCount],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 pixelFormat],
+			         ca0 == nil ? 0 : (int)[ca0 isBlendingEnabled],
+			         (unsigned long)[descriptor depthAttachmentPixelFormat], ab, lb);
+		}
+	}
 	/* (hakios, metal 233) the fragment entry the pipeline really carries, because metal
 	 * 232's RWA_UVDEBUG matched on "fixed_frag" and changed nothing. */
 	{
@@ -9380,61 +9425,155 @@ done:
 	for (unsigned i = 0; i < _vertexSamplerCount; i++) {
 		work->vertexSamplers[i] = _vertexSamplers[i];
 	}
-	/* (gl1261) temporary diagnosis for the dark-red ground layer: what the pass clears
-	 * to, what is bound, and the formats/buffers behind the names the VectorKit
-	 * ground_fragment interface declares (textures 0..13, UBOs 0..19). At most four
-	 * draws per process. */
+	/* (gl1262) temporary VectorKit draw diagnostics: the first two draws of each
+	 * distinct fragment entry (bindings, formats, buffer contents at their offsets,
+	 * small textures' first pixel), plus the entry-name sequence of the first 120
+	 * VectorKit draws so the order of layers is visible. */
 	{
 		const char *dfrag = [_pipeline fragmentName];
-		static unsigned ground_draw_notes;
+		static unsigned vk_seq;
+		static char vk_names[24][48];
+		static unsigned vk_hits[24], vk_name_count;
+		static unsigned vk_seq_notes;
 
-		if (dfrag != NULL && strstr(dfrag, "ground") != NULL && ground_draw_notes < 4) {
-			unsigned gd = ++ground_draw_notes;
+		if (dfrag != NULL && strstr(dfrag, "::") != NULL) {
+			unsigned vi = 0;
 
-			rw_print("ground draw #%u: frag=%s vert=%s color=%u clears=%u "
-			         "clear=(%g,%g,%g,%g) blend=(%g,%g,%g,%g)\n",
-			         gd, dfrag, [_pipeline vertexName] != NULL ?
-			         [_pipeline vertexName] : "-", (unsigned)_colorCount,
-			         (unsigned)_clears, _clearColor[0], _clearColor[1],
-			         _clearColor[2], _clearColor[3], _blendColor[0],
-			         _blendColor[1], _blendColor[2], _blendColor[3]);
-			for (unsigned gi = 0; gi < _colorCount && gi < 8; gi++) {
-				id ct = _color[gi];
-
-				rw_print("ground #%u color[%u]: %s fmt=%lu %lux%lu load=%u "
-				         "clear=(%g,%g,%g,%g) resolve=%s\n", gd, gi,
-				         ct == nil ? "nil" : "bound",
-				         ct == nil ? 0UL : (unsigned long)[ct pixelFormat],
-				         ct == nil ? 0UL : (unsigned long)[ct width],
-				         ct == nil ? 0UL : (unsigned long)[ct height],
-				         _attachLoad[gi], _attachClear[gi][0],
-				         _attachClear[gi][1], _attachClear[gi][2],
-				         _attachClear[gi][3],
-				         _resolve[gi] == nil ? "none" : "yes");
+			vk_seq++;
+			for (; vi < vk_name_count; vi++)
+				if (strcmp(vk_names[vi], dfrag) == 0)
+					break;
+			if (vi == vk_name_count && vk_name_count < 24) {
+				snprintf(vk_names[vi], sizeof(vk_names[vi]), "%s", dfrag);
+				vk_name_count++;
 			}
-			for (unsigned gi = 0; gi < _fragmentTextureCount && gi < 16; gi++) {
-				id tx = _fragmentTextures[gi];
+			unsigned hit = vi < vk_name_count ? vk_hits[vi]++ : 99;
 
-				rw_print("ground #%u tex[%u]: %s fmt=%lu %lux%lu\n", gd, gi,
-				         tx == nil ? "nil" : "bound",
-				         tx == nil ? 0UL : (unsigned long)[tx pixelFormat],
-				         tx == nil ? 0UL : (unsigned long)[tx width],
-				         tx == nil ? 0UL : (unsigned long)[tx height]);
+			if (vk_seq_notes < 120) {
+				vk_seq_notes++;
+				rw_print("vkseq %u: %s prim=%u count=%lu c0=%s/%lu clears=%u\n",
+				         vk_seq, dfrag, (unsigned)primitive,
+				         (unsigned long)count,
+				         _color[0] == nil ? "nil" : "bound",
+				         _color[0] == nil ? 0UL :
+				         (unsigned long)[_color[0] pixelFormat],
+				         (unsigned)_clears);
 			}
-			for (unsigned gi = 0; gi < _fragmentBufferCount && gi < 24; gi++) {
-				id bf = _fragmentBuffers[gi];
-				unsigned long blen = bf == nil ? 0 : (unsigned long)[bf length];
-				const uint32_t *w = bf == nil ? NULL : (const uint32_t *)[bf contents];
-				uint32_t wv[4] = { 0, 0, 0, 0 };
+			if (hit < 2) {
+				rw_print("vkdraw #%u.%u: frag=%s vert=%s prim=%u vstart=%lu "
+				         "vcount=%lu color=%u load0=%u clears=%u "
+				         "clear=(%g,%g,%g,%g) resolve=%s blend=(%g,%g,%g,%g)\n",
+				         vk_seq, hit, dfrag,
+				         [_pipeline vertexName] != NULL ?
+				         [_pipeline vertexName] : "-",
+				         (unsigned)primitive, (unsigned long)start,
+				         (unsigned long)count, (unsigned)_colorCount,
+				         _colorCount > 0 ? _attachLoad[0] : 0, (unsigned)_clears,
+				         _colorCount > 0 ? _attachClear[0][0] : 0.0,
+				         _colorCount > 0 ? _attachClear[0][1] : 0.0,
+				         _colorCount > 0 ? _attachClear[0][2] : 0.0,
+				         _colorCount > 0 ? _attachClear[0][3] : 0.0,
+				         _colorCount > 0 && _resolve[0] != nil ? "yes" : "no",
+				         _blendColor[0], _blendColor[1], _blendColor[2],
+				         _blendColor[3]);
+				for (unsigned i = 0; i < _vertexBufferCount && i < 16; i++) {
+					id bf = _vertexBuffers[i];
+					size_t off;
+					unsigned long blen;
+					const uint32_t *w;
+					uint32_t wv[8] = { 0 };
+					unsigned wn = 0;
 
-				if (w != NULL)
-					for (unsigned wi = 0; wi < 4 && (wi + 1) * 4 <= blen; wi++)
-						wv[wi] = w[wi];
-				rw_print("ground #%u buf[%u]: %s len=%lu off=%zu "
-				         "w=%08x,%08x,%08x,%08x\n", gd, gi,
-				         bf == nil ? "nil" : "bound", blen,
-				         (size_t)_fragmentBufferOffsets[gi], wv[0], wv[1],
-				         wv[2], wv[3]);
+					if (bf == nil)
+						continue;
+					off = (size_t)_vertexBufferOffsets[i];
+					blen = (unsigned long)[bf length];
+					w = (const uint32_t *)[bf contents];
+					if (w != NULL && (off & 3) == 0)
+						for (; wn < 8 && off + (wn + 1) * 4 <= blen; wn++)
+							wv[wn] = w[off / 4 + wn];
+					rw_print("vkdraw #%u.%u vbuf[%u]: len=%lu off=%zu "
+					         "w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+					         vk_seq, hit, i, blen, off, wv[0], wv[1], wv[2],
+					         wv[3], wv[4], wv[5], wv[6], wv[7]);
+				}
+				for (unsigned i = 0; i < _fragmentBufferCount && i < 16; i++) {
+					id bf = _fragmentBuffers[i];
+					size_t off;
+					unsigned long blen;
+					const uint32_t *w;
+					uint32_t wv[8] = { 0 };
+					unsigned wn = 0;
+
+					if (bf == nil)
+						continue;
+					off = (size_t)_fragmentBufferOffsets[i];
+					blen = (unsigned long)[bf length];
+					w = (const uint32_t *)[bf contents];
+					if (w != NULL && (off & 3) == 0)
+						for (; wn < 8 && off + (wn + 1) * 4 <= blen; wn++)
+							wv[wn] = w[off / 4 + wn];
+					rw_print("vkdraw #%u.%u fbuf[%u]: len=%lu off=%zu "
+					         "w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+					         vk_seq, hit, i, blen, off, wv[0], wv[1], wv[2],
+					         wv[3], wv[4], wv[5], wv[6], wv[7]);
+				}
+				for (unsigned i = 0; i < _vertexTextureCount && i < 16; i++) {
+					id tx = _vertexTextures[i];
+
+					if (tx == nil)
+						continue;
+					rw_print("vkdraw #%u.%u vtex[%u]: fmt=%lu %lux%lu\n",
+					         vk_seq, hit, i, (unsigned long)[tx pixelFormat],
+					         (unsigned long)[tx width],
+					         (unsigned long)[tx height]);
+					if ([tx isKindOfClass:[HakiosMetalTexture class]] &&
+					    mesa.texture_read != NULL && [tx width] <= 4 &&
+					    [tx height] <= 4) {
+						unsigned char px[4] = { 0, 0, 0, 0 };
+						unsigned org[3] = { 0, 0, 0 };
+						unsigned sz[3] = { 1, 1, 1 };
+						char twhy[96] = { 0 };
+
+						if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture],
+						                      0, 0, org, sz, px, 0,
+						                      twhy, sizeof(twhy)) == 0)
+							rw_print("vkdraw #%u.%u vtex[%u] px=%u,%u,%u,%u\n",
+							         vk_seq, hit, i, px[0], px[1],
+							         px[2], px[3]);
+						else
+							rw_print("vkdraw #%u.%u vtex[%u] px=fail(%s)\n",
+							         vk_seq, hit, i, twhy);
+					}
+				}
+				for (unsigned i = 0; i < _fragmentTextureCount && i < 16; i++) {
+					id tx = _fragmentTextures[i];
+
+					if (tx == nil)
+						continue;
+					rw_print("vkdraw #%u.%u ftex[%u]: fmt=%lu %lux%lu\n",
+					         vk_seq, hit, i, (unsigned long)[tx pixelFormat],
+					         (unsigned long)[tx width],
+					         (unsigned long)[tx height]);
+					if ([tx isKindOfClass:[HakiosMetalTexture class]] &&
+					    mesa.texture_read != NULL && [tx width] <= 4 &&
+					    [tx height] <= 4) {
+						unsigned char px[4] = { 0, 0, 0, 0 };
+						unsigned org[3] = { 0, 0, 0 };
+						unsigned sz[3] = { 1, 1, 1 };
+						char twhy[96] = { 0 };
+
+						if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture],
+						                      0, 0, org, sz, px, 0,
+						                      twhy, sizeof(twhy)) == 0)
+							rw_print("vkdraw #%u.%u ftex[%u] px=%u,%u,%u,%u\n",
+							         vk_seq, hit, i, px[0], px[1],
+							         px[2], px[3]);
+						else
+							rw_print("vkdraw #%u.%u ftex[%u] px=fail(%s)\n",
+							         vk_seq, hit, i, twhy);
+					}
+				}
 			}
 		}
 	}
