@@ -989,12 +989,12 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	/* (gl1100) A surface the display is still waiting for or copying out is not overwritten by
 	 * the next frame: wait (bounded, as SWAP_GPU_MS) until the display drops its hold. */
 	if (count != 0) {
-		uint64_t started = mach_absolute_time(), waited_ns = 0, dwNs;
+		uint64_t started = mach_absolute_time(), waited_ns = 0, dwNs, panelStart = 0;
 		uint32_t dwKind = 0, dwSkip = 0;
 
 		t0 = mach_absolute_time();
 		while (waited_ns < 500ull * NSEC_PER_MSEC) {
-			bool displaying = false;
+			bool displaying = false, panelOnly = false;
 
 			IOLockLock(gMaliLock);
 			for (uint32_t i = 0; i < count; i++) {
@@ -1003,12 +1003,34 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 				 * reading. A sampled-only surface (kMaliSubmitSampled) is read by the GPU and the
 				 * display at the same time, which is no conflict; waiting on it serialised every
 				 * submission behind show() (gl1272 mali perf: displaywait was 95% of submit time). */
-				if (b == NULL || b->surface == NULL || b->surface->displayRead <= 0) {
+				if (b == NULL || b->surface == NULL) {
+					continue;
+				}
+				bool onDisplay = b->surface->displayRead > 0;
+				bool onPanel = b->surface->panelRead > 0;       /* (gl1284: fb_zc/fb_planes' scan-out) */
+
+				if (!onDisplay && !onPanel) {
 					continue;
 				}
 				if (handles[i] & kMaliSubmitSampled) {
 					dwSkip = 1;
 					continue;
+				}
+				/*
+				 * (gl1284) A surface the controller scans out is waited for too (panelRead, bounded to two
+				 * refreshes: if CoreAnimation draws the same surface again with no flip to take it off the
+				 * panel, the GPU is let go rather than held forever). displayRead keeps its 500 ms bound.
+				 */
+				if (!onDisplay && onPanel) {
+					if (panelStart != 0) {
+						uint64_t panelNs;
+
+						absolutetime_to_nanoseconds(mach_absolute_time() - panelStart, &panelNs);
+						if (panelNs >= 34ull * NSEC_PER_MSEC) {
+							continue;
+						}
+					}
+					panelOnly = true;
 				}
 				/* (gl1274, temporary) which kind of handle kept this submission waiting */
 				if (dwKind == 0) {
@@ -1020,6 +1042,9 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			IOLockUnlock(gMaliLock);
 			if (!displaying) {
 				break;
+			}
+			if (panelOnly && panelStart == 0) {
+				panelStart = mach_absolute_time();
 			}
 			delay_for_interval(20, NSEC_PER_USEC);
 			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
