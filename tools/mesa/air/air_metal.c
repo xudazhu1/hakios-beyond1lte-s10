@@ -9349,6 +9349,7 @@ rot_vertex_shader(const struct nir_shader_compiler_options *options, unsigned ro
    nir_store_var(&b, out_uv, nir_vec4(&b, u, v, zero, one), 0xf);
    b.shader->num_inputs = 1;
    b.shader->num_outputs = 2;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
 
@@ -9386,6 +9387,7 @@ rot_fragment_shader(const struct nir_shader_compiler_options *options)
    nir_store_var(&b, out, &tex->def, 0xf);
    b.shader->num_inputs = 1;
    b.shader->num_outputs = 1;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
 
