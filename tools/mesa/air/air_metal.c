@@ -227,6 +227,8 @@ rwa_sig_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
 #endif
 }
 
+static volatile unsigned rwa_rot_step;
+
 static void
 rwa_sig_write(const char *b, size_t n)
 {
@@ -262,7 +264,10 @@ rwa_trace_signal(int sig, siginfo_t *info, void *context)
       }
       rwa_sig_puts(line, &n, sizeof(line), "SIGNAL ");
       rwa_sig_puts(line, &n, sizeof(line), sig == SIGSEGV ? "SIGSEGV" :
-                   sig == SIGBUS ? "SIGBUS" : "sig");
+                   sig == SIGBUS ? "SIGBUS" : sig == SIGTRAP ? "SIGTRAP" :
+                   sig == SIGABRT ? "SIGABRT" : "sig");
+      rwa_sig_puts(line, &n, sizeof(line), " rot_step=");
+      rwa_sig_hex(line, &n, sizeof(line), (uintptr_t)rwa_rot_step);
       rwa_sig_puts(line, &n, sizeof(line), " fault=");
       rwa_sig_hex(line, &n, sizeof(line), info != NULL ? (uintptr_t)info->si_addr : 0);
       rwa_sig_addr(line, &n, sizeof(line), " pc", pc);
@@ -297,9 +302,9 @@ rwa_trace_signal(int sig, siginfo_t *info, void *context)
    (void) info;
    (void) context;
 #endif
-   (void) write(2, "TRACE: segv, re-raising\n", 24);
+   (void) write(2, "TRACE: crash, re-raising\n", 25);
    /* the process still dies of the fault it took: put the old disposition back and take it again */
-   sigaction(sig, &rwa_trace_old_segv, NULL);
+   signal(sig, SIG_DFL);
    raise(sig);
 }
 
@@ -317,6 +322,9 @@ rwa_trace_install(void)
    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
    sigemptyset(&sa.sa_mask);
    sigaction(SIGSEGV, &sa, &rwa_trace_old_segv);
+   sigaction(SIGBUS, &sa, NULL);
+   sigaction(SIGTRAP, &sa, NULL);
+   sigaction(SIGABRT, &sa, NULL);
 }
 
 /*
@@ -872,6 +880,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, unsigned ubo_b
 struct rwa_device *
 rwa_device_open(char *why, size_t why_size)
 {
+   rwa_trace_install();
    struct rwa_device *device = calloc(1, sizeof(*device));
    if (!device) {
       say(why, why_size, "out of memory making a device");
@@ -9408,10 +9417,12 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       return -1;
    }
 
+   rwa_trace_install();
    struct rwa_device *device = dst->device;
    RWA_LOCK(device);
    struct pipe_context *pipe = device->pipe;
    unsigned vb_idx = (rot == 3) ? 1 : 0;
+   rwa_rot_step = 1;
 
    if (!device->rot_vs) {
       nir_shader *vs = rot_vertex_shader(device->nir_options);
@@ -9420,6 +9431,7 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       if (!device->rot_vs)
          return -1;
    }
+   rwa_rot_step = 2;
    if (!device->rot_fs) {
       nir_shader *fs = rot_fragment_shader(device->nir_options);
       device->rot_fs = make_stage_cso(device, fs, why, why_size);
@@ -9427,6 +9439,7 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       if (!device->rot_fs)
          return -1;
    }
+   rwa_rot_step = 3;
    if (!device->rot_blend) {
       struct pipe_blend_state blend = { 0 };
       blend.rt[0].colormask = PIPE_MASK_RGBA;
@@ -9509,10 +9522,12 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       pipe_buffer_write(pipe, device->rot_vbuf[vb_idx], 0, sizeof(rwa_rot_verts_90), verts);
    }
 
+   rwa_rot_step = 4;
    if (!dst->surface) {
       dst->surface = pipe->create_surface(pipe, dst->res,
                                           &(struct pipe_surface){ .format = dst->res->format });
-      if (!dst->surface) {
+      rwa_rot_step = 4;
+   if (!dst->surface) {
          say(why, why_size, "rotated blit failed to create destination surface");
          return -1;
       }
@@ -9527,6 +9542,7 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       }
    }
 
+   rwa_rot_step = 5;
    rwa_forget_stage_views(device, PIPE_SHADER_FRAGMENT);
    rwa_forget_stage_samplers(device, PIPE_SHADER_FRAGMENT);
 
@@ -9573,9 +9589,11 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       .max_index = 3,
       .instance_count = 1,
    };
+   rwa_rot_step = 6;
    struct pipe_draw_start_count_bias draw = { .start = 0, .count = 4 };
    pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
 
+   rwa_rot_step = 7;
    /* Unbind temporary texture/vertex bindings and refresh bound cache */
    pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 0, 1, false, NULL);
    void *none_samp = NULL;
@@ -9587,5 +9605,6 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
    device->bound.width = w;
    device->bound.height = h;
    device->bound.fb_valid = true;
+   rwa_rot_step = 8;
    return 0;
 }
