@@ -241,6 +241,45 @@ struct rwa_texture *rwa_texture_surface_target(struct rwa_device *device, int su
 					       unsigned height, char *why, size_t why_size);
 
 /*
+ * (gl1270, temporary diagnostics) Library-side timings for the per-second air perf
+ * line: where the application's submit time and the object creations go. The fields
+ * are a fixed array so the plug-in can read them without a structure shared across the
+ * dylib; rwa_perf_read copies the counters out and resets them to zero.
+ */
+enum rwa_perf_field {
+	RWA_PERF_SUBMIT_CALLS = 0,
+	RWA_PERF_SUBMIT_LOCK_NS,
+	RWA_PERF_SUBMIT_FLUSH_NS,
+	RWA_PERF_TEXWRITE_CALLS,
+	RWA_PERF_TEXWRITE_NS,
+	RWA_PERF_TEXWRITE_BYTES,
+	RWA_PERF_TEXREAD_CALLS,
+	RWA_PERF_TEXREAD_NS,
+	RWA_PERF_TEXCREATE_CALLS,
+	RWA_PERF_TEXCREATE_NS,
+	RWA_PERF_TEXFROMSURF_CALLS,
+	RWA_PERF_TEXFROMSURF_NS,
+	RWA_PERF_TEXDESTROY_CALLS,
+	RWA_PERF_TEXDESTROY_NS,
+	RWA_PERF_BUFCREATE_CALLS,
+	RWA_PERF_BUFCREATE_NS,
+	RWA_PERF_BUFDESTROY_CALLS,
+	RWA_PERF_BUFDESTROY_NS,
+	RWA_PERF_RENDERCREATE_CALLS,
+	RWA_PERF_RENDERCREATE_NS,
+	RWA_PERF_RENDERDESTROY_CALLS,
+	RWA_PERF_RENDERDESTROY_NS,
+	RWA_PERF_FENCEWAIT_CALLS,
+	RWA_PERF_FENCEWAIT_NS,
+	RWA_PERF_SURFACETARGET_CALLS,
+	RWA_PERF_SURFACETARGET_NS,
+	RWA_PERF_LUMA_SKIPPED,
+	RWA_PERF_FIELD_COUNT,
+};
+
+void rwa_perf_read(unsigned long long *out);
+
+/*
  * What a depth/stencil texture holds, by aspect, which is the reading rwa_texture_read
  * cannot give.
  *

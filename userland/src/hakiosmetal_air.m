@@ -628,6 +628,43 @@ air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
 static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_finish, ap_record, ap_state, ap_encoder, ap_create, ap_destroy;
 static struct timespec ap_last;
 
+/* (gl1270, temporary diagnostics) the fields of rwa_perf_read, in the order of
+ * enum rwa_perf_field in tools/mesa/air/air_metal.h. */
+enum {
+	APF_SUBMIT_CALLS = 0,
+	APF_SUBMIT_LOCK_NS,
+	APF_SUBMIT_FLUSH_NS,
+	APF_TEXWRITE_CALLS,
+	APF_TEXWRITE_NS,
+	APF_TEXWRITE_BYTES,
+	APF_TEXREAD_CALLS,
+	APF_TEXREAD_NS,
+	APF_TEXCREATE_CALLS,
+	APF_TEXCREATE_NS,
+	APF_TEXFROMSURF_CALLS,
+	APF_TEXFROMSURF_NS,
+	APF_TEXDESTROY_CALLS,
+	APF_TEXDESTROY_NS,
+	APF_BUFCREATE_CALLS,
+	APF_BUFCREATE_NS,
+	APF_BUFDESTROY_CALLS,
+	APF_BUFDESTROY_NS,
+	APF_RENDERCREATE_CALLS,
+	APF_RENDERCREATE_NS,
+	APF_RENDERDESTROY_CALLS,
+	APF_RENDERDESTROY_NS,
+	APF_FENCEWAIT_CALLS,
+	APF_FENCEWAIT_NS,
+	APF_SURFACETARGET_CALLS,
+	APF_SURFACETARGET_NS,
+	APF_LUMA_SKIPPED,
+	APF_COUNT,
+};
+
+/* Set from mesa.perf_read once the compiler library is loaded (the mesa struct is
+ * declared below this point). */
+static void (*air_perf_read_fn)(unsigned long long *);
+
 /* (hakios, gl1128/gl1132) CA encode-side calls the plugin sees outside -commit: the set* bindings,
  * the render encoder creation, and resource/command-buffer creation and destruction. */
 #define AP_TIME_DECL() struct timespec _apt0, _apt1; int _apt_on = air_plugin_time_on()
@@ -682,6 +719,33 @@ air_plugin_tick(void)
 		         ap_create.n, ap_create.n ? ap_create.sum_ns / ap_create.n / 1000 : 0, ap_create.max_ns / 1000,
 		         ap_destroy.n, ap_destroy.n ? ap_destroy.sum_ns / ap_destroy.n / 1000 : 0, ap_destroy.max_ns / 1000,
 		         rwa_surface_copy_gpu_ok, rwa_surface_copy_cpu_fallback);
+		if (air_perf_read_fn != NULL) {
+			unsigned long long pf[APF_COUNT];
+
+			memset(pf, 0, sizeof(pf));
+			air_perf_read_fn(pf);
+			rw_print("air perf: sub n=%llu lock=%llu us flush=%llu us; fencewait n=%llu %llu us; "
+			         "texwrite n=%llu %llu KB %llu us; texread n=%llu %llu us; "
+			         "texcreate n=%llu %llu us; fromsurface n=%llu %llu us; texdestroy n=%llu %llu us; "
+			         "bufcreate n=%llu %llu us; bufdestroy n=%llu %llu us; "
+			         "rendercreate n=%llu %llu us; renderdestroy n=%llu %llu us; "
+			         "surftarget n=%llu %llu us; luma_skip=%llu\n",
+			         pf[APF_SUBMIT_CALLS], pf[APF_SUBMIT_LOCK_NS] / 1000,
+			         pf[APF_SUBMIT_FLUSH_NS] / 1000,
+			         pf[APF_FENCEWAIT_CALLS], pf[APF_FENCEWAIT_NS] / 1000,
+			         pf[APF_TEXWRITE_CALLS], pf[APF_TEXWRITE_BYTES] / 1024,
+			         pf[APF_TEXWRITE_NS] / 1000,
+			         pf[APF_TEXREAD_CALLS], pf[APF_TEXREAD_NS] / 1000,
+			         pf[APF_TEXCREATE_CALLS], pf[APF_TEXCREATE_NS] / 1000,
+			         pf[APF_TEXFROMSURF_CALLS], pf[APF_TEXFROMSURF_NS] / 1000,
+			         pf[APF_TEXDESTROY_CALLS], pf[APF_TEXDESTROY_NS] / 1000,
+			         pf[APF_BUFCREATE_CALLS], pf[APF_BUFCREATE_NS] / 1000,
+			         pf[APF_BUFDESTROY_CALLS], pf[APF_BUFDESTROY_NS] / 1000,
+			         pf[APF_RENDERCREATE_CALLS], pf[APF_RENDERCREATE_NS] / 1000,
+			         pf[APF_RENDERDESTROY_CALLS], pf[APF_RENDERDESTROY_NS] / 1000,
+			         pf[APF_SURFACETARGET_CALLS], pf[APF_SURFACETARGET_NS] / 1000,
+			         pf[APF_LUMA_SKIPPED]);
+		}
 	}
 	ap_commit = ap_run = ap_wait = ap_submit = ap_finish = ap_record = ap_state = ap_encoder = ap_create =
 	    ap_destroy = (struct air_plugin_stat) { 0 };
@@ -803,6 +867,8 @@ static struct {
 	int (*finish)(struct rwa_device *, char *, size_t);
 	int (*submit)(struct rwa_device *, char *, size_t);
 	int (*fence_wait)(struct rwa_device *, char *, size_t);
+	/* (gl1270, temporary diagnostics) library-side timings for the air perf line */
+	void (*perf_read)(unsigned long long *);
 	/* (gl1256) AIR function constant lookup by name */
 	int (*function_constant_index)(const void *, size_t, const char *, unsigned *);
 } mesa;
@@ -890,6 +956,8 @@ mesa_available(void)
 	/* optional: a library without them keeps the old synchronous -commit */
 	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.perf_read = dlsym(mesa.handle, "rwa_perf_read");
+	air_perf_read_fn = mesa.perf_read;
 	*(void **)&mesa.function_constant_index = dlsym(mesa.handle, "rwa_function_constant_index");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
@@ -3109,8 +3177,13 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	/* (hakios, metal drill) and the one that draws the icons alone, on green */
 	if (scion_boot_arg_set("mtl_icon"))
 		setenv("RWA_ICON_ONLY", "1", 1);
-	/* (hakios, metal drill) without CoreAnimation's EDR luma-boost pass, to see what the UI itself drew */
-	if (scion_boot_arg_set("mtl_noboost"))
+	/* (gl1270) Skip CoreAnimation's EDR luma-boost full-screen pass by default: the old
+	 * HakiOS UI frame-rate optimisation (the pass read the whole attachment through
+	 * framebuffer fetch and wrote it back; the old plug-in drew inplace_copy in its
+	 * place). Left out, the attachment keeps what the UI's own draws wrote. The library
+	 * still draws a luma_boost draw that carries a clear. mtl_boost=1 restores the pass;
+	 * mtl_noboost=1 keeps forcing it off. */
+	if (scion_boot_arg_set("mtl_noboost") || !scion_boot_arg_set("mtl_boost"))
 		setenv("RWA_NO_BOOST", "1", 1);
 	/* (hakios, metal drill) premultiplied source-over where the descriptor says no blending */
 	if (scion_boot_arg_set("mtl_blend"))

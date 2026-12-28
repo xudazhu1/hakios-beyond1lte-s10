@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdint.h>
 #if defined(__APPLE__)
@@ -436,6 +437,58 @@ rwa_lock_cleanup(pthread_mutex_t **lock)
    pthread_mutex_t *rwa_lock_ __attribute__((cleanup(rwa_lock_cleanup))) =  \
       &(dev)->lock;                                                         \
    pthread_mutex_lock(rwa_lock_)
+
+/*
+ * (gl1270, temporary diagnostics) Library-side timings for the per-second air perf
+ * line. Every rwa_perf_add is an atomic addition because a process's Metal threads
+ * reach the library at the same time through one device.
+ */
+static unsigned long long rwa_perf_counts[RWA_PERF_FIELD_COUNT];
+
+static inline unsigned long long
+rwa_now_ns(void)
+{
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (unsigned long long) ts.tv_sec * 1000000000ull + (unsigned long long) ts.tv_nsec;
+}
+
+static inline void
+rwa_perf_add(enum rwa_perf_field field, unsigned long long n)
+{
+   __atomic_fetch_add(&rwa_perf_counts[field], n, __ATOMIC_RELAXED);
+}
+
+struct rwa_perf_timer {
+   enum rwa_perf_field calls_field;
+   enum rwa_perf_field ns_field;
+   unsigned long long start_ns;
+};
+
+static void
+rwa_perf_timer_cleanup(struct rwa_perf_timer *t)
+{
+   rwa_perf_add(t->calls_field, 1);
+   rwa_perf_add(t->ns_field, rwa_now_ns() - t->start_ns);
+}
+
+/* Count one call and the wall time to its return (including any wait for the device
+ * lock held by another thread), in every path out of the function. */
+#define RWA_PERF_TIMER(calls_field, ns_field)                                   \
+   struct rwa_perf_timer __rwa_perf_timer                                        \
+      __attribute__((cleanup(rwa_perf_timer_cleanup))) = {                      \
+         (calls_field), (ns_field), rwa_now_ns()                                \
+      }
+
+void
+rwa_perf_read(unsigned long long *out)
+{
+   if (!out)
+      return;
+   for (unsigned i = 0; i < RWA_PERF_FIELD_COUNT; i++)
+      out[i] = __atomic_exchange_n(&rwa_perf_counts[i], 0ull, __ATOMIC_RELAXED);
+}
 
 struct rwa_device {
    struct pipe_screen *screen;
@@ -1175,6 +1228,7 @@ rwa_device_name(struct rwa_device *device)
 struct rwa_buffer *
 rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_BUFCREATE_CALLS, RWA_PERF_BUFCREATE_NS);
    RWA_LOCK(device);
    if (size == 0 || size > UINT32_MAX) {
       say(why, why_size, "a buffer of %zu bytes: Gallium sizes a buffer in 32 bits and "
@@ -1262,6 +1316,7 @@ rwa_buffer_size(struct rwa_buffer *buffer)
 void
 rwa_buffer_destroy(struct rwa_buffer *buffer)
 {
+   RWA_PERF_TIMER(RWA_PERF_BUFDESTROY_CALLS, RWA_PERF_BUFDESTROY_NS);
    if (!buffer)
       return;
    RWA_LOCK(buffer->device);
@@ -2122,6 +2177,7 @@ struct rwa_texture *
 rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                    char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_TEXCREATE_CALLS, RWA_PERF_TEXCREATE_NS);
    RWA_LOCK(device);
    return texture_of_shape(device, shape, NULL, why, why_size);
 }
@@ -2131,6 +2187,7 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
                          size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_TEXFROMSURF_CALLS, RWA_PERF_TEXFROMSURF_NS);
    RWA_LOCK(device);
    /*
     * A surface ID of zero is not a surface. IOSurfaceGetID answers 0 for one that was
@@ -2169,6 +2226,7 @@ struct rwa_texture *
 rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned offset,
                            unsigned row_bytes, unsigned height, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_SURFACETARGET_CALLS, RWA_PERF_SURFACETARGET_NS);
    RWA_LOCK(device);
    if (surface_id <= 0) {
       say(why, why_size, "IOSurface %d is not a surface: an ID of zero is what a surface "
@@ -2212,6 +2270,7 @@ rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned o
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
+   RWA_PERF_TIMER(RWA_PERF_TEXDESTROY_CALLS, RWA_PERF_TEXDESTROY_NS);
    if (!texture)
       return;
    RWA_LOCK(texture->device);
@@ -2344,9 +2403,15 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                   const unsigned origin[3], const unsigned size[3], const void *bytes,
                   size_t stride, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_TEXWRITE_CALLS, RWA_PERF_TEXWRITE_NS);
    RWA_LOCK(texture->device);
    struct pipe_box box;
    size_t row;
+
+   if (texture != NULL && texture->res != NULL && size != NULL)
+      rwa_perf_add(RWA_PERF_TEXWRITE_BYTES,
+                   (unsigned long long) size[0] * size[1] * size[2] *
+                   util_format_get_blocksize(texture->res->format));
 
    if (!bytes) {
       say(why, why_size, "no bytes to write into a texture");
@@ -2507,6 +2572,7 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                  const unsigned origin[3], const unsigned size[3], void *bytes,
                  size_t stride, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_TEXREAD_CALLS, RWA_PERF_TEXREAD_NS);
    RWA_LOCK(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    struct pipe_box box;
@@ -5192,13 +5258,22 @@ int
 rwa_submit(struct rwa_device *device, char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   unsigned long long t0 = rwa_now_ns(), t1, t2;
 
-   RWA_LOCK(device);
+   pthread_mutex_lock(&device->lock);
+   t1 = rwa_now_ns();
    device->pipe->flush(device->pipe, &fence, 0);
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    device->pending_fence = fence;
    rwa_trace("submit: fence %p", (void *) fence);
+   pthread_mutex_unlock(&device->lock);
+   t2 = rwa_now_ns();
+   /* (gl1270, temporary) split the submit into waiting for the device lock and the
+    * panfrost flush/commit itself. */
+   rwa_perf_add(RWA_PERF_SUBMIT_CALLS, 1);
+   rwa_perf_add(RWA_PERF_SUBMIT_LOCK_NS, t1 - t0);
+   rwa_perf_add(RWA_PERF_SUBMIT_FLUSH_NS, t2 - t1);
    (void) why;
    (void) why_size;
    return 0;
@@ -5207,6 +5282,7 @@ rwa_submit(struct rwa_device *device, char *why, size_t why_size)
 int
 rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_FENCEWAIT_CALLS, RWA_PERF_FENCEWAIT_NS);
    struct pipe_fence_handle *fence;
    bool done;
 
@@ -7451,6 +7527,7 @@ rwa_render_create_fc(struct rwa_device *device,
                      const struct rwa_render_shape *shape,
                      struct rwa_render_info *info, char *why, size_t why_size)
 {
+   RWA_PERF_TIMER(RWA_PERF_RENDERCREATE_CALLS, RWA_PERF_RENDERCREATE_NS);
    RWA_LOCK(device);
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
@@ -8132,6 +8209,7 @@ fail:
 void
 rwa_render_destroy(struct rwa_render *render)
 {
+   RWA_PERF_TIMER(RWA_PERF_RENDERDESTROY_CALLS, RWA_PERF_RENDERDESTROY_NS);
    if (!render)
       return;
    RWA_LOCK(render->device);
@@ -9325,10 +9403,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          hide_big = true;
       /* (hakios, metal drill) RWA_NO_BOOST: CoreAnimation's EDR luma-boost pass rewrites the whole attachment
        * through a framebuffer fetch and is the last draw of the frame. Skipped, the panel shows what the UI's
-       * own draws produced. A measurement, not a behaviour. */
-      if (!hide_big && RWA_ENV("RWA_NO_BOOST") && render->finfo.entry_point != NULL &&
-          strstr(render->finfo.entry_point, "luma_boost") != NULL)
+       * own draws produced. A measurement, not a behaviour.
+       * (gl1270) The plug-in now sets RWA_NO_BOOST by default as the old UI frame-rate optimisation
+       * (mtl_boost=1 restores the draw): skipping this fbfetch full-screen pass leaves the attachment as
+       * the previous draws wrote it, the same as the inplace_copy stand-in the old plug-in used. A draw
+       * that carries the pass's clear is not skipped, so a clear-only pass cannot leave stale pixels. */
+      if (!hide_big && RWA_ENV("RWA_NO_BOOST") && draw->clear_color == NULL &&
+          render->finfo.entry_point != NULL &&
+          strstr(render->finfo.entry_point, "luma_boost") != NULL) {
          hide_big = true;
+         rwa_perf_add(RWA_PERF_LUMA_SKIPPED, 1);
+      }
       if (!hide_big && RWA_ENV("RWA_HIDE_BIG") && draw->fragment.textures != NULL) {
          for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
             const struct rwa_texture *tx = draw->fragment.textures[t];
