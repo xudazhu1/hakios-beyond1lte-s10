@@ -458,6 +458,9 @@ struct rwa_device {
       const void *blend, *dsa, *rast, *vs, *fs, *velem;
       unsigned stencil[2];
       bool stencil_valid;
+      /* (gl1261) the blend colour last handed to pipe->set_blend_color */
+      float blend_color[4];
+      bool blend_color_valid;
       struct pipe_viewport_state viewport;
       bool viewport_valid;
       struct pipe_scissor_state scissor;
@@ -6790,13 +6793,9 @@ blend_operation_name(unsigned op)
 static const char *
 blend_factor_refusal(unsigned f)
 {
-   if (f >= 11 && f <= 14)
-      return "one of Metal's BLEND COLOUR factors, whose colour is ENCODER state "
-             "(-setBlendColorRed:green:blue:alpha:) and not pipeline state: this "
-             "contract has nowhere to carry it and the driver's own setter drops it, so "
-             "the blend would be against the zero a Gallium context starts with -- the "
-             "layer would vanish rather than fail. Serving it is one float[4] in "
-             "rwa_draw and one set_blend_color, on the day something asks";
+   /* (gl1261) 11-14 (BlendColor, OneMinusBlendColor, BlendAlpha, OneMinusBlendAlpha)
+    * are served: rwa_draw.blend_color carries the encoder's -setBlendColor, which the
+    * driver hands to the context with set_blend_color before the draw. */
    if (f >= 15 && f <= 18)
       /* Deliberately short: `why` is 512 bytes here and in the driver, and the prefix
        * naming the field takes some of it, so a longer sentence would arrive truncated
@@ -6831,10 +6830,10 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       PIPE_BLENDFACTOR_DST_ALPHA,          /* ...DestinationAlpha                    8 */
       PIPE_BLENDFACTOR_INV_DST_ALPHA,      /* ...OneMinusDestinationAlpha            9 */
       PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, /* ...SourceAlphaSaturated               10 */
-      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor            11  REFUSED, above */
-      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor    12  REFUSED */
-      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha            13  REFUSED */
-      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha    14  REFUSED */
+      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor            11  served (gl1261) */
+      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor    12  served (gl1261) */
+      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha            13  served (gl1261) */
+      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha    14  served (gl1261) */
       PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED */
       PIPE_BLENDFACTOR_INV_SRC1_COLOR,     /* ...OneMinusSource1Color  16  REFUSED */
       PIPE_BLENDFACTOR_SRC1_ALPHA,         /* ...Source1Alpha          17  REFUSED */
@@ -8798,6 +8797,23 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    if (device->bound.blend != render->blend) {
       pipe->bind_blend_state(pipe, render->blend);
       device->bound.blend = render->blend;
+   }
+   /* (gl1261) Metal's blend colour is encoder state; serve it for the CONST_COLOR /
+    * CONST_ALPHA factors (Glow::glow_vertex / glow_fragment's BlendAlpha). A draw that
+    * gives none keeps Metal's default (0, 0, 0, 0). */
+   {
+      const float zero_blend[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+      const float *bc = draw->blend_color != NULL ? draw->blend_color : zero_blend;
+
+      if (!device->bound.blend_color_valid ||
+          memcmp(device->bound.blend_color, bc, sizeof(device->bound.blend_color)) != 0) {
+         struct pipe_blend_color bcol;
+
+         memcpy(bcol.color, bc, sizeof(bcol.color));
+         pipe->set_blend_color(pipe, &bcol);
+         memcpy(device->bound.blend_color, bc, sizeof(device->bound.blend_color));
+         device->bound.blend_color_valid = true;
+      }
    }
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.

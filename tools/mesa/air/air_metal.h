@@ -1092,13 +1092,10 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  *
  *   - MTLBlendFactorBlendColor, OneMinusBlendColor, BlendAlpha and OneMinusBlendAlpha
  *     (11-14). Gallium has all four (PIPE_BLENDFACTOR_CONST_COLOR and friends) and so
- *     does the hardware; what nothing here has is the COLOUR. Metal keeps it on the
- *     encoder, -setBlendColorRed:green:blue:alpha:, so it is not pipeline state and not
- *     in this shape -- and the driver's own setter is a stub that drops it. Honouring
- *     them would blend against the zero a Gallium context starts with, which is
- *     "multiply by nothing": the layer would vanish instead of failing. Serving them is
- *     one float[4] in rwa_draw and one call to set_blend_color, on the day something
- *     asks.
+ *     does the hardware. Metal keeps the colour on the encoder,
+ *     -setBlendColorRed:green:blue:alpha:, so it is not pipeline state and not in this
+ *     shape -- it is carried by rwa_draw's `blend_color` (gl1261) and handed to the
+ *     context with set_blend_color before the draw.
  *   - MTLBlendFactorSource1Color, OneMinusSource1Color, Source1Alpha and
  *     OneMinusSource1Alpha (15-18): dual-source blending, where the second factor comes
  *     from a SECOND fragment output at [[color(0), index(1)]]. Neither this contract nor
@@ -1378,6 +1375,11 @@ struct rwa_draw {
 	 * field of this struct is, so a driver built against the older shape keeps its offsets.
 	 */
 	const int32_t *scissor;
+
+	/* (gl1261) Metal's blend colour: -setBlendColorRed:green:blue:alpha: on the encoder,
+	 * four floats, or NULL for Metal's default (0, 0, 0, 0). Appended, as every field is,
+	 * and read only by the CONST_COLOR / CONST_ALPHA blend factors. */
+	const float *blend_color;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

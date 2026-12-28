@@ -319,6 +319,9 @@ struct rwa_draw {
 	unsigned fragment_buffer_table_count;
 	/* (hakios) MTLScissorRect as x, y, width, height, or NULL for the whole attachment. */
 	const int32_t *scissor;
+	/* (gl1261) Metal's blend colour, -setBlendColorRed:green:blue:alpha:; four floats or
+	 * NULL for the default (0, 0, 0, 0). Appended after scissor, as air_metal.h has it. */
+	const float *blend_color;
 };
 
 /*
@@ -994,6 +997,23 @@ rw_fc_from_values(id function, id values)
 	SEL selIndexed = sel_registerName("newIndexedConstantArray");
 	SEL selNamed = sel_registerName("newNamedConstantArray");
 	bool ok = true;
+	/* (gl1261) temporary: print every constant VectorKit hands DaVinci::ground_fragment */
+	bool dump_ground = false;
+	static int ground_fc_dumped;
+
+	if (!ground_fc_dumped && function != nil) {
+		SEL selName = sel_registerName("name");
+		NSString *fn = nil;
+
+		if ([function respondsToSelector:selName])
+			fn = ((NSString *(*)(id, SEL))objc_msgSend)(function, selName);
+		if ([fn isKindOfClass:[NSString class]] &&
+		    strcmp([fn UTF8String], "DaVinci::ground_fragment") == 0) {
+			dump_ground = true;
+			ground_fc_dumped = 1;
+			rw_print("[hakiosair] DaVinci::ground_fragment constants:\n");
+		}
+	}
 
 	if (values == nil) {
 		[out release];
@@ -1021,6 +1041,7 @@ rw_fc_from_values(id function, id values)
 		for (id v in array) {
 			MTLDataType type = MTLDataTypeNone;
 			const void *bytes = NULL;
+			NSString *vname = nil;
 			unsigned index = 0, size;
 
 			if (![v respondsToSelector:sel_registerName("dataType")] ||
@@ -1048,6 +1069,7 @@ rw_fc_from_values(id function, id values)
 				}
 				name = ((NSString *(*)(id, SEL))objc_msgSend)(v,
 				    sel_registerName("name"));
+				vname = name;
 				if (![name isKindOfClass:[NSString class]] ||
 				    !rw_fc_named_index(function, declared, name, &index)) {
 					rw_note_limited(&rw_spec_note_count, 8,
@@ -1069,6 +1091,11 @@ rw_fc_from_values(id function, id values)
 
 			memcpy(&value.bits, bytes, size);
 			[out appendBytes:&value length:sizeof(value)];
+			if (dump_ground)
+				rw_print("[hakiosair] ground fc %s idx=%u type=%u size=%u bits=%llx\n",
+				         vname != nil ? [vname UTF8String] : "(indexed)",
+				         index, (unsigned)type, size,
+				         (unsigned long long)value.bits);
 		}
 	}
 	if (indexed != nil)
@@ -1112,6 +1139,17 @@ rw_vk_make_function(id library, NSString *name, id values, NSError **error)
 		if (constants != nil && [constants length] > 0)
 			objc_setAssociatedObject(function, &rw_fc_key, constants,
 						 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		/* (gl1261) temporary: ground functions always visible despite the 8-line lid */
+		{
+			const char *fname = [name UTF8String];
+			static unsigned ground_fn_notes;
+
+			if (fname != NULL && strstr(fname, "ground") != NULL &&
+			    ground_fn_notes++ < 12)
+				rw_print("[hakiosair] VectorKit function %s: %u constants%s\n",
+				         fname, count,
+				         constants == nil ? " (not decoded)" : "");
+		}
 		rw_note_limited(&rw_spec_note_count, 8,
 		    "VectorKit function %s: %u constants%s",
 		    [name UTF8String], count, constants == nil ? " (not decoded)" : "");
@@ -1740,6 +1778,8 @@ struct gem_close { uint32_t handle, pad; };
 	 * and clear colour; attachment 0's are the two fields above. */
 	unsigned attachLoad[8];
 	float attachClear[8][4];
+	/* (gl1261) the encoder's blend colour at the time the draw was recorded */
+	float blendColor[4];
 	/* the depth/stencil attachment of the pass, its two load actions and the state
 	 * bound when the draw was encoded. Separate flags per aspect because Metal keeps
 	 * two attachment descriptors over one texture and a pass that clears the depth and
@@ -3953,12 +3993,24 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	free(fragment_fc_bits);
 	rw_trace("pipeline: render_create returned %p", (void *) render);
 
+	/* (gl1261) temporary: ground pipelines always visible despite the 12-line lid */
+	bool vk_ground_note = strstr(rw_function_name(fragment), "ground") != NULL ||
+	                      strstr(rw_function_name(vertex), "ground") != NULL;
+	static unsigned ground_pipe_notes;
+
 	if (render == NULL) {
-		if (vertex_fc_count != 0 || fragment_fc_count != 0)
-			rw_note_limited(&rw_pipe_note_count, 12,
-			    "VectorKit pipeline refused: %s / %s (fc %u/%u): %s",
-			    rw_function_name(vertex), rw_function_name(fragment),
-			    vertex_fc_count, fragment_fc_count, why);
+		if (vertex_fc_count != 0 || fragment_fc_count != 0) {
+			if (vk_ground_note && ground_pipe_notes++ < 32)
+				rw_print("[hakiosair] VectorKit pipeline refused: %s / %s "
+				         "(fc %u/%u): %s\n",
+				         rw_function_name(vertex), rw_function_name(fragment),
+				         vertex_fc_count, fragment_fc_count, why);
+			else
+				rw_note_limited(&rw_pipe_note_count, 12,
+				    "VectorKit pipeline refused: %s / %s (fc %u/%u): %s",
+				    rw_function_name(vertex), rw_function_name(fragment),
+				    vertex_fc_count, fragment_fc_count, why);
+		}
 		/* PRINTED as well as returned, and RW_AGAIN because the same specification
 		 * is asked for over and over: -fail: puts the sentence in an NSError and
 		 * nothing more, and whether anyone ever sees it is then the caller's
@@ -3969,11 +4021,17 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * vertex layout existed, and that number had to be counted by hand. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
-	if (vertex_fc_count != 0 || fragment_fc_count != 0)
-		rw_note_limited(&rw_pipe_note_count, 12,
-		    "VectorKit pipeline created: %s / %s (fc %u/%u)",
-		    rw_function_name(vertex), rw_function_name(fragment),
-		    vertex_fc_count, fragment_fc_count);
+	if (vertex_fc_count != 0 || fragment_fc_count != 0) {
+		if (vk_ground_note && ground_pipe_notes++ < 32)
+			rw_print("[hakiosair] VectorKit pipeline created: %s / %s (fc %u/%u)\n",
+			         rw_function_name(vertex), rw_function_name(fragment),
+			         vertex_fc_count, fragment_fc_count);
+		else
+			rw_note_limited(&rw_pipe_note_count, 12,
+			    "VectorKit pipeline created: %s / %s (fc %u/%u)",
+			    rw_function_name(vertex), rw_function_name(fragment),
+			    vertex_fc_count, fragment_fc_count);
+	}
 	{
 		HakiosMetalRenderPipeline *pipe =
 		    [[HakiosMetalRenderPipeline alloc] initWithHakiosDevice:self
@@ -7874,6 +7932,7 @@ done:
 		.vertex_buffer_table_count = work->vertexBufferCount,
 		.fragment_buffer_table = fragment_table,
 		.fragment_buffer_table_count = work->count,
+		.blend_color = work->blendColor,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -8809,6 +8868,9 @@ done:
 	id _resolve[8];
 	unsigned _colorCount;
 	float _clearColor[4];
+	/* (gl1261) Metal's blend colour, -setBlendColorRed:green:blue:alpha: (encoder state,
+	 * used by the BlendColor/BlendAlpha blend factors) */
+	float _blendColor[4];
 	BOOL _clears;
 	/* (gl1150) every colour attachment's loadAction and clear colour, not only attachment 0's */
 	unsigned _attachLoad[8];
@@ -9189,7 +9251,10 @@ done:
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
-	(void)r; (void)g; (void)b; (void)a;
+	_blendColor[0] = r;
+	_blendColor[1] = g;
+	_blendColor[2] = b;
+	_blendColor[3] = a;
 }
 
 - (void)recordDraw:(NSUInteger)primitive
@@ -9255,6 +9320,7 @@ done:
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		work->clearColor[i] = _clearColor[i];
+		work->blendColor[i] = _blendColor[i];
 	}
 	work->depth = _depth;
 	work->depthStencilState = _depthStencilState;
@@ -9313,6 +9379,64 @@ done:
 	work->vertexSamplerCount = _vertexSamplerCount;
 	for (unsigned i = 0; i < _vertexSamplerCount; i++) {
 		work->vertexSamplers[i] = _vertexSamplers[i];
+	}
+	/* (gl1261) temporary diagnosis for the dark-red ground layer: what the pass clears
+	 * to, what is bound, and the formats/buffers behind the names the VectorKit
+	 * ground_fragment interface declares (textures 0..13, UBOs 0..19). At most four
+	 * draws per process. */
+	{
+		const char *dfrag = [_pipeline fragmentName];
+		static unsigned ground_draw_notes;
+
+		if (dfrag != NULL && strstr(dfrag, "ground") != NULL && ground_draw_notes < 4) {
+			unsigned gd = ++ground_draw_notes;
+
+			rw_print("ground draw #%u: frag=%s vert=%s color=%u clears=%u "
+			         "clear=(%g,%g,%g,%g) blend=(%g,%g,%g,%g)\n",
+			         gd, dfrag, [_pipeline vertexName] != NULL ?
+			         [_pipeline vertexName] : "-", (unsigned)_colorCount,
+			         (unsigned)_clears, _clearColor[0], _clearColor[1],
+			         _clearColor[2], _clearColor[3], _blendColor[0],
+			         _blendColor[1], _blendColor[2], _blendColor[3]);
+			for (unsigned gi = 0; gi < _colorCount && gi < 8; gi++) {
+				id ct = _color[gi];
+
+				rw_print("ground #%u color[%u]: %s fmt=%lu %lux%lu load=%u "
+				         "clear=(%g,%g,%g,%g) resolve=%s\n", gd, gi,
+				         ct == nil ? "nil" : "bound",
+				         ct == nil ? 0UL : (unsigned long)[ct pixelFormat],
+				         ct == nil ? 0UL : (unsigned long)[ct width],
+				         ct == nil ? 0UL : (unsigned long)[ct height],
+				         _attachLoad[gi], _attachClear[gi][0],
+				         _attachClear[gi][1], _attachClear[gi][2],
+				         _attachClear[gi][3],
+				         _resolve[gi] == nil ? "none" : "yes");
+			}
+			for (unsigned gi = 0; gi < _fragmentTextureCount && gi < 16; gi++) {
+				id tx = _fragmentTextures[gi];
+
+				rw_print("ground #%u tex[%u]: %s fmt=%lu %lux%lu\n", gd, gi,
+				         tx == nil ? "nil" : "bound",
+				         tx == nil ? 0UL : (unsigned long)[tx pixelFormat],
+				         tx == nil ? 0UL : (unsigned long)[tx width],
+				         tx == nil ? 0UL : (unsigned long)[tx height]);
+			}
+			for (unsigned gi = 0; gi < _fragmentBufferCount && gi < 24; gi++) {
+				id bf = _fragmentBuffers[gi];
+				unsigned long blen = bf == nil ? 0 : (unsigned long)[bf length];
+				const uint32_t *w = bf == nil ? NULL : (const uint32_t *)[bf contents];
+				uint32_t wv[4] = { 0, 0, 0, 0 };
+
+				if (w != NULL)
+					for (unsigned wi = 0; wi < 4 && (wi + 1) * 4 <= blen; wi++)
+						wv[wi] = w[wi];
+				rw_print("ground #%u buf[%u]: %s len=%lu off=%zu "
+				         "w=%08x,%08x,%08x,%08x\n", gd, gi,
+				         bf == nil ? "nil" : "bound", blen,
+				         (size_t)_fragmentBufferOffsets[gi], wv[0], wv[1],
+				         wv[2], wv[3]);
+			}
+		}
 	}
 	[_commandBuffer recordWork:work];
 	if (pt_on) {
