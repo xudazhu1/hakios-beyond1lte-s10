@@ -1225,8 +1225,11 @@ struct gem_close { uint32_t handle, pad; };
 	id _backingBuffer;
 	NSUInteger _backingOffset;
 	NSUInteger _backingRowBytes;
+	uint64_t _backingSyncGen;
+	uint64_t _backingHash;
 	void *_extBytes;
 	NSUInteger _extLength;
+	uint64_t _extHash;
 	void (^_extDeallocator)(void *, NSUInteger);
 }
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
@@ -1297,14 +1300,19 @@ struct gem_close { uint32_t handle, pad; };
 	NSUInteger _length;
 	struct rwa_buffer *_mesa; /* set instead when the memory came from Mesa */
 	int _responsibleProcess;  /* what <MTLResourceSPI> calls the owner, for accounting */
-	/* (gl1237) External CPU memory for newBufferWithBytesNoCopy:length:options:deallocator: */
+	/* (gl1237/gl1238) External CPU memory (only retained when deallocator != nil)
+	 * and modification generation counter for dirty tracking. */
 	void *_extBytes;
 	void (^_extDeallocator)(void *, NSUInteger);
+	uint64_t _modGen;
+	uint64_t _lastSyncGen;
+	uint64_t _extHash;
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 /* (gl1191) the blit encoder copies buffers through the same mapping the CPU sees. */
 - (void *)hakiosContents;
 - (NSUInteger)hakiosLength;
+- (uint64_t)hakiosModGen;
 - (void)hakiosSetExternalBytes:(void *)bytes
 		   deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (void)hakiosSyncExternalBytes;
@@ -1550,6 +1558,36 @@ rwa_pixel_means(unsigned fmt, const unsigned char *p, size_t stride,
 	out[2] = (double) sum[2] / (double) cnt;
 	out[3] = (double) sum[3] / (double) cnt;
 	return 1;
+}
+
+/*
+ * (gl1238) Fast sampled FNV-1a hash for detecting CPU-side updates on
+ * buffer-backed or external-memory textures without unconditionally calling
+ * texture_write() on every draw (which pushed static backboardd textures
+ * past Panfrost's LAYOUT_CONVERT_THRESHOLD and tanked compositor speed).
+ */
+static uint64_t
+rwa_mem_hash(const uint8_t *p, size_t len)
+{
+	uint64_t h = 14695981039346656037ull ^ (uint64_t)len;
+
+	if (p == NULL || len == 0)
+		return h;
+	size_t edge = len < 4 ? len : 4;
+	for (size_t i = 0; i < edge; i++) {
+		h ^= (uint64_t)p[i];
+		h *= 1099511628211ull;
+		h ^= (uint64_t)p[len - 1 - i];
+		h *= 1099511628211ull;
+	}
+	size_t step = len > 256 ? len / 256 : 1;
+	if (step == 0)
+		step = 1;
+	for (size_t i = 0; i < len; i += step) {
+		h ^= (uint64_t)p[i];
+		h *= 1099511628211ull;
+	}
+	return h;
 }
 
 /*
@@ -3466,14 +3504,18 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
-	static unsigned nocopy_tex_log;
+	static unsigned nocopy_tex_log, astc_fail_log;
 	if (nocopy_tex_log++ < 5) {
-		rw_print("newTextureWithBytesNoCopy: fmt %u %ux%u len %lu\n",
-			 shape.pixel_format, shape.width, shape.height, (unsigned long)length);
+		rw_print("newTextureWithBytesNoCopy: fmt %u %ux%u len %lu dealloc=%d\n",
+			 shape.pixel_format, shape.width, shape.height,
+			 (unsigned long)length, deallocator != NULL ? 1 : 0);
 	}
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 	if (texture == NULL) {
-		rw_print("newTextureWithBytesNoCopy create failed: %s\n", why);
+		BOOL is_astc = (shape.pixel_format >= 186 && shape.pixel_format <= 222);
+		if (!is_astc || astc_fail_log++ < 3) {
+			rw_print("newTextureWithBytesNoCopy create failed: %s\n", why);
+		}
 		return nil;
 	}
 	unsigned origin[3] = { 0, 0, 0 };
@@ -3486,7 +3528,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
 								   texture:texture
 								     shape:&shape];
-	[made hakiosSetExternalBytes:bytes length:length deallocator:deallocator];
+	/* (gl1238) Only retain the caller's raw pointer when ownership is transferred
+	 * via a deallocator block; with deallocator == nil, rely on the uploaded copy
+	 * so freeing/unmapping the caller's pages cannot SIGBUS/SIGSEGV later. */
+	if (deallocator != NULL) {
+		[made hakiosSetExternalBytes:bytes length:length deallocator:deallocator];
+	}
 	AP_TIME_STOP_CREATE();
 	return made;
 }
@@ -4441,8 +4488,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	}
 	static unsigned nocopy_buf_log;
 	if (nocopy_buf_log++ < 5) {
-		rw_print("newBufferWithBytesNoCopy: bytes %p len %lu opts %#lx\n",
-			 bytes, (unsigned long)length, (unsigned long)options);
+		rw_print("newBufferWithBytesNoCopy: bytes %p len %lu opts %#lx dealloc=%d\n",
+			 bytes, (unsigned long)length, (unsigned long)options,
+			 deallocator != NULL ? 1 : 0);
 	}
 	HakiosMetalBuffer *buffer = [self newBufferWithLength:length options:options];
 	if (buffer == nil) {
@@ -4451,7 +4499,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	if ([buffer contents] != NULL) {
 		memcpy([buffer contents], bytes, length);
 	}
-	[buffer hakiosSetExternalBytes:bytes deallocator:deallocator];
+	/* (gl1238) Only retain the caller's raw pointer when a deallocator transfers
+	 * lifetime ownership; otherwise keep our own copied buffer backing. */
+	if (deallocator != NULL) {
+		[buffer hakiosSetExternalBytes:bytes deallocator:deallocator];
+	}
 	return buffer;
 }
 - (id)newIndirectCommandBufferWithDescriptor:(id)d
@@ -4796,10 +4848,17 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	return _length;
 }
 
+- (uint64_t)hakiosModGen
+{
+	return _modGen;
+}
+
 - (void)hakiosSetExternalBytes:(void *)bytes
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
 	_extBytes = bytes;
+	_extHash = (bytes != NULL && _length > 0) ? rwa_mem_hash((const uint8_t *)bytes, _length) : 0;
+	_lastSyncGen = _modGen;
 	if (_extDeallocator != NULL) {
 		[_extDeallocator release];
 		_extDeallocator = NULL;
@@ -4812,7 +4871,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (void)hakiosSyncExternalBytes
 {
 	if (_extBytes != NULL && _contents != NULL && _length > 0) {
-		memcpy(_contents, _extBytes, _length);
+		uint64_t h = rwa_mem_hash((const uint8_t *)_extBytes, _length);
+		if (_modGen != _lastSyncGen || h != _extHash) {
+			memcpy(_contents, _extBytes, _length);
+			_lastSyncGen = _modGen;
+			_extHash = h;
+		}
 	}
 }
 
@@ -4858,7 +4922,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 /* The memory is write-combined and the GPU reads it through no cache of ours, so there is
  * nothing to push out; saying so is not the same as doing nothing by accident. */
-- (void)didModifyRange:(NSRange)range    { (void)range; }
+- (void)didModifyRange:(NSRange)range    { (void)range; _modGen++; }
 
 /* What was asked for does not change what was given: every allocation here is one kind of
  * memory, and the honest answer is the kind it is. */
@@ -5036,6 +5100,24 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	}
 	_backingOffset = offset;
 	_backingRowBytes = row;
+	_backingSyncGen = 0;
+	_backingHash = 0;
+	if (_backingBuffer != nil) {
+		const uint8_t *src = (const uint8_t *)[_backingBuffer contents];
+		NSUInteger blen = [_backingBuffer length];
+		unsigned h = _shape.height ? _shape.height : 1;
+
+		_backingSyncGen = [(HakiosMetalBuffer *)_backingBuffer hakiosModGen];
+		if (src != NULL && offset < blen) {
+			size_t span = blen - offset;
+			if (row > 0 && h > 0) {
+				size_t max_span = (size_t)h * (size_t)row;
+				if (max_span < span)
+					span = max_span;
+			}
+			_backingHash = rwa_mem_hash(src + offset, span);
+		}
+	}
 }
 
 - (void)hakiosSetExternalBytes:(void *)bytes length:(NSUInteger)len
@@ -5043,6 +5125,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 {
 	_extBytes = bytes;
 	_extLength = len;
+	_extHash = (bytes != NULL && len > 0) ? rwa_mem_hash((const uint8_t *)bytes, len) : 0;
 	if (_extDeallocator != NULL) {
 		[_extDeallocator release];
 		_extDeallocator = NULL;
@@ -5067,16 +5150,35 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		if (src != NULL && _backingOffset < blen &&
 		    (_backingRowBytes == 0 || size[1] <= 1 ||
 		     _backingOffset + (size_t)(size[1] - 1) * (size_t)_backingRowBytes < blen)) {
-			(void)mesa.texture_write(_texture, 0, 0, origin, size,
-						 src + _backingOffset, _backingRowBytes,
-						 why, sizeof(why));
+			size_t span = blen - _backingOffset;
+			if (_backingRowBytes > 0 && size[1] > 0) {
+				size_t max_span = (size_t)size[1] * (size_t)_backingRowBytes;
+				if (max_span < span)
+					span = max_span;
+			}
+			uint64_t gen = [(HakiosMetalBuffer *)_backingBuffer hakiosModGen];
+			uint64_t h = rwa_mem_hash(src + _backingOffset, span);
+			if (gen != _backingSyncGen || h != _backingHash) {
+				if (mesa.texture_write(_texture, 0, 0, origin, size,
+						       src + _backingOffset, _backingRowBytes,
+						       why, sizeof(why)) == 0) {
+					_backingSyncGen = gen;
+					_backingHash = h;
+				}
+			}
 		}
 	}
 	if (_extBytes != NULL && _texture != NULL && mesa.texture_write != NULL) {
-		unsigned origin[3] = { 0, 0, 0 };
-		unsigned size[3] = { _shape.width, _shape.height ? _shape.height : 1, 1 };
+		uint64_t h = rwa_mem_hash((const uint8_t *)_extBytes, _extLength);
+		if (h != _extHash) {
+			unsigned origin[3] = { 0, 0, 0 };
+			unsigned size[3] = { _shape.width, _shape.height ? _shape.height : 1, 1 };
 
-		(void)mesa.texture_write(_texture, 0, 0, origin, size, _extBytes, 0, why, sizeof(why));
+			if (mesa.texture_write(_texture, 0, 0, origin, size,
+					       _extBytes, 0, why, sizeof(why)) == 0) {
+				_extHash = h;
+			}
+		}
 	}
 	if (_yuvRange < 0 || _surface == NULL || _texture == NULL)
 		return;

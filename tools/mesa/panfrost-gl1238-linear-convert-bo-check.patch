@@ -1,0 +1,69 @@
+panfrost: avoid in-place linear conversion overflowing BO size (gl1238)
+
+In panfrost_ptr_unmap(), when a U-interleaved texture hits
+LAYOUT_CONVERT_THRESHOLD (8 full overwrites), panfrost_resource_setup()
+switches the layout in place to DRM_FORMAT_MOD_LINEAR without reallocating
+the BO.  On v7+ (Mali-G76), linear rows are aligned to 64 bytes, which can
+exceed the 4 KiB page-rounded BO allocated for 16x16 U-interleaved tiling
+(e.g. 148x43 A8Unorm: 7680 B / 8192 B BO vs 8256 B linear, 194x134:
+29952 B / 32768 B BO vs 34304 B linear).  With b_ndebug=true the assert is
+compiled out and util_copy_rect() writes past the end of the BO, crashing
+backboardd with SIGSEGV.
+
+Compute the candidate linear layout first and keep U-interleaved tiling
+when linear data_size exceeds panfrost_bo_size(bo).
+
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1892,19 +1892,40 @@
+          if (prsrc->image.layout.modifier ==
+              DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED) {
+             if (panfrost_should_linear_convert(ctx, prsrc, transfer)) {
+-               panfrost_resource_setup(screen, prsrc, DRM_FORMAT_MOD_LINEAR,
+-                                       prsrc->image.layout.format);
++               struct pan_image_layout linear_layout = {
++                  .modifier = DRM_FORMAT_MOD_LINEAR,
++                  .format = prsrc->image.layout.format,
++                  .dim = panfrost_translate_texture_dimension(prsrc->base.target),
++                  .width = prsrc->base.width0,
++                  .height = prsrc->base.height0,
++                  .depth = prsrc->base.depth0,
++                  .array_size = prsrc->base.array_size,
++                  .nr_samples = MAX2(prsrc->base.nr_samples, 1),
++                  .nr_slices = prsrc->base.last_level + 1,
++                  .crc = panfrost_should_checksum(dev, prsrc),
++               };
++               if (pan_image_layout_init(dev->arch, &linear_layout, NULL) &&
++                   linear_layout.data_size <= panfrost_bo_size(bo)) {
++                  panfrost_resource_setup(screen, prsrc, DRM_FORMAT_MOD_LINEAR,
++                                          prsrc->image.layout.format);
+ 
+-               /* converting the resource from tiled to linear and back
+-                * shouldn't increase memory usage...
+-                */
+-               assert(prsrc->image.layout.data_size <= panfrost_bo_size(bo));
++                  /* converting the resource from tiled to linear and back
++                   * shouldn't increase memory usage...
++                   */
++                  assert(prsrc->image.layout.data_size <= panfrost_bo_size(bo));
+ 
+-               util_copy_rect(
+-                  bo->ptr.cpu + prsrc->image.layout.slices[0].offset,
+-                  prsrc->base.format, prsrc->image.layout.slices[0].row_stride,
+-                  0, 0, transfer->box.width, transfer->box.height, trans->map,
+-                  transfer->stride, 0, 0);
++                  util_copy_rect(
++                     bo->ptr.cpu + prsrc->image.layout.slices[0].offset,
++                     prsrc->base.format, prsrc->image.layout.slices[0].row_stride,
++                     0, 0, transfer->box.width, transfer->box.height, trans->map,
++                     transfer->stride, 0, 0);
++               } else {
++                  /* (hakios, gl1238) 64-byte linear row alignment can exceed the
++                   * BO allocated for U-interleaved tiling (e.g. 148x43 A8Unorm).
++                   * Keep tiling instead of writing past the BO end. */
++                  prsrc->modifier_constant = true;
++                  panfrost_store_tiled_images(trans, prsrc);
++               }
+             } else {
+                panfrost_store_tiled_images(trans, prsrc);
+             }
