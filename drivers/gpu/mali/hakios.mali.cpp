@@ -992,7 +992,12 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			IOLockLock(gMaliLock);
 			for (uint32_t i = 0; i < count; i++) {
 				b = buffer(handles[i] & ~kMaliSubmitFlags);
-				if (b != NULL && b->surface != NULL && b->surface->displayRead > 0) {
+				/* (gl1273) Only a handle the chain writes can overwrite pixels the display is
+				 * reading. A sampled-only surface (kMaliSubmitSampled) is read by the GPU and the
+				 * display at the same time, which is no conflict; waiting on it serialised every
+				 * submission behind show() (gl1272 mali perf: displaywait was 95% of submit time). */
+				if (b != NULL && b->surface != NULL && b->surface->displayRead > 0 &&
+				    !(handles[i] & kMaliSubmitSampled)) {
 					displaying = true;
 					break;
 				}
