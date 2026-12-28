@@ -1068,29 +1068,6 @@ mesa_available(void)
 	 * surfaces back through the cache many times a second; without this every reuse
 	 * maps the BO again. A boot environment HMC=0 still wins (overwrite = 0). */
 	setenv("HMC", "1", 0);
-	/* (gl1291/gl1293, temporary A/B) The lock-screen freeze's MMU fault is a backboardd fragment
-	 * job reading just past the end of a 0x2a8000 panfrost BO (gl1290/gl1291/gl1292 logs): panbo
-	 * shows it is a 0x2a7000 "Texture" BO in the 16x16 U-interleaved layout.  gl1291 added noafbc
-	 * (debug 0x200, confirmed in the gl1292 log); gl1293 also adds linear, Mesa's PAN_DBG_LINEAR,
-	 * which forces linear textures and disables U-interleaved tiling.  A boot environment still
-	 * wins for each flag. */
-	{
-		const char *pmd = getenv("PAN_MESA_DEBUG");
-		bool need_noafbc = pmd == NULL || strstr(pmd, "noafbc") == NULL;
-		bool need_linear = pmd == NULL || strstr(pmd, "linear") == NULL;
-
-		if (need_noafbc || need_linear) {
-			char dbuf[160];
-
-			snprintf(dbuf, sizeof(dbuf), "%s%s%s%s%s",
-			         pmd != NULL ? pmd : "",
-			         pmd != NULL && pmd[0] != '\0' ? "," : "",
-			         need_noafbc ? "noafbc" : "",
-			         need_noafbc && need_linear ? "," : "",
-			         need_linear ? "linear" : "");
-			setenv("PAN_MESA_DEBUG", dbuf, 1);
-		}
-	}
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());

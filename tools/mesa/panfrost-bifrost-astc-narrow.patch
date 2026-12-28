@@ -1,0 +1,24 @@
+--- a/src/panfrost/lib/pan_texture.c
++++ b/src/panfrost/lib/pan_texture.c
+@@ -804,7 +804,21 @@
+       GENX(panfrost_format_from_pipe_format)(iview->format)->hw;
+    if (desc->layout == UTIL_FORMAT_LAYOUT_ASTC && iview->astc.narrow &&
+        desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB) {
++#if PAN_ARCH == 7
++      /* (gl1294) Bifrost (v7) has no ASTC plane descriptor with a decode-width
++       * field. Narrow (8-bit) decode is selected through the texture
++       * descriptor's texel format itself: ASTC_2D_NARROW / ASTC_3D_NARROW
++       * (the ASTC block size is carried separately in the surface address tag).
++       * Using RGBA8_UNORM here made Bifrost address the ASTC surface wrongly:
++       * the gl1293 log shows a 1125x2436 ASTC 4x4 texture sampled past its
++       * single-level BO (into the mip1 offsets) and a backboardd fragment job
++       * MMU fault. Valhall+ keeps the RGBA8_UNORM decode format below. */
++      mali_format = (desc->block.depth > 1)
++                       ? MALI_PACK_FMT(ASTC_3D_NARROW, RGBA, L)
++                       : MALI_PACK_FMT(ASTC_2D_NARROW, RGBA, L);
++#else
+       mali_format = MALI_PACK_FMT(RGBA8_UNORM, RGBA, L);
++#endif
+    }
+ 
+    panfrost_emit_texture_payload(iview, payload->cpu);
