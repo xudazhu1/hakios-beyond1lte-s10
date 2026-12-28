@@ -216,7 +216,8 @@ static unsigned nbuffers;
 static inline uint32_t rd(vm_offset_t base, uint32_t offset) { return *(volatile uint32_t *)(base + offset); }
 static inline void wr(vm_offset_t base, uint32_t offset, uint32_t value) { *(volatile uint32_t *)(base + offset) = value; }
 static inline vm_offset_t idma(unsigned type) { return dma + 0x1000 * type_step(type); }
-static inline vm_offset_t dppc(unsigned type) { return dpp + 0x1000 * (type + 1); }
+/* the DPP blocks follow the same step as IDMA: 9810 type+1, 9820 {1,2,3,5,4,6} (VGF +0x5000, VGS +0x4000) */
+static inline vm_offset_t dppc(unsigned type) { return dpp + 0x1000 * type_step(type); }
 
 /* the shadow update taken (all of it: the DECON's request register reads 0); up to `ms` milliseconds */
 static int
