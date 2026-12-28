@@ -1428,6 +1428,45 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
    { 113, "MTLPixelFormatRGBA16Uint",      PIPE_FORMAT_R16G16B16A16_UINT },
    { 114, "MTLPixelFormatRGBA16Sint",      PIPE_FORMAT_R16G16B16A16_SINT },
    { 115, "MTLPixelFormatRGBA16Float",     PIPE_FORMAT_R16G16B16A16_FLOAT },
+   /* (gl1268) THE 2D ASTC FORMATS, through the panfrost driver's own ASTC path.
+    *
+    * Photos creates 4092x620/4080x720 MTLPixelFormatASTC_4x4_LDR (204) textures
+    * and a refusal here left the application binding a nil texture, failed the
+    * draw, errored the whole command buffer and flashed the screen black when
+    * switching from Albums back to Library.  Mali-G76 decodes ASTC in hardware
+    * (panfrost's pan_texture.c/pan_format.c already carry the ASTC plane
+    * descriptors, and pan_cmdstream.c narrows LDR to RGBA8 when the sampler view
+    * asks for UNORM8), so these are identities to Gallium's ASTC formats, with
+    * Metal's sRGB twins mapped to Gallium's _SRGB ones.
+    */
+   { 186, "MTLPixelFormatASTC_4x4_sRGB",   PIPE_FORMAT_ASTC_4x4_SRGB },
+   { 187, "MTLPixelFormatASTC_5x4_sRGB",   PIPE_FORMAT_ASTC_5x4_SRGB },
+   { 188, "MTLPixelFormatASTC_5x5_sRGB",   PIPE_FORMAT_ASTC_5x5_SRGB },
+   { 189, "MTLPixelFormatASTC_6x5_sRGB",   PIPE_FORMAT_ASTC_6x5_SRGB },
+   { 190, "MTLPixelFormatASTC_6x6_sRGB",   PIPE_FORMAT_ASTC_6x6_SRGB },
+   { 192, "MTLPixelFormatASTC_8x5_sRGB",   PIPE_FORMAT_ASTC_8x5_SRGB },
+   { 193, "MTLPixelFormatASTC_8x6_sRGB",   PIPE_FORMAT_ASTC_8x6_SRGB },
+   { 194, "MTLPixelFormatASTC_8x8_sRGB",   PIPE_FORMAT_ASTC_8x8_SRGB },
+   { 195, "MTLPixelFormatASTC_10x5_sRGB",  PIPE_FORMAT_ASTC_10x5_SRGB },
+   { 196, "MTLPixelFormatASTC_10x6_sRGB",  PIPE_FORMAT_ASTC_10x6_SRGB },
+   { 197, "MTLPixelFormatASTC_10x8_sRGB",  PIPE_FORMAT_ASTC_10x8_SRGB },
+   { 198, "MTLPixelFormatASTC_10x10_sRGB", PIPE_FORMAT_ASTC_10x10_SRGB },
+   { 199, "MTLPixelFormatASTC_12x10_sRGB", PIPE_FORMAT_ASTC_12x10_SRGB },
+   { 200, "MTLPixelFormatASTC_12x12_sRGB", PIPE_FORMAT_ASTC_12x12_SRGB },
+   { 204, "MTLPixelFormatASTC_4x4_LDR",    PIPE_FORMAT_ASTC_4x4 },
+   { 205, "MTLPixelFormatASTC_5x4_LDR",    PIPE_FORMAT_ASTC_5x4 },
+   { 206, "MTLPixelFormatASTC_5x5_LDR",    PIPE_FORMAT_ASTC_5x5 },
+   { 207, "MTLPixelFormatASTC_6x5_LDR",    PIPE_FORMAT_ASTC_6x5 },
+   { 208, "MTLPixelFormatASTC_6x6_LDR",    PIPE_FORMAT_ASTC_6x6 },
+   { 210, "MTLPixelFormatASTC_8x5_LDR",    PIPE_FORMAT_ASTC_8x5 },
+   { 211, "MTLPixelFormatASTC_8x6_LDR",    PIPE_FORMAT_ASTC_8x6 },
+   { 212, "MTLPixelFormatASTC_8x8_LDR",    PIPE_FORMAT_ASTC_8x8 },
+   { 213, "MTLPixelFormatASTC_10x5_LDR",   PIPE_FORMAT_ASTC_10x5 },
+   { 214, "MTLPixelFormatASTC_10x6_LDR",   PIPE_FORMAT_ASTC_10x6 },
+   { 215, "MTLPixelFormatASTC_10x8_LDR",   PIPE_FORMAT_ASTC_10x8 },
+   { 216, "MTLPixelFormatASTC_10x10_LDR",  PIPE_FORMAT_ASTC_10x10 },
+   { 217, "MTLPixelFormatASTC_12x10_LDR",  PIPE_FORMAT_ASTC_12x10 },
+   { 218, "MTLPixelFormatASTC_12x12_LDR",  PIPE_FORMAT_ASTC_12x12 },
    /* (hakios, metal 186) THE XR (WIDE COLOUR) FORMATS CoreAnimation reaches for once
     * the device claims iOS_GPUFamily3_v1: it builds P0551Xm_Tlut... against pixel format
     * 551 and refuses to start the window server without it (metal185's boot loop). 551 is
@@ -2227,8 +2266,12 @@ static bool
 caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
               size_t *out, char *why, size_t why_size)
 {
-   unsigned texel = util_format_get_blocksize(texture->res->format);
-   size_t least = (size_t)box->width * texel;
+   /* (gl1268) util_format_get_stride, not width * blocksize: for a block-compressed
+    * format (ASTC 4x4 has 16 bytes per 4x4 block) the smallest row is the number
+    * of blocks across times the block size, and multiplying the pixel width by the
+    * block size refused Metal's own tightly packed bytesPerRow by a factor of four.
+    * For every uncompressed format the two are the same number. */
+   size_t least = util_format_get_stride(texture->res->format, box->width);
    if (stride == 0) {
       *out = least;
       return true;
@@ -2470,12 +2513,18 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * the caller's are as far apart as the caller said. They are equal often enough
     * that a single memcpy would pass every test here and then tear on the phone, where
     * freedreno's pitch is aligned and softpipe's is not.
+    *
+    * (gl1268) A block-compressed format (ASTC) has one row per block row, holding
+    * nblocksx(width) blocks, and nblocksy(height) of them in the box.
     */
-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
+   enum pipe_format format = texture->res->format;
+   size_t texel_row = util_format_get_stride(format, box.width);
+   int rows = util_format_is_compressed(format) ? (int)util_format_get_nblocksy(format, box.height)
+                                                : box.height;
    uint8_t *dst = bytes;
    for (int z = 0; z < box.depth; z++)
-      for (int y = 0; y < box.height; y++)
-         memcpy(dst + ((size_t)z * box.height + y) * row,
+      for (int y = 0; y < rows; y++)
+         memcpy(dst + ((size_t)z * rows + y) * row,
                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
 
    pipe->texture_unmap(pipe, xfer);
@@ -4775,6 +4824,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, t->res->format);
+            /* (gl1268) Metal's ASTC_LDR formats decode to 8-bit UNORM: narrow,
+             * not the FP16 wide decode panfrost otherwise uses for non-sRGB ASTC. */
+            if (util_format_description(t->res->format)->layout == UTIL_FORMAT_LAYOUT_ASTC)
+               tmpl.astc_decode_format = PIPE_ASTC_DECODE_FORMAT_UNORM8;
             t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
             if (!t->view) {
                say(why, why_size, "%s would not make a sampler view of the %s bound at "
@@ -9543,6 +9596,8 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
    if (!src->view) {
       struct pipe_sampler_view tmpl = { 0 };
       u_sampler_view_default_template(&tmpl, src->res, src->res->format);
+      if (util_format_description(src->res->format)->layout == UTIL_FORMAT_LAYOUT_ASTC)
+         tmpl.astc_decode_format = PIPE_ASTC_DECODE_FORMAT_UNORM8;
       src->view = pipe->create_sampler_view(pipe, src->res, &tmpl);
       if (!src->view) {
          say(why, why_size, "rotated blit failed to create source sampler view");
