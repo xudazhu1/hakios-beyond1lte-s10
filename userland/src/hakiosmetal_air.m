@@ -609,6 +609,21 @@ air_plugin_time_on(void)
 	return RWA_ENV("RWA_TIME") || air_perf_target();
 }
 
+/*
+ * (gl1288) The gl1269 GPU copy-back (compute blit into the IOSurface's whole-block target) stays
+ * on for the two pure Metal applications only; every other process -- the window server
+ * (backboardd) above all -- keeps gl1268's CPU readback.  gl1269 queued that blit in the frame's
+ * batch and, under CoreAnimation's asynchronous commit, waited for it with mesa.finish() when the
+ * CPU next imported the surface; backboardd froze for good after leaving an app (gl1287:
+ * usb-console-gl1287.txt, 04:41:20, a new CoreAnimation pipeline / surface copy-back, then
+ * fb show n=1 every 2 s and mali perf client 1 submit n=0, the UI never came back).
+ */
+static int
+air_gpu_surface_copy_target(void)
+{
+	return air_perf_target();
+}
+
 static unsigned long long
 air_plugin_ns(const struct timespec *a, const struct timespec *b)
 {
@@ -2517,7 +2532,7 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 	 * unrotated ones into the whole-block R8 SSBO target (rwa_texture_surface_target).
 	 * The blit joins this frame's GPU batch; only a refused import or blit falls
 	 * back to the CPU readback below. */
-	if ((e->rot == 0 || e->rot == 1 || e->rot == 3) &&
+	if ((e->rot == 0 || e->rot == 1 || e->rot == 3) && air_gpu_surface_copy_target() &&
 	    e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
 		if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
 					      why, sizeof(why)) == 0) {
@@ -5762,7 +5777,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				 * because panfrost refuses the 4512-byte row of a 1125-wide
 				 * BGRA8 image as a texture). */
 				if ((usage & 0x6) != 0 && sid != 0 && shape.pixel_format == 80 &&
-				    mesa.texture_blit_rotated != NULL) {
+				    air_gpu_surface_copy_target() && mesa.texture_blit_rotated != NULL) {
 					char phys_why[128] = { 0 };
 
 					if (is_rotated_bgra && mesa.texture_from_surface != NULL) {
