@@ -1231,7 +1231,9 @@ struct gem_close { uint32_t handle, pad; };
 	NSUInteger _extLength;
 	uint64_t _extHash;
 	void (^_extDeallocator)(void *, NSUInteger);
+	NSUInteger _rotation;
 }
+- (void)hakiosSetRotation:(NSUInteger)rot;
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
 - (BOOL)hakiosIsSurfaceCopy;
 - (void)hakiosMarkSurfaceDirty;
@@ -1365,10 +1367,70 @@ struct rwa_surface_copy {
 	void *base;
 	size_t row;
 	unsigned width, height;
+	unsigned rot; /* 0: none, 1: 90 CW (W x H -> H x W), 3: 270 CW (W x H -> H x W) */
 	BOOL dirty;
 };
 static struct rwa_surface_copy rwa_surface_copies[RWA_SURFACE_COPY_SLOTS];
 static pthread_mutex_t rwa_surface_copies_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *rwa_rot_scratch;
+static size_t rwa_rot_scratch_bytes;
+static pthread_mutex_t rwa_rot_scratch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t *
+rwa_rot_scratch_get(size_t need)
+{
+	if (need > rwa_rot_scratch_bytes) {
+		uint32_t *p = (uint32_t *)realloc(rwa_rot_scratch, need);
+		if (p == NULL)
+			return NULL;
+		rwa_rot_scratch = p;
+		rwa_rot_scratch_bytes = need;
+	}
+	return rwa_rot_scratch;
+}
+
+/* Tiled 32x32 90/270-degree transpose for BGRA8 (4 Bpp):
+ *   to_phys=1: GPU logical (w x h, stride w) -> physical IOSurface (h x w, stride phys_row)
+ *   to_phys=0: physical IOSurface (h x w, stride phys_row) -> GPU logical (w x h, stride w)
+ */
+static void
+rwa_bgra_rotate_copy(uint32_t *log_buf, uint32_t *phys_buf, unsigned w, unsigned h,
+		     size_t phys_row, unsigned rot, int to_phys)
+{
+	size_t pstride = phys_row >> 2;
+	const unsigned T = 32;
+
+	for (unsigned y0 = 0; y0 < h; y0 += T) {
+		unsigned ymax = y0 + T < h ? y0 + T : h;
+		for (unsigned x0 = 0; x0 < w; x0 += T) {
+			unsigned xmax = x0 + T < w ? x0 + T : w;
+			if (rot == 3) {
+				for (unsigned sy = y0; sy < ymax; sy++) {
+					uint32_t *lrow = log_buf + (size_t)sy * w;
+					if (to_phys) {
+						for (unsigned sx = x0; sx < xmax; sx++)
+							phys_buf[(size_t)(w - 1 - sx) * pstride + sy] = lrow[sx];
+					} else {
+						for (unsigned sx = x0; sx < xmax; sx++)
+							lrow[sx] = phys_buf[(size_t)(w - 1 - sx) * pstride + sy];
+					}
+				}
+			} else {
+				for (unsigned sy = y0; sy < ymax; sy++) {
+					uint32_t *lrow = log_buf + (size_t)sy * w;
+					unsigned dx = h - 1 - sy;
+					if (to_phys) {
+						for (unsigned sx = x0; sx < xmax; sx++)
+							phys_buf[(size_t)sx * pstride + dx] = lrow[sx];
+					} else {
+						for (unsigned sx = x0; sx < xmax; sx++)
+							lrow[sx] = phys_buf[(size_t)sx * pstride + dx];
+					}
+				}
+			}
+		}
+	}
+}
 
 static void
 rwa_surface_copy_register(HakiosMetalTexture *texture, void *base, size_t row)
@@ -1395,6 +1457,7 @@ rwa_surface_copy_register(HakiosMetalTexture *texture, void *base, size_t row)
 		rwa_surface_copies[slot].row = row;
 		rwa_surface_copies[slot].width = (unsigned) [texture width];
 		rwa_surface_copies[slot].height = (unsigned) [texture height];
+		rwa_surface_copies[slot].rot = (unsigned) [texture rotation];
 		rwa_surface_copies[slot].dirty = NO;
 	}
 	pthread_mutex_unlock(&rwa_surface_copies_lock);
@@ -1445,6 +1508,23 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 		return;
 	if (mesa.texture_read == NULL) {
 		RW_ONCE("surface copy back needs rwa_texture_read, which this library lacks\n");
+		return;
+	}
+	if (e->rot == 1 || e->rot == 3) {
+		size_t need = (size_t)e->width * (size_t)e->height * 4;
+		pthread_mutex_lock(&rwa_rot_scratch_lock);
+		uint32_t *tmp = rwa_rot_scratch_get(need);
+		if (tmp != NULL) {
+			if (mesa.texture_read([keep mesaTexture], 0, 0, origin, size, tmp,
+					      (size_t)e->width * 4, why, sizeof(why)) == 0) {
+				rwa_bgra_rotate_copy(tmp, (uint32_t *)e->base, e->width, e->height,
+						     e->row, e->rot, 1);
+			} else {
+				RW_ONCE("surface copy back (rot %u) refused for IOSurface %u: %s\n",
+					e->rot, e->sid, why);
+			}
+		}
+		pthread_mutex_unlock(&rwa_rot_scratch_lock);
 		return;
 	}
 	if (mesa.texture_read([keep mesaTexture], 0, 0, origin, size, e->base, e->row,
@@ -4210,12 +4290,16 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		static size_t (*plane_count_of)(void *);
 		static int (*lock_fn)(void *, uint32_t, uint32_t *);
 		static int (*unlock_fn)(void *, uint32_t, uint32_t *);
+		static size_t (*width_of)(void *);
+		static size_t (*height_of)(void *);
 		void *base = NULL;
 		size_t row = 0;
 		size_t pcount = 0;
 		int locked = 0;
 		char import_why[256];
 		unsigned sid = imported_surface;
+		NSUInteger desc_rot = [d respondsToSelector:@selector(rotation)] ?
+		    ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(rotation)) : 0;
 
 		snprintf(import_why, sizeof(import_why), "%s", why);
 		if (sid == 0 && surface_id != NULL)
@@ -4228,6 +4312,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			row_bytes_of_plane = (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT,
 									      "IOSurfaceGetBytesPerRowOfPlane");
 			plane_count_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+			width_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+			height_of = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
 			lock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceLock");
 			unlock_fn = (int (*)(void *, uint32_t, uint32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
 		}
@@ -4242,6 +4328,20 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			base = base_of(s);
 			row = row_bytes_of(s);
 		}
+		size_t sw = width_of != NULL ? width_of(s) : 0;
+		size_t sh = height_of != NULL ? height_of(s) : 0;
+		BOOL is_rotated_bgra = (shape.pixel_format == 80 && sw == shape.height && sh == shape.width &&
+					row >= sw * 4);
+		if (is_rotated_bgra && desc_rot == 0)
+			desc_rot = 1;
+		if (is_rotated_bgra) {
+			static unsigned rot_log;
+			if (rot_log++ < 8) {
+				rw_print("gl1241: rotated surface sid=%u phys=%zux%zu row=%zu desc=%ux%u rot=%lu usage=%#x\n",
+					 sid, sw, sh, row, shape.width, shape.height,
+					 (unsigned long)desc_rot, usage);
+			}
+		}
 		if (base != NULL && row != 0 && mesa.texture_write != NULL &&
 		    mesa.texture_create != NULL && shape.type == 2 && shape.sample_count <= 1 &&
 		    shape.mip_levels <= 1 && shape.depth <= 1 && shape.array_length <= 1) {
@@ -4249,14 +4349,33 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 			/* an earlier private copy over this surface must land in the
 			 * IOSurface before we read its pixels */
-			diag_path = "surface_copy";
+			diag_path = is_rotated_bgra ? "surface_copy_rot" : "surface_copy";
 			rwa_surface_copy_sync_id(sid);
 			copy = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 			if (copy != NULL) {
 				unsigned size[3] = { shape.width, shape.height, 1 };
 				unsigned origin[3] = { 0, 0, 0 };
 
-				if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
+				if (is_rotated_bgra) {
+					size_t need = (size_t)shape.width * (size_t)shape.height * 4;
+					pthread_mutex_lock(&rwa_rot_scratch_lock);
+					uint32_t *tmp = rwa_rot_scratch_get(need);
+					if (tmp == NULL) {
+						mesa.texture_destroy(copy);
+						copy = NULL;
+					} else {
+						rwa_bgra_rotate_copy(tmp, (uint32_t *)base,
+								     shape.width, shape.height, row,
+								     (unsigned)desc_rot, 0);
+						if (mesa.texture_write(copy, 0, 0, origin, size, tmp,
+								       (size_t)shape.width * 4, why,
+								       sizeof(why)) != 0) {
+							mesa.texture_destroy(copy);
+							copy = NULL;
+						}
+					}
+					pthread_mutex_unlock(&rwa_rot_scratch_lock);
+				} else if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
 						       sizeof(why)) != 0) {
 					mesa.texture_destroy(copy);
 					copy = NULL;
@@ -4286,6 +4405,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
 									   texture:texture
 									     shape:&shape];
+	{
+		NSUInteger rot = [d respondsToSelector:@selector(rotation)] ?
+		    ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(rotation)) : 0;
+		[made hakiosSetRotation:rot];
+	}
 
 	/* (hakios) the IOSurface it was imported from, 0 for a texture of its own: the diagnostics count draws by it */
 	[made hakiosSetSurfaceID:imported_surface];
@@ -5303,7 +5427,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (NSUInteger)unfilteredResourceOptions { return [self resourceOptions]; }
 /* Zero is "not rotated": this texture is not a rotated view of a display surface, which is
  * the only thing in Metal that sets this. */
-- (NSUInteger)rotation { return 0; }
+- (void)hakiosSetRotation:(NSUInteger)rot { _rotation = rot; }
+- (NSUInteger)rotation { return _rotation; }
 /*
  * The identifier an argument buffer would hold for this texture. This driver has no
  * argument buffers -- the device answers no to every tier of them -- and the compiler
