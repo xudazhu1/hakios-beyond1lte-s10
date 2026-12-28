@@ -1948,11 +1948,17 @@ struct gem_close { uint32_t handle, pad; };
 @interface HakiosMetalDepthStencilState : _MTLDepthStencilState {
 	struct rwa_depth_stencil *_state;
 	BOOL _readsDepth, _writesDepth, _readsStencil, _writesStencil;
+	unsigned _depthCompare;
 }
 @property (readonly) struct rwa_depth_stencil *mesaDepthStencil;
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device
 				state:(struct rwa_depth_stencil *)state
 			   descriptor:(MTLDepthStencilDescriptor *)descriptor;
+- (BOOL)readsDepth;
+- (BOOL)writesDepth;
+- (BOOL)readsStencil;
+- (BOOL)writesStencil;
+- (unsigned)hakiosDepthCompare;
 @end
 
 /*
@@ -2528,18 +2534,80 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	return tex;
 }
 
+/* (gl1264) temporary: texture creations by shape, to match the 128x128 R8
+ * alphaTexture and the 256x256 fmt-40 texture seen in draws. */
 static void
 rwa_tex_shape_note(const char *what, unsigned fmt, unsigned w, unsigned h,
 		   unsigned usage, unsigned type)
 {
-	(void)what; (void)fmt; (void)w; (void)h; (void)usage; (void)type;
+	static unsigned long long seen[96];
+	static unsigned nseen;
+
+	if (nseen >= 96)
+		return;
+	{
+		unsigned long long key = ((unsigned long long) fmt << 40) ^
+		    ((unsigned long long) w << 20) ^ ((unsigned long long) h << 4) ^
+		    (usage & 0xf);
+		unsigned i;
+
+		for (i = 0; i < nseen; i++)
+			if (seen[i] == key)
+				return;
+		seen[nseen++] = key;
+		rw_print("tex create: fmt=%u %ux%u usage=%#x type=%u (%s)\n",
+		         fmt, w, h, usage, type, what);
+	}
 }
 
+/* (gl1264) temporary: texture uploads (replaceRegion) with a fingerprint, so a 128x128
+ * R8 alphaTexture that arrives all zero is distinguishable from one with real data. */
 static void
 rwa_tex_bytes_note(unsigned fmt, unsigned w, unsigned h, const unsigned char *bytes,
 		   size_t stride, unsigned rw, unsigned rh)
 {
-	(void)fmt; (void)w; (void)h; (void)bytes; (void)stride; (void)rw; (void)rh;
+	static unsigned long long seen[96];
+	static unsigned nseen;
+
+	if (bytes == NULL || nseen >= 96)
+		return;
+	{
+		unsigned long long key = ((unsigned long long) fmt << 40) ^
+		    ((unsigned long long) w << 20) ^ ((unsigned long long) h << 4) ^
+		    (rw & 0xf) ^ ((unsigned long long) rh << 32);
+		unsigned i;
+
+		for (i = 0; i < nseen; i++)
+			if (seen[i] == key)
+				return;
+		seen[nseen++] = key;
+	}
+	if (fmt == 10 && stride >= rw && rw != 0 && rh != 0 &&
+	    (unsigned long) rw * rh <= 65536) {
+		unsigned long long sum = 0;
+		unsigned mn = 255, mx = 0;
+		unsigned long n = (unsigned long) rw * rh;
+
+		for (unsigned y = 0; y < rh; y++)
+			for (unsigned x = 0; x < rw; x++) {
+				unsigned v = bytes[(size_t) y * stride + x];
+
+				sum += v;
+				if (v < mn) mn = v;
+				if (v > mx) mx = v;
+			}
+		rw_print("tex replace: fmt=%u tex=%ux%u region=%ux%u stride=%zu "
+		         "R8 mean=%llu min=%u max=%u p=%u,%u,%u,%u\n",
+		         fmt, w, h, rw, rh, stride, sum / n, mn, mx,
+		         bytes[0], rw > 1 ? bytes[1] : 0,
+		         rw > 2 ? bytes[2] : 0, rw > 3 ? bytes[3] : 0);
+	} else {
+		rw_print("tex replace: fmt=%u tex=%ux%u region=%ux%u stride=%zu "
+		         "first=%u,%u,%u,%u\n", fmt, w, h, rw, rh, stride,
+		         bytes[0], (rw * 4 > 1 && stride >= rw * 4) ? bytes[1] : 0,
+		         (rw * 4 > 2 && stride >= rw * 4) ? bytes[2] : 0,
+		         (rw * 4 > 3 && stride >= rw * 4) ? bytes[3] : 0);
+	}
 }
 
 static void
@@ -2547,6 +2615,120 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 	      unsigned long long extra)
 {
 	(void)op; (void)fa; (void)fb; (void)w; (void)h; (void)extra;
+}
+
+/* (gl1264) temporary: read back a whole <=256x256 texture bound to a draw and print its
+ * distribution and a 4x4 sample grid. This is what says whether alphaTexture (R8 128x128,
+ * which decides the alpha of SolidRibbon/PolygonStroke and with it the visible width of
+ * every road and route) actually holds data. */
+static unsigned
+rw_vk_tex_blocksize(unsigned fmt)
+{
+	switch (fmt) {
+	case 1: case 10: return 1;
+	case 30: case 40: case 41: case 42: case 43: return 2;
+	case 70: case 71: case 80: case 81: return 4;
+	case 110: case 115: return 8;
+	default: return 0;
+	}
+}
+
+static void
+rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigned slot)
+{
+	static unsigned probes;
+	unsigned w = 0, h = 0, fmt = 0, bpp;
+	unsigned char *pt;
+	char why[96] = { 0 };
+
+	if (probes >= 40 || tx == nil ||
+	    ![tx isKindOfClass:[HakiosMetalTexture class]] ||
+	    mesa.texture_read == NULL)
+		return;
+	w = (unsigned)[tx width];
+	h = (unsigned)[tx height];
+	fmt = (unsigned)[tx pixelFormat];
+	bpp = rw_vk_tex_blocksize(fmt);
+	if (bpp == 0 || w == 0 || h == 0 || (unsigned long) w * h > 262144)
+		return;
+	if (w <= 4 && h <= 4)
+		return;   /* the small-texture first-pixel path covers these */
+	pt = malloc((size_t) w * h * bpp);
+	if (pt == NULL)
+		return;
+	probes++;
+	if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture], 0, 0,
+	                      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ w, h, 1 },
+	                      pt, (size_t) w * bpp, why, sizeof(why)) != 0) {
+		rw_print("vktex #%u %s %s[%u] fmt=%u %ux%u read failed: %s\n",
+		         seq, frag, what, slot, fmt, w, h, why);
+		free(pt);
+		return;
+	}
+	if (fmt == 10) {
+		unsigned long long sum = 0;
+		unsigned mn = 255, mx = 0;
+		unsigned long n = (unsigned long) w * h;
+		char grid[192];
+		unsigned o = 0;
+
+		for (unsigned long i = 0; i < n; i++) {
+			unsigned v = pt[i];
+
+			sum += v;
+			if (v < mn) mn = v;
+			if (v > mx) mx = v;
+		}
+		for (unsigned gy = 0; gy < 4; gy++)
+			for (unsigned gx = 0; gx < 4; gx++) {
+				unsigned x = gx * (w - 1) / 3;
+				unsigned y = gy * (h - 1) / 3;
+
+				o += snprintf(grid + o, sizeof(grid) - o, "%s%u",
+				              (gx || gy) ? "," : "",
+				              pt[(size_t) y * w + x]);
+			}
+		rw_print("vktex #%u %s %s[%u] R8 %ux%u mean=%llu min=%u max=%u grid=%s\n",
+		         seq, frag, what, slot, w, h, sum / n, mn, mx, grid);
+	} else if (fmt == 40) {
+		unsigned long long sr = 0, sg = 0, sb = 0;
+		unsigned long n = (unsigned long) w * h;
+		char grid[256];
+		unsigned o = 0;
+
+		for (unsigned long i = 0; i < n; i++) {
+			unsigned v = (unsigned) pt[i * 2] | ((unsigned) pt[i * 2 + 1] << 8);
+
+			sr += (v >> 11) & 31;
+			sg += (v >> 5) & 63;
+			sb += v & 31;
+		}
+		for (unsigned gy = 0; gy < 4; gy++)
+			for (unsigned gx = 0; gx < 4; gx++) {
+				unsigned x = gx * (w - 1) / 3;
+				unsigned y = gy * (h - 1) / 3;
+				size_t at = ((size_t) y * w + x) * 2;
+				unsigned v = (unsigned) pt[at] | ((unsigned) pt[at + 1] << 8);
+
+				o += snprintf(grid + o, sizeof(grid) - o, "%s%u/%u/%u",
+				              (gx || gy) ? "," : "",
+				              (v >> 11) & 31, (v >> 5) & 63, v & 31);
+			}
+		rw_print("vktex #%u %s %s[%u] RGB565 %ux%u mean=%llu/%llu/%llu grid=%s\n",
+		         seq, frag, what, slot, w, h, sr / n, sg / n, sb / n, grid);
+	} else if (bpp == 4) {
+		unsigned long long s[4] = { 0, 0, 0, 0 };
+		unsigned long n = (unsigned long) w * h;
+
+		for (unsigned long i = 0; i < n; i++)
+			for (unsigned k = 0; k < 4; k++)
+				s[k] += pt[i * 4 + k];
+		rw_print("vktex #%u %s %s[%u] fmt=%u %ux%u mean bgra=%llu,%llu,%llu,%llu "
+		         "p0=%u,%u,%u,%u\n", seq, frag, what, slot, fmt, w, h,
+		         s[0] / n, s[1] / n, s[2] / n, s[3] / n,
+		         pt[0], pt[1], pt[2], pt[3]);
+	}
+	free(pt);
 }
 
 @implementation HakiosMetalDevice
@@ -6394,6 +6576,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	MTLStencilDescriptor *faces[2] = { [descriptor frontFaceStencil],
 					   [descriptor backFaceStencil] };
 
+	_depthCompare = (unsigned)[descriptor depthCompareFunction];
 	_writesDepth = [descriptor isDepthWriteEnabled];
 	_readsDepth = [descriptor depthCompareFunction] != MTLCompareFunctionAlways;
 	for (unsigned i = 0; i < 2; i++) {
@@ -6433,6 +6616,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (BOOL)writesDepth   { return _writesDepth; }
 - (BOOL)readsStencil  { return _readsStencil; }
 - (BOOL)writesStencil { return _writesStencil; }
+- (unsigned)hakiosDepthCompare { return _depthCompare; }
 
 @end
 
@@ -6524,11 +6708,13 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		snprintf(_vert, sizeof(_vert), "%s", vert != nil && [vert name] != nil
 			 ? [[vert name] UTF8String] : "(generated)");
 	}
-	/* (gl1262) temporary: VectorKit pipeline descriptors and their vertex layouts */
+	/* (gl1262) temporary: VectorKit pipeline descriptors and their vertex layouts.
+	 * (gl1264) widened to 160 and carries the complete colour 0 blend state, so the
+	 * navigation-time pipelines are not lost to the startup quota. */
 	if (strstr(_frag, "::") != NULL) {
 		static unsigned vkpipe_notes;
 
-		if (vkpipe_notes++ < 48) {
+		if (vkpipe_notes++ < 160) {
 			id ca0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
 			id vd = [descriptor vertexDescriptor];
 			char ab[384], lb[256];
@@ -6560,11 +6746,21 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				}
 			}
 			rw_print("vkpipe: %s / %s samples=%lu c0fmt=%lu c0blend=%d "
-			         "depthfmt=%lu va=[%s] vl=[%s]\n",
+			         "c0rgb=%lu/%lu/%lu c0a=%lu/%lu/%lu c0mask=%lu "
+			         "depthfmt=%lu stencilfmt=%lu raster=%lu va=[%s] vl=[%s]\n",
 			         _vert, _frag, (unsigned long)[descriptor sampleCount],
 			         ca0 == nil ? 0UL : (unsigned long)[ca0 pixelFormat],
 			         ca0 == nil ? 0 : (int)[ca0 isBlendingEnabled],
-			         (unsigned long)[descriptor depthAttachmentPixelFormat], ab, lb);
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 sourceRGBBlendFactor],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 destinationRGBBlendFactor],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 rgbBlendOperation],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 sourceAlphaBlendFactor],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 destinationAlphaBlendFactor],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 alphaBlendOperation],
+			         ca0 == nil ? 0UL : (unsigned long)[ca0 writeMask],
+			         (unsigned long)[descriptor depthAttachmentPixelFormat],
+			         (unsigned long)[descriptor stencilAttachmentPixelFormat],
+			         (unsigned long)[descriptor rasterSampleCount], ab, lb);
 		}
 	}
 	/* (hakios, metal 233) the fragment entry the pipeline really carries, because metal
@@ -6572,7 +6768,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	{
 		static unsigned ftold;
 
-		if (ftold < 24) {
+		if (ftold < 160) {
 			ftold++;
 			rw_print("pipeline fragment: %s\n", _frag);
 		}
@@ -9060,6 +9256,8 @@ done:
 	 * already holds rather than starting the attachment again. */
 	BOOL _spentColor, _spentDepth, _spentStencil;
 	unsigned _passDraws;
+	/* (gl1264) recorded only, for the diagnostics: this driver still ignores both */
+	unsigned _cullMode, _frontFacing;
 }
 
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer
@@ -9383,8 +9581,8 @@ done:
 	_hasScissor = YES;
 	AP_TIME_STOP();
 }
-- (void)setCullMode:(NSUInteger)mode                  { (void)mode; }
-- (void)setFrontFacingWinding:(NSUInteger)winding     { (void)winding; }
+- (void)setCullMode:(NSUInteger)mode                  { _cullMode = (unsigned)mode; }
+- (void)setFrontFacingWinding:(NSUInteger)winding     { _frontFacing = (unsigned)winding; }
 - (void)setTriangleFillMode:(NSUInteger)mode          { (void)mode; }
 
 /* The depth/stencil state, recorded like the pipeline state: nothing runs at encode time,
@@ -9539,38 +9737,64 @@ done:
 	/* (gl1262) temporary VectorKit draw diagnostics: the first two draws of each
 	 * distinct fragment entry (bindings, formats, buffer contents at their offsets,
 	 * small textures' first pixel), plus the entry-name sequence of the first 120
-	 * VectorKit draws so the order of layers is visible. */
+	 * VectorKit draws so the order of layers is visible.
+	 * (gl1264) plus a stable-frame sample (three 40-draw windows once the map is up),
+	 * a 160-draw detail window opened by the first route/navigation-only entry
+	 * (TextureWithReverseAlpha, RouteLine*, PolylineOverlay*, SinglePassRoute*), and
+	 * whole-texture readback of <=256x256 textures (alphaTexture R8 128x128, the
+	 * TextureWithReverseAlpha map) with depth/stencil/cull state per draw. */
 	{
 		const char *dfrag = [_pipeline fragmentName];
 		static unsigned vk_seq;
-		static char vk_names[24][64];
-		static unsigned vk_hits[24], vk_name_count;
+		static char vk_names[48][64];
+		static unsigned vk_hits[48], vk_name_count;
 		static unsigned vk_seq_notes;
+		static unsigned vk_route_window;
 
 		if (dfrag != NULL && strstr(dfrag, "::") != NULL) {
 			unsigned vi = 0;
+			int vk_snap, vk_trigger, vk_route;
 
 			vk_seq++;
 			for (; vi < vk_name_count; vi++)
 				if (strcmp(vk_names[vi], dfrag) == 0)
 					break;
-			if (vi == vk_name_count && vk_name_count < 24) {
+			if (vi == vk_name_count && vk_name_count < 48) {
 				snprintf(vk_names[vi], sizeof(vk_names[vi]), "%s", dfrag);
 				vk_name_count++;
 			}
 			unsigned hit = vi < vk_name_count ? vk_hits[vi]++ : 99;
 
-			if (vk_seq_notes < 120) {
-				vk_seq_notes++;
-				rw_print("vkseq %u: %s prim=%u count=%lu c0=%s/%lu clears=%u\n",
+			/* (gl1264) after the map has loaded (first ground draws are around
+			 * seq 132), sample three whole frames of VectorKit draws. */
+			vk_snap = (vk_seq >= 600 && vk_seq < 640) ||
+			          (vk_seq >= 2000 && vk_seq < 2040) ||
+			          (vk_seq >= 8000 && vk_seq < 8040);
+			/* navigation-only entries: open a detailed window when first seen */
+			vk_trigger = strstr(dfrag, "TextureWithReverseAlpha") != NULL ||
+			             strstr(dfrag, "RouteLine") != NULL ||
+			             strstr(dfrag, "PolylineOverlay") != NULL ||
+			             strstr(dfrag, "GradientPolyline") != NULL ||
+			             strstr(dfrag, "SinglePassRoute") != NULL;
+			if (vk_trigger && vk_route_window == 0)
+				vk_route_window = 160;
+			vk_route = vk_route_window > 0;
+			if (vk_route_window > 0)
+				vk_route_window--;
+
+			if (vk_seq_notes < 120 || vk_snap || vk_route) {
+				if (vk_seq_notes < 120)
+					vk_seq_notes++;
+				rw_print("vkseq %u: %s prim=%u count=%lu c0=%s/%lu clears=%u%s\n",
 				         vk_seq, dfrag, (unsigned)primitive,
 				         (unsigned long)count,
 				         _color[0] == nil ? "nil" : "bound",
 				         _color[0] == nil ? 0UL :
 				         (unsigned long)[_color[0] pixelFormat],
-				         (unsigned)_clears);
+				         (unsigned)_clears,
+				         vk_snap ? " [snap]" : vk_route ? " [route]" : "");
 			}
-			if (hit < 2) {
+			if (hit < 2 || vk_snap || vk_route) {
 				rw_print("vkdraw #%u.%u: frag=%s vert=%s prim=%u vstart=%lu "
 				         "vcount=%lu color=%u load0=%u clears=%u "
 				         "clear=(%g,%g,%g,%g) resolve=%s blend=(%g,%g,%g,%g)\n",
@@ -9587,6 +9811,31 @@ done:
 				         _colorCount > 0 && _resolve[0] != nil ? "yes" : "no",
 				         _blendColor[0], _blendColor[1], _blendColor[2],
 				         _blendColor[3]);
+				if (_depthStencilState != nil &&
+				    [_depthStencilState isKindOfClass:
+				        [HakiosMetalDepthStencilState class]]) {
+					HakiosMetalDepthStencilState *ds =
+					    (HakiosMetalDepthStencilState *)
+					    _depthStencilState;
+
+					rw_print("vkdraw #%u.%u state: ds rd=%d wr=%d rs=%d ws=%d "
+					         "cmp=%u cull=%u front=%u d=%s c0sid=%u\n",
+					         vk_seq, hit, (int)[ds readsDepth],
+					         (int)[ds writesDepth],
+					         (int)[ds readsStencil],
+					         (int)[ds writesStencil],
+					         [ds hakiosDepthCompare], _cullMode,
+					         _frontFacing,
+					         _depth == nil ? "nil" : "yes",
+					         (_colorCount > 0 && _color[0] != nil &&
+					          [_color[0] isKindOfClass:
+					              [HakiosMetalTexture class]]) ?
+					         [(HakiosMetalTexture *) _color[0] hakiosSurfaceID] : 0);
+				} else {
+					rw_print("vkdraw #%u.%u state: ds none cull=%u front=%u "
+					         "d=%s\n", vk_seq, hit, _cullMode,
+					         _frontFacing, _depth == nil ? "nil" : "yes");
+				}
 				for (unsigned i = 0; i < _vertexBufferCount && i < 16; i++) {
 					id bf = _vertexBuffers[i];
 					size_t off;
@@ -9655,6 +9904,8 @@ done:
 						else
 							rw_print("vkdraw #%u.%u vtex[%u] px=fail(%s)\n",
 							         vk_seq, hit, i, twhy);
+					} else if ([tx isKindOfClass:[HakiosMetalTexture class]]) {
+						rw_vk_tex_probe("vtex", dfrag, vk_seq, tx, i);
 					}
 				}
 				for (unsigned i = 0; i < _fragmentTextureCount && i < 16; i++) {
@@ -9683,17 +9934,23 @@ done:
 						else
 							rw_print("vkdraw #%u.%u ftex[%u] px=fail(%s)\n",
 							         vk_seq, hit, i, twhy);
+					} else if ([tx isKindOfClass:[HakiosMetalTexture class]]) {
+						rw_vk_tex_probe("ftex", dfrag, vk_seq, tx, i);
 					}
 				}
 			}
-			/* (gl1263) map-layer colours at the offsets their shaders read */
+			/* (gl1263) map-layer colours at the offsets their shaders read.
+			 * (gl1264) and the stroke / route-overlay layers too. */
 			if (strcmp(dfrag, "Clear::clear_fragment") == 0 ||
 			    strcmp(dfrag, "Grid::grid_fragment") == 0 ||
 			    strcmp(dfrag, "PolygonFill::polygonFill_fragment") == 0 ||
 			    strcmp(dfrag, "PolygonSolidFill::polygonSolidFill_fragment") == 0 ||
 			    strcmp(dfrag, "SolidRibbon::solidRibbon_fragment") == 0 ||
+			    strcmp(dfrag, "PolygonStroke::polygonStroke_fragment") == 0 ||
+			    strcmp(dfrag, "PolygonAnimatableStroke::polygonAnimatableStroke_fragment") == 0 ||
+			    strcmp(dfrag, "TextureWithReverseAlpha::textureWithReverseAlpha_fragment") == 0 ||
 			    strstr(dfrag, "ground_fragment") != NULL) {
-				static unsigned color_notes[6];
+				static unsigned color_notes[12];
 
 				if (strcmp(dfrag, "Clear::clear_fragment") == 0 &&
 				    color_notes[0] < 60) {
@@ -9788,6 +10045,45 @@ done:
 						}
 						free(pt);
 					}
+				} else if (strcmp(dfrag, "PolygonStroke::polygonStroke_fragment") == 0 &&
+				           color_notes[6] < 12) {
+					color_notes[6]++;
+					rw_vk_show_floats("polyColor", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0x140, 4);
+				} else if (strcmp(dfrag, "PolygonAnimatableStroke::polygonAnimatableStroke_fragment") == 0 &&
+				           color_notes[7] < 12) {
+					color_notes[7]++;
+					rw_vk_show_floats("polyColor", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0x140, 4);
+					rw_vk_show_floats("animVariant", dfrag, vk_seq,
+					                  _fragmentBufferCount > 1 ?
+					                  _fragmentBuffers[1] : nil,
+					                  _fragmentBufferCount > 1 ?
+					                  (size_t)_fragmentBufferOffsets[1] : 0,
+					                  0, 4);
+					rw_vk_show_floats("animPoly", dfrag, vk_seq,
+					                  _fragmentBufferCount > 2 ?
+					                  _fragmentBuffers[2] : nil,
+					                  _fragmentBufferCount > 2 ?
+					                  (size_t)_fragmentBufferOffsets[2] : 0,
+					                  0, 4);
+				} else if (strcmp(dfrag, "TextureWithReverseAlpha::textureWithReverseAlpha_fragment") == 0 &&
+				           color_notes[8] < 8) {
+					color_notes[8]++;
+					rw_vk_show_floats("reverseAlpha", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0, 4);
 				}
 			}
 		}
@@ -10865,7 +11161,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			rw = (unsigned)[r0 width];
 			rh = (unsigned)[r0 height];
 		}
-		if (vk_pass_notes < 60 && (w >= 1000 || rw >= 1000)) {
+		if (vk_pass_notes < 140 && (w >= 1000 || rw >= 1000)) {
 			vk_pass_notes++;
 			rw_print("vkpass #%u: draws=%u color=%u c0 sid=%u fmt=%u %ux%u "
 			         "load0=%u clear=(%g,%g,%g,%g) resolve=%s sid=%u fmt=%u %ux%u\n",
