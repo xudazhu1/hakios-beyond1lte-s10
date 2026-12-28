@@ -465,6 +465,8 @@ static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 /* and the one method this driver installs into Metal's own function class, whose reason
  * is a measurement and is written where it is done (the end of this file) */
 static void ensure_function_encoder(void);
+/* (gl1257) caller-gated hook on _MTLLibrary's constant specialization methods */
+static void ensure_library_constants(void);
 
 static void
 rw_print(const char *fmt, ...)
@@ -831,6 +833,10 @@ rw_note_limited(int *count, int max, const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
+	/* (gl1257) stdout is the console the metal driver's own lines have always
+	 * reached (printf + fflush in rw_print); NSLog is kept alongside as the
+	 * unified-log path so a Maps diagnostic is visible either way. */
+	rw_print("[hakiosair] %s\n", buf);
 	NSLog(@"[hakiosair] %s", buf);
 }
 
@@ -1165,7 +1171,7 @@ rw_vector_library_subclass(id library, const char *why)
 		sub = objc_allocateClassPair(base, name, 0);
 		if (sub == Nil) {
 			pthread_mutex_unlock(&rw_vk_lib_lock);
-			rw_note_limited(&rw_lib_note_count, 4,
+			rw_note_limited(&rw_lib_note_count, 64,
 			    "VectorKit library: objc_allocateClassPair failed");
 			return;
 		}
@@ -1183,9 +1189,150 @@ rw_vector_library_subclass(id library, const char *why)
 	}
 	object_setClass(library, vk_subclass);
 	pthread_mutex_unlock(&rw_vk_lib_lock);
-	rw_note_limited(&rw_lib_note_count, 4,
+	rw_note_limited(&rw_lib_note_count, 64,
 	    "VectorKit library subclassed (%s, base %s)", why,
 	    vk_base != Nil ? class_getName(vk_base) : "?");
+}
+
+/* (gl1257) A library whose function names carry VectorKit/Alloy shader names belongs to
+ * the map renderer even when its bundle/path/caller were not recognised. */
+static bool
+rw_library_looks_vectorkit(id library)
+{
+	SEL sel_names = sel_registerName("functionNames");
+	NSArray *names;
+
+	if (library == nil || ![library respondsToSelector:sel_names])
+		return false;
+	names = ((NSArray *(*)(id, SEL))objc_msgSend)(library, sel_names);
+	if (![names isKindOfClass:[NSArray class]])
+		return false;
+	for (NSString *n in names) {
+		const char *s;
+
+		if (![n isKindOfClass:[NSString class]])
+			continue;
+		s = [n UTF8String];
+		if (s != NULL && (strncmp(s, "DaVinci::", 9) == 0 ||
+				  strstr(s, "ground_pbr") != NULL))
+			return true;
+	}
+	return false;
+}
+
+/* (gl1257) One line for every library the device is asked for: which entry point, who
+ * called it, what it named, and what class came back. VectorKit is recognised by any of
+ * bundle, path, caller image or function names, so a library built through an entry not
+ * covered above still gets the specialization subclass. */
+static void
+rw_library_created(const char *entry, id library, NSString *detail, void *caller,
+		   bool extra_vk)
+{
+	Dl_info info;
+	const char *image = "?";
+	bool vk = extra_vk;
+
+	if (caller != NULL && dladdr(caller, &info) != 0 && info.dli_fname != NULL) {
+		image = info.dli_fname;
+		if (strstr(image, "VectorKit.framework") != NULL)
+			vk = true;
+	}
+	if (detail != nil &&
+	    [detail rangeOfString:@"VectorKit.framework"].location != NSNotFound)
+		vk = true;
+	if (rw_library_looks_vectorkit(library))
+		vk = true;
+	rw_note_limited(&rw_lib_note_count, 128,
+	    "library %s caller=%s detail=%s -> %s%s",
+	    entry, image, detail != nil ? [detail UTF8String] : "-",
+	    library != nil ? class_getName(object_getClass(library)) : "nil",
+	    vk ? " [VectorKit]" : "");
+	if (library != nil && vk)
+		rw_vector_library_subclass(library, entry);
+}
+
+/* (gl1257) CALLER-GATED FALLBACK ON APPLE'S _MTLLibrary.
+ *
+ * gl1256 only subclassed the library returned by newDefaultLibraryWithBundle:error: and
+ * newLibraryWithData:error:, and its log showed neither of them was reached for Maps. A
+ * library created through any other entry keeps Apple's class, so the constant methods on
+ * _MTLLibrary are replaced here instead: every call whose return address is outside
+ * VectorKit.framework goes straight to Apple's original implementation, and only a
+ * VectorKit caller gets the specialization path. CoreAnimation and every other client's
+ * calls are therefore unchanged. */
+static void *rw_lib_orig_fn_values;
+static void *rw_lib_orig_fn_values_pipeline;
+static void *rw_lib_orig_fn_values_async;
+
+static id
+rw_lib_fn_values(id self, SEL cmd, NSString *name, id values, NSError **error)
+{
+	if (rw_image_is_vectorkit(__builtin_return_address(0)))
+		return rw_vk_make_function(self, name, values, error);
+	return ((id (*)(id, SEL, NSString *, id, NSError **))rw_lib_orig_fn_values)(
+	    self, cmd, name, values, error);
+}
+
+static id
+rw_lib_fn_values_pipeline(id self, SEL cmd, NSString *name, id values, id pipelineLibrary,
+			  NSError **error)
+{
+	if (rw_image_is_vectorkit(__builtin_return_address(0)))
+		return rw_vk_make_function(self, name, values, error);
+	return ((id (*)(id, SEL, NSString *, id, id, NSError **))
+	    rw_lib_orig_fn_values_pipeline)(self, cmd, name, values, pipelineLibrary, error);
+}
+
+static void
+rw_lib_fn_values_async(id self, SEL cmd, NSString *name, id values,
+		       void (^handler)(id, NSError *))
+{
+	if (rw_image_is_vectorkit(__builtin_return_address(0))) {
+		rw_vk_fn_values_async(self, cmd, name, values, handler);
+		return;
+	}
+	((void (*)(id, SEL, NSString *, id, void (^)(id, NSError *)))
+	    rw_lib_orig_fn_values_async)(self, cmd, name, values, handler);
+}
+
+static void
+ensure_library_constants(void)
+{
+	static int tried;
+	static int notes;
+	Class lib;
+	Method m;
+	int installed = 0;
+
+	if (tried)
+		return;
+	lib = objc_lookUpClass("_MTLLibrary");
+	if (lib == NULL)
+		return;
+	tried = 1;
+	m = class_getInstanceMethod(lib,
+	    sel_registerName("newFunctionWithName:constantValues:error:"));
+	if (m != NULL) {
+		rw_lib_orig_fn_values = (void *)method_getImplementation(m);
+		method_setImplementation(m, (IMP)rw_lib_fn_values);
+		installed |= 1;
+	}
+	m = class_getInstanceMethod(lib,
+	    sel_registerName("newFunctionWithName:constantValues:pipelineLibrary:error:"));
+	if (m != NULL) {
+		rw_lib_orig_fn_values_pipeline = (void *)method_getImplementation(m);
+		method_setImplementation(m, (IMP)rw_lib_fn_values_pipeline);
+		installed |= 2;
+	}
+	m = class_getInstanceMethod(lib,
+	    sel_registerName("newFunctionWithName:constantValues:completionHandler:"));
+	if (m != NULL) {
+		rw_lib_orig_fn_values_async = (void *)method_getImplementation(m);
+		method_setImplementation(m, (IMP)rw_lib_fn_values_async);
+		installed |= 4;
+	}
+	rw_note_limited(&notes, 4, "library constants hook installed=%d in %s",
+	    installed, getprogname());
 }
 
 /*
@@ -1244,8 +1391,11 @@ rw_vector_library_subclass(id library, const char *why)
  * which is precisely the invitation this file accepts. */
 @interface _MTLDevice : NSObject
 - (instancetype)init;
-/* (gl1256) the two library entry points VectorKit uses; implemented by Apple's class */
+/* (gl1257) every library entry point of Apple's base device */
+- (id)newDefaultLibrary;
 - (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error;
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error;
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error;
 - (id)newLibraryWithData:(NSData *)data error:(NSError **)error;
 @end
 
@@ -1408,6 +1558,7 @@ ensure_spi(Class cls)
 	 * installed here for the same reason the protocol is declared here, and the whole of
 	 * why it is installed at all is at the end of this file. */
 	ensure_function_encoder();
+	ensure_library_constants();
 }
 
 /* One request of this port's own gpu client, shaped like the msm ioctl it stands for
@@ -2296,32 +2447,69 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 	ensure_spi(self);
 }
 
-/* (gl1256) The library creation entries VectorKit uses. Only its own library object is
- * subclassed; its callers see the same _MTLLibrary layout and all other clients keep
- * Apple's class. */
+/* (gl1257) Every library creation entry of the device. gl1256 only overrode the two
+ * entries believed to be VectorKit's and printed nothing when neither fired; each one is
+ * now recorded and judged by bundle, path, caller image and function names. Only the
+ * returned VectorKit library object is subclassed; all other libraries keep Apple's
+ * class. */
+- (id)newDefaultLibrary
+{
+	void *caller = __builtin_return_address(0);
+	id library = [super newDefaultLibrary];
+
+	rw_library_created("newDefaultLibrary", library, @"default", caller, false);
+	return library;
+}
+
 - (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error
 {
-	BOOL vk = rw_bundle_is_vectorkit(bundle);
+	void *caller = __builtin_return_address(0);
+	BOOL bundle_vk = rw_bundle_is_vectorkit(bundle);
 	id library = [super newDefaultLibraryWithBundle:bundle error:error];
+	NSString *detail = [NSString stringWithFormat:@"bundle=%@ path=%@",
+	    [bundle bundleIdentifier] != nil ? [bundle bundleIdentifier] : @"-",
+	    [bundle bundlePath] != nil ? [bundle bundlePath] : @"-"];
 
-	if (library != nil && vk)
-		rw_vector_library_subclass(library, "bundle");
+	rw_library_created("newDefaultLibraryWithBundle", library, detail, caller,
+			   bundle_vk);
+	return library;
+}
+
+- (id)newLibraryWithFile:(NSString *)filepath error:(NSError **)error
+{
+	void *caller = __builtin_return_address(0);
+	id library = [super newLibraryWithFile:filepath error:error];
+
+	rw_library_created("newLibraryWithFile", library, filepath, caller, false);
+	return library;
+}
+
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error
+{
+	void *caller = __builtin_return_address(0);
+	id library = [super newLibraryWithURL:url error:error];
+
+	rw_library_created("newLibraryWithURL", library, [url path], caller, false);
 	return library;
 }
 
 - (id)newLibraryWithData:(NSData *)data error:(NSError **)error
 {
-	BOOL vk = rw_image_is_vectorkit(__builtin_return_address(0));
+	void *caller = __builtin_return_address(0);
 	id library = [super newLibraryWithData:data error:error];
+	NSString *detail = [NSString stringWithFormat:@"data=%lu",
+	    (unsigned long)[data length]];
 
-	if (library != nil && vk)
-		rw_vector_library_subclass(library, "data");
+	rw_library_created("newLibraryWithData", library, detail, caller, false);
 	return library;
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	static int init_note;
+
 	ensure_spi([self class]);
+	rw_note_limited(&init_note, 2, "device init in %s", getprogname());
 
 	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
 	if (scion_boot_arg_set("mtl_solid"))
