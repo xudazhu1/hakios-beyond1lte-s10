@@ -1,0 +1,62 @@
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -57,6 +57,11 @@
+  */
+ #include <time.h>
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#include <unistd.h>
++#endif
++
+ uint64_t
+ panpf_now_ns(void)
+ {
+@@ -536,6 +541,37 @@
+    bo->ptr.cpu = NULL;
+ }
+ 
++/*
++ * (gl1291, temporary diagnostics) Say every panfrost BO of 64 KB or more once per (label, size),
++ * through the kernel's serial log (kern.hakios.say): the gl1290 lock-screen freeze was a fragment
++ * job faulting past the end of a 0x2a8000 BO, and the BO's owner was only known as "a panfrost BO".
++ */
++#ifdef __APPLE__
++static void
++panbo_say(size_t size, const char *label, uint64_t gpu, uint32_t flags)
++{
++   static struct { size_t size; char label[48]; } seen[64];
++   static unsigned nseen;
++   const char *l = label ? label : "-";
++   char line[256];
++
++   if (size < 65536)
++      return;
++   for (unsigned i = 0; i < nseen; i++) {
++      if (seen[i].size == size && strcmp(seen[i].label, l) == 0)
++         return;
++   }
++   if (nseen < 64) {
++      seen[nseen].size = size;
++      snprintf(seen[nseen].label, sizeof(seen[nseen].label), "%s", l);
++      nseen++;
++   }
++   snprintf(line, sizeof(line), "panbo: pid %d size %zu (%#zx) label \"%s\" gpu %#llx flags %#x\n",
++            (int) getpid(), size, size, l, (unsigned long long) gpu, flags);
++   sysctlbyname("kern.hakios.say", NULL, NULL, line, strlen(line));
++}
++#endif
++
+ struct panfrost_bo *
+ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+                    const char *label)
+@@ -601,6 +637,9 @@
+                                panfrost_bo_size(bo), NULL);
+    }
+ 
++#ifdef __APPLE__
++   panbo_say(panfrost_bo_size(bo), label, bo->ptr.gpu, flags);
++#endif
+    return bo;
+ }
+ 

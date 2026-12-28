@@ -1056,6 +1056,23 @@ mesa_available(void)
 	 * surfaces back through the cache many times a second; without this every reuse
 	 * maps the BO again. A boot environment HMC=0 still wins (overwrite = 0). */
 	setenv("HMC", "1", 0);
+	/* (gl1291, temporary A/B) The lock-screen freeze's first MMU fault is a backboardd fragment job
+	 * reading past the end of a 0x2a8000 panfrost BO (gl1290 log, 19 s after boot).  0x2a8000 matches
+	 * the AFBC 4:1 size of the 1125x2436 BGRA8 render target, and the Mali driver answers
+	 * AFBC_FEATURES with 0, which Mesa reads as "AFBC supported".  Mesa's own way to tell an AFBC
+	 * fault from any other is noafbc; a boot environment still wins. */
+	{
+		const char *pmd = getenv("PAN_MESA_DEBUG");
+
+		if (pmd == NULL || strstr(pmd, "noafbc") == NULL) {
+			char dbuf[128];
+
+			snprintf(dbuf, sizeof(dbuf), "%s%snoafbc",
+			         pmd != NULL ? pmd : "",
+			         pmd != NULL && pmd[0] != '\0' ? "," : "");
+			setenv("PAN_MESA_DEBUG", dbuf, 1);
+		}
+	}
 	mesa.handle = dlopen("/redwood/lib/libhakiosair.dylib", RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());
