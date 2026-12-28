@@ -9367,7 +9367,10 @@ rot_fragment_shader(const struct nir_shader_compiler_options *options)
    out->data.location = FRAG_RESULT_DATA0;
    out->data.driver_location = 0;
 
-   nir_def *uv = nir_trim_vector(&b, nir_load_var(&b, in_uv), 2);
+   nir_def *uv4 = nir_load_var(&b, in_uv);
+   nir_def *uv = nir_trim_vector(&b, uv4, 2);
+   /* Keep LOD non-constant (gl1192): constant 0 triggers Bifrost TEXS_2D zero_lod. */
+   nir_def *lod = nir_fmin(&b, nir_channel(&b, uv4, 2), nir_imm_float(&b, 0.0f));
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
    tex->op = nir_texop_txl;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -9376,14 +9379,13 @@ rot_fragment_shader(const struct nir_shader_compiler_options *options)
    tex->texture_index = 0;
    tex->sampler_index = 0;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
-   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(&b, &tex->instr);
 
    nir_store_var(&b, out, &tex->def, 0xf);
    b.shader->num_inputs = 1;
    b.shader->num_outputs = 1;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
 
@@ -9557,8 +9559,8 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
    void *samp = device->rot_sampler;
    pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, 1, &samp);
 
-   union pipe_color_union clear_black = { .f = { 0.0f, 0.0f, 0.0f, 1.0f } };
-   pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &clear_black, 0.0, 0);
+   union pipe_color_union clear_dbg = { .f = { 0.0f, 0.0f, 0.35f, 1.0f } };
+   pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &clear_dbg, 0.0, 0);
 
    struct pipe_draw_info info = {
       .mode = MESA_PRIM_TRIANGLE_STRIP,
