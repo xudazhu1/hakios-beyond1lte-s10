@@ -658,6 +658,12 @@ enum {
 	APF_SURFACETARGET_CALLS,
 	APF_SURFACETARGET_NS,
 	APF_LUMA_SKIPPED,
+	APF_TEXALLOC_CALLS,
+	APF_TEXALLOC_NS,
+	APF_TEXDESTROY_SCRUB_NS,
+	APF_TEXDESTROY_VIEW_NS,
+	APF_TEXDESTROY_SURFACE_NS,
+	APF_TEXDESTROY_RES_NS,
 	APF_COUNT,
 };
 
@@ -729,7 +735,8 @@ air_plugin_tick(void)
 			         "texcreate n=%llu %llu us; fromsurface n=%llu %llu us; texdestroy n=%llu %llu us; "
 			         "bufcreate n=%llu %llu us; bufdestroy n=%llu %llu us; "
 			         "rendercreate n=%llu %llu us; renderdestroy n=%llu %llu us; "
-			         "surftarget n=%llu %llu us; luma_skip=%llu\n",
+			         "surftarget n=%llu %llu us; texalloc n=%llu %llu us; "
+			         "dparts scrub=%llu view=%llu surface=%llu res=%llu us; luma_skip=%llu\n",
 			         pf[APF_SUBMIT_CALLS], pf[APF_SUBMIT_LOCK_NS] / 1000,
 			         pf[APF_SUBMIT_FLUSH_NS] / 1000,
 			         pf[APF_FENCEWAIT_CALLS], pf[APF_FENCEWAIT_NS] / 1000,
@@ -744,6 +751,9 @@ air_plugin_tick(void)
 			         pf[APF_RENDERCREATE_CALLS], pf[APF_RENDERCREATE_NS] / 1000,
 			         pf[APF_RENDERDESTROY_CALLS], pf[APF_RENDERDESTROY_NS] / 1000,
 			         pf[APF_SURFACETARGET_CALLS], pf[APF_SURFACETARGET_NS] / 1000,
+			         pf[APF_TEXALLOC_CALLS], pf[APF_TEXALLOC_NS] / 1000,
+			         pf[APF_TEXDESTROY_SCRUB_NS] / 1000, pf[APF_TEXDESTROY_VIEW_NS] / 1000,
+			         pf[APF_TEXDESTROY_SURFACE_NS] / 1000, pf[APF_TEXDESTROY_RES_NS] / 1000,
 			         pf[APF_LUMA_SKIPPED]);
 		}
 	}
@@ -3124,6 +3134,14 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 
 	ensure_spi([self class]);
 	rw_note_limited(&init_note, 2, "device init in %s", getprogname());
+
+	/* (gl1271) panfrost's mapping-cache patch (tools/mesa/panfrost-mapping-cache.patch) keeps a
+	 * cached BO's CPU mapping only when HMC=1. Without it every BO taken from the cache is mapped
+	 * again with IOConnectMapMemory64 and dropped again at release: thousands of pages for a
+	 * 1125x2436 texture. Default it on here, before the compiler library is asked for a device
+	 * (the library reads HMC on its first BO cache use); an explicit HMC in the environment wins. */
+	if (getenv("HMC") == NULL)
+		setenv("HMC", "1", 1);
 
 	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
 	if (scion_boot_arg_set("mtl_solid"))

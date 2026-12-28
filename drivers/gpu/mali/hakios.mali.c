@@ -655,10 +655,21 @@ pt_below(uint64_t *entry)
 	return table;
 }
 
+/* (gl1271) Clean a run of entries in one bottom-level table in one operation. The single-page path used to call
+ * FlushPoC_DcacheRegion() on every entry; that function ends in dmb sy + dsb sy, and a buffer of a few MB has
+ * thousands of 4 KB pages: mapping/unmapping one 11 MB texture cost about 8 ms of lock and barrier time each way
+ * (gl1270 air perf: Maps texcreate 8.5 ms, texdestroy 8.5 ms, about 38 of each a second). The entries are
+ * written exactly as before; only the lock and the cache clean are batched. */
+static void
+flush_table_span(uint64_t *table, unsigned first, unsigned last)
+{
+	FlushPoC_DcacheRegion((vm_offset_t)&table[first], (size_t)(last - first + 1) * sizeof(table[0]));
+}
+
 /* One 4 KB page of physical memory at GPU address `gpu`, read only unless `writable` (with the lock held, or before
- * anyone else runs). */
+ * anyone else runs). Writes the entry without cleaning it; the caller cleans it. */
 static bool
-map_page_as(uint64_t gpu, uint64_t phys, bool writable)
+map_page_entry(uint64_t gpu, uint64_t phys, bool writable, uint64_t **table_out, unsigned *index_out)
 {
 	uint64_t *middle, *bottom, *entry;
 
@@ -692,7 +703,21 @@ map_page_as(uint64_t gpu, uint64_t phys, bool writable)
 	}
 	entry = &bottom[(gpu >> 12) & 511];
 	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | (writable ? PTE_AP_RW : PTE_AP_RO) | PTE_PAGE;
-	FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+	*table_out = bottom;
+	*index_out = (unsigned)((gpu >> 12) & 511);
+	return true;
+}
+
+static bool
+map_page_as(uint64_t gpu, uint64_t phys, bool writable)
+{
+	uint64_t *table;
+	unsigned index;
+
+	if (!map_page_entry(gpu, phys, writable, &table, &index)) {
+		return false;
+	}
+	FlushPoC_DcacheRegion((vm_offset_t)&table[index], sizeof(table[index]));
 	return true;
 }
 
@@ -702,26 +727,44 @@ map_page(uint64_t gpu, uint64_t phys)
 	return map_page_as(gpu, phys, true);
 }
 
-/* The entries of `size` bytes from GPU address `gpu` emptied, as far as there are tables (with the lock held). */
+/* The entries of `size` bytes from GPU address `gpu` emptied, as far as there are tables (with the lock held).
+ * (gl1271) cleaned per run in a bottom-level table, as hakios_mali_map_pages(). */
 static void
 unmap_pages(uint64_t gpu, uint64_t size)
 {
+	uint64_t *span_table = NULL;
+	unsigned span_first = 0, span_last = 0;
+
 	if (pt_top == NULL) {
 		return;
 	}
 	for (uint64_t at = gpu; at < gpu + size; at += 4096) {        /* the GPU's pages, not the kernel's 16 KB */
-		uint64_t *table = table_of(pt_top[(at >> 30) & 31]), *entry;
+		uint64_t *table = table_of(pt_top[(at >> 30) & 31]);
+		unsigned index = (unsigned)((at >> 12) & 511);
 
+		if (table != NULL) {
+			table = table_of(table[(at >> 21) & 511]);
+		}
 		if (table == NULL) {
+			if (span_table != NULL) {
+				flush_table_span(span_table, span_first, span_last);
+				span_table = NULL;
+			}
 			continue;
 		}
-		table = table_of(table[(at >> 21) & 511]);
-		if (table == NULL) {
-			continue;
+		table[index] = 0;
+		if (span_table == table && index == span_last + 1) {
+			span_last = index;
+		} else {
+			if (span_table != NULL) {
+				flush_table_span(span_table, span_first, span_last);
+			}
+			span_table = table;
+			span_first = span_last = index;
 		}
-		entry = &table[(at >> 12) & 511];
-		*entry = 0;
-		FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
+	}
+	if (span_table != NULL) {
+		flush_table_span(span_table, span_first, span_last);
 	}
 }
 
@@ -1690,6 +1733,44 @@ hakios_mali_map_read_only(uint64_t gpu, uint64_t phys)
 	done = map_page_as(gpu, phys, false);
 	lck_mtx_unlock(&mali_lock);
 	return done;
+}
+
+/* (gl1271) Map `count` consecutive 4 KB GPU pages, with the same entries the per-page path writes, under one
+ * lock and one clean per run in a bottom-level table. */
+bool
+hakios_mali_map_pages(uint64_t gpu, const uint64_t *phys, uint32_t count, bool writable)
+{
+	uint64_t *span_table = NULL;
+	unsigned span_first = 0, span_last = 0;
+	bool ok = true;
+
+	if (count == 0) {
+		return true;
+	}
+	lck_mtx_lock(&mali_lock);
+	for (uint32_t i = 0; i < count && ok; i++) {
+		uint64_t *table = NULL;
+		unsigned index = 0;
+
+		ok = map_page_entry(gpu + (uint64_t)i * 4096, phys[i], writable, &table, &index);
+		if (!ok) {
+			break;
+		}
+		if (span_table == table && index == span_last + 1) {
+			span_last = index;
+		} else {
+			if (span_table != NULL) {
+				flush_table_span(span_table, span_first, span_last);
+			}
+			span_table = table;
+			span_first = span_last = index;
+		}
+	}
+	if (span_table != NULL) {
+		flush_table_span(span_table, span_first, span_last);
+	}
+	lck_mtx_unlock(&mali_lock);
+	return ok;
 }
 
 bool

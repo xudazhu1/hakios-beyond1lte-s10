@@ -274,6 +274,14 @@ enum rwa_perf_field {
 	RWA_PERF_SURFACETARGET_CALLS,
 	RWA_PERF_SURFACETARGET_NS,
 	RWA_PERF_LUMA_SKIPPED,
+	/* (gl1271, temporary diagnostics) resource_create inside rwa_texture_create, and where
+	 * rwa_texture_destroy's time goes: argument-buffer scrub, sampler view, surface, resource. */
+	RWA_PERF_TEXALLOC_CALLS,
+	RWA_PERF_TEXALLOC_NS,
+	RWA_PERF_TEXDESTROY_SCRUB_NS,
+	RWA_PERF_TEXDESTROY_VIEW_NS,
+	RWA_PERF_TEXDESTROY_SURFACE_NS,
+	RWA_PERF_TEXDESTROY_RES_NS,
 	RWA_PERF_FIELD_COUNT,
 };
 

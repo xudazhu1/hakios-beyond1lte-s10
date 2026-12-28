@@ -2161,7 +2161,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       return texture;
    }
 
-   texture->res = device->screen->resource_create(device->screen, &templ);
+   {
+      unsigned long long ta0 = rwa_now_ns();
+
+      texture->res = device->screen->resource_create(device->screen, &templ);
+      rwa_perf_add(RWA_PERF_TEXALLOC_CALLS, 1);
+      rwa_perf_add(RWA_PERF_TEXALLOC_NS, rwa_now_ns() - ta0);
+   }
    if (!texture->res) {
       say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s. After a few "
                          "dozen allocations in one boot this driver starts refusing outright "
@@ -2274,36 +2280,56 @@ rwa_texture_destroy(struct rwa_texture *texture)
    if (!texture)
       return;
    RWA_LOCK(texture->device);
-   argbuf_scrub(texture->device, NULL, texture, NULL);
+   {
+      unsigned long long td0 = rwa_now_ns();
+
+      argbuf_scrub(texture->device, NULL, texture, NULL);
+      rwa_perf_add(RWA_PERF_TEXDESTROY_SCRUB_NS, rwa_now_ns() - td0);
+   }
    /* The view first: it holds a reference of its own on the resource. rwa_render_draw now
     * leaves a stage's sampler views bound between draws (gl1118), so drop any cached hold on
     * this view before destroying it.
     */
-   if (texture->view) {
-      rwa_forget_views_of(texture->device, texture->view);
-      texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
-   }
-   if (texture->surface) {
-      struct rwa_device *device = texture->device;
-      bool bound = device->bound.fb_valid && device->bound.depth == texture->surface;
+   {
+      unsigned long long td0 = rwa_now_ns();
 
-      for (unsigned i = 0; i < device->bound.colour_count && !bound; i++)
-         if (device->bound.colour[i] == texture->surface)
-            bound = true;
-      if (bound) {
-         /* the framebuffer is given back before its surface is freed: a context left holding a surface
-          * whose texture is gone is the use-after-free this comment exists to prevent. */
-         device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
-         device->bound.fb_valid = false;
-         device->bound.colour_count = 0;
-         device->bound.depth = NULL;
+      if (texture->view) {
+         rwa_forget_views_of(texture->device, texture->view);
+         texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
       }
-      /* (gl1196) Drop this texture's reference, not the object: pending panfrost batches
-       * hold pipe_surface references of their own in batch->key, and freeing the surface
-       * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
-      pipe_surface_reference(&texture->surface, NULL);
+      rwa_perf_add(RWA_PERF_TEXDESTROY_VIEW_NS, rwa_now_ns() - td0);
    }
-   pipe_resource_reference(&texture->res, NULL);
+   {
+      unsigned long long td0 = rwa_now_ns();
+
+      if (texture->surface) {
+         struct rwa_device *device = texture->device;
+         bool bound = device->bound.fb_valid && device->bound.depth == texture->surface;
+
+         for (unsigned i = 0; i < device->bound.colour_count && !bound; i++)
+            if (device->bound.colour[i] == texture->surface)
+               bound = true;
+         if (bound) {
+            /* the framebuffer is given back before its surface is freed: a context left holding a surface
+             * whose texture is gone is the use-after-free this comment exists to prevent. */
+            device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+            device->bound.fb_valid = false;
+            device->bound.colour_count = 0;
+            device->bound.depth = NULL;
+         }
+         /* (gl1196) Drop this texture's reference, not the object: pending panfrost batches
+          * hold pipe_surface references of their own in batch->key, and freeing the surface
+          * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
+         pipe_surface_reference(&texture->surface, NULL);
+      }
+      rwa_perf_add(RWA_PERF_TEXDESTROY_SURFACE_NS, rwa_now_ns() - td0);
+   }
+   {
+      unsigned long long td0 = rwa_now_ns();
+
+      pipe_resource_reference(&texture->res, NULL);
+      rwa_perf_add(RWA_PERF_TEXDESTROY_RES_NS, rwa_now_ns() - td0);
+   }
    free(texture);
 }
 
