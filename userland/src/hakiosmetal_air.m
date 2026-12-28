@@ -589,6 +589,95 @@ struct air_plugin_stat {
 static unsigned long rwa_surface_copy_gpu_ok;
 static unsigned long rwa_surface_copy_cpu_fallback;
 
+/*
+ * (gl1289, temporary diagnostics) Where the window server's render thread is when CoreAnimation
+ * stops submitting new frames. In usb-console-gl1288.txt (04:55:35 onward, fresh boot) fb show
+ * ran n=120 in 2 s (the FPS counter read 60) while mali perf client 1 (backboardd) said
+ * "submit n=0": the window server kept presenting the same old lock-screen surface, the screen
+ * was frozen and torn while the system behind it worked.  The watchdog thread reports a stage
+ * held over 1.5 s, or presents still coming with no commit for over 1.5 s, to /dev/console.
+ */
+static volatile uint64_t air_dg_last_commit_ms;
+static volatile uint64_t air_dg_last_present_ms;
+static volatile uint64_t air_dg_stage_start_ms;
+static volatile uint64_t air_dg_last_report_ms;
+static char air_dg_stage[160] = "idle";
+static char air_dg_pipe[200] = "-";
+
+static uint64_t
+air_dg_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000ull + (uint64_t) (ts.tv_nsec / 1000000);
+}
+
+static void
+air_dg_begin(const char *stage)
+{
+	snprintf(air_dg_stage, sizeof(air_dg_stage), "%s", stage != NULL ? stage : "?");
+	__atomic_store_n(&air_dg_stage_start_ms, air_dg_now_ms(), __ATOMIC_RELEASE);
+}
+
+static void
+air_dg_end(void)
+{
+	__atomic_store_n(&air_dg_stage_start_ms, 0, __ATOMIC_RELEASE);
+	snprintf(air_dg_stage, sizeof(air_dg_stage), "idle");
+}
+
+static void *
+air_dg_watchdog(void *unused)
+{
+	(void) unused;
+	for (;;) {
+		struct timespec nap = { 0, 250000000 };
+		uint64_t now, started, lc, lp, last;
+		const char *why = NULL;
+		unsigned long long held = 0, cAge = 0, pAge = 0;
+
+		nanosleep(&nap, NULL);
+		now = air_dg_now_ms();
+		started = __atomic_load_n(&air_dg_stage_start_ms, __ATOMIC_ACQUIRE);
+		lc = __atomic_load_n(&air_dg_last_commit_ms, __ATOMIC_ACQUIRE);
+		lp = __atomic_load_n(&air_dg_last_present_ms, __ATOMIC_ACQUIRE);
+		last = __atomic_load_n(&air_dg_last_report_ms, __ATOMIC_ACQUIRE);
+		if (started != 0 && now - started >= 1500) {
+			why = "stage held";
+			held = (unsigned long long) (now - started);
+		} else if (lc != 0 && now - lc >= 2000) {
+			why = (lp != 0 && now - lp < 1000) ? "presenting but no commit" : "no commit";
+			cAge = (unsigned long long) (now - lc);
+			pAge = lp != 0 ? (unsigned long long) (now - lp) : 0;
+		}
+		if (why == NULL || (last != 0 && now - last < 2000))
+			continue;
+		__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
+		rw_print("CA STALL[%s]: stage=\"%s\" held=%llu ms; last commit %llu ms ago; "
+		         "last present %llu ms ago; last pipeline \"%s\"\n",
+		         why, air_dg_stage, held, cAge, pAge, air_dg_pipe);
+	}
+	return NULL;
+}
+
+static void
+air_dg_watchdog_start(void)
+{
+	static int started;
+	const char *prog = getprogname();
+	pthread_t th;
+
+	if (started || prog == NULL || strcmp(prog, "backboardd") != 0)
+		return;
+	started = 1;
+	air_dg_last_commit_ms = air_dg_now_ms();
+	air_dg_last_present_ms = air_dg_now_ms();
+	air_dg_begin("idle");
+	if (pthread_create(&th, NULL, air_dg_watchdog, NULL) == 0)
+		pthread_detach(th);
+}
+
 static int
 air_perf_target(void)
 {
@@ -607,21 +696,6 @@ static int
 air_plugin_time_on(void)
 {
 	return RWA_ENV("RWA_TIME") || air_perf_target();
-}
-
-/*
- * (gl1288) The gl1269 GPU copy-back (compute blit into the IOSurface's whole-block target) stays
- * on for the two pure Metal applications only; every other process -- the window server
- * (backboardd) above all -- keeps gl1268's CPU readback.  gl1269 queued that blit in the frame's
- * batch and, under CoreAnimation's asynchronous commit, waited for it with mesa.finish() when the
- * CPU next imported the surface; backboardd froze for good after leaving an app (gl1287:
- * usb-console-gl1287.txt, 04:41:20, a new CoreAnimation pipeline / surface copy-back, then
- * fb show n=1 every 2 s and mali perf client 1 submit n=0, the UI never came back).
- */
-static int
-air_gpu_surface_copy_target(void)
-{
-	return air_perf_target();
 }
 
 static unsigned long long
@@ -2532,7 +2606,7 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 	 * unrotated ones into the whole-block R8 SSBO target (rwa_texture_surface_target).
 	 * The blit joins this frame's GPU batch; only a refused import or blit falls
 	 * back to the CPU readback below. */
-	if ((e->rot == 0 || e->rot == 1 || e->rot == 3) && air_gpu_surface_copy_target() &&
+	if ((e->rot == 0 || e->rot == 1 || e->rot == 3) &&
 	    e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
 		if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
 					      why, sizeof(why)) == 0) {
@@ -3392,6 +3466,7 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	pthread_mutex_init(&_asyncSubmitLock, NULL);
 	pthread_cond_init(&_fenceCond, NULL);
 	_fenceInit = YES;
+	air_dg_watchdog_start();
 	return self;
 }
 
@@ -4292,6 +4367,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	static SEL bitcode;
 
 	AP_TIME_START_CREATE();
+	{
+		NSString *dgl = [descriptor label];
+
+		if (dgl != nil)
+			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "%s", [dgl UTF8String]);
+	}
 	if (bitcode == NULL) {
 		bitcode = sel_getUid("bitcodeData");
 	}
@@ -4555,7 +4636,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	bool fragment_fc_ok = rw_fc_split(fragment_fc, fragment_fc_count, &fragment_fc_index,
 					  &fragment_fc_bits);
 	struct rwa_render *render;
+	uint64_t air_dg_p0 = air_dg_now_ms();
 
+	air_dg_begin("pipeline render_create");
 	if (mesa.render_create_fc != NULL) {
 		render = mesa.render_create_fc(_mesa,
 		    vertex_air != nil ? [vertex_air bytes] : NULL,
@@ -4573,6 +4656,15 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		    vert_entry,
 		    [fragment_air bytes], [fragment_air length], frag_entry,
 		    &shape, &info, why, sizeof(why));
+	}
+	{
+		uint64_t air_dg_p1 = air_dg_now_ms();
+
+		air_dg_end();
+		if (air_dg_p1 - air_dg_p0 >= 300)
+			rw_print("air slow: render_create %llu ms %s -> %p\n",
+			         (unsigned long long) (air_dg_p1 - air_dg_p0), air_dg_pipe,
+			         (void *) render);
 	}
 	free(vertex_fc_index);
 	free(vertex_fc_bits);
@@ -5777,7 +5869,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				 * because panfrost refuses the 4512-byte row of a 1125-wide
 				 * BGRA8 image as a texture). */
 				if ((usage & 0x6) != 0 && sid != 0 && shape.pixel_format == 80 &&
-				    air_gpu_surface_copy_target() && mesa.texture_blit_rotated != NULL) {
+				    mesa.texture_blit_rotated != NULL) {
 					char phys_why[128] = { 0 };
 
 					if (is_rotated_bgra && mesa.texture_from_surface != NULL) {
@@ -7867,8 +7959,11 @@ enum {
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
 	struct timespec pt_commit0, pt0, pt1;
+	uint64_t air_dg_c0 = air_dg_now_ms();
+	unsigned long air_dg_work = (unsigned long) [_work count];
 
 	_status = RW_CB_COMMITTED;
+	air_dg_begin("commit");
 	if (air_plugin_time_on())
 		clock_gettime(CLOCK_MONOTONIC, &pt_commit0);
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
@@ -8107,7 +8202,9 @@ enum {
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
+		air_dg_begin("commit waitFenceIdle");
 		[dev hakiosWaitFenceIdle];
+		air_dg_begin("commit");
 		if (air_plugin_time_on()) {
 			clock_gettime(CLOCK_MONOTONIC, &pt1);
 			air_plugin_add(&ap_wait, air_plugin_ns(&pt0, &pt1));
@@ -8119,11 +8216,13 @@ enum {
 		}
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
+		air_dg_begin("commit mesa.submit");
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
+		air_dg_begin("commit");
 		if (air_plugin_time_on()) {
 			clock_gettime(CLOCK_MONOTONIC, &pt1);
 			air_plugin_add(&ap_submit, air_plugin_ns(&pt0, &pt1));
@@ -8132,6 +8231,7 @@ enum {
 		if (![dev hakiosStartFenceFor:self]) {
 			/* The fence could not be queued (the device is stopping): finish this
 			 * frame here rather than failing CoreAnimation's command buffer. */
+			air_dg_begin("commit startFence finish");
 			if (mesa.finish != NULL)
 				mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
 			[dev hakiosUnlockAsyncSubmit];
@@ -8145,7 +8245,9 @@ enum {
 		deferred = YES;
 		[dev hakiosUnlockAsyncSubmit];
 	} else if (mesa.finish != NULL) {
+		air_dg_begin("commit waitFenceIdle");
 		[dev hakiosWaitFenceIdle];
+		air_dg_begin("commit mesa.finish");
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
 		static unsigned long long finish_ns;
 		static unsigned long finish_count;
@@ -8156,6 +8258,7 @@ enum {
 		clock_gettime(CLOCK_MONOTONIC, &f0);
 		mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
 		clock_gettime(CLOCK_MONOTONIC, &f1);
+		air_dg_begin("commit");
 		rw_trace("commit: finish done");
 		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
 			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
@@ -8433,6 +8536,16 @@ done:
 		clock_gettime(CLOCK_MONOTONIC, &pt1);
 		air_plugin_add(&ap_commit, air_plugin_ns(&pt_commit0, &pt1));
 		air_plugin_tick();
+	}
+	{
+		uint64_t air_dg_c1 = air_dg_now_ms();
+
+		__atomic_store_n(&air_dg_last_commit_ms, air_dg_c1, __ATOMIC_RELEASE);
+		air_dg_end();
+		if (air_dg_c1 - air_dg_c0 >= 300)
+			rw_print("air slow: commit %llu ms (%lu work) %s\n",
+			         (unsigned long long) (air_dg_c1 - air_dg_c0), air_dg_work,
+			         air_dg_pipe);
 	}
 }
 
@@ -9310,6 +9423,7 @@ done:
 		_presentedDrawables = [[NSMutableArray alloc] init];
 	}
 	[_presentedDrawables addObject:(id)drawable];
+	__atomic_store_n(&air_dg_last_present_ms, air_dg_now_ms(), __ATOMIC_RELEASE);
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
