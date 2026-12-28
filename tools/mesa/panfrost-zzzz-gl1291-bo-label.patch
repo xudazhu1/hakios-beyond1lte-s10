@@ -12,15 +12,17 @@
  uint64_t
  panpf_now_ns(void)
  {
-@@ -536,6 +541,59 @@
+@@ -536,6 +541,52 @@
     bo->ptr.cpu = NULL;
  }
  
 +/*
-+ * (gl1291/gl1292, temporary diagnostics) Say every panfrost BO of 64 KB or more once per (label, size)
-+ * on /dev/console (the serial log; writing kern.hakios.say from user space did not reach it), and once
-+ * per process whether AFBC is on: the gl1290/gl1291 lock-screen freezes were a fragment job faulting
-+ * past the end of a 0x2a8000 BO, whose owner was only known as "a panfrost BO".
++ * (gl1291/gl1292/gl1293, temporary diagnostics) Say every panfrost BO of 64 KB or more once per
++ * (label, size) on /dev/console (the serial log; writing kern.hakios.say from user space did not
++ * reach it): the gl1290/gl1291/gl1292 lock-screen freezes were a fragment job faulting past the end
++ * of a 0x2a8000 BO.  gl1293 moved the "has_afbc ... debug ..." device line to pan_screen.c, after
++ * panfrost_create_screen() applies noafbc, so it no longer prints the pre-clear value seen in the
++ * gl1292 log ("has_afbc 1 debug 0x200").
 + */
 +#ifdef __APPLE__
 +static void
@@ -28,20 +30,11 @@
 +{
 +   static struct { size_t size; char label[48]; } seen[64];
 +   static unsigned nseen;
-+   static int said_dev;
 +   const char *l = label ? label : "-";
 +   char line[256];
 +   int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 +
-+   if (!said_dev) {
-+      said_dev = 1;
-+      snprintf(line, sizeof(line), "panbo: pid %d has_afbc %d debug %#x\n",
-+               (int) getpid(), (int) dev->has_afbc, (unsigned) dev->debug);
-+      if (fd >= 0) {
-+         ssize_t w = write(fd, line, strlen(line));
-+         (void) w;
-+      }
-+   }
++   (void) dev;
 +   if (size < 65536) {
 +      if (fd >= 0)
 +         close(fd);
@@ -72,7 +65,7 @@
  struct panfrost_bo *
  panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
                     const char *label)
-@@ -601,6 +659,9 @@
+@@ -601,6 +652,9 @@
                                 panfrost_bo_size(bo), NULL);
     }
  
@@ -82,3 +75,237 @@
     return bo;
  }
  
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -40,6 +40,11 @@
+ #include "util/xmlconfig.h"
+ 
+ #include <fcntl.h>
++#ifdef __APPLE__
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#endif
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "drm-uapi/panfrost_drm.h"
+@@ -901,6 +906,24 @@
+    if (dev->debug & PAN_DBG_NO_AFBC)
+       dev->has_afbc = false;
+ 
++#ifdef __APPLE__
++   {
++      /* (gl1293, temporary diagnostics) the effective AFBC flag after noafbc (the gl1292 log read
++       * "panbo: pid 20 has_afbc 1 debug 0x200" from panfrost_open_device()'s Sample positions BO,
++       * before this line cleared it); a boot environment still wins. */
++      char line[128];
++      int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++
++      snprintf(line, sizeof(line), "panbo: pid %d has_afbc %d debug %#x\n",
++               (int) getpid(), (int) dev->has_afbc, (unsigned) dev->debug);
++      if (fd >= 0) {
++         ssize_t w = write(fd, line, strlen(line));
++         (void) w;
++         close(fd);
++      }
++   }
++#endif
++
+    /* Bail early on unsupported hardware */
+    if (dev->model == NULL) {
+       debug_printf("panfrost: Unsupported model %X",
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -32,6 +32,11 @@
+  */
+ 
+ #include <fcntl.h>
++#ifdef __APPLE__
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#endif
+ #include <xf86drm.h>
+ #include "drm-uapi/drm_fourcc.h"
+ 
+@@ -874,6 +879,58 @@
+       so->constant_stencil = true;
+    }
+ 
++#ifdef __APPLE__
++   /* (gl1293, temporary diagnostics) which resource owns a large BO (the gl1292 fault was just past
++    * a 0x2a7000 BO labelled "Texture"): format, size, modifier (U-interleaved after noafbc, linear
++    * with PAN_MESA_DEBUG=linear), mip levels and GPU address.  Once per shape per process. */
++   if (so->image.layout.data_size >= 0x180000) {
++      static struct {
++         enum pipe_format fmt;
++         unsigned w, h, levels;
++         uint64_t mod;
++      } seen[64];
++      static unsigned nseen;
++      bool dup = false;
++
++      for (unsigned i = 0; i < nseen; i++) {
++         if (seen[i].fmt == so->base.format && seen[i].w == so->base.width0 &&
++             seen[i].h == so->base.height0 && seen[i].levels == so->base.last_level + 1 &&
++             seen[i].mod == so->image.layout.modifier) {
++            dup = true;
++            break;
++         }
++      }
++      if (!dup) {
++         char line[320];
++         int fd;
++
++         if (nseen < 64) {
++            seen[nseen].fmt = so->base.format;
++            seen[nseen].w = so->base.width0;
++            seen[nseen].h = so->base.height0;
++            seen[nseen].levels = so->base.last_level + 1;
++            seen[nseen].mod = so->image.layout.modifier;
++            nseen++;
++         }
++         snprintf(line, sizeof(line),
++                  "panbo: res pid %d %s(%u) %ux%u depth %u array %u levels %u samples %u bind %#x "
++                  "usage %#x mod %#llx size %#zx gpu %#llx\n",
++                  (int) getpid(), util_format_short_name(so->base.format),
++                  (unsigned) so->base.format, so->base.width0, so->base.height0,
++                  so->base.depth0, so->base.array_size, so->base.last_level + 1,
++                  so->base.nr_samples, so->base.bind, so->base.usage,
++                  (unsigned long long) so->image.layout.modifier, so->image.layout.data_size,
++                  (unsigned long long) so->bo->ptr.gpu);
++         fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++         if (fd >= 0) {
++            ssize_t w = write(fd, line, strlen(line));
++            (void) w;
++            close(fd);
++         }
++      }
++   }
++#endif
++
+    if (drm_is_afbc(so->image.layout.modifier)) {
+       if (panfrost_resource_init_afbc_headers(so)) {
+          FREE(so);
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -24,6 +24,12 @@
+  * SOFTWARE.
+  */
+ 
++#ifdef __APPLE__
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#endif
+ #include "gallium/auxiliary/util/u_blend.h"
+ #include "pipe/p_defines.h"
+ #include "pipe/p_state.h"
+@@ -260,6 +266,49 @@
+ #endif
+    }
+ 
++#ifdef __APPLE__
++   /* (gl1293, temporary diagnostics) sampler LOD range and mip filter: Metal's default
++    * lodMaxClamp is large, and a LOD above the texture's last level would read past its BO. */
++   {
++      static struct {
++         float min_lod, max_lod;
++         unsigned mip;
++      } seen[16];
++      static unsigned nseen;
++      bool dup = false;
++
++      for (unsigned i = 0; i < nseen; i++) {
++         if (seen[i].min_lod == cso->min_lod && seen[i].max_lod == cso->max_lod &&
++             seen[i].mip == cso->min_mip_filter) {
++            dup = true;
++            break;
++         }
++      }
++      if (!dup) {
++         char line[224];
++         int fd;
++
++         if (nseen < 16) {
++            seen[nseen].min_lod = cso->min_lod;
++            seen[nseen].max_lod = cso->max_lod;
++            seen[nseen].mip = cso->min_mip_filter;
++            nseen++;
++         }
++         snprintf(line, sizeof(line),
++                  "panbo: samp pid %d min_lod %g max_lod %g mip_filter %u min_img %u mag_img %u aniso %u\n",
++                  (int) getpid(), (double) cso->min_lod, (double) cso->max_lod,
++                  (unsigned) cso->min_mip_filter, (unsigned) cso->min_img_filter,
++                  (unsigned) cso->mag_img_filter, (unsigned) cso->max_anisotropy);
++         fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++         if (fd >= 0) {
++            ssize_t w = write(fd, line, strlen(line));
++            (void) w;
++            close(fd);
++         }
++      }
++   }
++#endif
++
+    return so;
+ }
+ 
+@@ -1653,6 +1702,56 @@
+       (is_buffer ? so->base.u.buf.size : 0) / util_format_get_blocksize(format);
+    buf_size = MIN2(buf_size, PAN_MAX_TEXEL_BUFFER_ELEMENTS);
+ 
++#ifdef __APPLE__
++   /* (gl1293, temporary diagnostics) the view of a large texture: which BO is sampled, its layout
++    * modifier and the level range that goes into the texture descriptor (levels-1 is its
++    * maximum_lod bounds check, pan_texture.c). */
++   if (so->texture_size >= 0x180000) {
++      static struct {
++         uint64_t gpu;
++         enum pipe_format fmt;
++         unsigned fl, ll;
++      } seen[32];
++      static unsigned nseen;
++      bool dup = false;
++
++      for (unsigned i = 0; i < nseen; i++) {
++         if (seen[i].gpu == so->texture_bo && seen[i].fmt == format &&
++             seen[i].fl == first_level && seen[i].ll == last_level) {
++            dup = true;
++            break;
++         }
++      }
++      if (!dup) {
++         char line[320];
++         int fd;
++
++         if (nseen < 32) {
++            seen[nseen].gpu = so->texture_bo;
++            seen[nseen].fmt = format;
++            seen[nseen].fl = first_level;
++            seen[nseen].ll = last_level;
++            nseen++;
++         }
++         snprintf(line, sizeof(line),
++                  "panbo: view pid %d %s gpu %#llx size %#zx mod %#llx %ux%u first_level %u "
++                  "last_level %u res_levels %u swizzle %u/%u/%u/%u\n",
++                  (int) getpid(), util_format_short_name(format),
++                  (unsigned long long) so->texture_bo, so->texture_size,
++                  (unsigned long long) so->modifier, texture->width0, texture->height0,
++                  first_level, last_level, texture->last_level + 1,
++                  so->base.swizzle_r, so->base.swizzle_g,
++                  so->base.swizzle_b, so->base.swizzle_a);
++         fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++         if (fd >= 0) {
++            ssize_t w = write(fd, line, strlen(line));
++            (void) w;
++            close(fd);
++         }
++      }
++   }
++#endif
++
+    if (so->base.target == PIPE_TEXTURE_3D) {
+       first_layer /= prsrc->image.layout.depth;
+       last_layer /= prsrc->image.layout.depth;
