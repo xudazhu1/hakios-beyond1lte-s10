@@ -1220,11 +1220,22 @@ struct gem_close { uint32_t handle, pad; };
 	 * every new frame even when CoreAnimation caches the MTLTexture. */
 	int _yuvRange;             /* -1: not a converted YUV copy; 0: 420f, 1: 420v */
 	uint32_t _yuvSeed;
+	/* (gl1237) Buffer-backed linear texture (newTextureWithDescriptor:offset:bytesPerRow:)
+	 * and CPU-memory-backed texture (newTextureWithBytesNoCopy:length:descriptor:deallocator:). */
+	id _backingBuffer;
+	NSUInteger _backingOffset;
+	NSUInteger _backingRowBytes;
+	void *_extBytes;
+	NSUInteger _extLength;
+	void (^_extDeallocator)(void *, NSUInteger);
 }
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
 - (BOOL)hakiosIsSurfaceCopy;
 - (void)hakiosMarkSurfaceDirty;
 - (void)hakiosSetYUVRange:(int)range seed:(uint32_t)seed;
+- (void)hakiosSetBackingBuffer:(id)buf offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
+- (void)hakiosSetExternalBytes:(void *)bytes length:(NSUInteger)len
+		   deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (void)hakiosRefreshYUVIfNeeded;
 - (unsigned)hakiosSurfaceID;
 - (void)hakiosSetSurfaceID:(unsigned)surface;
@@ -1286,11 +1297,17 @@ struct gem_close { uint32_t handle, pad; };
 	NSUInteger _length;
 	struct rwa_buffer *_mesa; /* set instead when the memory came from Mesa */
 	int _responsibleProcess;  /* what <MTLResourceSPI> calls the owner, for accounting */
+	/* (gl1237) External CPU memory for newBufferWithBytesNoCopy:length:options:deallocator: */
+	void *_extBytes;
+	void (^_extDeallocator)(void *, NSUInteger);
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 /* (gl1191) the blit encoder copies buffers through the same mapping the CPU sees. */
 - (void *)hakiosContents;
 - (NSUInteger)hakiosLength;
+- (void)hakiosSetExternalBytes:(void *)bytes
+		   deallocator:(void (^)(void *, NSUInteger))deallocator;
+- (void)hakiosSyncExternalBytes;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
@@ -3430,15 +3447,48 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes;
-	(void)length;
-	(void)descriptor;
-	(void)deallocator;
-	RW_ONCE("hakiosmetal: a texture over the caller's own memory was asked for, and the "
-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
-		"instead would be worse than nil: the caller writes to its pages and expects the "
-		"texture to follow\n");
-	return nil;
+	AP_TIME_DECL_CREATE();
+	char why[256] = { 0 };
+
+	AP_TIME_START_CREATE();
+	if (bytes == NULL || length == 0 || descriptor == nil || _mesa == NULL ||
+	    mesa.texture_create == NULL || mesa.texture_write == NULL) {
+		return nil;
+	}
+	struct rwa_texture_shape shape = {
+		.pixel_format = (unsigned)[descriptor pixelFormat],
+		.type = (unsigned)[descriptor textureType],
+		.width = (unsigned)[descriptor width],
+		.height = (unsigned)[descriptor height],
+		.depth = (unsigned)[descriptor depth],
+		.array_length = (unsigned)[descriptor arrayLength],
+		.mip_levels = (unsigned)[descriptor mipmapLevelCount],
+		.sample_count = (unsigned)[descriptor sampleCount],
+		.usage = (unsigned)[descriptor usage],
+	};
+	static unsigned nocopy_tex_log;
+	if (nocopy_tex_log++ < 5) {
+		rw_print("newTextureWithBytesNoCopy: fmt %u %ux%u len %lu\n",
+			 shape.pixel_format, shape.width, shape.height, (unsigned long)length);
+	}
+	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+	if (texture == NULL) {
+		rw_print("newTextureWithBytesNoCopy create failed: %s\n", why);
+		return nil;
+	}
+	unsigned origin[3] = { 0, 0, 0 };
+	unsigned size[3] = { shape.width, shape.height ? shape.height : 1, 1 };
+	if (mesa.texture_write(texture, 0, 0, origin, size, bytes, 0, why, sizeof(why)) != 0) {
+		rw_print("newTextureWithBytesNoCopy write failed: %s\n", why);
+		mesa.texture_destroy(texture);
+		return nil;
+	}
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
+								   texture:texture
+								     shape:&shape];
+	[made hakiosSetExternalBytes:bytes length:length deallocator:deallocator];
+	AP_TIME_STOP_CREATE();
+	return made;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -4386,8 +4436,23 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes; (void)length; (void)options; (void)deallocator;
-	return nil;   /* wrapping the caller's own pages needs the kernel to map them: not yet */
+	if (bytes == NULL || length == 0) {
+		return nil;
+	}
+	static unsigned nocopy_buf_log;
+	if (nocopy_buf_log++ < 5) {
+		rw_print("newBufferWithBytesNoCopy: bytes %p len %lu opts %#lx\n",
+			 bytes, (unsigned long)length, (unsigned long)options);
+	}
+	HakiosMetalBuffer *buffer = [self newBufferWithLength:length options:options];
+	if (buffer == nil) {
+		return nil;
+	}
+	if ([buffer contents] != NULL) {
+		memcpy([buffer contents], bytes, length);
+	}
+	[buffer hakiosSetExternalBytes:bytes deallocator:deallocator];
+	return buffer;
 }
 - (id)newIndirectCommandBufferWithDescriptor:(id)d
 			      maxCommandCount:(NSUInteger)count
@@ -4723,12 +4788,32 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void *)hakiosContents
 {
-	return _contents;
+	return _extBytes != NULL ? _extBytes : _contents;
 }
 
 - (NSUInteger)hakiosLength
 {
 	return _length;
+}
+
+- (void)hakiosSetExternalBytes:(void *)bytes
+		   deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+	_extBytes = bytes;
+	if (_extDeallocator != NULL) {
+		[_extDeallocator release];
+		_extDeallocator = NULL;
+	}
+	if (deallocator != NULL) {
+		_extDeallocator = [deallocator copy];
+	}
+}
+
+- (void)hakiosSyncExternalBytes
+{
+	if (_extBytes != NULL && _contents != NULL && _length > 0) {
+		memcpy(_contents, _extBytes, _length);
+	}
 }
 
 - (void)dealloc
@@ -4737,26 +4822,35 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	AP_TIME_START_DESTROY();
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
-		AP_TIME_STOP_DESTROY();
-		[super dealloc];
-		return;
-	}
-	if (_contents != NULL) {
-		IOConnectUnmapMemory64(_gpu, _handle, mach_task_self(),
-				       (mach_vm_address_t)(uintptr_t)_contents);
-	}
-	if (_handle != 0) {
-		struct gem_close request = { .handle = _handle, .pad = 0 };
-		size_t size = sizeof(request);
+		_mesa = NULL;
+	} else {
+		if (_contents != NULL) {
+			IOConnectUnmapMemory64(_gpu, _handle, mach_task_self(),
+					       (mach_vm_address_t)(uintptr_t)_contents);
+		}
+		if (_handle != 0) {
+			struct gem_close request = { .handle = _handle, .pad = 0 };
+			size_t size = sizeof(request);
 
-		IOConnectCallStructMethod(_gpu, kDrmGemClose, &request, sizeof(request), &request,
-					  &size);
+			IOConnectCallStructMethod(_gpu, kDrmGemClose, &request, sizeof(request), &request,
+						  &size);
+		}
+	}
+	if (_extDeallocator != NULL) {
+		void (^d)(void *, NSUInteger) = _extDeallocator;
+		void *eb = _extBytes;
+		NSUInteger el = _length;
+
+		_extDeallocator = NULL;
+		_extBytes = NULL;
+		d(eb, el);
+		[d release];
 	}
 	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
-- (void *)contents          { return _contents; }
+- (void *)contents          { return _extBytes != NULL ? _extBytes : _contents; }
 - (NSUInteger)length        { return _length; }
 - (id)device                { return _owner; }
 - (uint64_t)gpuAddress      { return _iova; }
@@ -4836,11 +4930,61 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
 		   bytesPerRow:(NSUInteger)bytesPerRow
 {
-	(void)descriptor; (void)offset; (void)bytesPerRow;
-	RW_ONCE("hakiosmetal: a texture over a buffer was asked for; the contract lays a texture "
-		"over an IOSurface and over memory of its own, but not over a buffer this driver "
-		"already holds\n");
-	return nil;
+	AP_TIME_DECL_CREATE();
+	char why[256] = { 0 };
+	const uint8_t *src = (const uint8_t *)[self contents];
+
+	AP_TIME_START_CREATE();
+	if (descriptor == nil || _owner == nil || [_owner mesaDevice] == NULL ||
+	    src == NULL || offset >= _length ||
+	    mesa.texture_create == NULL || mesa.texture_write == NULL) {
+		return nil;
+	}
+	MTLTextureDescriptor *d = (MTLTextureDescriptor *)descriptor;
+	struct rwa_texture_shape shape = {
+		.pixel_format = (unsigned)[d pixelFormat],
+		.type = (unsigned)[d textureType],
+		.width = (unsigned)[d width],
+		.height = (unsigned)[d height],
+		.depth = (unsigned)[d depth],
+		.array_length = (unsigned)[d arrayLength],
+		.mip_levels = (unsigned)[d mipmapLevelCount],
+		.sample_count = (unsigned)[d sampleCount],
+		.usage = (unsigned)[d usage],
+	};
+	static unsigned buf_tex_log;
+	if (buf_tex_log++ < 5) {
+		rw_print("buffer->newTexture: fmt %u %ux%u off %lu row %lu bufLen %lu\n",
+			 shape.pixel_format, shape.width, shape.height,
+			 (unsigned long)offset, (unsigned long)bytesPerRow,
+			 (unsigned long)_length);
+	}
+	struct rwa_texture *texture = mesa.texture_create([_owner mesaDevice], &shape, why, sizeof(why));
+	if (texture == NULL) {
+		rw_print("buffer->newTexture create failed: %s\n", why);
+		return nil;
+	}
+	unsigned origin[3] = { 0, 0, 0 };
+	unsigned size[3] = { shape.width, shape.height ? shape.height : 1, 1 };
+	if (bytesPerRow > 0 && size[1] > 1 &&
+	    offset + (size_t)(size[1] - 1) * (size_t)bytesPerRow >= _length) {
+		rw_print("buffer->newTexture out of range: off %lu row %lu h %u len %lu\n",
+			 (unsigned long)offset, (unsigned long)bytesPerRow, size[1],
+			 (unsigned long)_length);
+		mesa.texture_destroy(texture);
+		return nil;
+	}
+	if (mesa.texture_write(texture, 0, 0, origin, size, src + offset, bytesPerRow, why, sizeof(why)) != 0) {
+		rw_print("buffer->newTexture write failed: %s\n", why);
+		mesa.texture_destroy(texture);
+		return nil;
+	}
+	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner
+								   texture:texture
+								     shape:&shape];
+	[made hakiosSetBackingBuffer:self offset:offset bytesPerRow:bytesPerRow];
+	AP_TIME_STOP_CREATE();
+	return made;
 }
 
 - (id)newLinearTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
@@ -4884,12 +5028,56 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	_yuvRange = range;
 	_yuvSeed = seed;
 }
+- (void)hakiosSetBackingBuffer:(id)buf offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row
+{
+	if (_backingBuffer != buf) {
+		[_backingBuffer release];
+		_backingBuffer = [buf retain];
+	}
+	_backingOffset = offset;
+	_backingRowBytes = row;
+}
+
+- (void)hakiosSetExternalBytes:(void *)bytes length:(NSUInteger)len
+		   deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+	_extBytes = bytes;
+	_extLength = len;
+	if (_extDeallocator != NULL) {
+		[_extDeallocator release];
+		_extDeallocator = NULL;
+	}
+	if (deallocator != NULL) {
+		_extDeallocator = [deallocator copy];
+	}
+}
+
 - (void)hakiosRefreshYUVIfNeeded
 {
 	static uint32_t (*get_seed)(void *);
 	uint32_t now_seed;
 	char why[128] = { 0 };
 
+	if (_backingBuffer != nil && _texture != NULL && mesa.texture_write != NULL) {
+		const uint8_t *src = (const uint8_t *)[_backingBuffer contents];
+		NSUInteger blen = [_backingBuffer length];
+		unsigned origin[3] = { 0, 0, 0 };
+		unsigned size[3] = { _shape.width, _shape.height ? _shape.height : 1, 1 };
+
+		if (src != NULL && _backingOffset < blen &&
+		    (_backingRowBytes == 0 || size[1] <= 1 ||
+		     _backingOffset + (size_t)(size[1] - 1) * (size_t)_backingRowBytes < blen)) {
+			(void)mesa.texture_write(_texture, 0, 0, origin, size,
+						 src + _backingOffset, _backingRowBytes,
+						 why, sizeof(why));
+		}
+	}
+	if (_extBytes != NULL && _texture != NULL && mesa.texture_write != NULL) {
+		unsigned origin[3] = { 0, 0, 0 };
+		unsigned size[3] = { _shape.width, _shape.height ? _shape.height : 1, 1 };
+
+		(void)mesa.texture_write(_texture, 0, 0, origin, size, _extBytes, 0, why, sizeof(why));
+	}
 	if (_yuvRange < 0 || _surface == NULL || _texture == NULL)
 		return;
 	if (get_seed == NULL)
@@ -4954,8 +5142,22 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		_surface = NULL;
 		_yuvRange = -1;
 	}
+	if (_backingBuffer != nil) {
+		[_backingBuffer release];
+		_backingBuffer = nil;
+	}
 	if (_texture != NULL) {
 		mesa.texture_destroy(_texture);
+	}
+	if (_extDeallocator != NULL) {
+		void (^d)(void *, NSUInteger) = _extDeallocator;
+		void *eb = _extBytes;
+		NSUInteger el = _extLength;
+
+		_extDeallocator = NULL;
+		_extBytes = NULL;
+		d(eb, el);
+		[d release];
 	}
 	AP_TIME_STOP_DESTROY();
 	[super dealloc];
@@ -4978,9 +5180,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)parentTexture                { return nil; }
 - (NSUInteger)parentRelativeLevel  { return 0; }
 - (NSUInteger)parentRelativeSlice  { return 0; }
-- (id)buffer                       { return nil; }
-- (NSUInteger)bufferOffset         { return 0; }
-- (NSUInteger)bufferBytesPerRow    { return 0; }
+- (id)buffer                       { return _backingBuffer; }
+- (NSUInteger)bufferOffset         { return _backingOffset; }
+- (NSUInteger)bufferBytesPerRow    { return _backingRowBytes; }
 - (id)iosurface                    { return _surface; }
 - (NSUInteger)iosurfacePlane       { return _surfacePlane; }
 /* MTLStorageModeShared, except for a multisample texture, which Metal does not allow to be
@@ -6255,6 +6457,7 @@ enum {
 		struct rwa_buffer_bind table[RW_MAX_BUFFERS] = { { NULL, 0 } };
 
 		for (unsigned i = 0; i < work->count; i++) {
+			[work->buffers[i] hakiosSyncExternalBytes];
 			buffers[i] = [work->buffers[i] mesaBuffer];
 			table[i].buffer = buffers[i];
 			table[i].offset = work->bufferOffsets[i];
@@ -6705,6 +6908,7 @@ done:
 		 * block). The library takes it from here and judges it there, where the
 		 * shader's own address space is in hand; a stream's offset is the stream
 		 * array's below and an index is never both. */
+		[work->vertexBuffers[i] hakiosSyncExternalBytes];
 		if (!(stream_mask & (1u << i))) {
 			vertex_table[i].buffer = [work->vertexBuffers[i] mesaBuffer];
 			vertex_table[i].offset = work->vertexBufferOffsets[i];
@@ -6733,6 +6937,7 @@ done:
 		return NO;
 	}
 	for (unsigned i = 0; i < work->count; i++) {
+		[work->buffers[i] hakiosSyncExternalBytes];
 		fragment_buffers[i] = [work->buffers[i] mesaBuffer];
 		fragment_table[i].buffer = fragment_buffers[i];
 		fragment_table[i].offset = work->bufferOffsets[i];
