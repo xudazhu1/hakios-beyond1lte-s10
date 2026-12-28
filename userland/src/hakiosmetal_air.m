@@ -542,6 +542,39 @@ rw_print(const char *fmt, ...)
 	}
 }
 
+/* (gl1263) temporary: print a fragment buffer's bound block as floats at an extra offset
+ * (the UBO field the shader reads) for the map-layer colour diagnostic. */
+static void
+rw_vk_show_floats(const char *what, const char *frag, unsigned seq, id buf,
+                  size_t off, size_t add, unsigned n)
+{
+	const uint32_t *p;
+	unsigned long len;
+	char bits[192];
+	unsigned o = 0;
+
+	if (buf == nil) {
+		rw_print("vkcolor #%u %s %s=nil\n", seq, frag, what);
+		return;
+	}
+	p = (const uint32_t *)[buf contents];
+	len = (unsigned long)[buf length];
+	if (p == NULL || (off & 3) != 0 || off + add + (size_t) n * 4 > len) {
+		rw_print("vkcolor #%u %s %s=out(len=%lu off=%zu add=%zu)\n",
+		         seq, frag, what, len, off, add);
+		return;
+	}
+	bits[0] = '\0';
+	for (unsigned i = 0; i < n; i++) {
+		float f;
+		uint32_t u = p[(off + add) / 4 + i];
+
+		memcpy(&f, &u, 4);
+		o += snprintf(bits + o, sizeof(bits) - o, "%s%.4g", i ? "," : "", (double)f);
+	}
+	rw_print("vkcolor #%u %s %s=(%s)\n", seq, frag, what, bits);
+}
+
 /* (hakios, air drill, gl1123/gl1124) Where the render thread's other milliseconds go: the Metal
  * plugin's own entry points, timed once a second when RWA_TIME is set (mtl_time=1). */
 struct air_plugin_stat {
@@ -1827,6 +1860,9 @@ struct gem_close { uint32_t handle, pad; };
 	BOOL hasScissor;
 	/* (gl1191) a blit operation recorded between draws, run at commit in order */
 	BOOL isBlit;
+	/* (gl1263) an MSAA resolve recorded at endEncoding, run at commit in order AFTER the
+	 * pass's draws (it used to run immediately at encode time, before any draw had run) */
+	BOOL isResolve;
 	unsigned blitOp;
 	id blitA, blitB;
 	NSUInteger blitSrcSlice, blitSrcLevel, blitDstSlice, blitDstLevel;
@@ -7353,7 +7389,15 @@ enum {
 				[run addObject:w];
 		}
 	}
+	id vk_last_resolve = nil;
+
 	for (HakiosMetalWork *work in run) {
+		if (work->isResolve) {
+			if (work->blitA != nil)
+				vk_last_resolve = work->blitA;
+			[self runResolveWork:work];
+			continue;
+		}
 		if (work->isBlit) {
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
@@ -7529,6 +7573,50 @@ enum {
 				last_finish = now;
 				finish_ns = 0;
 				finish_count = 0;
+			}
+		}
+	}
+	/* (gl1263) temporary: sample pixels of the last resolve destination after this
+	 * command buffer has run, to see what the fixed resolve order puts on screen. */
+	if (vk_last_resolve != nil &&
+	    [vk_last_resolve isKindOfClass:[HakiosMetalTexture class]] &&
+	    mesa.texture_read != NULL) {
+		static unsigned vkframe_notes;
+
+		if (vkframe_notes < 6) {
+			HakiosMetalTexture *tx = (HakiosMetalTexture *) vk_last_resolve;
+			unsigned tw = (unsigned)[tx width], th = (unsigned)[tx height];
+
+			if (tw >= 1000 && th >= 1000) {
+				unsigned pts[5][2];
+				unsigned pi;
+
+				vkframe_notes++;
+				pts[0][0] = tw / 2; pts[0][1] = th / 2;
+				pts[1][0] = tw / 4; pts[1][1] = th / 4;
+				pts[2][0] = tw * 3 / 4; pts[2][1] = th / 4;
+				pts[3][0] = tw / 4; pts[3][1] = th * 3 / 4;
+				pts[4][0] = tw * 3 / 4; pts[4][1] = th * 3 / 4;
+				rw_print("vkframe #%u: resolve target sid=%u fmt=%lu %ux%u",
+				         vkframe_notes,
+				         [(HakiosMetalTexture *) tx hakiosSurfaceID],
+				         (unsigned long)[tx pixelFormat], tw, th);
+				for (pi = 0; pi < 5; pi++) {
+					unsigned char px[4] = { 0, 0, 0, 0 };
+					unsigned org[3] = { pts[pi][0], pts[pi][1], 0 };
+					unsigned sz[3] = { 1, 1, 1 };
+					char rwhy[96] = { 0 };
+
+					if (mesa.texture_read([tx mesaTexture], 0, 0, org, sz,
+					                      px, 0, rwhy, sizeof(rwhy)) == 0)
+						rw_print(" (%u,%u)bgra=%u,%u,%u,%u",
+						         pts[pi][0], pts[pi][1],
+						         px[0], px[1], px[2], px[3]);
+					else
+						rw_print(" (%u,%u)=fail(%s)",
+						         pts[pi][0], pts[pi][1], rwhy);
+				}
+				rw_print("\n");
 			}
 		}
 	}
@@ -7744,6 +7832,29 @@ done:
 		air_plugin_add(&ap_commit, air_plugin_ns(&pt_commit0, &pt1));
 		air_plugin_tick();
 	}
+}
+
+/* (gl1263) run one recorded MSAA resolve at commit, in order AFTER the draws of its pass. */
+- (void)runResolveWork:(HakiosMetalWork *)w
+{
+	HakiosMetalTexture *dst = (HakiosMetalTexture *) w->blitA;
+	HakiosMetalTexture *src = (HakiosMetalTexture *) w->blitB;
+	char why[256] = { 0 };
+
+	if (dst == nil || src == nil ||
+	    ![dst isKindOfClass:[HakiosMetalTexture class]] ||
+	    ![src isKindOfClass:[HakiosMetalTexture class]]) {
+		rw_print("a recorded resolve had a source or destination that is not a "
+		         "texture of this driver\n");
+		return;
+	}
+	if (mesa.texture_resolve == NULL) {
+		RW_ONCE("this library has no rwa_texture_resolve, so a multisample pass "
+			"cannot be resolved\n");
+		return;
+	}
+	if (mesa.texture_resolve([dst mesaTexture], [src mesaTexture], why, sizeof(why)) != 0)
+		rw_print("the resolve of colour attachment was refused: %s\n", why);
 }
 
 /* (gl1191) run one recorded blit operation at commit, in order with the draws. */
@@ -9432,7 +9543,7 @@ done:
 	{
 		const char *dfrag = [_pipeline fragmentName];
 		static unsigned vk_seq;
-		static char vk_names[24][48];
+		static char vk_names[24][64];
 		static unsigned vk_hits[24], vk_name_count;
 		static unsigned vk_seq_notes;
 
@@ -9572,6 +9683,110 @@ done:
 						else
 							rw_print("vkdraw #%u.%u ftex[%u] px=fail(%s)\n",
 							         vk_seq, hit, i, twhy);
+					}
+				}
+			}
+			/* (gl1263) map-layer colours at the offsets their shaders read */
+			if (strcmp(dfrag, "Clear::clear_fragment") == 0 ||
+			    strcmp(dfrag, "Grid::grid_fragment") == 0 ||
+			    strcmp(dfrag, "PolygonFill::polygonFill_fragment") == 0 ||
+			    strcmp(dfrag, "PolygonSolidFill::polygonSolidFill_fragment") == 0 ||
+			    strcmp(dfrag, "SolidRibbon::solidRibbon_fragment") == 0 ||
+			    strstr(dfrag, "ground_fragment") != NULL) {
+				static unsigned color_notes[6];
+
+				if (strcmp(dfrag, "Clear::clear_fragment") == 0 &&
+				    color_notes[0] < 60) {
+					color_notes[0]++;
+					rw_vk_show_floats("clear", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0, 4);
+				} else if (strcmp(dfrag, "Grid::grid_fragment") == 0 &&
+				           color_notes[1] < 12) {
+					color_notes[1]++;
+					rw_vk_show_floats("style", dfrag, vk_seq,
+					                  _fragmentBufferCount > 1 ?
+					                  _fragmentBuffers[1] : nil,
+					                  _fragmentBufferCount > 1 ?
+					                  (size_t)_fragmentBufferOffsets[1] : 0,
+					                  0, 4);
+					rw_vk_show_floats("gridViewColor", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0x40, 4);
+				} else if (strcmp(dfrag, "PolygonFill::polygonFill_fragment") == 0 &&
+				           color_notes[2] < 24) {
+					color_notes[2]++;
+					rw_vk_show_floats("fill", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0x40, 4);
+				} else if (strcmp(dfrag, "PolygonSolidFill::polygonSolidFill_fragment") == 0 &&
+				           color_notes[3] < 16) {
+					color_notes[3]++;
+					rw_vk_show_floats("solidFill", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0, 4);
+				} else if (strcmp(dfrag, "SolidRibbon::solidRibbon_fragment") == 0 &&
+				           color_notes[4] < 8) {
+					color_notes[4]++;
+					rw_vk_show_floats("style", dfrag, vk_seq,
+					                  _fragmentBufferCount > 0 ?
+					                  _fragmentBuffers[0] : nil,
+					                  _fragmentBufferCount > 0 ?
+					                  (size_t)_fragmentBufferOffsets[0] : 0,
+					                  0, 4);
+				} else if (strstr(dfrag, "ground_fragment") != NULL &&
+				           color_notes[5] < 4) {
+					color_notes[5]++;
+					if (_vertexTextureCount > 0 && _vertexTextures[0] != nil &&
+					    [_vertexTextures[0] isKindOfClass:[HakiosMetalTexture class]] &&
+					    mesa.texture_read != NULL &&
+					    [_vertexTextures[0] width] <= 16 &&
+					    [_vertexTextures[0] height] <= 16) {
+						unsigned vw = (unsigned)[_vertexTextures[0] width];
+						unsigned vh = (unsigned)[_vertexTextures[0] height];
+						unsigned char *pt = malloc((size_t)vw * vh * 4);
+						char tw[128] = { 0 };
+
+						if (pt != NULL && mesa.texture_read(
+						        [(HakiosMetalTexture *) _vertexTextures[0] mesaTexture],
+						        0, 0, (unsigned[3]){ 0, 0, 0 },
+						        (unsigned[3]){ vw, vh, 1 }, pt, 0, tw,
+						        sizeof(tw)) == 0) {
+							unsigned long long s[4] = { 0, 0, 0, 0 };
+							unsigned long n = (unsigned long)vw * vh;
+
+							for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
+								s[0] += pt[i];
+								s[1] += pt[i + 1];
+								s[2] += pt[i + 2];
+								s[3] += pt[i + 3];
+							}
+							rw_print("vkcolor #%u %s vtex0 %ux%u mean rgba="
+							         "%llu,%llu,%llu,%llu p0=%u,%u,%u,%u "
+							         "p1=%u,%u,%u,%u\n",
+							         vk_seq, dfrag, vw, vh, s[0] / n, s[1] / n,
+							         s[2] / n, s[3] / n, pt[0], pt[1], pt[2],
+							         pt[3], vw * vh > 1 ? pt[4] : 0,
+							         vw * vh > 1 ? pt[5] : 0,
+							         vw * vh > 1 ? pt[6] : 0,
+							         vw * vh > 1 ? pt[7] : 0);
+						} else if (pt != NULL) {
+							rw_print("vkcolor #%u %s vtex0 read failed: %s\n",
+							         vk_seq, dfrag, tw);
+						}
+						free(pt);
 					}
 				}
 			}
@@ -10625,24 +10840,67 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 			         _spentDepth ? "yes" : "no", sid, w, h);
 		}
 	}
-	/* (hakios, metal 170) the resolves this pass asked for, before the encoder gives the
-	 * command buffer back. Each is a blit queued after the pass's own draws, so the order
-	 * inside the buffer is the order Metal means. */
-	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
-		char why[256] = { 0 };
+	/* (gl1263) temporary: every pass and its targets, so the layer order and which
+	 * texture each pass resolves into are visible in the log. */
+	{
+		static unsigned vk_pass_notes;
+		unsigned w = 0, h = 0, sid = 0, cfmt = 0;
+		unsigned rw = 0, rh = 0, rsid = 0, rfmt = 0;
 
-		if (_resolve[i] == nil || ![_color[i] isKindOfClass:[HakiosMetalTexture class]])
+		if (_colorCount > 0 &&
+		    [_color[0] isKindOfClass:[HakiosMetalTexture class]]) {
+			id c0 = _color[0];
+
+			sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
+			cfmt = (unsigned)[c0 pixelFormat];
+			w = (unsigned)[c0 width];
+			h = (unsigned)[c0 height];
+		}
+		if (_colorCount > 0 && _resolve[0] != nil &&
+		    [_resolve[0] isKindOfClass:[HakiosMetalTexture class]]) {
+			id r0 = _resolve[0];
+
+			rsid = [(HakiosMetalTexture *) r0 hakiosSurfaceID];
+			rfmt = (unsigned)[r0 pixelFormat];
+			rw = (unsigned)[r0 width];
+			rh = (unsigned)[r0 height];
+		}
+		if (vk_pass_notes < 60 && (w >= 1000 || rw >= 1000)) {
+			vk_pass_notes++;
+			rw_print("vkpass #%u: draws=%u color=%u c0 sid=%u fmt=%u %ux%u "
+			         "load0=%u clear=(%g,%g,%g,%g) resolve=%s sid=%u fmt=%u %ux%u\n",
+			         vk_pass_notes, _passDraws, (unsigned)_colorCount, sid, cfmt,
+			         w, h, _colorCount > 0 ? _attachLoad[0] : 0,
+			         _colorCount > 0 ? _attachClear[0][0] : 0.0,
+			         _colorCount > 0 ? _attachClear[0][1] : 0.0,
+			         _colorCount > 0 ? _attachClear[0][2] : 0.0,
+			         _colorCount > 0 ? _attachClear[0][3] : 0.0,
+			         _resolve[0] == nil ? "no" : "yes", rsid, rfmt, rw, rh);
+		}
+	}
+	/* (gl1263) THE RESOLVES ARE RECORDED, NOT RUN HERE. A draw is only recorded into
+	 * the command buffer's _work during encoding and runs at -commit, so calling
+	 * rwa_texture_resolve here (as this did until gl1262) resolved the multisample
+	 * texture BEFORE any of the pass's draws had run -- every VectorKit pass got the
+	 * stale previous content. Queue the resolve as a work item after the draws it
+	 * belongs to, so commit runs draws then resolve in recording order. */
+	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
+		HakiosMetalWork *w;
+
+		if (_resolve[i] == nil ||
+		    ![_color[i] isKindOfClass:[HakiosMetalTexture class]])
 			continue;
 		if (mesa.texture_resolve == NULL) {
 			RW_ONCE("this library has no rwa_texture_resolve, so a multisample pass "
 				"cannot be resolved\n");
 			break;
 		}
-		if (mesa.texture_resolve([(HakiosMetalTexture *) _resolve[i] mesaTexture],
-					 [(HakiosMetalTexture *) _color[i] mesaTexture], why,
-					 sizeof(why)) != 0) {
-			rw_print("the resolve of colour attachment %u was refused: %s\n", i, why);
-		}
+		w = [[HakiosMetalWork alloc] init];
+		w->isResolve = YES;
+		w->blitA = _resolve[i];
+		w->blitB = _color[i];
+		[_commandBuffer recordWork:w];
+		[w release];
 	}
 	[super endEncoding];
 }
