@@ -1017,16 +1017,17 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 					continue;
 				}
 				/*
-				 * (gl1284) A surface the controller scans out is waited for too (panelRead, bounded to two
-				 * refreshes: if CoreAnimation draws the same surface again with no flip to take it off the
-				 * panel, the GPU is let go rather than held forever). displayRead keeps its 500 ms bound.
+				 * (gl1284, gl1285) A surface the controller scans out is waited for too (panelRead, raised by
+				 * scanTaken() only while the surface is the one being scanned, bounded to 20 ms: if
+				 * CoreAnimation draws the same surface again with no flip to take it off the panel, the GPU
+				 * is let go rather than held forever). displayRead keeps its 500 ms bound.
 				 */
 				if (!onDisplay && onPanel) {
 					if (panelStart != 0) {
 						uint64_t panelNs;
 
 						absolutetime_to_nanoseconds(mach_absolute_time() - panelStart, &panelNs);
-						if (panelNs >= 34ull * NSEC_PER_MSEC) {
+						if (panelNs >= 20ull * NSEC_PER_MSEC) {
 							continue;
 						}
 					}
