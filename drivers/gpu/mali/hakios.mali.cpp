@@ -50,6 +50,9 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void hakios_keep(const char * format, ...) __printflike(1, 2);
+/* (gl1272) the serial-log interface (sys/hakios.log.h: say is hakios_say); printf here does not reach the
+ * serial console, which is why gl1271's mali perf lines never appeared in the log. */
+extern "C" int hakios_say(const char * format, ...) __printflike(1, 2);
 
 extern "C" {
 /* drivers/gpu/mali/hakios.mali.c (declared in bsd/sys/hakios.input.h, which is not seen from here) */
@@ -478,7 +481,7 @@ HakiosMaliUserClient::perfMaybePrint(void)
 	}
 	ms = mali_ns_between(fPerfAt, now) / 1000000;
 	if (fPerfSubmits != 0 || fPerfCreates != 0 || fPerfCloses != 0) {
-		printf("mali perf: client %u: %llu ms; submit n=%u total=%llu us copyin=%llu displaywait=%llu "
+		hakios_say("mali perf: client %u: %llu ms; submit n=%u total=%llu us copyin=%llu displaywait=%llu "
 		    "flush=%llu us (%llu surfaces %llu MB) cached=%llu enqueue=%llu tail=%llu written=%llu; "
 		    "create n=%u %llu us %llu MB; close n=%u %llu us (wait %llu us)\n",
 		    fOwner, (unsigned long long)ms,

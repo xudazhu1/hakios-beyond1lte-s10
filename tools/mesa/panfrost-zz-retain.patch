@@ -1,8 +1,8 @@
-panfrost: keep idle BOs in the cache for 30 s within a 64 MB budget
+panfrost: keep idle BOs in the cache for 30 s within a 256 MB budget
 
 Upstream drops cached BOs after 2 s; CoreAnimation's offscreen targets are
 made in bursts and live 1-4 s, so the cache is empty when the next burst
-arrives. Keep them for 30 s, bounded to 64 MB (oldest evicted first).
+arrives. Keep them for 30 s, bounded to 256 MB (oldest evicted first).
 
 --- a/src/gallium/drivers/panfrost/pan_bo.c
 +++ b/src/gallium/drivers/panfrost/pan_bo.c
@@ -12,11 +12,11 @@ arrives. Keep them for 30 s, bounded to 64 MB (oldest evicted first).
  #include "util/u_inlines.h"
  #include "util/u_math.h"
  
-+/* Keep idle BOs for 30 s within a 64 MB budget (upstream drops after 2 s,
++/* Keep idle BOs for 30 s within a 256 MB budget (upstream drops after 2 s,
 + * unbounded). CoreAnimation's offscreen targets are made in bursts and live
 + * 1-4 s, so upstream's 2 s timeout empties the cache between bursts. */
 +#define PAN_BO_CACHE_IDLE_SECONDS 30
-+#define PAN_BO_CACHE_BUDGET (64ull << 20)
++#define PAN_BO_CACHE_BUDGET (256ull << 20)
 +
  /* This file implements a userspace BO cache. Allocating and freeing
   * GPU-visible buffers is very expensive, and even the extra kernel roundtrips

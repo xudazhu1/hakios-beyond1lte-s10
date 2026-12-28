@@ -3143,6 +3143,15 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	if (getenv("HMC") == NULL)
 		setenv("HMC", "1", 1);
 
+	/* (gl1272, temporary diagnostics) let Mesa's temporary BO/flush timers print for the two
+	 * programs whose frame rate is being brought to 60 (see panfrost-zzz-gl1272.patch). */
+	{
+		const char *prog = getprogname();
+
+		if (prog != NULL && (strcmp(prog, "MobileSlideShow") == 0 || strcmp(prog, "Maps") == 0))
+			setenv("PAN_PERF", "1", 1);
+	}
+
 	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
 	if (scion_boot_arg_set("mtl_solid"))
 		setenv("RWA_SOLID", "1", 1);

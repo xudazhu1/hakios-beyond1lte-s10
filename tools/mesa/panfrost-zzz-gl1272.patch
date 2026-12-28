@@ -1,0 +1,274 @@
+panfrost: (gl1272) raise the BO cache to 256 MB and keep looking past a busy BO;
+temporary per-2s timings for BO alloc/free and the flush submit path in
+MobileSlideShow/Maps (PAN_PERF=1 set by the Metal plug-in)
+
+A 4x MSAA 1125x2436 render target is about 42 MB. With the 64 MB budget one
+such BO in the cache was evicted by the next frame's allocation, so the next
+frame missed the cache and allocated/freed 42 MB again; and the fetch stopped
+at the first busy BO in the bucket. 256 MB lets several 42 MB BOs take turns.
+
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -49,6 +49,103 @@
+ #define PAN_BO_CACHE_IDLE_SECONDS 30
+ #define PAN_BO_CACHE_BUDGET (256ull << 20)
+ 
++/* (gl1272, temporary diagnostics) Per-2-second timings for MobileSlideShow/Maps
++ * (PAN_PERF=1 set by the Metal plug-in for those two programs): where the BO
++ * create/destroy time and the flush submit time go. Remove once the frame rate
++ * work is done. Slots: 0 fetch, 1 alloc, 2 free, 3 put, 4 evict, 5 unref,
++ * 6 create, 7 mmap, 8 munmap, 9 flush_all_batches, 10 batch_submit, 11 ioctl.
++ */
++#include <time.h>
++
++uint64_t
++panpf_now_ns(void)
++{
++   struct timespec ts;
++
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++int
++panpf_target_on(void)
++{
++   static int on = -1;
++
++   if (on < 0) {
++      on = getenv("PAN_PERF") != NULL;
++   }
++   return on;
++}
++
++static uint64_t panpf_at;
++static unsigned panpf_calls[12];
++static uint64_t panpf_ns[12];
++
++static void
++panpf_maybe_report(void)
++{
++   uint64_t now = panpf_now_ns(), ms;
++
++   if (panpf_at == 0) {
++      panpf_at = now;
++      return;
++   }
++   if (now - panpf_at < 2000000000ull) {
++      return;
++   }
++   ms = (now - panpf_at) / 1000000;
++   fprintf(stderr,
++      "panboperf: %llu ms; fetch %u/%llu us alloc %u/%llu us free %u/%llu us put %u/%llu us "
++      "evict %u/%llu us unref %u/%llu us create %u/%llu us mmap %u/%llu us munmap %u/%llu us "
++      "flush %u/%llu us batch %u/%llu us ioctl %u/%llu us\n",
++      (unsigned long long)ms,
++      panpf_calls[0], (unsigned long long)(panpf_ns[0] / 1000),
++      panpf_calls[1], (unsigned long long)(panpf_ns[1] / 1000),
++      panpf_calls[2], (unsigned long long)(panpf_ns[2] / 1000),
++      panpf_calls[3], (unsigned long long)(panpf_ns[3] / 1000),
++      panpf_calls[4], (unsigned long long)(panpf_ns[4] / 1000),
++      panpf_calls[5], (unsigned long long)(panpf_ns[5] / 1000),
++      panpf_calls[6], (unsigned long long)(panpf_ns[6] / 1000),
++      panpf_calls[7], (unsigned long long)(panpf_ns[7] / 1000),
++      panpf_calls[8], (unsigned long long)(panpf_ns[8] / 1000),
++      panpf_calls[9], (unsigned long long)(panpf_ns[9] / 1000),
++      panpf_calls[10], (unsigned long long)(panpf_ns[10] / 1000),
++      panpf_calls[11], (unsigned long long)(panpf_ns[11] / 1000));
++   panpf_at = now;
++   for (unsigned i = 0; i < 12; i++) {
++      panpf_calls[i] = 0;
++      panpf_ns[i] = 0;
++   }
++}
++
++void
++panpf_add(int slot, uint64_t ns)
++{
++   if (slot < 0 || slot >= 12) {
++      return;
++   }
++   panpf_calls[slot]++;
++   panpf_ns[slot] += ns;
++   panpf_maybe_report();
++}
++
++struct panpf_timer {
++   int slot;
++   uint64_t start;
++};
++
++static void
++panpf_timer_cleanup(struct panpf_timer *t)
++{
++   if (t->start != 0) {
++      panpf_add(t->slot, panpf_now_ns() - t->start);
++   }
++}
++
++#define PANPF_TIMER(slot) \
++   struct panpf_timer __panpf_timer __attribute__((cleanup(panpf_timer_cleanup))) = \
++      { (slot), panpf_target_on() ? panpf_now_ns() : 0 }
++
+ /* This file implements a userspace BO cache. Allocating and freeing
+  * GPU-visible buffers is very expensive, and even the extra kernel roundtrips
+  * adds more work than we would like at this point. So caching BOs in userspace
+@@ -111,6 +208,7 @@
+ panfrost_bo_alloc(struct panfrost_device *dev, size_t size, uint32_t flags,
+                   const char *label)
+ {
++   PANPF_TIMER(1);
+    struct pan_kmod_vm *exclusive_vm =
+       !(flags & PAN_BO_SHAREABLE) ? dev->kmod.vm : NULL;
+    struct pan_kmod_bo *kmod_bo;
+@@ -162,6 +260,7 @@
+ static void
+ panfrost_bo_free(struct panfrost_bo *bo)
+ {
++   PANPF_TIMER(2);
+    struct pan_kmod_bo *kmod_bo = bo->kmod_bo;
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+@@ -263,6 +362,7 @@
+ panfrost_bo_cache_fetch(struct panfrost_device *dev, size_t size,
+                         uint32_t flags, const char *label, bool dontwait)
+ {
++   PANPF_TIMER(0);
+    pthread_mutex_lock(&dev->bo_cache.lock);
+    struct list_head *bucket = pan_bucket(dev, size);
+    struct panfrost_bo *bo = NULL;
+@@ -272,10 +372,11 @@
+       if (panfrost_bo_size(entry) < size || entry->flags != flags)
+          continue;
+ 
+-      /* If the oldest BO in the cache is busy, likely so is
+-       * everything newer, so bail. */
++      /* (gl1272) A busy BO does not mean every later one is busy: a program that
++       * makes a 42 MB MSAA target every frame has two in the bucket, one on the GPU.
++       * Look at the rest of the bucket instead of giving up on it. */
+       if (!panfrost_bo_wait(entry, dontwait ? 0 : INT64_MAX, true))
+-         break;
++         continue;
+ 
+       /* This one works, splice it out of the cache */
+       list_del(&entry->bucket_link);
+@@ -298,6 +399,7 @@
+ static void
+ panfrost_bo_cache_evict_stale_bos(struct panfrost_device *dev)
+ {
++   PANPF_TIMER(4);
+    struct timespec time;
+ 
+    clock_gettime(CLOCK_MONOTONIC, &time);
+@@ -331,6 +433,7 @@
+ static bool
+ panfrost_bo_cache_put(struct panfrost_bo *bo)
+ {
++   PANPF_TIMER(3);
+    struct panfrost_device *dev = bo->dev;
+ 
+    if (bo->flags & PAN_BO_SHARED || dev->debug & PAN_DBG_NO_CACHE)
+@@ -398,6 +501,7 @@
+ int
+ panfrost_bo_mmap(struct panfrost_bo *bo)
+ {
++   PANPF_TIMER(7);
+    if (bo->ptr.cpu)
+       return 0;
+ 
+@@ -414,6 +518,7 @@
+ static void
+ panfrost_bo_munmap(struct panfrost_bo *bo)
+ {
++   PANPF_TIMER(8);
+    if (!bo->ptr.cpu)
+       return;
+ 
+@@ -435,6 +540,7 @@
+ panfrost_bo_create(struct panfrost_device *dev, size_t size, uint32_t flags,
+                    const char *label)
+ {
++   PANPF_TIMER(6);
+    struct panfrost_bo *bo;
+ 
+    if (dev->debug & PAN_DBG_DUMP) {
+@@ -510,6 +616,7 @@
+ void
+ panfrost_bo_unreference(struct panfrost_bo *bo)
+ {
++   PANPF_TIMER(5);
+    if (!bo)
+       return;
+ 
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -36,6 +36,26 @@
+ #include "pan_context.h"
+ #include "pan_util.h"
+ 
++/* (gl1272, temporary diagnostics) see pan_bo.c's panpf_*; slots 9 and 10. */
++#include <stdint.h>
++
++struct panpf_timer { int slot; uint64_t start; };
++extern int panpf_target_on(void);
++extern uint64_t panpf_now_ns(void);
++extern void panpf_add(int slot, uint64_t ns);
++
++static void
++panpf_timer_cleanup(struct panpf_timer *t)
++{
++   if (t->start != 0) {
++      panpf_add(t->slot, panpf_now_ns() - t->start);
++   }
++}
++
++#define PANPF_TIMER(slot) \
++   struct panpf_timer __panpf_timer __attribute__((cleanup(panpf_timer_cleanup))) = \
++      { (slot), panpf_target_on() ? panpf_now_ns() : 0 }
++
+ #define foreach_batch(ctx, idx)                                                \
+    BITSET_FOREACH_SET(idx, ctx->batches.active, PAN_MAX_BATCHES)
+ 
+@@ -648,6 +668,7 @@
+ panfrost_batch_submit(struct panfrost_context *ctx,
+                       struct panfrost_batch *batch)
+ {
++   PANPF_TIMER(10);
+    struct pipe_screen *pscreen = ctx->base.screen;
+    struct panfrost_screen *screen = pan_screen(pscreen);
+    bool has_frag = panfrost_has_fragment_job(batch);
+@@ -716,6 +737,7 @@
+ void
+ panfrost_flush_all_batches(struct panfrost_context *ctx, const char *reason)
+ {
++   PANPF_TIMER(9);
+    if (reason)
+       perf_debug(ctx, "Flushing everything due to: %s", reason);
+ 
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -33,6 +33,10 @@
+ #include "pan_indirect_dispatch.h"
+ #include "pan_jm.h"
+ #include "pan_job.h"
++/* (gl1272, temporary diagnostics) slot 11: the SUBMIT ioctl, see pan_bo.c. */
++extern int panpf_target_on(void);
++extern uint64_t panpf_now_ns(void);
++extern void panpf_add(int slot, uint64_t ns);
+ #ifdef __APPLE__
+ #include "xf86drm.h"
+ #endif
+@@ -182,7 +186,12 @@
+    submit.bo_handles = (uint64_t)(uintptr_t)bo_handles;
+    if (ctx->is_noop)
+       ret = 0;
+-   else
++   else if (panpf_target_on()) {
++      uint64_t __panpf_t = panpf_now_ns();
++
++      ret = drmIoctl(panfrost_device_fd(dev), DRM_IOCTL_PANFROST_SUBMIT, &submit);
++      panpf_add(11, panpf_now_ns() - __panpf_t);
++   } else
+       ret = drmIoctl(panfrost_device_fd(dev), DRM_IOCTL_PANFROST_SUBMIT, &submit);
+    free(bo_handles);
+ 
