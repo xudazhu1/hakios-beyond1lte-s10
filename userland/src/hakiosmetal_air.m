@@ -95,6 +95,7 @@
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 
 #include "hakios.drawable.h"
@@ -472,6 +473,8 @@ static void
 rw_print(const char *fmt, ...)
 {
 	static char who[96];
+	static int console_fd = -1;
+	static int console_tries;
 	va_list ap;
 	static int trace = -1;
 	static int quiet_run;
@@ -504,11 +507,36 @@ rw_print(const char *fmt, ...)
 	if (who[0] == '\0') {
 		snprintf(who, sizeof(who), "hakiosmetal[%s %d]", getprogname(), getpid());
 	}
-	printf("%s: ", who);
-	va_start(ap, fmt);
-	vprintf(fmt, ap);
-	va_end(ap);
-	fflush(stdout);
+	{
+		char line[4096];
+		int n = snprintf(line, sizeof(line), "%s: ", who);
+		int m;
+
+		if (n < 0 || n >= (int) sizeof(line))
+			return;
+		va_start(ap, fmt);
+		m = vsnprintf(line + n, sizeof(line) - (size_t) n, fmt, ap);
+		va_end(ap);
+		if (m < 0)
+			return;
+		n += m;
+		if (n >= (int) sizeof(line))
+			n = (int) sizeof(line) - 1;
+		/* (gl1258) A UI application's stdout is not the serial console: libhc's
+		 * metal_log_to_console() redirects only bili-universal and Aweme there.
+		 * Write our lines to /dev/console directly, as libhc's own say() does, and
+		 * fall back to stdout only if the console cannot be opened. */
+		if (console_fd < 0 && console_tries < 16) {
+			console_tries++;
+			console_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		}
+		if (console_fd >= 0) {
+			(void) write(console_fd, line, (size_t) n);
+		} else {
+			fwrite(line, 1, (size_t) n, stdout);
+			fflush(stdout);
+		}
+	}
 }
 
 /* (hakios, air drill, gl1123/gl1124) Where the render thread's other milliseconds go: the Metal
@@ -833,11 +861,9 @@ rw_note_limited(int *count, int max, const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	/* (gl1257) stdout is the console the metal driver's own lines have always
-	 * reached (printf + fflush in rw_print); NSLog is kept alongside as the
-	 * unified-log path so a Maps diagnostic is visible either way. */
+	/* (gl1258) rw_print writes /dev/console itself; NSLog would only duplicate every
+	 * line on the daemons' console. */
 	rw_print("[hakiosair] %s\n", buf);
-	NSLog(@"[hakiosair] %s", buf);
 }
 
 static const char *
@@ -2444,7 +2470,10 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 
 + (void)load
 {
+	static int load_note;
+
 	ensure_spi(self);
+	rw_note_limited(&load_note, 2, "air plugin loaded in %s", getprogname());
 }
 
 /* (gl1257) Every library creation entry of the device. gl1256 only overrode the two
