@@ -671,8 +671,15 @@ setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
  * per pixel); the HDR block's DPP_VGRF_HDR_CON 0x600 (VGF1 has one: off); IDMA_SRC_OFFSET (y at 16, x at 0).
  */
 #define PLANE_WIN               4
-#define IDMA_VGF1               5
-#define CHANNEL_VGF1            2
+#if IDMA_IS_9820
+/* the 9820's other DPP with a scaler: VGF (type 3), on channel 3 (type_of_channel[3] = 3); VGRFS (type 5) is the
+ * top window's (IDMA_SCALER), channel 1 */
+#define PLANE_TYPE              3
+#define PLANE_CHANNEL           3
+#else
+#define PLANE_TYPE              5               /* VGF1 */
+#define PLANE_CHANNEL           2
+#endif
 #define WIN_CONTROL_0(w)        (0x1000 + 0x30 * (w))
 #define WIN_CONTROL_1(w)        (0x1004 + 0x30 * (w))
 #define WIN_START_TIME(w)       (0x1018 + 0x30 * (w))
@@ -705,7 +712,7 @@ static void
 plane_place(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1)
 {
-	vm_offset_t i = idma(IDMA_VGF1), d = dppc(IDMA_VGF1);
+	vm_offset_t i = idma(PLANE_TYPE), d = dppc(PLANE_TYPE);
 	uint32_t dw = px1 - px0, dh = py1 - py0;
 
 	wr(i, IDMA_SRC_SIZE, rows << 16 | (rowbytes / 4));
@@ -735,22 +742,22 @@ static int
 plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     uint32_t px0, uint32_t py0, uint32_t px1, uint32_t py1)
 {
-	vm_offset_t vi = idma(IDMA_VGF0), vd = dppc(IDMA_VGF0), i = idma(IDMA_VGF1), d = dppc(IDMA_VGF1);
+	vm_offset_t vi = idma(IDMA_SCALER), vd = dppc(IDMA_SCALER), i = idma(PLANE_TYPE), d = dppc(PLANE_TYPE);
 	uint32_t path0 = rd(decon, DATA_PATH_0), path1 = rd(decon, DATA_PATH_1), frames, errors_i, errors_d, irq_i, irq_d;
 
-	if (win <= PLANE_WIN || channel_type != IDMA_VGF0 || (path0 & WIN_BITS(PLANE_WIN)) || (rd(i, IDMA_ENABLE) & OP_BUSY)) {
-		say("exynos_dpu: fb_planes: not set up (window %u on %s, window %u %s, VGF1 %s): the layers are blended on the "
+	if (win <= PLANE_WIN || channel_type != IDMA_SCALER || (path0 & WIN_BITS(PLANE_WIN)) || (rd(i, IDMA_ENABLE) & OP_BUSY)) {
+		say("exynos_dpu: fb_planes: not set up (window %u on %s, window %u %s, %s %s): the layers are blended on the "
 		    "processor\n", win, type_name[channel_type], PLANE_WIN, (path0 & WIN_BITS(PLANE_WIN)) ? "on" : "off",
-		    (rd(i, IDMA_ENABLE) & OP_BUSY) ? "busy" : "idle");
+		    type_name[PLANE_TYPE], (rd(i, IDMA_ENABLE) & OP_BUSY) ? "busy" : "idle");
 		return -1;
 	}
 	for (unsigned k = 0; k < WINDOWS; k++) {
-		if (((path1 >> (4 * k)) & 7) == CHANNEL_VGF1 && (path0 & (1u << (4 * k)))) {
-			say("exynos_dpu: fb_planes: VGF1 is window %u's already: not set up\n", k);
+		if (((path1 >> (4 * k)) & 7) == PLANE_CHANNEL && (path0 & (1u << (4 * k)))) {
+			say("exynos_dpu: fb_planes: %s is window %u's already: not set up\n", type_name[PLANE_TYPE], k);
 			return -1;
 		}
 	}
-	dump_channel("fb_planes, before,", IDMA_VGF1);
+	dump_channel("fb_planes, before,", PLANE_TYPE);
 	/* IDMA: VGF0's format and bus settings */
 	wr(i, IDMA_IN_CON, rd(vi, IDMA_IN_CON) & IN_CON_KEEP);
 	wr(i, IDMA_OUT_CON, rd(vi, IDMA_OUT_CON));
@@ -767,7 +774,7 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 	/* the window: VGF1, copied as it is, at the top window's start time */
 	wr(decon, WIN_CONTROL_0(PLANE_WIN), WIN_OPAQUE_COPY);
 	wr(decon, WIN_START_TIME(PLANE_WIN), rd(decon, WIN_START_TIME(win)));
-	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * PLANE_WIN))) | (uint32_t)CHANNEL_VGF1 << (4 * PLANE_WIN));
+	wr(decon, DATA_PATH_1, (path1 & ~(7u << (4 * PLANE_WIN))) | (uint32_t)PLANE_CHANNEL << (4 * PLANE_WIN));
 	plane_on = false;
 	plane_place(lower, rowbytes, rows, x, y, w, h, px0, py0, px1, py1);
 	wr(i, IDMA_ENABLE, rd(i, IDMA_ENABLE) | SFR_UPDATE_FORCE);
@@ -788,7 +795,7 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
 	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
 	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
-	dump_channel("fb_planes, tried,", IDMA_VGF1);
+	dump_channel("fb_planes, tried,", PLANE_TYPE);
 	say("exynos_dpu: fb_planes: VGF1 after %u refreshes under the opaque window %u: IDMA configuration errors %x, DPP's %x, "
 	    "IDMA error status %x, DPP's %x; window %u control %x/%x, start time %x, background %x/%x\n",
 	    rd(decon, FRAME_COUNT) - frames, win, errors_i, errors_d, irq_i, irq_d, win, rd(decon, WIN_CONTROL_0(win)),
@@ -827,7 +834,7 @@ plane_restore(void)
 	if (planes > 0) {
 		wr(decon, WIN_CONTROL_0(win), saved_ctl0);
 		wr(decon, WIN_CONTROL_1(win), saved_ctl1);
-		wr(dppc(IDMA_VGF0), DPP_IN_CON, saved_dpp_in);
+		wr(dppc(IDMA_SCALER), DPP_IN_CON, saved_dpp_in);
 		wr(decon, BG_COLOR_0, saved_bg0);
 		wr(decon, BG_COLOR_1, saved_bg1);
 		planes = 0;
@@ -856,11 +863,13 @@ hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lower, u
 	 * all", and MiniIOMobileFramebuffer blends the two layers on the processor as before: a second DECON window has not
 	 * been run on the S9 or the Note9.
 	 */
+#if !IDMA_IS_9820
 	if (strcmp(HAKIOS_DEVICE, "star2lte") != 0) {
 		planes = -1;
 		return -2;
 	}
-	if (mode != 2 || channel_type != IDMA_VGF0) {
+#endif
+	if (mode != 2 || channel_type != IDMA_SCALER) {
 		return -1;
 	}
 	ui = idma(channel_type);
