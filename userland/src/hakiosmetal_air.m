@@ -954,7 +954,10 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	pthread_cond_t _fenceCond;
 	pthread_t _fenceThread;
 	BOOL _fenceInit, _fenceStop, _fenceThreadStarted;
+	BOOL _fenceTold;
 	id _fenceCB;
+	/* (gl1255) async commits from several threads, one at a time: wait-idle -> submit -> fence */
+	pthread_mutex_t _asyncSubmitLock;
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
@@ -967,6 +970,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 - (id)hakiosTakeArena:(NSUInteger *)size;
 - (void)hakiosReturnArena:(id)arena size:(NSUInteger)size;
 - (BOOL)hakiosAsync;
+- (BOOL)hakiosEnsureFenceThread;
+- (void)hakiosLockAsyncSubmit;
+- (void)hakiosUnlockAsyncSubmit;
 - (BOOL)hakiosStartFenceFor:(id)cb;
 - (id)hakiosCurrentFenceCB;
 - (void)hakiosWaitFenceIdle;
@@ -2103,6 +2109,7 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 	         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
 	pthread_mutex_init(&_poolLock, NULL);
 	pthread_mutex_init(&_fenceLock, NULL);
+	pthread_mutex_init(&_asyncSubmitLock, NULL);
 	pthread_cond_init(&_fenceCond, NULL);
 	_fenceInit = YES;
 	return self;
@@ -2124,18 +2131,29 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
  * as the GPU is done. */
 - (BOOL)hakiosEnsureFenceThread
 {
-	BOOL ok = YES;
+	BOOL ok = YES, told = NO;
+	int err = 0;
 
 	if (!_fenceInit)
 		return NO;
 	pthread_mutex_lock(&_fenceLock);
-	if (!_fenceThreadStarted && !_fenceStop) {
-		if (pthread_create(&_fenceThread, NULL, hakiosFenceThreadStart, (void *) self) != 0)
+	if (_fenceStop) {
+		ok = NO;
+	} else if (!_fenceThreadStarted) {
+		err = pthread_create(&_fenceThread, NULL, hakiosFenceThreadStart, (void *) self);
+		if (err != 0) {
 			ok = NO;
-		else
+			if (!_fenceTold) {
+				_fenceTold = YES;
+				told = YES;
+			}
+		} else {
 			_fenceThreadStarted = YES;
+		}
 	}
 	pthread_mutex_unlock(&_fenceLock);
+	if (told)
+		rw_print("the completion thread could not be created: %s\n", strerror(err));
 	return ok;
 }
 
@@ -2171,12 +2189,24 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 	}
 }
 
+- (void)hakiosLockAsyncSubmit
+{
+	pthread_mutex_lock(&_asyncSubmitLock);
+}
+
+- (void)hakiosUnlockAsyncSubmit
+{
+	pthread_mutex_unlock(&_asyncSubmitLock);
+}
+
 - (BOOL)hakiosStartFenceFor:(id)cb
 {
 	if (cb == nil || ![self hakiosEnsureFenceThread])
 		return NO;
 	pthread_mutex_lock(&_fenceLock);
-	if (_fenceCB != nil || _fenceStop) {
+	while (_fenceCB != nil && !_fenceStop)
+		pthread_cond_wait(&_fenceCond, &_fenceLock);
+	if (_fenceStop) {
 		pthread_mutex_unlock(&_fenceLock);
 		return NO;
 	}
@@ -2243,6 +2273,7 @@ rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 		pthread_mutex_unlock(&_poolLock);
 		pthread_mutex_destroy(&_poolLock);
 		pthread_mutex_destroy(&_fenceLock);
+		pthread_mutex_destroy(&_asyncSubmitLock);
 		pthread_cond_destroy(&_fenceCond);
 		_fenceInit = NO;
 	}
@@ -6590,12 +6621,18 @@ enum {
 		if (prog == NULL || strcmp(prog, "backboardd") != 0)
 			use_async = NO;
 	}
+	if (use_async && ![dev hakiosEnsureFenceThread]) {
+		/* No completion thread (pthread_create failed): finish this frame the
+		 * synchronous way below instead of failing in commit. */
+		use_async = NO;
+	}
 	if (use_async) {
 		/* (hakios, async) One frame in flight. While this frame was encoded, the
 		 * previous frame's GPU work ran and the device's completion thread waited for its
 		 * fence, then delivered its handlers as soon as the GPU was done. Wait only until
 		 * that previous frame has left the completion thread, then hand this one to the
 		 * GPU without waiting for it; the completion thread waits for it next. */
+		[dev hakiosLockAsyncSubmit];
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
@@ -6606,12 +6643,14 @@ enum {
 		}
 		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
 			[self failWith:"the GPU did not finish the previous frame"];
+			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
+			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
 		if (air_plugin_time_on()) {
@@ -6620,12 +6659,20 @@ enum {
 		}
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
-			rw_print("fence busy: the completion thread could not be started (cb %p)\n",
-			         (void *) self);
-			[self failWith:"the completion thread could not be started"];
+			/* The fence could not be queued (the device is stopping): finish this
+			 * frame here rather than failing CoreAnimation's command buffer. */
+			if (mesa.finish != NULL)
+				mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+			[dev hakiosUnlockAsyncSubmit];
+			if (mesa.finish == NULL) {
+				[self failWith:"the completion thread could not be started"];
+				goto done;
+			}
+			_status = RW_CB_COMPLETED;
 			goto done;
 		}
 		deferred = YES;
+		[dev hakiosUnlockAsyncSubmit];
 	} else if (mesa.finish != NULL) {
 		[dev hakiosWaitFenceIdle];
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
