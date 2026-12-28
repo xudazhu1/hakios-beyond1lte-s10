@@ -179,7 +179,8 @@ int hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lowe
 #define IDMA_IS_9820            1
 static const int type_of_channel[8] = { 0, 5, 1, 3, 2, 4, -1, -1 };
 static const char *const type_name[6] = { "GF0", "GF1", "VG", "VGF", "VGS", "VGRFS" };
-/* regs-dpp.h: the 9820's VGS SFRs come at +0x4000 and VGF's at +0x5000, the other way round from the enum's order */
+/* the 9820's IDMA blocks put VGS at +0x4000 and VGF at +0x5000, the other way round from the enum's order (the DT's
+ * dpp@0x19074000 and dpp@0x19075000 reg ranges); its DPP blocks follow the enum's order (see dppc) */
 static unsigned
 type_step(unsigned type)
 {
@@ -187,7 +188,9 @@ type_step(unsigned type)
 
 	return step[type];
 }
-#define type_has_scaler(t)      ((t) == 3 || (t) == 5)
+/* only VGS (type 4) and VGRFS (type 5) have a scaler on the 9820 (the DT's dpp@0x19074000 and dpp@0x19076000
+ * scale_down 2, scale_up 8; VGF and VG are 1/1) */
+#define type_has_scaler(t)      ((t) == 4 || (t) == 5)
 /* the block fb_dpp scales on, on the channel CHANNEL_VGF0 (1 on both chips): the 9820's channel 1 is VGRFS, whose DPP
    has the widest scaler; VGF0 (type 4) is VGS there and has none (the DT's dpp nodes, regs-dpp.h) */
 #define IDMA_SCALER             5
@@ -216,8 +219,9 @@ static unsigned nbuffers;
 static inline uint32_t rd(vm_offset_t base, uint32_t offset) { return *(volatile uint32_t *)(base + offset); }
 static inline void wr(vm_offset_t base, uint32_t offset, uint32_t value) { *(volatile uint32_t *)(base + offset) = value; }
 static inline vm_offset_t idma(unsigned type) { return dma + 0x1000 * type_step(type); }
-/* the DPP blocks follow the same step as IDMA: 9810 type+1, 9820 {1,2,3,5,4,6} (VGF +0x5000, VGS +0x4000) */
-static inline vm_offset_t dppc(unsigned type) { return dpp + 0x1000 * type_step(type); }
+/* the DPP blocks follow the enum's order on both chips: 9810 type+1, 9820 +0x1000 GF0 ... +0x4000 VGF, +0x5000 VGS,
+ * +0x6000 VGRFS (the DT's dpp@0x1902... reg ranges; only IDMA swaps VGF and VGS) */
+static inline vm_offset_t dppc(unsigned type) { return dpp + 0x1000 * (type + 1); }
 
 /* the shadow update taken (all of it: the DECON's request register reads 0); up to `ms` milliseconds */
 static int
@@ -652,8 +656,9 @@ setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
  * it. The window server's surface stays where fb_zc puts it, on the boot loader's window (5, the top one) and VGF0, now
  * blended by its premultiplied alpha: the DPP takes the alpha of every pixel and the window's function is the user-defined
  * one with Cr = Cf + (1 - Af) Cb, Ar = Af + (1 - Af) Ab. The detached layer, copied by the processor into a buffer of
- * the scan-out's at its place on the display, goes on a window below it (PLANE_WIN) through the other channel that has
- * a scaler, VGF1, enlarged to its rectangle on the panel and copied there as it is (function COPY). Both windows change
+ * the scan-out's at its place on the display, goes on a window below it (PLANE_WIN) through the other block that has
+ * a scaler (VGF1 on the S9+, VGS on the 9820), enlarged to its rectangle on the panel and copied there as it is
+ * (function COPY). Both windows change
  * at the same shadow update, so no refresh shows one layer's new picture with the other's old one. hakios_scanout_show()
  * and hakios_scanout_flip() take the lower window away in the update they ask for.
  *
@@ -673,10 +678,10 @@ setup_scaler(vm_offset_t d, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
  */
 #define PLANE_WIN               4
 #if IDMA_IS_9820
-/* the 9820's other DPP with a scaler: VGF (type 3), on channel 3 (type_of_channel[3] = 3); VGRFS (type 5) is the
- * top window's (IDMA_SCALER), channel 1 */
-#define PLANE_TYPE              3
-#define PLANE_CHANNEL           3
+/* the 9820's other DPP with a scaler: VGS (type 4), on channel 5 (type_of_channel[5] = 4); VGRFS (type 5) is the
+ * top window's (IDMA_SCALER), channel 1; VGF (type 3, channel 3) has no scaler on the 9820 */
+#define PLANE_TYPE              4
+#define PLANE_CHANNEL           5
 #else
 #define PLANE_TYPE              5               /* VGF1 */
 #define PLANE_CHANNEL           2
