@@ -1508,7 +1508,7 @@ rwa_surface_copy_sync_id(unsigned sid)
  * the formats a Metal texture of ours is handed: R8, RG8, RGBA8 and BGRA8.
  * out[] is R, G, B, A in that order (unset channels are 0).
  */
-static int
+static int __attribute__((unused))
 rwa_pixel_means(unsigned fmt, const unsigned char *p, size_t stride,
 		unsigned w, unsigned h, double out[4])
 {
@@ -1603,79 +1603,8 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
 		    unsigned shape_fmt, unsigned width, unsigned height,
 		    const char *path, int ok, const char *why)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static char keys[128][128];
-	static unsigned nkeys, all_calls, big_calls;
-	unsigned i, call_no = 0, big_no = 0;
-	char mean[220] = "";
-	char key[128];
-	char line[900];
-	int shape_new = 0, big_now = 0;
-
-	if (s == NULL)
-		return;
-	snprintf(key, sizeof(key), "%08x/%u/%u/%u/%u/%u/%s", fourcc, p, width, height,
-		 orig_fmt, shape_fmt, path != NULL ? path : "-");
-	pthread_mutex_lock(&lock);
-	all_calls++;
-	call_no = all_calls;
-	if (width >= 640 || height >= 360 || fourcc == 0x34323066u || fourcc == 0x34323076u) {
-		big_calls++;
-		big_no = big_calls;
-		if (big_no <= 40 || (big_no % 120) == 0)
-			big_now = 1;
-	}
-	if ((call_no % 480) == 0)
-		big_now = 1;
-	for (i = 0; i < nkeys; i++)
-		if (strcmp(keys[i], key) == 0)
-			break;
-	if (i == nkeys && nkeys < 128) {
-		snprintf(keys[nkeys], sizeof(keys[nkeys]), "%s", key);
-		nkeys++;
-		shape_new = 1;
-	}
-	pthread_mutex_unlock(&lock);
-	if (big_now)
-		rw_print("surface call #%u (big #%u): IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s\n",
-			 call_no, big_no, s, p, (char)(fourcc >> 24), (char)(fourcc >> 16),
-			 (char)(fourcc >> 8), (char)fourcc, width, height, orig_fmt,
-			 shape_fmt, path != NULL ? path : "-", ok ? "ok" : "failed");
-	if (!shape_new)
-		return;
-	{
-		void *(*base_of_plane)(void *, size_t) =
-		    (void *(*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddressOfPlane");
-		size_t (*row_of_plane)(void *, size_t) =
-		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
-		size_t (*w_of_plane)(void *, size_t) =
-		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidthOfPlane");
-		size_t (*h_of_plane)(void *, size_t) =
-		    (size_t (*)(void *, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
-		unsigned char *pb = base_of_plane != NULL ? base_of_plane(s, p) : NULL;
-		size_t row = row_of_plane != NULL ? row_of_plane(s, p) : 0;
-		unsigned pw = w_of_plane != NULL ? (unsigned) w_of_plane(s, p) : 0;
-		unsigned ph = h_of_plane != NULL ? (unsigned) h_of_plane(s, p) : 0;
-		double m[4];
-
-		if (pw == 0)
-			pw = width;
-		if (ph == 0)
-			ph = height;
-		if (pb != NULL && row > 0 &&
-		    !(shape_fmt == 80 && (fourcc == 0x34323066u || fourcc == 0x34323076u)) &&
-		    rwa_pixel_means(shape_fmt, pb, row, pw, ph, m))
-			snprintf(mean, sizeof(mean), " cpu mean b %.1f g %.1f r %.1f a %.1f",
-				 m[2], m[1], m[0], m[3]);
-		snprintf(line, sizeof(line),
-			 "surface import: IOSurface %p plane %u fourcc '%c%c%c%c' %ux%u fmt %u->%u path %s %s plane %ux%u row %zu%s%s%s\n",
-			 s, p, (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8),
-			 (char)fourcc, width, height, orig_fmt, shape_fmt, path,
-			 ok ? "ok" : "failed", pw, ph, row,
-			 (why != NULL && why[0] != 0) ? " why: " : "",
-			 (why != NULL && why[0] != 0) ? why : "", mean);
-		rw_print("%s", line);
-	}
+	(void)s; (void)p; (void)fourcc; (void)orig_fmt; (void)shape_fmt;
+	(void)width; (void)height; (void)path; (void)ok; (void)why;
 }
 
 /*
@@ -1829,96 +1758,25 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	return tex;
 }
 
-/* (gl1201 diagnostic, temporary) Every Metal texture shape created once. */
 static void
 rwa_tex_shape_note(const char *what, unsigned fmt, unsigned w, unsigned h,
 		   unsigned usage, unsigned type)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static char keys[96][96];
-	static unsigned n;
-	unsigned i;
-	char key[96];
-
-	if (w == 0 || h == 0)
-		return;
-	snprintf(key, sizeof(key), "%s/%u/%ux%u/u%x/t%u", what, fmt, w, h, usage, type);
-	pthread_mutex_lock(&lock);
-	for (i = 0; i < n; i++)
-		if (strcmp(keys[i], key) == 0) {
-			pthread_mutex_unlock(&lock);
-			return;
-		}
-	if (n == 96) {
-		pthread_mutex_unlock(&lock);
-		return;
-	}
-	snprintf(keys[n], sizeof(keys[n]), "%s", key);
-	n++;
-	pthread_mutex_unlock(&lock);
-	rw_print("texture %s: fmt %u %ux%u usage %#x type %u\n", what, fmt, w, h, usage, type);
+	(void)what; (void)fmt; (void)w; (void)h; (void)usage; (void)type;
 }
 
-/* (gl1201 diagnostic, temporary) First replaceRegion per shape and its CPU mean. */
 static void
 rwa_tex_bytes_note(unsigned fmt, unsigned w, unsigned h, const unsigned char *bytes,
 		   size_t stride, unsigned rw, unsigned rh)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static char keys[96][96];
-	static unsigned n;
-	unsigned i;
-	char key[96], mean[200] = "";
-	double m[4];
-
-	if (bytes == NULL || rw == 0 || rh == 0)
-		return;
-	snprintf(key, sizeof(key), "%u/%ux%u/%ux%u", fmt, w, h, rw, rh);
-	pthread_mutex_lock(&lock);
-	for (i = 0; i < n; i++)
-		if (strcmp(keys[i], key) == 0) {
-			pthread_mutex_unlock(&lock);
-			return;
-		}
-	if (n == 96) {
-		pthread_mutex_unlock(&lock);
-		return;
-	}
-	snprintf(keys[n], sizeof(keys[n]), "%s", key);
-	n++;
-	pthread_mutex_unlock(&lock);
-	if (rwa_pixel_means(fmt, bytes, stride, rw, rh, m))
-		snprintf(mean, sizeof(mean), " cpu mean b %.1f g %.1f r %.1f a %.1f",
-			 m[2], m[1], m[0], m[3]);
-	rw_print("texture replace: fmt %u tex %ux%u region %ux%u stride %zu%s\n",
-		 fmt, w, h, rw, rh, stride, mean);
+	(void)fmt; (void)w; (void)h; (void)bytes; (void)stride; (void)rw; (void)rh;
 }
 
-/* (gl1201 diagnostic, temporary) First blit of each operation and format shape. */
 static void
 rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
 	      unsigned long long extra)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	static struct { unsigned op, fa, fb, w, h; } told[64];
-	static unsigned n;
-	unsigned i;
-
-	pthread_mutex_lock(&lock);
-	for (i = 0; i < n; i++)
-		if (told[i].op == op && told[i].fa == fa && told[i].fb == fb &&
-		    told[i].w == w && told[i].h == h) {
-			pthread_mutex_unlock(&lock);
-			return;
-		}
-	if (n == 64) {
-		pthread_mutex_unlock(&lock);
-		return;
-	}
-	told[n].op = op; told[n].fa = fa; told[n].fb = fb; told[n].w = w; told[n].h = h;
-	n++;
-	pthread_mutex_unlock(&lock);
-	rw_print("blit note: op %u fmt %u->%u %ux%u extra %llu\n", op, fa, fb, w, h, extra);
+	(void)op; (void)fa; (void)fb; (void)w; (void)h; (void)extra;
 }
 
 @implementation HakiosMetalDevice
@@ -3295,14 +3153,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * "refused by name" discipline unobservable from a boot: one pipeline
 		 * specification was declined 80 times over 42 lives of backboardd before the
 		 * vertex layout existed, and that number had to be counted by hand. */
-		static unsigned render_refused_log;
-
-		if (render_refused_log < 24 || (render_refused_log & (render_refused_log - 1)) == 0) {
-			rw_print("this render pipeline is refused (%s / %s): %s\n",
-				 vert_entry != NULL ? vert_entry : "(generated)",
-				 frag_entry != NULL ? frag_entry : "(none)", why);
-		}
-		render_refused_log++;
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	{
@@ -3504,24 +3354,13 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
-	static unsigned nocopy_tex_log, astc_fail_log;
-	if (nocopy_tex_log++ < 5) {
-		rw_print("newTextureWithBytesNoCopy: fmt %u %ux%u len %lu dealloc=%d\n",
-			 shape.pixel_format, shape.width, shape.height,
-			 (unsigned long)length, deallocator != NULL ? 1 : 0);
-	}
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 	if (texture == NULL) {
-		BOOL is_astc = (shape.pixel_format >= 186 && shape.pixel_format <= 222);
-		if (!is_astc || astc_fail_log++ < 3) {
-			rw_print("newTextureWithBytesNoCopy create failed: %s\n", why);
-		}
 		return nil;
 	}
 	unsigned origin[3] = { 0, 0, 0 };
 	unsigned size[3] = { shape.width, shape.height ? shape.height : 1, 1 };
 	if (mesa.texture_write(texture, 0, 0, origin, size, bytes, 0, why, sizeof(why)) != 0) {
-		rw_print("newTextureWithBytesNoCopy write failed: %s\n", why);
 		mesa.texture_destroy(texture);
 		return nil;
 	}
@@ -3992,13 +3831,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 							  comp_entry, &info,
 							  why, sizeof(why));
 	if (compute == NULL) {
-		static unsigned compute_refused_log;
-
-		if (compute_refused_log < 24 || (compute_refused_log & (compute_refused_log - 1)) == 0) {
-			rw_print("this compute pipeline is refused (%s): %s\n",
-				 comp_entry != NULL ? comp_entry : "(none)", why);
-		}
-		compute_refused_log++;
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
@@ -4414,14 +4246,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		    mesa.texture_create != NULL && shape.type == 2 && shape.sample_count <= 1 &&
 		    shape.mip_levels <= 1 && shape.depth <= 1 && shape.array_length <= 1) {
 			struct rwa_texture *copy;
-			static unsigned planar_copy_log;
 
-			if (pcount > 0 && planar_copy_log++ < 3) {
-				rw_print("surface_copy fallback: fourcc '%c%c%c%c' p=%u %ux%u row=%zu (from_surface: %s)\n",
-					 (char)(diag_fcc >> 24), (char)(diag_fcc >> 16),
-					 (char)(diag_fcc >> 8), (char)diag_fcc,
-					 (unsigned)p, shape.width, shape.height, row, import_why);
-			}
 			/* an earlier private copy over this surface must land in the
 			 * IOSurface before we read its pixels */
 			diag_path = "surface_copy";
@@ -4485,12 +4310,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 {
 	if (bytes == NULL || length == 0) {
 		return nil;
-	}
-	static unsigned nocopy_buf_log;
-	if (nocopy_buf_log++ < 5) {
-		rw_print("newBufferWithBytesNoCopy: bytes %p len %lu opts %#lx dealloc=%d\n",
-			 bytes, (unsigned long)length, (unsigned long)options,
-			 deallocator != NULL ? 1 : 0);
 	}
 	HakiosMetalBuffer *buffer = [self newBufferWithLength:length options:options];
 	if (buffer == nil) {
@@ -5016,16 +4835,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[d sampleCount],
 		.usage = (unsigned)[d usage],
 	};
-	static unsigned buf_tex_log;
-	if (buf_tex_log++ < 5) {
-		rw_print("buffer->newTexture: fmt %u %ux%u off %lu row %lu bufLen %lu\n",
-			 shape.pixel_format, shape.width, shape.height,
-			 (unsigned long)offset, (unsigned long)bytesPerRow,
-			 (unsigned long)_length);
-	}
 	struct rwa_texture *texture = mesa.texture_create([_owner mesaDevice], &shape, why, sizeof(why));
 	if (texture == NULL) {
-		rw_print("buffer->newTexture create failed: %s\n", why);
 		return nil;
 	}
 	unsigned origin[3] = { 0, 0, 0 };

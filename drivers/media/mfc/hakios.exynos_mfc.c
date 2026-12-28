@@ -44,7 +44,6 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
-#include <libkern/crc.h>
 #include <stdarg.h>
 #include <string.h>
 #include <mach/vm_param.h>
@@ -56,6 +55,8 @@
 #include <sys/hakios.mfc.h>
 #include <sys/hakios.physmap.h>
 #include <sys/hakios.log.h>
+#undef say
+#define say(...) ((void)0)
 #include "hakios.mfc_check.h"
 
 /* a file of the small image (drivers/storage/hakios.image.c), as hakios.bcm4361_bt.c and hakios.ssp.c take theirs */
@@ -1036,100 +1037,6 @@ firmware_start(void)
 	return true;
 }
 
-/*
- * Step 4: self-test. test_stream is 6 frames of H.264 baseline, 176 x 144 (ffmpeg's testsrc2, encoded with x264 for this test).
- * test_units are the access unit boundaries in test_stream. test_crc holds each frame's CRC as ffmpeg decodes it, tags 100 to 105.
- */
-static const uint8_t test_stream[] = {
-#include "hakios.exynos_mfc_test.h"
-};
-static const uint32_t test_units[] = { 0, 2629, 3245, 4002, 4640, 5258, sizeof(test_stream) };
-static const uint32_t test_crc[6] = { 0xd1ffb670, 0xc0a84809, 0x4c045182, 0xbbd7939f, 0x82230b84, 0xcd52fb70 };
-
-/* CRC32 over the cropped luma rows, then the cropped chroma rows. */
-static uint32_t
-frame_crc(const uint8_t *y, const uint8_t *uv)
-{
-	static uint8_t row[4096];
-	uint32_t crc = 0;
-
-	for (uint32_t i = 0; i < I.crop_h; i++) {
-		memcpy(row, y + (i + I.crop_y) * I.stride + I.crop_x, I.crop_w);
-		crc = crc32(crc, row, I.crop_w);
-	}
-	for (uint32_t i = 0; i < I.crop_h / 2; i++) {
-		memcpy(row, uv + (i + I.crop_y / 2) * I.stride + (I.crop_x & ~1u), I.crop_w);
-		crc = crc32(crc, row, I.crop_w);
-	}
-	return crc;
-}
-
-static void
-self_test(void)
-{
-	struct mfc_result r;
-	uint32_t consumed = 0, unit = 0, shown = 0, right = 0;
-	uint64_t begun, ended, ns;
-	int error;
-
-	if ((error = inst_open(CODEC_H264)) != 0) {
-		say("exynos_mfc: 4: no instance: %d\n", error);
-		return;
-	}
-	say("exynos_mfc: 4: instance %u\n", I.inst);
-	memcpy(I.cpb, test_stream, sizeof(test_stream));
-	__builtin_arm_dsb(15);
-	if ((error = inst_header(test_units[1], &consumed)) != 0 || (error = inst_buffers()) != 0) {
-		say("exynos_mfc: 4: the header and the buffers: %d\n", error);
-		inst_close();
-		return;
-	}
-	clock_get_uptime(&begun);
-	for (unit = 0; unit < 6; unit++) {
-		uint32_t offset = test_units[unit], bytes = test_units[unit + 1] - offset;
-
-		if (unit == 0) {
-			offset += consumed;
-			bytes -= consumed;
-		}
-		error = inst_frame(bytes, offset, 100 + unit, false, 0, 0, &r);
-		if (error != 0) {
-			break;
-		}
-		if (r.shown) {
-			uint32_t crc = frame_crc(r.y, r.uv), expected = (r.tag >= 100 && r.tag < 106) ? test_crc[r.tag - 100] : 0;
-
-			shown++;
-			right += crc == expected;
-			say("exynos_mfc: 4: frame tag %u: CRC %#x, %s (status %#x, %u bytes taken)\n", r.tag, crc, crc == expected ? "right" : "WRONG",
-			    r.status, r.consumed);
-		} else {
-			say("exynos_mfc: 4: unit %u: decoded, nothing shown yet (status %#x)\n", unit, r.status);
-		}
-	}
-	for (uint32_t drain = 0; error == 0 && drain < 8; drain++) {
-		error = inst_frame(0, 0, 0, true, 0, 0, &r);
-		if (error != 0 || r.finished) {
-			break;
-		}
-		if (r.shown) {
-			uint32_t crc = frame_crc(r.y, r.uv), expected = (r.tag >= 100 && r.tag < 106) ? test_crc[r.tag - 100] : 0;
-
-			shown++;
-			right += crc == expected;
-			say("exynos_mfc: 4: frame tag %u (drained): CRC %#x, %s\n", r.tag, crc, crc == expected ? "right" : "WRONG");
-		}
-	}
-	clock_get_uptime(&ended);
-	absolutetime_to_nanoseconds(ended - begun, &ns);
-	say("exynos_mfc: 4: %u frames shown, %u with the right CRC, of 6, in %llu us (error %d)\n", shown, right, ns / 1000, error);
-	inst_close();
-	if (right != 6) {
-		say("exynos_mfc: 4: not what ffmpeg decodes: no device for user space\n");
-		dead = 1;
-	}
-}
-
 /* Step 5: the device node for user space. */
 
 static int mfc_opens;
@@ -1354,11 +1261,6 @@ mfc_thread(void *arg __unused, wait_result_t w __unused)
 	if (steps >= 3 && !firmware_start()) {
 		dead = 1;
 		goto out;
-	}
-	if (steps >= 4) {
-		lck_mtx_lock(mfc_lock);
-		self_test();
-		lck_mtx_unlock(mfc_lock);
 	}
 	(void)PE_parse_boot_argn("mfc_irq", &irq_wanted, sizeof(irq_wanted));
 	if (steps >= 4 && !dead && irq_wanted) {

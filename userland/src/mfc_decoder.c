@@ -83,17 +83,7 @@ struct mfc_decoder {
 static void
 say(const char *format, ...)
 {
-	char line[256];
-	va_list ap;
-	int n;
-
-	va_start(ap, format);
-	n = vsnprintf(line, sizeof(line), format, ap);
-	va_end(ap);
-	if (n > (int)sizeof(line) - 1) {
-		n = sizeof(line) - 1;
-	}
-	write(2, line, (size_t)n);
+	(void)format;
 }
 
 static struct mfc_decoder *
@@ -384,10 +374,7 @@ decode_frame(void *decoder, void *frame, CMSampleBufferRef sample, uint32_t flag
 
 	if (!d->opened) {
 		d->decode_order = (flags & (1u << 3)) == 0;
-		say("hakios: mfc: first decode_frame codec=%s flags=%#x decode_order=%d\n",
-		    d->codec == HAKIOS_MFC_H264 ? "H.264" : "HEVC", flags, (int)d->decode_order);
 		if (!open_block(d)) {
-			say("hakios: mfc: open_block failed on first frame (errno=%d)\n", errno);
 			free(source);
 			VTDecoderSessionEmitDecodedFrame_(d->session, frame, ERR_MALFUNCTION, 0, NULL);
 			return noErr;
@@ -556,11 +543,6 @@ create(uint32_t codec, CFAllocatorRef allocator, void **out)
 	OSStatus status;
 
 	if (fd < 0) {
-		static int open_err_log;
-
-		if (open_err_log++ < 8) {
-			say("hakios: mfc: open /dev/hakios-mfc failed: errno=%d\n", errno);
-		}
 		return ERR_COULD_NOT_FIND;      /* VideoToolbox goes on to the software decoder */
 	}
 	status = CMDerivedObjectCreate_(allocator, &vtable, VTVideoDecoderGetClassID_(), &object);

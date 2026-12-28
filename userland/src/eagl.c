@@ -1208,43 +1208,6 @@ surface_shared(struct eagl *e, struct image *image)
 	bool library_refused = eligible && !hakios_gl_surface_texture(e->gl, IOSurfaceGetID(surface));
 
 	if (!eligible || library_refused) {
-		if (!eligible && !library_refused && IOSurfaceGetPixelFormat(surface) == 0x42475241u /* 'BGRA' */) {
-			static unsigned told_other;
-
-			if (told_other++ < 24) {
-				say("hakios-gl: surface %u ('%.4s' %zu x %zu) not shared: format %#x type %#x plane %u size %dx%d invert %d alpha_first %d share %d\n",
-				    IOSurfaceGetID(surface),
-				    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) },
-				    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
-				    (unsigned)image->format, (unsigned)image->type, (unsigned)image->plane,
-				    image->width, image->height, image->invert ? 1 : 0, image->alpha_first ? 1 : 0,
-				    share_surfaces ? 1 : 0);
-			}
-		}
-		if (library_refused) {
-			static unsigned told_refused;
-
-			if (told_refused++ < 12) {
-				size_t row = IOSurfaceGetBytesPerRow(surface);
-
-				say("hakios-gl: surface %u ('%.4s' %zu x %zu) shared refused by library: row %zu (mod 64 %zu), width*4 %zu, format %#x type %#x\n",
-				    IOSurfaceGetID(surface),
-				    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) },
-				    IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), row, row & 63,
-				    (size_t)image->width * 4, (unsigned)image->format, (unsigned)image->type);
-			}
-		}
-		/* why a surface is copied rather than its memory used: the first ones of a run, for the copies to be made fewer */
-		if (e->refused < 40) {
-			say("hakios-gl: surface %u ('%.4s' %zu x %zu) copied, not shared: %s%s%s%s%s%s\n", IOSurfaceGetID(surface),
-			    (const char *)&(uint32_t){ OSSwapInt32(IOSurfaceGetPixelFormat(surface)) }, IOSurfaceGetWidth(surface),
-			    IOSurfaceGetHeight(surface), !share_surfaces ? "sharing off; " : "", image->invert ? "turned over; " : "",
-			    image->alpha_first ? "alpha first; " : "",
-			    !bgra_bytes ? "not BGRA bytes; " : "",
-			    image->plane != 0 ? "a plane; " : "",
-			    (size_t)image->width != IOSurfaceGetWidth(surface) || (size_t)image->height != IOSurfaceGetHeight(surface) ?
-			    "a part of it; " : "(the library refused)");
-		}
 		e->refused++;
 		return false;
 	}
