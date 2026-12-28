@@ -1641,6 +1641,14 @@ static struct {
 } mali_recent[MALI_RECENT];
 static uint32_t mali_recent_next;
 
+/* (gl1292, temporary diagnostics) the last buffers taken out of the GPU's tables: a fault just past
+ * one of them is the use-after-free shape. Protected by mali_lock. */
+#define MALI_FREED_LOG 64
+static struct {
+	uint64_t address, size;
+} mali_freed_log[MALI_FREED_LOG];
+static uint32_t mali_freed_next;
+
 /* What a buffer just made is, for describe_address. */
 void
 hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
@@ -1672,11 +1680,42 @@ say_kind(int i)
 	}
 }
 
+/* (gl1292, temporary diagnostics) what lies within 128 KB of a fault in the last allocations, and what
+ * was taken out of the tables there: tells an overrun of the buffer before from a freed region. */
+static void
+describe_near(uint64_t address)
+{
+	uint64_t lo = address > 0x20000 ? address - 0x20000 : 0, hi = address + 0x20000;
+	unsigned shown = 0;
+
+	for (uint32_t n = 0; n < MALI_RECENT && shown < 8; n++) {
+		int i = (int)((mali_recent_next - 1 - n) % MALI_RECENT);
+		uint64_t a = mali_recent[i].address, e = a + mali_recent[i].size;
+
+		if (mali_recent[i].size == 0 || e < lo || a > hi) {
+			continue;
+		}
+		say("mali:   near: %#llx..%#llx kind %u%s\n", a, e, mali_recent[i].kind,
+		    mali_recent[i].freed ? " FREED" : "");
+		shown++;
+	}
+	for (uint32_t n = 0; n < MALI_FREED_LOG; n++) {
+		uint32_t i = (mali_freed_next - 1 - n) % MALI_FREED_LOG;
+		uint64_t a = mali_freed_log[i].address, e = a + mali_freed_log[i].size;
+
+		if (mali_freed_log[i].size == 0 || e < lo || a > hi) {
+			continue;
+		}
+		say("mali:   freed: %#llx..%#llx (fault %#llx)\n", a, e, address);
+	}
+}
+
 static void
 describe_address(uint64_t address)
 {
 	int below = -1;
 
+	describe_near(address);
 	/* newest first: an address given out again belongs to its last buffer */
 	for (uint32_t n = 0; n < MALI_RECENT; n++) {
 		int i = (int)((mali_recent_next - 1 - n) % MALI_RECENT);
@@ -1888,6 +1927,9 @@ hakios_mali_unmap(uint64_t gpu, uint64_t size)
 			mali_recent[i].freed = 1;
 		}
 	}
+	mali_freed_log[mali_freed_next % MALI_FREED_LOG].address = gpu;
+	mali_freed_log[mali_freed_next % MALI_FREED_LOG].size = size;
+	mali_freed_next++;
 	unmap_pages(gpu, size);
 	lck_mtx_unlock(&mali_lock);
 	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */

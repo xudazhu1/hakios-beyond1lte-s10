@@ -676,6 +676,18 @@ air_dg_slow(const char *what, uint64_t t0, unsigned long long limit_ms)
 		         (unsigned long long) (t1 - t0), air_dg_pipe);
 }
 
+/* (gl1292) one work item of commit (draw, dispatch, blit, resolve) that took 100 ms or more:
+ * says which pipeline it was on, air_dg_pipe being that item's pipeline now. */
+static void
+air_dg_work_slow(const char *kind, uint64_t t0)
+{
+	uint64_t t1 = air_dg_now_ms();
+
+	if (t1 - t0 >= 100)
+		rw_print("air slow: %s work %llu ms %s\n", kind,
+		         (unsigned long long) (t1 - t0), air_dg_pipe);
+}
+
 static void *
 air_dg_watchdog(void *unused)
 {
@@ -8163,24 +8175,33 @@ enum {
 	id vk_last_resolve = nil;
 
 	for (HakiosMetalWork *work in run) {
+		uint64_t air_dg_w0 = air_dg_now_ms();
+
 		if (work->isResolve) {
+			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "resolve");
 			if (work->blitA != nil)
 				vk_last_resolve = work->blitA;
 			[self runResolveWork:work];
+			air_dg_work_slow("resolve", air_dg_w0);
 			continue;
 		}
 		if (work->isBlit) {
+			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "blit");
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
+			air_dg_work_slow("blit", air_dg_w0);
 			continue;
 		}
 		if (work->render != nil) {
+			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "%s",
+			         [work->render labelString] != NULL ? [work->render labelString] : "-");
 			rw_trace("commit: draw work");
 			if (air_plugin_time_on())
 				clock_gettime(CLOCK_MONOTONIC, &pt0);
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
 			}
+			air_dg_work_slow("draw", air_dg_w0);
 			/* (gl1191) a draw into an emulated render-target IOSurface
 			 * leaves its pixels in the private 64-row copy until commit */
 			for (unsigned ci = 0; ci < work->colorCount; ci++) {
@@ -8234,12 +8255,14 @@ enum {
 		 * through rwa_dispatch, and then a kernel with a set is refused by name
 		 * there and every offset is read as zero -- which is what an older library
 		 * did with one in any case, out loud. */
+		snprintf(air_dg_pipe, sizeof(air_dg_pipe), "compute dispatch");
 		int rc = mesa.dispatch_buffers != NULL
 			    ? mesa.dispatch_buffers([work->pipeline compute], &bindings,
 						    table, work->count, work->groups,
 						    work->size, why, sizeof(why))
 			    : mesa.dispatch([work->pipeline compute], &bindings, work->groups,
 					    work->size, why, sizeof(why));
+		air_dg_work_slow("dispatch", air_dg_w0);
 		if (rc != 0) {
 			rw_print("the dispatch failed: %s\n", why);
 			_error = [[NSError errorWithDomain:@"HakiosMetal" code:2
