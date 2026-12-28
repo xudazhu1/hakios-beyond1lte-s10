@@ -590,18 +590,26 @@ static unsigned long rwa_surface_copy_gpu_ok;
 static unsigned long rwa_surface_copy_cpu_fallback;
 
 /*
- * (gl1289, temporary diagnostics) Where the window server's render thread is when CoreAnimation
+ * (gl1289, gl1290, temporary diagnostics) Where the window server's render thread is when CoreAnimation
  * stops submitting new frames. In usb-console-gl1288.txt (04:55:35 onward, fresh boot) fb show
  * ran n=120 in 2 s (the FPS counter read 60) while mali perf client 1 (backboardd) said
- * "submit n=0": the window server kept presenting the same old lock-screen surface, the screen
- * was frozen and torn while the system behind it worked.  The watchdog thread reports a stage
- * held over 1.5 s, or presents still coming with no commit for over 1.5 s, to /dev/console.
+ * "submit n=0": the window server kept presenting old lock-screen surfaces, the screen was frozen
+ * while the system behind it worked.  The watchdog thread reports a thread's stage held over 1.5 s,
+ * or presents still coming with no commit for over 2 s, to /dev/console.  gl1290: the stage is kept
+ * per thread (gl1289's single stage was overwritten to "idle" by another thread's commit, hiding a
+ * blocked one), and commit's parts are timed apart.
  */
+#define AIR_DG_THREADS  64
+struct air_dg_thread {
+	uintptr_t tid;
+	uint64_t start_ms;
+	char stage[128];
+};
+static struct air_dg_thread air_dg_threads[AIR_DG_THREADS];
+static pthread_mutex_t air_dg_threads_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint64_t air_dg_last_commit_ms;
 static volatile uint64_t air_dg_last_present_ms;
-static volatile uint64_t air_dg_stage_start_ms;
 static volatile uint64_t air_dg_last_report_ms;
-static char air_dg_stage[160] = "idle";
 static char air_dg_pipe[200] = "-";
 
 static uint64_t
@@ -616,15 +624,56 @@ air_dg_now_ms(void)
 static void
 air_dg_begin(const char *stage)
 {
-	snprintf(air_dg_stage, sizeof(air_dg_stage), "%s", stage != NULL ? stage : "?");
-	__atomic_store_n(&air_dg_stage_start_ms, air_dg_now_ms(), __ATOMIC_RELEASE);
+	uintptr_t tid = (uintptr_t) pthread_self();
+	struct air_dg_thread *slot = NULL;
+	unsigned i;
+
+	pthread_mutex_lock(&air_dg_threads_lock);
+	for (i = 0; i < AIR_DG_THREADS; i++) {
+		if (air_dg_threads[i].tid == tid) {
+			slot = &air_dg_threads[i];
+			break;
+		}
+		if (slot == NULL && air_dg_threads[i].tid == 0)
+			slot = &air_dg_threads[i];
+	}
+	if (slot == NULL)
+		slot = &air_dg_threads[(unsigned) (tid % AIR_DG_THREADS)];
+	if (slot->tid != tid) {
+		slot->tid = tid;
+		slot->stage[0] = '\0';
+	}
+	snprintf(slot->stage, sizeof(slot->stage), "%s", stage != NULL ? stage : "?");
+	slot->start_ms = air_dg_now_ms();
+	pthread_mutex_unlock(&air_dg_threads_lock);
 }
 
 static void
 air_dg_end(void)
 {
-	__atomic_store_n(&air_dg_stage_start_ms, 0, __ATOMIC_RELEASE);
-	snprintf(air_dg_stage, sizeof(air_dg_stage), "idle");
+	uintptr_t tid = (uintptr_t) pthread_self();
+	unsigned i;
+
+	pthread_mutex_lock(&air_dg_threads_lock);
+	for (i = 0; i < AIR_DG_THREADS; i++) {
+		if (air_dg_threads[i].tid == tid) {
+			air_dg_threads[i].start_ms = 0;
+			snprintf(air_dg_threads[i].stage, sizeof(air_dg_threads[i].stage), "idle");
+			break;
+		}
+	}
+	pthread_mutex_unlock(&air_dg_threads_lock);
+}
+
+static void
+air_dg_slow(const char *what, uint64_t t0, unsigned long long limit_ms)
+{
+	uint64_t t1 = air_dg_now_ms();
+
+	air_dg_end();
+	if (t1 - t0 >= limit_ms)
+		rw_print("air slow: %s %llu ms %s\n", what,
+		         (unsigned long long) (t1 - t0), air_dg_pipe);
 }
 
 static void *
@@ -633,30 +682,43 @@ air_dg_watchdog(void *unused)
 	(void) unused;
 	for (;;) {
 		struct timespec nap = { 0, 250000000 };
-		uint64_t now, started, lc, lp, last;
-		const char *why = NULL;
-		unsigned long long held = 0, cAge = 0, pAge = 0;
+		uint64_t now, lc, lp, last;
+		unsigned i;
+		int reported = 0;
 
 		nanosleep(&nap, NULL);
 		now = air_dg_now_ms();
-		started = __atomic_load_n(&air_dg_stage_start_ms, __ATOMIC_ACQUIRE);
 		lc = __atomic_load_n(&air_dg_last_commit_ms, __ATOMIC_ACQUIRE);
 		lp = __atomic_load_n(&air_dg_last_present_ms, __ATOMIC_ACQUIRE);
 		last = __atomic_load_n(&air_dg_last_report_ms, __ATOMIC_ACQUIRE);
-		if (started != 0 && now - started >= 1500) {
-			why = "stage held";
-			held = (unsigned long long) (now - started);
-		} else if (lc != 0 && now - lc >= 2000) {
-			why = (lp != 0 && now - lp < 1000) ? "presenting but no commit" : "no commit";
-			cAge = (unsigned long long) (now - lc);
-			pAge = lp != 0 ? (unsigned long long) (now - lp) : 0;
-		}
-		if (why == NULL || (last != 0 && now - last < 2000))
+		if (last != 0 && now - last < 2000)
 			continue;
-		__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
-		rw_print("CA STALL[%s]: stage=\"%s\" held=%llu ms; last commit %llu ms ago; "
-		         "last present %llu ms ago; last pipeline \"%s\"\n",
-		         why, air_dg_stage, held, cAge, pAge, air_dg_pipe);
+		pthread_mutex_lock(&air_dg_threads_lock);
+		for (i = 0; i < AIR_DG_THREADS; i++) {
+			struct air_dg_thread *t = &air_dg_threads[i];
+
+			if (t->tid != 0 && t->start_ms != 0 && now - t->start_ms >= 1500) {
+				__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
+				rw_print("CA STALL[stage held]: thread %#lx stage=\"%s\" held=%llu ms; "
+				         "last commit %llu ms ago; last present %llu ms ago; last pipeline \"%s\"\n",
+				         (unsigned long) t->tid, t->stage,
+				         (unsigned long long) (now - t->start_ms),
+				         (unsigned long long) (lc != 0 && now > lc ? now - lc : 0),
+				         (unsigned long long) (lp != 0 && now > lp ? now - lp : 0), air_dg_pipe);
+				reported = 1;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&air_dg_threads_lock);
+		if (reported)
+			continue;
+		if (lc != 0 && now - lc >= 2000) {
+			__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
+			rw_print("CA STALL[%s]: last commit %llu ms ago; last present %llu ms ago; last pipeline \"%s\"\n",
+			         (lp != 0 && now - lp < 1000) ? "presenting but no commit" : "no commit",
+			         (unsigned long long) (now - lc),
+			         (unsigned long long) (lp != 0 && now > lp ? now - lp : 0), air_dg_pipe);
+		}
 	}
 	return NULL;
 }
@@ -673,7 +735,6 @@ air_dg_watchdog_start(void)
 	started = 1;
 	air_dg_last_commit_ms = air_dg_now_ms();
 	air_dg_last_present_ms = air_dg_now_ms();
-	air_dg_begin("idle");
 	if (pthread_create(&th, NULL, air_dg_watchdog, NULL) == 0)
 		pthread_detach(th);
 }
@@ -5850,8 +5911,17 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			 * the IOSurface bytes back below, so wait for it to land first. */
 			if (rwa_surface_gpu_pending && mesa.finish != NULL) {
 				char fwhy[128] = { 0 };
+				uint64_t air_dg_f0 = air_dg_now_ms(), air_dg_f1;
+				int air_dg_frc;
 
-				mesa.finish(_mesa, fwhy, sizeof(fwhy));
+				air_dg_begin("surface gpu finish");
+				air_dg_frc = mesa.finish(_mesa, fwhy, sizeof(fwhy));
+				air_dg_f1 = air_dg_now_ms();
+				air_dg_end();
+				if (air_dg_f1 - air_dg_f0 >= 100 || air_dg_frc != 0)
+					rw_print("air slow: surface gpu finish %llu ms rc=%d %s %s\n",
+					         (unsigned long long) (air_dg_f1 - air_dg_f0), air_dg_frc,
+					         fwhy[0] != '\0' ? fwhy : "-", air_dg_pipe);
 				rwa_surface_gpu_pending = 0;
 			}
 			struct rwa_texture_shape copy_shape = shape;
@@ -7959,7 +8029,8 @@ enum {
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
 	struct timespec pt_commit0, pt0, pt1;
-	uint64_t air_dg_c0 = air_dg_now_ms();
+	uint64_t air_dg_c0 = air_dg_now_ms(), air_dg_t;
+	uint64_t air_dg_t_sync = 0, air_dg_t_lock = 0, air_dg_t_wait = 0, air_dg_t_submit = 0, air_dg_t_finish = 0;
 	unsigned long air_dg_work = (unsigned long) [_work count];
 
 	_status = RW_CB_COMMITTED;
@@ -8165,7 +8236,11 @@ enum {
 	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
 	 * back into their IOSurface memory before this frame is handed to the display
 	 * (and before a later command buffer imports that surface again). */
+	air_dg_begin("commit surface sync");
+	air_dg_t = air_dg_now_ms();
 	rwa_surface_copies_sync_all();
+	air_dg_t_sync = air_dg_now_ms() - air_dg_t;
+	air_dg_begin("commit");
 	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
 	 * this command buffer have all been recorded by now, so one submit here is what the display needs
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
@@ -8198,12 +8273,17 @@ enum {
 		 * fence, then delivered its handlers as soon as the GPU was done. Wait only until
 		 * that previous frame has left the completion thread, then hand this one to the
 		 * GPU without waiting for it; the completion thread waits for it next. */
+		air_dg_begin("commit async lock");
+		air_dg_t = air_dg_now_ms();
 		[dev hakiosLockAsyncSubmit];
+		air_dg_t_lock = air_dg_now_ms() - air_dg_t;
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
 		air_dg_begin("commit waitFenceIdle");
+		air_dg_t = air_dg_now_ms();
 		[dev hakiosWaitFenceIdle];
+		air_dg_t_wait = air_dg_now_ms() - air_dg_t;
 		air_dg_begin("commit");
 		if (air_plugin_time_on()) {
 			clock_gettime(CLOCK_MONOTONIC, &pt1);
@@ -8217,11 +8297,14 @@ enum {
 		if (air_plugin_time_on())
 			clock_gettime(CLOCK_MONOTONIC, &pt0);
 		air_dg_begin("commit mesa.submit");
+		air_dg_t = air_dg_now_ms();
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			air_dg_t_submit = air_dg_now_ms() - air_dg_t;
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
+		air_dg_t_submit = air_dg_now_ms() - air_dg_t;
 		air_dg_begin("commit");
 		if (air_plugin_time_on()) {
 			clock_gettime(CLOCK_MONOTONIC, &pt1);
@@ -8245,8 +8328,12 @@ enum {
 		deferred = YES;
 		[dev hakiosUnlockAsyncSubmit];
 	} else if (mesa.finish != NULL) {
+		int air_dg_finish_rc = 0;
+
 		air_dg_begin("commit waitFenceIdle");
+		air_dg_t = air_dg_now_ms();
 		[dev hakiosWaitFenceIdle];
+		air_dg_t_wait = air_dg_now_ms() - air_dg_t;
 		air_dg_begin("commit mesa.finish");
 		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
 		static unsigned long long finish_ns;
@@ -8256,9 +8343,13 @@ enum {
 
 		rw_trace("commit: finish begin");
 		clock_gettime(CLOCK_MONOTONIC, &f0);
-		mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		air_dg_t = air_dg_now_ms();
+		air_dg_finish_rc = mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		air_dg_t_finish = air_dg_now_ms() - air_dg_t;
 		clock_gettime(CLOCK_MONOTONIC, &f1);
 		air_dg_begin("commit");
+		if (air_dg_finish_rc != 0)
+			rw_print("commit: mesa.finish failed: %s\n", why[0] != '\0' ? why : "(no reason)");
 		rw_trace("commit: finish done");
 		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
 			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
@@ -8543,9 +8634,11 @@ done:
 		__atomic_store_n(&air_dg_last_commit_ms, air_dg_c1, __ATOMIC_RELEASE);
 		air_dg_end();
 		if (air_dg_c1 - air_dg_c0 >= 300)
-			rw_print("air slow: commit %llu ms (%lu work) %s\n",
+			rw_print("air slow: commit %llu ms (work=%lu sync=%llu lock=%llu wait=%llu submit=%llu finish=%llu) %s\n",
 			         (unsigned long long) (air_dg_c1 - air_dg_c0), air_dg_work,
-			         air_dg_pipe);
+			         (unsigned long long) air_dg_t_sync, (unsigned long long) air_dg_t_lock,
+			         (unsigned long long) air_dg_t_wait, (unsigned long long) air_dg_t_submit,
+			         (unsigned long long) air_dg_t_finish, air_dg_pipe);
 	}
 }
 
@@ -9327,16 +9420,20 @@ done:
 {
 	char why[512] = { 0 };
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+	uint64_t air_dg_w0 = air_dg_now_ms();
 
+	air_dg_begin("waitUntilCompleted");
 	if (_status == RW_CB_ERROR) {
 		/* (hakios, async) a fence timeout set the error on the completion thread; any
 		 * completed or presented handler kept for this thread is still owed a call */
 		[self hakiosDeliverCompletedOnly];
+		air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 		return;
 	}
 	if (![dev hakiosAsync]) {
 		if (mesa.finish == NULL) {
 			_status = RW_CB_COMPLETED;
+			air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 			return;
 		}
 		if (mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
@@ -9346,17 +9443,21 @@ done:
 						  userInfo:@{ NSLocalizedDescriptionKey:
 							      [NSString stringWithUTF8String:why] }] retain];
 			_status = RW_CB_ERROR;
+			air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 			return;
 		}
 		_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
+		air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 		return;
 	}
 	/* (hakios, async) wait for the frame in flight to leave the completion thread */
+	air_dg_begin("waitUntilCompleted fence");
 	[dev hakiosWaitFenceIdle];
 	if (_status != RW_CB_ERROR && _status < RW_CB_COMPLETED) {
 		_status = RW_CB_COMPLETED;
 	}
 	[self hakiosDeliverCompletedOnly];
+	air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 }
 
 - (void)waitUntilScheduled { }

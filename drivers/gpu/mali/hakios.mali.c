@@ -612,7 +612,7 @@ table_of(uint64_t entry)
 	}
 	if (phys == 0 || !pmap_valid_address(phys)) {
 		if (pt_refused++ < 4) {
-			printf("mali: a table entry %#llx points outside the kernel's memory: not followed\n", entry);
+			say("mali: a table entry %#llx points outside the kernel's memory: not followed\n", entry);
 		}
 		return NULL;
 	}
@@ -682,7 +682,7 @@ map_page_entry(uint64_t gpu, uint64_t phys, bool writable, uint64_t **table_out,
 		 * except the DPU's scan-out pool, where the display surfaces the window server draws into are.
 		 */
 		if (pt_refused++ < 4) {
-			printf("mali: physical address %#llx is not memory the kernel manages: not entered at %#llx\n", phys, gpu);
+			say("mali: physical address %#llx is not memory the kernel manages: not entered at %#llx\n", phys, gpu);
 		}
 		return false;
 	}
@@ -1664,10 +1664,10 @@ static void
 say_kind(int i)
 {
 	if (mali_recent[i].kind == 2) {
-		printf("mali:     an IOSurface %ux%u, %u bytes a row, format %#x, from byte %u\n", mali_recent[i].width,
+		say("mali:     an IOSurface %ux%u, %u bytes a row, format %#x, from byte %u\n", mali_recent[i].width,
 		    mali_recent[i].height, mali_recent[i].row_bytes, mali_recent[i].format, mali_recent[i].offset);
 	} else {
-		printf("mali:     %s\n", mali_recent[i].kind == 1 ? "a panfrost BO" :
+		say("mali:     %s\n", mali_recent[i].kind == 1 ? "a panfrost BO" :
 		    mali_recent[i].kind == 3 ? "pages of a client's own (kHakiosMaliUserMemory)" : "made by nothing that said");
 	}
 }
@@ -1685,7 +1685,7 @@ describe_address(uint64_t address)
 			continue;
 		}
 		if (address >= mali_recent[i].address && address < mali_recent[i].address + mali_recent[i].size) {
-			printf("mali:   the fault is %#llx into a buffer of %#llx bytes at %#llx, %s\n",
+			say("mali:   the fault is %#llx into a buffer of %#llx bytes at %#llx, %s\n",
 			    address - mali_recent[i].address, mali_recent[i].size, mali_recent[i].address,
 			    mali_recent[i].freed ? "FREED already" : "still there (a page not entered?)");
 			say_kind(i);
@@ -1697,12 +1697,12 @@ describe_address(uint64_t address)
 		}
 	}
 	if (below >= 0) {
-		printf("mali:   the fault is %#llx past the end of a buffer of %#llx bytes at %#llx (%s)\n",
+		say("mali:   the fault is %#llx past the end of a buffer of %#llx bytes at %#llx (%s)\n",
 		    address - (mali_recent[below].address + mali_recent[below].size), mali_recent[below].size,
 		    mali_recent[below].address, mali_recent[below].freed ? "freed" : "live");
 		say_kind(below);
 	} else {
-		printf("mali:   the fault is in no buffer of the last %u\n", MALI_RECENT);
+		say("mali:   the fault is in no buffer of the last %u\n", MALI_RECENT);
 	}
 }
 
@@ -1711,6 +1711,11 @@ static struct {
 	uint32_t count, slot, raw, status, mmu, fault, fault_address;
 	uint64_t chain, transtab, walk[3];      /* the tables the GPU had, and their entries for the fault's address */
 } last_failure;
+
+/* (gl1290, temporary diagnostics) the job the worker is running, so a job that does not finish can be
+ * named by its sequence number and client (set by mali_worker, which is the only caller). */
+static uint64_t mali_job_cur_seq;
+static uint32_t mali_job_cur_owner;
 
 bool
 hakios_mali_map(uint64_t gpu, uint64_t phys)
@@ -1822,7 +1827,7 @@ hakios_mali_parameter(uint32_t which, uint64_t *value)
 		{
 			static int said;
 			if (!said++) {
-				printf("mali: THREAD_TLS_ALLOC %#x, THREAD_MAX_THREADS %#x, SHADER_PRESENT %#x\n", rd(mali, THREAD_TLS_ALLOC),
+				say("mali: THREAD_TLS_ALLOC %#x, THREAD_MAX_THREADS %#x, SHADER_PRESENT %#x\n", rd(mali, THREAD_TLS_ALLOC),
 				    rd(mali, THREAD_MAX_THREADS), rd(mali, SHADER_PRESENT));
 			}
 		}
@@ -1970,14 +1975,16 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 		last_failure.chain = chain;
 		last_failure.transtab = rd(mali, AS0 + AS_TRANSTAB_LO) | ((uint64_t)rd(mali, AS0 + AS_TRANSTAB_HI) << 32);
 		walk_tables(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32), last_failure.walk);
-		printf("mali: a job on slot %u did not finish: interrupts %#x, status %#x, MMU %#x fault %#x at %#x\n", slot, raw,
+		say("mali: a job on slot %u did not finish: seq %llu client %u %s chain %#llx; interrupts %#x, status %#x, "
+		    "MMU %#x fault %#x at %#x\n", slot, (unsigned long long) mali_job_cur_seq, mali_job_cur_owner,
+		    fragment ? "fragment" : "vertex/tiler", (unsigned long long) chain, raw,
 		    last_failure.status, last_failure.mmu, last_failure.fault, last_failure.fault_address);
 		describe_address(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
 		const char *which = NULL;
 
 		(void)gpu_reset();                      /* a reset, then everything back as it was */
 		if (!gpu_cores_on(&which)) {
-			printf("mali: after the reset, %s did not power up again\n", which);
+			say("mali: after the reset, %s did not power up again\n", which);
 		}
 		as0_update(pt_transtab, pt_transcfg());
 		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
@@ -2065,7 +2072,7 @@ owner_hung(uint32_t owner)
 	}
 	mali_owners[i].hangs++;
 	mali_owners[i].drop_through = mali_queued_seq;
-	printf("mali: client %u's job hung (%u so far): its %s\n", owner, mali_owners[i].hangs,
+	say("mali: client %u's job hung (%u so far): its %s\n", owner, mali_owners[i].hangs,
 	    mali_owners[i].hangs >= MALI_HANGS_REFUSED ? "jobs are refused from now on" : "jobs queued now are not run");
 }
 
@@ -2367,12 +2374,64 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	return gov_on ? 2 : 1;
 }
 
+/*
+ * (gl1290, temporary diagnostics) The last jobs the worker ran. A job that took over 100 ms, hung,
+ * faulted or was dropped is written to the serial log with a short history; before, the GPU's
+ * failures were printed with printf, which does not reach the serial log (as mali perf found in gl1272).
+ */
+#define MALI_JOB_NOTES  64
+struct mali_job_note {
+	uint64_t seq, chain;
+	uint32_t owner, status, took_us, waited_us;
+	uint8_t fragment, dropped;
+};
+static struct mali_job_note mali_job_notes[MALI_JOB_NOTES];
+static uint32_t mali_job_note_next;
+
+static void
+mali_job_notes_add(uint64_t seq, uint64_t chain, uint32_t owner, uint32_t status, bool fragment,
+    bool dropped, uint64_t queued, uint64_t began, uint64_t ended)
+{
+	struct mali_job_note *n = &mali_job_notes[mali_job_note_next % MALI_JOB_NOTES];
+	uint64_t q, b, e;
+
+	absolutetime_to_nanoseconds(queued, &q);
+	absolutetime_to_nanoseconds(began, &b);
+	absolutetime_to_nanoseconds(ended, &e);
+	n->seq = seq;
+	n->chain = chain;
+	n->owner = owner;
+	n->status = status;
+	n->fragment = fragment ? 1 : 0;
+	n->dropped = dropped ? 1 : 0;
+	n->waited_us = (uint32_t) (q / 1000);
+	n->took_us = e > b ? (uint32_t) ((e - b) / 1000) : 0;
+	mali_job_note_next++;
+}
+
+static void
+mali_job_notes_say(uint32_t count)
+{
+	for (uint32_t i = 1; i <= count && i <= MALI_JOB_NOTES; i++) {
+		struct mali_job_note *n = &mali_job_notes[(mali_job_note_next - i) % MALI_JOB_NOTES];
+
+		if (n->seq == 0) {
+			continue;
+		}
+		say("mali:   job %llu client %u %s chain %#llx queued %u us took %u us status %#x%s\n",
+		    (unsigned long long) n->seq, n->owner, n->fragment ? "fragment" : "vertex/tiler",
+		    (unsigned long long) n->chain, n->waited_us, n->took_us, n->status,
+		    n->dropped ? " DROPPED" : "");
+	}
+}
+
 static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
 		uint64_t chain, seq;
 		bool fragment;
+		uint32_t status = 0;
 
 		lck_mtx_lock(&mali_queue_lock);
 		while (mali_queue_count == 0) {
@@ -2407,7 +2466,9 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 			static uint64_t busy[2], since, jobs[2];
 			uint64_t began = mach_absolute_time(), now, ns;
 
-			uint32_t status = hakios_mali_submit(chain, fragment);
+			mali_job_cur_seq = seq;
+			mali_job_cur_owner = owner;
+			status = hakios_mali_submit(chain, fragment);
 
 			if (status != 0) {
 				gMaliFailed++;
@@ -2424,7 +2485,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 				absolutetime_to_nanoseconds(queued, &q);
 				absolutetime_to_nanoseconds(began, &b);
 				absolutetime_to_nanoseconds(now, &e);
-				printf("tl: j %llu %c q %llu b %llu e %llu\n", seq, fragment ? 'f' : 'v', q / 1000, b / 1000, e / 1000);
+				say("tl: j %llu %c q %llu b %llu e %llu\n", seq, fragment ? 'f' : 'v', q / 1000, b / 1000, e / 1000);
 			}
 			absolutetime_to_nanoseconds(now - began, &ns);
 			busy[fragment] += ns;
@@ -2437,7 +2498,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 					int32_t mc = hakios_exynos_tmu_zone_mc(2);
 
 					/* with the clock now, the governor's switches since boot and the G3D's temperature */
-					printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
+					say("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
 					    "fragment %llu jobs %llu ms (%llu us each); %u MHz now, %u switches (%u up, %u capped), "
 					    "G3D %d.%d C\n", (busy[0] + busy[1]) * 100 / ns,
 					    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
@@ -2451,7 +2512,19 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		}
 
 		uint64_t ended = mach_absolute_time();
+		uint64_t jobNs = 0;
 
+		absolutetime_to_nanoseconds(ended - job_began, &jobNs);
+		mali_job_notes_add(seq, chain, owner, status, fragment, dropped, queued, job_began, ended);
+		if (dropped) {
+			say("mali: job %llu client %u dropped (an earlier job of the client hung)\n",
+			    (unsigned long long) seq, owner);
+		} else if (status != 0 || jobNs >= 100ull * NSEC_PER_MSEC) {
+			say("mali: slow job %llu client %u %s chain %#llx took %llu ms, status %#x\n",
+			    (unsigned long long) seq, owner, fragment ? "fragment" : "vertex/tiler",
+			    (unsigned long long) chain, (unsigned long long) (jobNs / NSEC_PER_MSEC), status);
+			mali_job_notes_say(8);
+		}
 		lck_mtx_lock(&mali_queue_lock);
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
 		mali_queue_count--;
@@ -2596,12 +2669,12 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 	gov_start();
 	for (;;) {
 		delay(60 * 1000 * 1000);
-		printf("mali: step %u of %u; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), "
+		say("mali: step %u of %u; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), "
 		    "%u pictures shown; %llu MB of the GPU's 4 GB of addresses in use\n", reached, STEPS, user_said,
 		    user_said == 1 ? " -- a program ran a job on the GPU" : "", gMaliClients, gMaliBuffers, gMaliSubmits,
 		    gMaliFailed, gMaliShown, mali_va.taken * MALI_VA_GRANULE >> 20);
 		if (mali_dropped != 0 || mali_refused != 0) {
-			printf("mali: %u job chains of clients whose jobs hung not run, %u submissions refused\n", mali_dropped,
+			say("mali: %u job chains of clients whose jobs hung not run, %u submissions refused\n", mali_dropped,
 			    mali_refused);
 		}
 		lck_mtx_lock(&kept_lock);
@@ -2610,19 +2683,19 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		lck_mtx_unlock(&kept_lock);
 		if (gl_said != 0) {
-			printf("mali: gl_test drew on %s; %u%% of the picture inside the triangle (26%% by geometry); "
+			say("mali: gl_test drew on %s; %u%% of the picture inside the triangle (26%% by geometry); "
 			    "the middle pixel red %u green %u blue %u alpha %u\n", gl_said / 1000 == 1 ? "THE MALI" : "the processor",
 			    gl_said % 1000, gl_middle & 0xff, (gl_middle >> 8) & 0xff, (gl_middle >> 16) & 0xff, gl_middle >> 24);
 		}
 		if (last_failure.count != 0) {
-			printf("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, "
+			say("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, "
 			    "MMU interrupts %#x, fault status %#x at address %#x\n", last_failure.count, last_failure.slot,
 			    last_failure.chain, last_failure.raw, last_failure.status, last_failure.mmu, last_failure.fault,
 			    last_failure.fault_address);
-			printf("mali: the GPU's tables at %#llx (ours at %#llx); for the fault's address: %#llx, %#llx, %#llx\n",
+			say("mali: the GPU's tables at %#llx (ours at %#llx); for the fault's address: %#llx, %#llx, %#llx\n",
 			    last_failure.transtab, pt_transtab, last_failure.walk[0], last_failure.walk[1], last_failure.walk[2]);
 			for (uint32_t i = 0; i < gMaliBuffers && i < 32; i++) {
-				printf("mali:   buffer %u at %#llx..%#llx (asked %#x, flags %#x)%s\n", i, gMaliMade[i].address,
+				say("mali:   buffer %u at %#llx..%#llx (asked %#x, flags %#x)%s\n", i, gMaliMade[i].address,
 				    gMaliMade[i].address + gMaliMade[i].size, gMaliMade[i].asked, gMaliMade[i].flags,
 				    last_failure.fault_address >= gMaliMade[i].address &&
 				    last_failure.fault_address < gMaliMade[i].address + gMaliMade[i].size ? "  <- the fault" : "");
