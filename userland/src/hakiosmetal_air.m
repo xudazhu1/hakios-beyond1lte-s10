@@ -1520,28 +1520,6 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 	}
 	if (e->rot == 1 || e->rot == 3) {
 		if (e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
-			static unsigned rot_probe_cnt;
-			if (rot_probe_cnt < 5) {
-				rot_probe_cnt++;
-				uint32_t src_px = 0, dst_before = 0, dst_after = 0;
-				unsigned po[3] = { e->width / 2, e->height / 2, 0 };
-				unsigned ps[3] = { 1, 1, 1 };
-				size_t pstride = e->row >> 2;
-				const volatile uint32_t *pb = (const volatile uint32_t *)e->base;
-				dst_before = pb[(size_t)(e->width / 2) * pstride + (e->height / 2)];
-				if (mesa.texture_read != NULL)
-					mesa.texture_read([keep mesaTexture], 0, 0, po, ps, &src_px, 4, why, sizeof(why));
-				int rc = mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
-								   why, sizeof(why));
-				if (mesa.finish != NULL)
-					mesa.finish([(HakiosMetalDevice *)[keep device] mesaDevice], why, sizeof(why));
-				dst_after = pb[(size_t)(e->width / 2) * pstride + (e->height / 2)];
-				rw_print("gl1248: rot_blit #%u sid=%u rot=%u %ux%u phys=%p rc=%d src=%08x before=%08x after=%08x why=%s\n",
-					 rot_probe_cnt, e->sid, e->rot, e->width, e->height,
-					 (void *)e->phys_tex, rc, src_px, dst_before, dst_after,
-					 rc != 0 ? why : "ok");
-				return;
-			}
 			if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
 						      why, sizeof(why)) != 0) {
 				RW_ONCE("GPU rotated blit (rot %u) refused for IOSurface %u: %s\n",
@@ -4401,13 +4379,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 						surface_copy_phys = mesa.texture_from_surface(
 						    _mesa, &phys_shape, (int)sid, 0, (unsigned)row,
 						    phys_why, sizeof(phys_why));
-						static unsigned phys_log;
-						if (phys_log++ < 4) {
-							rw_print("gl1248: phys_import sid=%u %zux%zu row=%zu rot=%lu -> %p (%s)\n",
-								 sid, sw, sh, row, (unsigned long)desc_rot,
-								 (void *)surface_copy_phys,
-								 surface_copy_phys ? "ok" : phys_why);
-						}
 					}
 					if ((usage & 0x4) == 0) {
 						size_t need = (size_t)shape.width * (size_t)shape.height * 4;
