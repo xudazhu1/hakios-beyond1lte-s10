@@ -209,13 +209,11 @@ int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *
 			size_t why_size);
 
 /*
- * A multisample texture resolved into a one-sample one: Metal's
- * MTLStoreActionMultisampleResolve, and a blit between two sample counts in Gallium. Same
- * size and format, no scaling, and the average of the samples is what arrives. 0, or -1
- * and a sentence.
+ * GPU-accelerated 90/270-degree rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
+ * src (W x H) into physical dst (H x W), queued on the device context with zero CPU readback.
  */
-int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
-			size_t why_size);
+int rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
+			     unsigned rot, char *why, size_t why_size);
 
 /*
  * What a depth/stencil texture holds, by aspect, which is the reading rwa_texture_read

@@ -649,6 +649,8 @@ static struct {
 			    const unsigned[3], void *, size_t, char *, size_t);
 	/* (hakios, metal 170) a multisample attachment resolved into a one-sample texture */
 	int (*texture_resolve)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
+	/* (gl1244) GPU-accelerated 90/270-degree rotated blit into physical IOSurface texture */
+	int (*texture_blit_rotated)(struct rwa_texture *, struct rwa_texture *, unsigned, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			  const unsigned[3], float *, uint8_t *, char *, size_t);
 	void (*trace_mark)(const char *, ...);
@@ -731,6 +733,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
+	*(void **)&mesa.texture_blit_rotated = dlsym(mesa.handle, "rwa_texture_blit_rotated");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
@@ -1215,6 +1218,7 @@ struct gem_close { uint32_t handle, pad; };
 	void *_surfaceCopyBase;
 	size_t _surfaceCopyRow;
 	BOOL _surfaceCopyDirty;
+	struct rwa_texture *_physTexture; /* (gl1244) zero-copy physical IOSurface texture for GPU rotated blit */
 	/* (gl1225) Biplanar 420f/420v IOSurface converted on CPU to a private BGRA
 	 * texture: track IOSurface seed so pooled video/camera surfaces refresh on
 	 * every new frame even when CoreAnimation caches the MTLTexture. */
@@ -1234,6 +1238,8 @@ struct gem_close { uint32_t handle, pad; };
 	NSUInteger _rotation;
 }
 - (void)hakiosSetRotation:(NSUInteger)rot;
+- (void)hakiosSetPhysTexture:(struct rwa_texture *)phys;
+- (struct rwa_texture *)hakiosPhysTexture;
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row;
 - (BOOL)hakiosIsSurfaceCopy;
 - (void)hakiosMarkSurfaceDirty;
@@ -1368,6 +1374,7 @@ struct rwa_surface_copy {
 	size_t row;
 	unsigned width, height;
 	unsigned rot; /* 0: none, 1: 90 CW (W x H -> H x W), 3: 270 CW (W x H -> H x W) */
+	struct rwa_texture *phys_tex;
 	BOOL dirty;
 };
 static struct rwa_surface_copy rwa_surface_copies[RWA_SURFACE_COPY_SLOTS];
@@ -1458,6 +1465,7 @@ rwa_surface_copy_register(HakiosMetalTexture *texture, void *base, size_t row)
 		rwa_surface_copies[slot].width = (unsigned) [texture width];
 		rwa_surface_copies[slot].height = (unsigned) [texture height];
 		rwa_surface_copies[slot].rot = (unsigned) [texture rotation];
+		rwa_surface_copies[slot].phys_tex = [texture hakiosPhysTexture];
 		rwa_surface_copies[slot].dirty = NO;
 	}
 	pthread_mutex_unlock(&rwa_surface_copies_lock);
@@ -1511,6 +1519,14 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 		return;
 	}
 	if (e->rot == 1 || e->rot == 3) {
+		if (e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
+			if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
+						      why, sizeof(why)) != 0) {
+				RW_ONCE("GPU rotated blit (rot %u) refused for IOSurface %u: %s\n",
+					e->rot, e->sid, why);
+			}
+			return;
+		}
 		size_t need = (size_t)e->width * (size_t)e->height * 4;
 		pthread_mutex_lock(&rwa_rot_scratch_lock);
 		uint32_t *tmp = rwa_rot_scratch_get(need);
@@ -4269,6 +4285,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	BOOL surface_copy_back = NO;
 	void *surface_copy_base = NULL;
 	size_t surface_copy_row = 0;
+	struct rwa_texture *surface_copy_phys = NULL;
 	if (texture == NULL) {
 		/* (hakios, metal 142 / gl1191) A surface this GPU cannot fetch from is copied
 		 * into a private texture with panfrost's 64-byte row alignment.
@@ -4334,14 +4351,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					row >= sw * 4);
 		if (is_rotated_bgra && desc_rot == 0)
 			desc_rot = 1;
-		if (is_rotated_bgra) {
-			static unsigned rot_log;
-			if (rot_log++ < 8) {
-				rw_print("gl1241: rotated surface sid=%u phys=%zux%zu row=%zu desc=%ux%u rot=%lu usage=%#x\n",
-					 sid, sw, sh, row, shape.width, shape.height,
-					 (unsigned long)desc_rot, usage);
-			}
-		}
 		if (base != NULL && row != 0 && mesa.texture_write != NULL &&
 		    mesa.texture_create != NULL && shape.type == 2 && shape.sample_count <= 1 &&
 		    shape.mip_levels <= 1 && shape.depth <= 1 && shape.array_length <= 1) {
@@ -4357,24 +4366,37 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				unsigned origin[3] = { 0, 0, 0 };
 
 				if (is_rotated_bgra) {
-					size_t need = (size_t)shape.width * (size_t)shape.height * 4;
-					pthread_mutex_lock(&rwa_rot_scratch_lock);
-					uint32_t *tmp = rwa_rot_scratch_get(need);
-					if (tmp == NULL) {
-						mesa.texture_destroy(copy);
-						copy = NULL;
-					} else {
-						rwa_bgra_rotate_copy(tmp, (uint32_t *)base,
-								     shape.width, shape.height, row,
-								     (unsigned)desc_rot, 0);
-						if (mesa.texture_write(copy, 0, 0, origin, size, tmp,
-								       (size_t)shape.width * 4, why,
-								       sizeof(why)) != 0) {
+					if ((usage & 0x6) != 0 && mesa.texture_from_surface != NULL &&
+					    mesa.texture_blit_rotated != NULL && sid != 0) {
+						struct rwa_texture_shape phys_shape = shape;
+						char phys_why[128] = { 0 };
+						phys_shape.width = (unsigned)sw;
+						phys_shape.height = (unsigned)sh;
+						phys_shape.usage = 0x4;
+						surface_copy_phys = mesa.texture_from_surface(
+						    _mesa, &phys_shape, (int)sid, 0, (unsigned)row,
+						    phys_why, sizeof(phys_why));
+					}
+					if ((usage & 0x4) == 0) {
+						size_t need = (size_t)shape.width * (size_t)shape.height * 4;
+						pthread_mutex_lock(&rwa_rot_scratch_lock);
+						uint32_t *tmp = rwa_rot_scratch_get(need);
+						if (tmp == NULL) {
 							mesa.texture_destroy(copy);
 							copy = NULL;
+						} else {
+							rwa_bgra_rotate_copy(tmp, (uint32_t *)base,
+									     shape.width, shape.height, row,
+									     (unsigned)desc_rot, 0);
+							if (mesa.texture_write(copy, 0, 0, origin, size, tmp,
+									       (size_t)shape.width * 4, why,
+									       sizeof(why)) != 0) {
+								mesa.texture_destroy(copy);
+								copy = NULL;
+							}
 						}
+						pthread_mutex_unlock(&rwa_rot_scratch_lock);
 					}
-					pthread_mutex_unlock(&rwa_rot_scratch_lock);
 				} else if (mesa.texture_write(copy, 0, 0, origin, size, base, row, why,
 						       sizeof(why)) != 0) {
 					mesa.texture_destroy(copy);
@@ -4390,6 +4412,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					if (imported_surface == 0)
 						imported_surface = sid;
 				}
+			} else if (surface_copy_phys != NULL) {
+				mesa.texture_destroy(surface_copy_phys);
+				surface_copy_phys = NULL;
 			}
 		}
 		if (locked && unlock_fn != NULL)
@@ -4418,6 +4443,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	[made hakiosSetSurface:s plane:p];
 	if (converted_yuv_range >= 0)
 		[made hakiosSetYUVRange:converted_yuv_range seed:converted_yuv_seed];
+	if (surface_copy_phys != NULL)
+		[made hakiosSetPhysTexture:surface_copy_phys];
 	if (surface_copy_back)
 		[made hakiosSetSurfaceCopyBase:surface_copy_base row:surface_copy_row];
 	rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
@@ -5002,6 +5029,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (unsigned)hakiosSurfaceID { return _surfaceID; }
 - (void)hakiosSetSurfaceID:(unsigned)surface { _surfaceID = surface; }
 - (void)hakiosSetSurface:(void *)surface plane:(NSUInteger)plane { _surface = surface; _surfacePlane = plane; }
+- (void)hakiosSetPhysTexture:(struct rwa_texture *)phys { _physTexture = phys; }
+- (struct rwa_texture *)hakiosPhysTexture { return _physTexture; }
 - (void)hakiosSetSurfaceCopyBase:(void *)base row:(size_t)row
 {
 	_surfaceCopy = YES;
@@ -5174,6 +5203,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	AP_TIME_START_DESTROY();
 	if (_surfaceCopy)
 		rwa_surface_copy_unregister(self);
+	if (_physTexture != NULL) {
+		mesa.texture_destroy(_physTexture);
+		_physTexture = NULL;
+	}
 	if (_yuvRange >= 0 && _surface != NULL) {
 		CFRelease((CFTypeRef)_surface);
 		_surface = NULL;

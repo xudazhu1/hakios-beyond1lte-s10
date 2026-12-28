@@ -493,6 +493,16 @@ struct rwa_device {
     */
    void *default_sampler;
 
+   /* Cached CSOs for GPU-accelerated 90/270-degree rotated blit (gl1244) */
+   void *rot_vs;
+   void *rot_fs;
+   void *rot_blend;
+   void *rot_dsa;
+   void *rot_rast;
+   void *rot_velem;
+   void *rot_sampler;
+   struct pipe_resource *rot_vbuf[2]; /* 0: rot==1 (90 CW), 1: rot==3 (270 CW) */
+
    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
     * winsys under it that imports nothing, so a failed import there would otherwise come
@@ -1133,6 +1143,22 @@ rwa_device_close(struct rwa_device *device)
    }
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
+   if (device->rot_vs)
+      device->pipe->delete_vs_state(device->pipe, device->rot_vs);
+   if (device->rot_fs)
+      device->pipe->delete_fs_state(device->pipe, device->rot_fs);
+   if (device->rot_blend)
+      device->pipe->delete_blend_state(device->pipe, device->rot_blend);
+   if (device->rot_dsa)
+      device->pipe->delete_depth_stencil_alpha_state(device->pipe, device->rot_dsa);
+   if (device->rot_rast)
+      device->pipe->delete_rasterizer_state(device->pipe, device->rot_rast);
+   if (device->rot_velem)
+      device->pipe->delete_vertex_elements_state(device->pipe, device->rot_velem);
+   if (device->rot_sampler)
+      device->pipe->delete_sampler_state(device->pipe, device->rot_sampler);
+   for (unsigned i = 0; i < 2; i++)
+      pipe_resource_reference(&device->rot_vbuf[i], NULL);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
    free(device);
@@ -9274,4 +9300,292 @@ unbind:
       }
    }
    return rc;
+}
+
+/* (gl1244) Full-screen quad vertices with rotated normalized UVs (pos vec4 + uv vec4):
+ * Viewport uses Metal's flipped-Y convention (NDC y=+1 -> row 0, y=-1 -> row W-1).
+ *   rot==1 (90 CW):  sx = dy, sy = (H-1) - dx
+ *   rot==3 (270 CW): sx = (W-1) - dy, sy = dx
+ */
+static const float rwa_rot_verts_90[4 * 8] = {
+   -1, -1, 0, 1,   1, 1, 0, 1,
+    1, -1, 0, 1,   1, 0, 0, 1,
+   -1,  1, 0, 1,   0, 1, 0, 1,
+    1,  1, 0, 1,   0, 0, 0, 1,
+};
+
+static const float rwa_rot_verts_270[4 * 8] = {
+   -1, -1, 0, 1,   0, 0, 0, 1,
+    1, -1, 0, 1,   0, 1, 0, 1,
+   -1,  1, 0, 1,   1, 0, 0, 1,
+    1,  1, 0, 1,   1, 1, 0, 1,
+};
+
+static nir_shader *
+rot_vertex_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "rot_vs");
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "pos_in");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+   nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec4_type(), "uv_in");
+   in_uv->data.location = VERT_ATTRIB_GENERIC1;
+   in_uv->data.driver_location = 1;
+
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "pos_out");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.driver_location = 0;
+   nir_variable *out_uv = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "uv_out");
+   out_uv->data.location = VARYING_SLOT_VAR0;
+   out_uv->data.driver_location = 1;
+   out_uv->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_store_var(&b, out_pos, nir_load_var(&b, in_pos), 0xf);
+   nir_store_var(&b, out_uv, nir_load_var(&b, in_uv), 0xf);
+   b.shader->num_inputs = 2;
+   b.shader->num_outputs = 2;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+rot_fragment_shader(const struct nir_shader_compiler_options *options)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "rot_fs");
+   nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec4_type(), "uv_in");
+   in_uv->data.location = VARYING_SLOT_VAR0;
+   in_uv->data.driver_location = 0;
+   in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color0");
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.driver_location = 0;
+
+   nir_def *uv = nir_trim_vector(&b, nir_load_var(&b, in_uv), 2);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = 0;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_store_var(&b, out, &tex->def, 0xf);
+   b.shader->num_inputs = 1;
+   b.shader->num_outputs = 1;
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+int
+rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
+                         unsigned rot, char *why, size_t why_size)
+{
+   if (!dst || !src) {
+      say(why, why_size, "rotated blit needs both source and destination textures");
+      return -1;
+   }
+   if (dst->device != src->device) {
+      say(why, why_size, "rotated blit textures belong to different devices");
+      return -1;
+   }
+   if (rot != 1 && rot != 3) {
+      say(why, why_size, "rotated blit expects rotation 1 or 3, got %u", rot);
+      return -1;
+   }
+   if (dst->shape.width != src->shape.height || dst->shape.height != src->shape.width) {
+      say(why, why_size, "rotated blit size mismatch: src %ux%u dst %ux%u",
+          src->shape.width, src->shape.height, dst->shape.width, dst->shape.height);
+      return -1;
+   }
+
+   struct rwa_device *device = dst->device;
+   RWA_LOCK(device);
+   struct pipe_context *pipe = device->pipe;
+   unsigned vb_idx = (rot == 3) ? 1 : 0;
+
+   if (!device->rot_vs) {
+      nir_shader *vs = rot_vertex_shader(device->nir_options);
+      device->rot_vs = make_stage_cso(device, vs, why, why_size);
+      ralloc_free(vs);
+      if (!device->rot_vs)
+         return -1;
+   }
+   if (!device->rot_fs) {
+      nir_shader *fs = rot_fragment_shader(device->nir_options);
+      device->rot_fs = make_stage_cso(device, fs, why, why_size);
+      ralloc_free(fs);
+      if (!device->rot_fs)
+         return -1;
+   }
+   if (!device->rot_blend) {
+      struct pipe_blend_state blend = { 0 };
+      blend.rt[0].colormask = PIPE_MASK_RGBA;
+      device->rot_blend = pipe->create_blend_state(pipe, &blend);
+      if (!device->rot_blend) {
+         say(why, why_size, "rotated blit failed to create blend state");
+         return -1;
+      }
+   }
+   if (!device->rot_dsa) {
+      struct pipe_depth_stencil_alpha_state dsa = { 0 };
+      device->rot_dsa = pipe->create_depth_stencil_alpha_state(pipe, &dsa);
+      if (!device->rot_dsa) {
+         say(why, why_size, "rotated blit failed to create dsa state");
+         return -1;
+      }
+   }
+   if (!device->rot_rast) {
+      struct pipe_rasterizer_state rast = {
+         .cull_face = PIPE_FACE_NONE,
+         .half_pixel_center = 1,
+         .bottom_edge_rule = 1,
+         .line_width = 1.0f,
+         .point_size = 1.0f,
+         .depth_clip_near = 1,
+         .depth_clip_far = 1,
+         .scissor = 1,
+      };
+      device->rot_rast = pipe->create_rasterizer_state(pipe, &rast);
+      if (!device->rot_rast) {
+         say(why, why_size, "rotated blit failed to create rasterizer state");
+         return -1;
+      }
+   }
+   if (!device->rot_velem) {
+      struct pipe_vertex_element ve[2] = {
+         {
+            .src_offset = 0,
+            .src_stride = 32,
+            .vertex_buffer_index = 0,
+            .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         },
+         {
+            .src_offset = 16,
+            .src_stride = 32,
+            .vertex_buffer_index = 0,
+            .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         },
+      };
+      device->rot_velem = pipe->create_vertex_elements_state(pipe, 2, ve);
+      if (!device->rot_velem) {
+         say(why, why_size, "rotated blit failed to create vertex elements");
+         return -1;
+      }
+   }
+   if (!device->rot_sampler) {
+      device->rot_sampler = pipe->create_sampler_state(pipe,
+         &(struct pipe_sampler_state){
+            .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+            .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+            .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+            .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+            .unnormalized_coords = false,
+         });
+      if (!device->rot_sampler) {
+         say(why, why_size, "rotated blit failed to create sampler state");
+         return -1;
+      }
+   }
+   if (!device->rot_vbuf[vb_idx]) {
+      const float *verts = vb_idx ? rwa_rot_verts_270 : rwa_rot_verts_90;
+      device->rot_vbuf[vb_idx] = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
+                                                    PIPE_USAGE_DEFAULT, sizeof(rwa_rot_verts_90));
+      if (!device->rot_vbuf[vb_idx]) {
+         say(why, why_size, "rotated blit failed to create vertex buffer");
+         return -1;
+      }
+      pipe_buffer_write(pipe, device->rot_vbuf[vb_idx], 0, sizeof(rwa_rot_verts_90), verts);
+   }
+
+   if (!dst->surface) {
+      dst->surface = pipe->create_surface(pipe, dst->res,
+                                          &(struct pipe_surface){ .format = dst->res->format });
+      if (!dst->surface) {
+         say(why, why_size, "rotated blit failed to create destination surface");
+         return -1;
+      }
+   }
+   if (!src->view) {
+      struct pipe_sampler_view tmpl = { 0 };
+      u_sampler_view_default_template(&tmpl, src->res, src->res->format);
+      src->view = pipe->create_sampler_view(pipe, src->res, &tmpl);
+      if (!src->view) {
+         say(why, why_size, "rotated blit failed to create source sampler view");
+         return -1;
+      }
+   }
+
+   rwa_forget_stage_views(device, PIPE_SHADER_FRAGMENT);
+   rwa_forget_stage_samplers(device, PIPE_SHADER_FRAGMENT);
+
+   unsigned w = dst->shape.width;
+   unsigned h = dst->shape.height;
+   struct pipe_framebuffer_state fb = {
+      .width = w,
+      .height = h,
+      .nr_cbufs = 1,
+      .samples = 1,
+      .cbufs = { dst->surface },
+   };
+   pipe->set_framebuffer_state(pipe, &fb);
+
+   struct pipe_viewport_state vp = {
+      .scale = { w / 2.0f, -(h / 2.0f), 1.0f },
+      .translate = { w / 2.0f, h / 2.0f, 0.0f },
+   };
+   pipe->set_viewport_states(pipe, 0, 1, &vp);
+
+   struct pipe_scissor_state sc = { .minx = 0, .miny = 0, .maxx = w, .maxy = h };
+   pipe->set_scissor_states(pipe, 0, 1, &sc);
+
+   pipe->bind_blend_state(pipe, device->rot_blend);
+   pipe->bind_depth_stencil_alpha_state(pipe, device->rot_dsa);
+   pipe->bind_rasterizer_state(pipe, device->rot_rast);
+   pipe->bind_vs_state(pipe, device->rot_vs);
+   pipe->bind_fs_state(pipe, device->rot_fs);
+   pipe->bind_vertex_elements_state(pipe, device->rot_velem);
+
+   struct pipe_vertex_buffer vb = { 0 };
+   pipe_resource_reference(&vb.buffer.resource, device->rot_vbuf[vb_idx]);
+   pipe->set_vertex_buffers(pipe, 1, &vb);
+   pipe_resource_reference(&vb.buffer.resource, NULL);
+
+   pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 1, 0, false, &src->view);
+   void *samp = device->rot_sampler;
+   pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, 1, &samp);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLE_STRIP,
+      .index_bounds_valid = true,
+      .min_index = 0,
+      .max_index = 3,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias draw = { .start = 0, .count = 4 };
+   pipe->draw_vbo(pipe, &info, 0, NULL, &draw, 1);
+
+   /* Unbind temporary texture/vertex bindings and refresh bound cache */
+   pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 0, 1, false, NULL);
+   void *none_samp = NULL;
+   pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, 1, &none_samp);
+   pipe->set_vertex_buffers(pipe, 0, NULL);
+   memset(&device->bound, 0, sizeof(device->bound));
+   device->bound.colour[0] = dst->surface;
+   device->bound.colour_count = 1;
+   device->bound.width = w;
+   device->bound.height = h;
+   device->bound.fb_valid = true;
+   return 0;
 }
