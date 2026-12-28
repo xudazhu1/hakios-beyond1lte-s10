@@ -8,12 +8,21 @@ released when the BO's last reference goes.
 
 --- a/src/gallium/drivers/panfrost/pan_bo.c
 +++ b/src/gallium/drivers/panfrost/pan_bo.c
-@@ -29,0 +30,4 @@
+@@ -27,6 +27,10 @@
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <stdio.h>
 +#ifdef __APPLE__
 +#include <stdlib.h>
 +#include <string.h>
 +#endif
-@@ -56,0 +61,28 @@
+ #include <xf86drm.h>
+ 
+ #include "pan_bo.h"
+@@ -54,6 +58,33 @@
+  * around the linked list.
+  */
+ 
 +#ifdef __APPLE__
 +/* HMC=1: keep a cached BO's CPU mapping as long as that BO. HakiosMali's
 + * pinned no-purge implementation already retains the underlying allocation.
@@ -23,7 +32,6 @@ released when the BO's last reference goes.
 + */
 +static pthread_once_t mapping_cache_once = PTHREAD_ONCE_INIT;
 +static bool mapping_cache_enabled;
-+static unsigned mappings_retained, mappings_destroyed;
 +
 +static void
 +init_mapping_cache(void)
@@ -42,28 +50,25 @@ released when the BO's last reference goes.
 +static void panfrost_bo_munmap(struct panfrost_bo *bo);
 +#endif
 +
-@@ -130,0 +163,11 @@
+ static uint32_t
+ to_kmod_bo_flags(uint32_t flags)
+ {
+@@ -128,6 +159,11 @@
+    struct pan_kmod_vm *vm = bo->dev->kmod.vm;
+    uint64_t gpu_va = bo->ptr.gpu;
+ 
 +#ifdef __APPLE__
-+   if (bo->ptr.cpu) {
++   if (bo->ptr.cpu)
 +      panfrost_bo_munmap(bo);
-+      if (keep_cached_mappings()) {
-+         unsigned count = __atomic_add_fetch(&mappings_destroyed, 1, __ATOMIC_RELAXED);
-+         if (count == 1 || count == 1024)
-+            fprintf(stderr, "panfrost: HMC=1: %u CPU mappings released at BO destruction\n", count);
-+      }
-+   }
 +#endif
 +
-@@ -284,0 +328,8 @@
-+#ifdef __APPLE__
-+   if (keep_cached_mappings() && bo->ptr.cpu) {
-+      unsigned count = __atomic_add_fetch(&mappings_retained, 1, __ATOMIC_RELAXED);
-+      if (count == 1 || count == 1024)
-+         fprintf(stderr, "panfrost: HMC=1: %u existing CPU mappings kept with cached BOs\n", count);
-+   }
-+#endif
-+
-@@ -467,2 +518,5 @@
+    /* BO will be freed with the sparse array, but zero to indicate free */
+    memset(bo, 0, sizeof(*bo));
+ 
+@@ -464,8 +500,11 @@
+     * lock, let's make sure it's still not referenced before freeing it.
+     */
+    if (p_atomic_read(&bo->refcnt) == 0) {
 -      /* When the reference count goes to zero, we need to cleanup */
 -      panfrost_bo_munmap(bo);
 +      /* Darwin's mapped BO cache releases the mapping in panfrost_bo_free(). */
@@ -71,3 +76,6 @@ released when the BO's last reference goes.
 +      if (!keep_cached_mappings())
 +#endif
 +         panfrost_bo_munmap(bo);
+ 
+       if (dev->debug & (PAN_DBG_TRACE | PAN_DBG_SYNC))
+          pandecode_inject_free(dev->decode_ctx, bo->ptr.gpu,

@@ -763,7 +763,6 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 			return -1;
 		}
 	}
-	dump_channel("fb_planes, before,", PLANE_TYPE);
 	/* IDMA: VGF0's format and bus settings */
 	wr(i, IDMA_IN_CON, rd(vi, IDMA_IN_CON) & IN_CON_KEEP);
 	wr(i, IDMA_OUT_CON, rd(vi, IDMA_OUT_CON));
@@ -787,14 +786,8 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 	wr(d, DPP_ENABLE, rd(d, DPP_ENABLE) | SFR_UPDATE_FORCE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	frames = rd(decon, FRAME_COUNT);
-	say("exynos_dpu: fb_planes: start frames %u shadow %x; VGF enable %x irq %x cfg-err %x deadlock %x gating %x; "
-	    "DPP enable %x irq %x cfg-err %x; dec control %x trig %x data %x/%x\n", frames, rd(decon, SHADOW_REQ),
-	    rd(i, IDMA_ENABLE), rd(i, IDMA_IRQ), rd(i, IDMA_CFG_ERR), rd(i, IDMA_DEADLOCK), rd(i, IDMA_GATING),
-	    rd(d, DPP_ENABLE), rd(d, DPP_IRQ), rd(d, DPP_CFG_ERR), rd(decon, GLOBAL_CONTROL), rd(decon, TRIG_CONTROL),
-	    rd(decon, DATA_PATH_0), rd(decon, DATA_PATH_1));
 	psr_wake();
 	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-	say("exynos_dpu: fb_planes: ask frames %u shadow %x\n", rd(decon, FRAME_COUNT), rd(decon, SHADOW_REQ));
 	if (wait_taken(100) != 0) {
 		say("exynos_dpu: fb_planes: the DECON did not take the lower window in 100 ms (shadow %x frames %u)\n",
 		    rd(decon, SHADOW_REQ), rd(decon, FRAME_COUNT));
@@ -802,27 +795,12 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 	}
 	for (unsigned ms = 0; ms < 100 && rd(decon, FRAME_COUNT) - frames < 3; ms++) {
 		psr_wake();
-		if ((ms % 10) == 0) {
-			say("exynos_dpu: fb_planes: wait %u ms frame +%u shadow %x; VGF en %x irq %x cfg %x dead %x gating %x; "
-			    "DPP en %x irq %x cfg %x in %x img %x scl %x; dec ctl %x trig %x data %x/%x; win4 %x/%x win %u %x/%x\n",
-			    ms, rd(decon, FRAME_COUNT) - frames, rd(decon, SHADOW_REQ),
-			    rd(i, IDMA_ENABLE), rd(i, IDMA_IRQ), rd(i, IDMA_CFG_ERR), rd(i, IDMA_DEADLOCK), rd(i, IDMA_GATING),
-			    rd(d, DPP_ENABLE), rd(d, DPP_IRQ), rd(d, DPP_CFG_ERR), rd(d, DPP_IN_CON), rd(d, DPP_IMG_SIZE),
-			    rd(d, DPP_SCALED_SIZE), rd(decon, GLOBAL_CONTROL), rd(decon, TRIG_CONTROL),
-			    rd(decon, DATA_PATH_0), rd(decon, DATA_PATH_1), rd(decon, WIN_CONTROL_0(PLANE_WIN)),
-			    rd(decon, WIN_CONTROL_1(PLANE_WIN)), win, rd(decon, WIN_CONTROL_0(win)), rd(decon, WIN_CONTROL_1(win)));
-		}
 		IOSleep(1);
 	}
 	errors_i = rd(i, IDMA_CFG_ERR) & 0x7ff;
 	errors_d = rd(d, DPP_CFG_ERR) & 0x1f;
 	irq_i = rd(i, IDMA_IRQ) & IDMA_IRQ_ERRORS;
 	irq_d = rd(d, DPP_IRQ) & DPP_IRQ_ERRORS;
-	dump_channel("fb_planes, tried,", PLANE_TYPE);
-	say("exynos_dpu: fb_planes: VGF1 after %u refreshes under the opaque window %u: IDMA configuration errors %x, DPP's %x, "
-	    "IDMA error status %x, DPP's %x; window %u control %x/%x, start time %x, background %x/%x\n",
-	    rd(decon, FRAME_COUNT) - frames, win, errors_i, errors_d, irq_i, irq_d, win, rd(decon, WIN_CONTROL_0(win)),
-	    rd(decon, WIN_CONTROL_1(win)), rd(decon, WIN_START_TIME(win)), rd(decon, BG_COLOR_0), rd(decon, BG_COLOR_1));
 	if (errors_i || errors_d || irq_i || irq_d) {
 		goto off;
 	}
@@ -837,8 +815,6 @@ plane_setup(uint64_t lower, uint32_t rowbytes, uint32_t rows, uint32_t x, uint32
 	wr(decon, WIN_CONTROL_1(win), WIN_PREMULTIPLIED);
 	wr(decon, WIN_CONTROL_0(win), WIN_OPAQUE_USER);
 	wr(vd, DPP_IN_CON, saved_dpp_in | DPP_ALPHA_PIXEL);
-	say("exynos_dpu: fb_planes: a detached layer goes on window %u through VGF1 under window %u, which blends by the alpha "
-	    "of its pixels\n", PLANE_WIN, win);
 	return 0;
 off:
 	plane_off();
@@ -932,30 +908,7 @@ hakios_scanout_planes(uint64_t upper, uint32_t upper_rowbytes, uint64_t lower, u
 	wr(ui, IDMA_BASE_C, (uint32_t)upper);
 	plane_place(lower, lower_rowbytes, sh, x, y, w, h, px0, py0, px1, py1);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	{
-		static unsigned told;
-
-		if (told < 8) {
-			told++;
-			say("exynos_dpu: fb_planes: ask %u: shadow %x frames %u; VGF en %x irq %x cfg %x dead %x gating %x; "
-			    "DPP en %x irq %x cfg %x in %x img %x scl %x; dec ctl %x trig %x data %x/%x win4 %x/%x win %u %x/%x\n",
-			    told, rd(decon, SHADOW_REQ), rd(decon, FRAME_COUNT),
-			    rd(idma(PLANE_TYPE), IDMA_ENABLE), rd(idma(PLANE_TYPE), IDMA_IRQ),
-			    rd(idma(PLANE_TYPE), IDMA_CFG_ERR), rd(idma(PLANE_TYPE), IDMA_DEADLOCK),
-			    rd(idma(PLANE_TYPE), IDMA_GATING), rd(dppc(PLANE_TYPE), DPP_ENABLE),
-			    rd(dppc(PLANE_TYPE), DPP_IRQ), rd(dppc(PLANE_TYPE), DPP_CFG_ERR),
-			    rd(dppc(PLANE_TYPE), DPP_IN_CON), rd(dppc(PLANE_TYPE), DPP_IMG_SIZE),
-			    rd(dppc(PLANE_TYPE), DPP_SCALED_SIZE), rd(decon, GLOBAL_CONTROL), rd(decon, TRIG_CONTROL),
-			    rd(decon, DATA_PATH_0), rd(decon, DATA_PATH_1), rd(decon, WIN_CONTROL_0(PLANE_WIN)),
-			    rd(decon, WIN_CONTROL_1(PLANE_WIN)), win, rd(decon, WIN_CONTROL_0(win)),
-			    rd(decon, WIN_CONTROL_1(win)));
-			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-			say("exynos_dpu: fb_planes: asked %u: shadow %x frames %u\n", told, rd(decon, SHADOW_REQ),
-			    rd(decon, FRAME_COUNT));
-		} else {
-			wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
-		}
-	}
+	wr(decon, SHADOW_REQ, rd(decon, SHADOW_REQ) | SHADOW_ALL);
 	return 0;
 }
 

@@ -64,8 +64,6 @@ bool hakios_mali_map_read_only(uint64_t gpu, uint64_t phys);
 bool hakios_mali_map_pages(uint64_t gpu, const uint64_t *phys, uint32_t count, bool writable);
 void hakios_mali_mapped(void);
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
-void hakios_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
-    uint32_t format, uint32_t offset);
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue_for(uint64_t chain, bool fragment, uint32_t owner);
 void hakios_mali_room(void);
@@ -81,9 +79,6 @@ boolean_t pmap_valid_address(uint64_t addr);                    /* memory the ke
 
 /* what programs have done with the GPU so far, for drivers/gpu/mali/hakios.mali.c to repeat in the log */
 uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;
-/* the first buffers ever made, for matching a GPU fault's address to one of them */
-struct mali_made { uint64_t address, size; uint32_t asked, flags; };
-struct mali_made gMaliMade[32];
 }
 
 /* Linux's include/uapi/drm/panfrost_drm.h and drm.h: the requests' numbers and structures. */
@@ -287,10 +282,6 @@ static uint32_t gMaliFlush = 1;
  */
 static uint32_t gMaliCached = 0;
 
-/* (hakios, metal 316) what the window server asks of this driver, per two seconds */
-static uint64_t gMaliStatSubmits, gMaliStatBos, gMaliStatNamed, gMaliStatCachedBos,
-    gMaliStatLoggedAt;
-
 static void
 flushSurface(MiniIOSurface * s)
 {
@@ -388,21 +379,7 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fSubmits, fFailed, fRequests;
 	uint32_t                fOwner;                 /* its number among the clients, for the queue (hakios.mali.c) */
 	task_t                  fTask;
-	/* (gl1271, temporary diagnostics) per-client per-2-second timings: where submit's and createBO's time
-	 * goes, printed from the ioctl entry points after gMaliLock is released (a serial console write must not
-	 * hold the lock other clients wait on). */
-	uint64_t                fPerfAt;                /* window start (mach_absolute_time), 0: first request */
-	uint32_t                fPerfSubmits, fPerfCreates, fPerfCloses;
-	uint64_t                fPerfSubNs, fPerfCopyinNs, fPerfDisplayNs;
-	uint64_t                fPerfFlushNs, fPerfFlushCount, fPerfFlushBytes;
-	uint64_t                fPerfCachedNs, fPerfEnqueueNs, fPerfTailNs, fPerfWrittenNs;
-	uint64_t                fPerfCreateNs, fPerfCreateBytes;
-	uint64_t                fPerfCloseNs, fPerfCloseWaitNs;
-	/* (gl1274, temporary) what the displayRead wait met: written / unmarked handle, sampled skipped, longest */
-	uint32_t                fPerfDwN, fPerfDwW, fPerfDwNone, fPerfDwSkip, fPerfDwMaxUs;
-
 	struct mali_buffer * buffer(uint32_t handle);
-	void perfMaybePrint(void);
 	void freeBuffer(struct mali_buffer * b);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
@@ -445,70 +422,7 @@ HakiosMaliUserClient::start(IOService * provider)
 	IOLog("HakiosMali: a client opened the GPU\n");
 	fOwner = (uint32_t) OSIncrementAtomic((SInt32 *) &gMaliClients) + 1;
 	fBuffers = IONewZero(struct mali_buffer, MALI_BUFFERS);
-	fPerfAt = 0;
-	fPerfSubmits = fPerfCreates = fPerfCloses = 0;
-	fPerfSubNs = fPerfCopyinNs = fPerfDisplayNs = 0;
-	fPerfFlushNs = fPerfFlushCount = fPerfFlushBytes = 0;
-	fPerfCachedNs = fPerfEnqueueNs = fPerfTailNs = fPerfWrittenNs = 0;
-	fPerfCreateNs = fPerfCreateBytes = 0;
-	fPerfCloseNs = fPerfCloseWaitNs = 0;
-	fPerfDwN = fPerfDwW = fPerfDwNone = fPerfDwSkip = fPerfDwMaxUs = 0;
 	return fBuffers != NULL;
-}
-
-/* (gl1271, temporary) nanoseconds between two mach_absolute_time() readings. */
-static uint64_t
-mali_ns_between(uint64_t t0, uint64_t t1)
-{
-	uint64_t ns = 0;
-
-	if (t1 > t0) {
-		absolutetime_to_nanoseconds(t1 - t0, &ns);
-	}
-	return ns;
-}
-
-/* (gl1271, temporary) one line per client per 2 s, on the serial console through the kernel's printf. */
-void
-HakiosMaliUserClient::perfMaybePrint(void)
-{
-	uint64_t now = mach_absolute_time(), two = 0, ms;
-
-	nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &two);
-	if (fPerfAt == 0) {
-		fPerfAt = now;
-		return;
-	}
-	if (now - fPerfAt < two) {
-		return;
-	}
-	ms = mali_ns_between(fPerfAt, now) / 1000000;
-	if (fPerfSubmits != 0 || fPerfCreates != 0 || fPerfCloses != 0) {
-		hakios_say("mali perf: client %u: %llu ms; submit n=%u total=%llu us copyin=%llu displaywait=%llu "
-		    "dw(n=%u W=%u N=%u skipS=%u max=%u us) "
-		    "flush=%llu us (%llu surfaces %llu MB) cached=%llu enqueue=%llu tail=%llu written=%llu; "
-		    "create n=%u %llu us %llu MB; close n=%u %llu us (wait %llu us)\n",
-		    fOwner, (unsigned long long)ms,
-		    fPerfSubmits, (unsigned long long)(fPerfSubNs / 1000),
-		    (unsigned long long)(fPerfCopyinNs / 1000), (unsigned long long)(fPerfDisplayNs / 1000),
-		    fPerfDwN, fPerfDwW, fPerfDwNone, fPerfDwSkip, fPerfDwMaxUs,
-		    (unsigned long long)(fPerfFlushNs / 1000), (unsigned long long)fPerfFlushCount,
-		    (unsigned long long)(fPerfFlushBytes >> 20),
-		    (unsigned long long)(fPerfCachedNs / 1000), (unsigned long long)(fPerfEnqueueNs / 1000),
-		    (unsigned long long)(fPerfTailNs / 1000), (unsigned long long)(fPerfWrittenNs / 1000),
-		    fPerfCreates, (unsigned long long)(fPerfCreateNs / 1000),
-		    (unsigned long long)(fPerfCreateBytes >> 20),
-		    fPerfCloses, (unsigned long long)(fPerfCloseNs / 1000),
-		    (unsigned long long)(fPerfCloseWaitNs / 1000));
-	}
-	fPerfAt = now;
-	fPerfSubmits = fPerfCreates = fPerfCloses = 0;
-	fPerfSubNs = fPerfCopyinNs = fPerfDisplayNs = 0;
-	fPerfFlushNs = fPerfFlushCount = fPerfFlushBytes = 0;
-	fPerfCachedNs = fPerfEnqueueNs = fPerfTailNs = fPerfWrittenNs = 0;
-	fPerfCreateNs = fPerfCreateBytes = 0;
-	fPerfCloseNs = fPerfCloseWaitNs = 0;
-	fPerfDwN = fPerfDwW = fPerfDwNone = fPerfDwSkip = fPerfDwMaxUs = 0;
 }
 
 struct mali_buffer *
@@ -526,10 +440,7 @@ HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
 {
 	/* not while a job queued or running may still use it (jobs are run in a queue) */
 	if (b->last_seq != 0) {
-		uint64_t tw = mach_absolute_time();
-
 		(void)hakios_mali_wait(b->last_seq, 2ull * NSEC_PER_SEC);
-		fPerfCloseWaitNs += mali_ns_between(tw, mach_absolute_time());
 	}
 	hakios_mali_unmap(b->address, b->size);
 	if (b->user) {
@@ -640,10 +551,6 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		return NULL;
 	}
 	hakios_mali_mapped();
-	if (gMaliBuffers < 32) {
-		gMaliMade[gMaliBuffers] = (struct mali_made) { b->address, size, (uint32_t) size, flags };
-	}
-	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
 	b->size = size;
 	return b;
 }
@@ -652,7 +559,6 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 IOReturn
 HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 {
-	uint64_t t0 = mach_absolute_time();
 	uint64_t size = round_page_64(request->size);
 	IOBufferMemoryDescriptor * memory;
 	struct mali_buffer * b;
@@ -679,22 +585,7 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	}
 	b->memory = memory;
 	b->cached = (request->flags & MALI_BO_CACHED) != 0;
-	if (b->cached) {
-		gMaliStatCachedBos++;
-	}
-	{
-		static uint32_t logged;
-
-		if (logged++ < 8) {
-			IOLog("HakiosMali: createBO %llu bytes flags %#x cached %d\n",
-			    size, request->flags, (int) b->cached);
-		}
-	}
 	request->offset = b->address;
-	hakios_mali_tag(b->address, 1, 0, 0, 0, 0, 0);
-	fPerfCreates++;
-	fPerfCreateBytes += size;
-	fPerfCreateNs += mali_ns_between(t0, mach_absolute_time());
 	return kIOReturnSuccess;
 }
 
@@ -762,8 +653,6 @@ HakiosMaliUserClient::surfaceBuffer(struct mali_surface * request)
 	}
 	b->memory = memory;
 	b->surface = s;
-	hakios_mali_tag(b->address, 2, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
-	    (uint32_t) s->info.offset);
 	return kIOReturnSuccess;
 }
 
@@ -827,7 +716,6 @@ HakiosMaliUserClient::userBuffer(struct mali_user_memory * request)
 	if (b != NULL) {
 		b->memory = memory;
 		b->user = true;
-		hakios_mali_tag(b->address, 3, 0, 0, 0, 0, 0);
 	}
 	IOLockUnlock(gMaliLock);
 	if (b == NULL) {
@@ -956,7 +844,6 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 IOReturn
 HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 {
-	uint64_t t_start = mach_absolute_time(), t0;
 	uint32_t count = request->bo_handle_count < 4096 ? request->bo_handle_count : 4096;
 	uint32_t * handles = NULL;
 	MiniIOSurface * clean[16], * written[16];
@@ -974,25 +861,20 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		return kIOReturnSuccess;
 	}
 	if (count != 0) {
-		t0 = mach_absolute_time();
 		handles = (uint32_t *) IOMallocData(count * sizeof(uint32_t));
 		if (handles == NULL) {
 			return kIOReturnNoMemory;
 		}
 		if (copyin((user_addr_t) request->bo_handles, handles, count * sizeof(uint32_t)) != 0) {
 			IOFreeData(handles, count * sizeof(uint32_t));
-			fPerfCopyinNs += mali_ns_between(t0, mach_absolute_time());
 			return kIOReturnBadArgument;
 		}
-		fPerfCopyinNs += mali_ns_between(t0, mach_absolute_time());
 	}
 	/* (gl1100) A surface the display is still waiting for or copying out is not overwritten by
 	 * the next frame: wait (bounded, as SWAP_GPU_MS) until the display drops its hold. */
 	if (count != 0) {
-		uint64_t started = mach_absolute_time(), waited_ns = 0, dwNs, panelStart = 0;
-		uint32_t dwKind = 0, dwSkip = 0;
+		uint64_t started = mach_absolute_time(), waited_ns = 0, panelStart = 0;
 
-		t0 = mach_absolute_time();
 		while (waited_ns < 500ull * NSEC_PER_MSEC) {
 			bool displaying = false, panelOnly = false;
 
@@ -1013,7 +895,6 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 					continue;
 				}
 				if (handles[i] & kMaliSubmitSampled) {
-					dwSkip = 1;
 					continue;
 				}
 				/*
@@ -1033,10 +914,6 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 					}
 					panelOnly = true;
 				}
-				/* (gl1274, temporary) which kind of handle kept this submission waiting */
-				if (dwKind == 0) {
-					dwKind = (handles[i] & kMaliSubmitWritten) ? 1 : 2;
-				}
 				displaying = true;
 				break;
 			}
@@ -1050,25 +927,8 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			delay_for_interval(20, NSEC_PER_USEC);
 			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
 		}
-		dwNs = mali_ns_between(t0, mach_absolute_time());
-		fPerfDisplayNs += dwNs;
-		if (dwKind != 0) {
-			fPerfDwN++;
-			if (dwKind == 1) {
-				fPerfDwW++;
-			} else {
-				fPerfDwNone++;
-			}
-			if (dwNs >= 1000 && dwNs / 1000 > fPerfDwMaxUs) {
-				fPerfDwMaxUs = (uint32_t) (dwNs / 1000);
-			}
-		}
-		if (dwSkip) {
-			fPerfDwSkip++;
-		}
 	}
 	/* first what the processors wrote into the surfaces it names, out to memory (flushSurface), a few at a time */
-	t0 = mach_absolute_time();
 	for (uint32_t i = 0; gMaliFlush && i < count;) {
 		IOLockLock(gMaliLock);
 		for (; i < count && cleaned < 16; i++) {
@@ -1083,14 +943,11 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		IOLockUnlock(gMaliLock);
 		for (uint32_t k = 0; k < cleaned; k++) {
 			flushSurface(clean[k]);
-			fPerfFlushCount++;
-			fPerfFlushBytes += clean[k]->info.allocSize;
 			MiniIOSurfaceCleaned(clean[k], seeds[k]);
 			MiniIOSurfaceDrop(clean[k]);
 		}
 		cleaned = 0;
 	}
-	fPerfFlushNs += mali_ns_between(t0, mach_absolute_time());
 	IOLockLock(gMaliLock);
 	/*
 	 * (hakios, metal 307) WHAT THE GPU READS GOES TO MEMORY FIRST, and this has to be BEFORE the
@@ -1100,7 +957,6 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * went black. A submission that only reads a surface is served above; this is the client's
 	 * own buffers in cached memory (flushBuffer skips surfaces and user pages).
 	 */
-	t0 = mach_absolute_time();
 	for (uint32_t i = 0; gMaliCached && i < count; i++) {
 		struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
 
@@ -1109,22 +965,17 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		}
 		flushBuffer(b);
 	}
-	fPerfCachedNs += mali_ns_between(t0, mach_absolute_time());
-	t0 = mach_absolute_time();
 	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {
 		IOLockUnlock(gMaliLock);
 		hakios_mali_room();
 		IOLockLock(gMaliLock);
 	}
-	fPerfEnqueueNs += mali_ns_between(t0, mach_absolute_time());
-	t0 = mach_absolute_time();
 	for (uint32_t i = 0; i < count; i++) {
 		b = buffer(handles[i] & ~kMaliSubmitFlags);
 		if (b == NULL) {
 			continue;
 		}
 		b->last_seq = seq;
-		gMaliStatNamed += b->size;
 		if (b->surface != NULL && !(handles[i] & kMaliSubmitSampled)) {
 			b->surface->maliSeq = seq;      /* (HakiosMaliDrawn) */
 			if ((handles[i] & kMaliSubmitWritten) && wrote < 16 && (written[wrote] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
@@ -1132,35 +983,15 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			}
 		}
 	}
-	fPerfTailNs += mali_ns_between(t0, mach_absolute_time());
 	IOLockUnlock(gMaliLock);
-	gMaliStatSubmits++;
-	gMaliStatBos += count;
-	{
-		uint64_t two = 0;
-
-		nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &two);
-		if (gMaliStatLoggedAt == 0) {
-			gMaliStatLoggedAt = mach_absolute_time();
-		} else if (mach_absolute_time() - gMaliStatLoggedAt >= two) {
-			IOLog("HakiosMali: %llu submits, %llu bos, %llu MB named, %llu cached bos\n",
-			    gMaliStatSubmits, gMaliStatBos, gMaliStatNamed >> 20, gMaliStatCachedBos);
-			gMaliStatSubmits = gMaliStatBos = gMaliStatNamed = gMaliStatCachedBos = 0;
-			gMaliStatLoggedAt = mach_absolute_time();
-		}
-	}
-	t0 = mach_absolute_time();
 	for (uint32_t k = 0; k < wrote; k++) {
 		MiniIOSurfaceWritten(written[k]);
 		MiniIOSurfaceDrop(written[k]);
 	}
-	fPerfWrittenNs += mali_ns_between(t0, mach_absolute_time());
 	if (handles != NULL) {
 		IOFreeData(handles, count * sizeof(uint32_t));
 	}
 	request->jc = seq;
-	fPerfSubmits++;
-	fPerfSubNs += mali_ns_between(t_start, mach_absolute_time());
 	return kIOReturnSuccess;
 }
 
@@ -1171,7 +1002,6 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 IOReturn
 HakiosMaliUserClient::closeBuffer(uint32_t handle)
 {
-	uint64_t t0 = mach_absolute_time();
 	struct mali_buffer * b;
 	uint64_t seq;
 
@@ -1191,8 +1021,6 @@ HakiosMaliUserClient::closeBuffer(uint32_t handle)
 		freeBuffer(b);
 	}
 	IOLockUnlock(gMaliLock);
-	fPerfCloses++;
-	fPerfCloseNs += mali_ns_between(t0, mach_absolute_time());
 	return b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
 }
 
@@ -1207,9 +1035,6 @@ HakiosMaliUserClient::clientClose(void)
 	}
 	IOLockUnlock(gMaliLock);
 	hakios_mali_forget(fOwner);
-	if (fSubmits != 0) {
-		IOLog("HakiosMali: a client goes after %u job chains, %u of them unfinished\n", fSubmits, fFailed);
-	}
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -1323,7 +1148,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			memcpy(args->structureOutput, &r, size);
 			args->structureOutputSize = (uint32_t) size;
 		}
-		perfMaybePrint();
 		return ret;
 	}
 	/* pages of the client's: wired before the lock is taken (userBuffer) */
@@ -1336,9 +1160,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		return ret;
 	}
 	IOLockLock(gMaliLock);
-	if (fRequests++ < 32) {                 /* the first ones a client makes, for following it from the log */
-		IOLog("HakiosMali: request %#x, %zu bytes\n", selector, size);
-	}
 	switch (selector) {
 	case kPanfrostGetParam:
 		if (r.param.param == kMaliParamWrittenHandles) {
@@ -1425,7 +1246,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		break;
 	}
 	IOLockUnlock(gMaliLock);
-	perfMaybePrint();
 
 	if (args->structureOutput != NULL && args->structureOutputSize >= size) {
 		memcpy(args->structureOutput, &r, size);

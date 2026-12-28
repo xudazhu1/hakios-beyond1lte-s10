@@ -438,58 +438,6 @@ rwa_lock_cleanup(pthread_mutex_t **lock)
       &(dev)->lock;                                                         \
    pthread_mutex_lock(rwa_lock_)
 
-/*
- * (gl1270, temporary diagnostics) Library-side timings for the per-second air perf
- * line. Every rwa_perf_add is an atomic addition because a process's Metal threads
- * reach the library at the same time through one device.
- */
-static unsigned long long rwa_perf_counts[RWA_PERF_FIELD_COUNT];
-
-static inline unsigned long long
-rwa_now_ns(void)
-{
-   struct timespec ts;
-
-   clock_gettime(CLOCK_MONOTONIC, &ts);
-   return (unsigned long long) ts.tv_sec * 1000000000ull + (unsigned long long) ts.tv_nsec;
-}
-
-static inline void
-rwa_perf_add(enum rwa_perf_field field, unsigned long long n)
-{
-   __atomic_fetch_add(&rwa_perf_counts[field], n, __ATOMIC_RELAXED);
-}
-
-struct rwa_perf_timer {
-   enum rwa_perf_field calls_field;
-   enum rwa_perf_field ns_field;
-   unsigned long long start_ns;
-};
-
-static void
-rwa_perf_timer_cleanup(struct rwa_perf_timer *t)
-{
-   rwa_perf_add(t->calls_field, 1);
-   rwa_perf_add(t->ns_field, rwa_now_ns() - t->start_ns);
-}
-
-/* Count one call and the wall time to its return (including any wait for the device
- * lock held by another thread), in every path out of the function. */
-#define RWA_PERF_TIMER(calls_field, ns_field)                                   \
-   struct rwa_perf_timer __rwa_perf_timer                                        \
-      __attribute__((cleanup(rwa_perf_timer_cleanup))) = {                      \
-         (calls_field), (ns_field), rwa_now_ns()                                \
-      }
-
-void
-rwa_perf_read(unsigned long long *out)
-{
-   if (!out)
-      return;
-   for (unsigned i = 0; i < RWA_PERF_FIELD_COUNT; i++)
-      out[i] = __atomic_exchange_n(&rwa_perf_counts[i], 0ull, __ATOMIC_RELAXED);
-}
-
 struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
@@ -1228,7 +1176,6 @@ rwa_device_name(struct rwa_device *device)
 struct rwa_buffer *
 rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_BUFCREATE_CALLS, RWA_PERF_BUFCREATE_NS);
    RWA_LOCK(device);
    if (size == 0 || size > UINT32_MAX) {
       say(why, why_size, "a buffer of %zu bytes: Gallium sizes a buffer in 32 bits and "
@@ -1316,7 +1263,6 @@ rwa_buffer_size(struct rwa_buffer *buffer)
 void
 rwa_buffer_destroy(struct rwa_buffer *buffer)
 {
-   RWA_PERF_TIMER(RWA_PERF_BUFDESTROY_CALLS, RWA_PERF_BUFDESTROY_NS);
    if (!buffer)
       return;
    RWA_LOCK(buffer->device);
@@ -2161,13 +2107,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       return texture;
    }
 
-   {
-      unsigned long long ta0 = rwa_now_ns();
-
-      texture->res = device->screen->resource_create(device->screen, &templ);
-      rwa_perf_add(RWA_PERF_TEXALLOC_CALLS, 1);
-      rwa_perf_add(RWA_PERF_TEXALLOC_NS, rwa_now_ns() - ta0);
-   }
+   texture->res = device->screen->resource_create(device->screen, &templ);
    if (!texture->res) {
       say(why, why_size, "the GPU driver would not allocate a %ux%ux%u %s of %s. After a few "
                          "dozen allocations in one boot this driver starts refusing outright "
@@ -2183,7 +2123,6 @@ struct rwa_texture *
 rwa_texture_create(struct rwa_device *device, const struct rwa_texture_shape *shape,
                    char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_TEXCREATE_CALLS, RWA_PERF_TEXCREATE_NS);
    RWA_LOCK(device);
    return texture_of_shape(device, shape, NULL, why, why_size);
 }
@@ -2193,7 +2132,6 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
                          int surface_id, unsigned offset, unsigned row_bytes, char *why,
                          size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_TEXFROMSURF_CALLS, RWA_PERF_TEXFROMSURF_NS);
    RWA_LOCK(device);
    /*
     * A surface ID of zero is not a surface. IOSurfaceGetID answers 0 for one that was
@@ -2232,7 +2170,6 @@ struct rwa_texture *
 rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned offset,
                            unsigned row_bytes, unsigned height, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_SURFACETARGET_CALLS, RWA_PERF_SURFACETARGET_NS);
    RWA_LOCK(device);
    if (surface_id <= 0) {
       say(why, why_size, "IOSurface %d is not a surface: an ID of zero is what a surface "
@@ -2276,31 +2213,25 @@ rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned o
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
-   RWA_PERF_TIMER(RWA_PERF_TEXDESTROY_CALLS, RWA_PERF_TEXDESTROY_NS);
    if (!texture)
       return;
    RWA_LOCK(texture->device);
    {
-      unsigned long long td0 = rwa_now_ns();
 
       argbuf_scrub(texture->device, NULL, texture, NULL);
-      rwa_perf_add(RWA_PERF_TEXDESTROY_SCRUB_NS, rwa_now_ns() - td0);
    }
    /* The view first: it holds a reference of its own on the resource. rwa_render_draw now
     * leaves a stage's sampler views bound between draws (gl1118), so drop any cached hold on
     * this view before destroying it.
     */
    {
-      unsigned long long td0 = rwa_now_ns();
 
       if (texture->view) {
          rwa_forget_views_of(texture->device, texture->view);
          texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
       }
-      rwa_perf_add(RWA_PERF_TEXDESTROY_VIEW_NS, rwa_now_ns() - td0);
    }
    {
-      unsigned long long td0 = rwa_now_ns();
 
       if (texture->surface) {
          struct rwa_device *device = texture->device;
@@ -2322,13 +2253,10 @@ rwa_texture_destroy(struct rwa_texture *texture)
           * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
          pipe_surface_reference(&texture->surface, NULL);
       }
-      rwa_perf_add(RWA_PERF_TEXDESTROY_SURFACE_NS, rwa_now_ns() - td0);
    }
    {
-      unsigned long long td0 = rwa_now_ns();
 
       pipe_resource_reference(&texture->res, NULL);
-      rwa_perf_add(RWA_PERF_TEXDESTROY_RES_NS, rwa_now_ns() - td0);
    }
    free(texture);
 }
@@ -2429,15 +2357,9 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                   const unsigned origin[3], const unsigned size[3], const void *bytes,
                   size_t stride, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_TEXWRITE_CALLS, RWA_PERF_TEXWRITE_NS);
    RWA_LOCK(texture->device);
    struct pipe_box box;
    size_t row;
-
-   if (texture != NULL && texture->res != NULL && size != NULL)
-      rwa_perf_add(RWA_PERF_TEXWRITE_BYTES,
-                   (unsigned long long) size[0] * size[1] * size[2] *
-                   util_format_get_blocksize(texture->res->format));
 
    if (!bytes) {
       say(why, why_size, "no bytes to write into a texture");
@@ -2598,7 +2520,6 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                  const unsigned origin[3], const unsigned size[3], void *bytes,
                  size_t stride, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_TEXREAD_CALLS, RWA_PERF_TEXREAD_NS);
    RWA_LOCK(texture->device);
    struct pipe_context *pipe = texture->device->pipe;
    struct pipe_box box;
@@ -5284,22 +5205,14 @@ int
 rwa_submit(struct rwa_device *device, char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
-   unsigned long long t0 = rwa_now_ns(), t1, t2;
 
    pthread_mutex_lock(&device->lock);
-   t1 = rwa_now_ns();
    device->pipe->flush(device->pipe, &fence, 0);
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    device->pending_fence = fence;
    rwa_trace("submit: fence %p", (void *) fence);
    pthread_mutex_unlock(&device->lock);
-   t2 = rwa_now_ns();
-   /* (gl1270, temporary) split the submit into waiting for the device lock and the
-    * panfrost flush/commit itself. */
-   rwa_perf_add(RWA_PERF_SUBMIT_CALLS, 1);
-   rwa_perf_add(RWA_PERF_SUBMIT_LOCK_NS, t1 - t0);
-   rwa_perf_add(RWA_PERF_SUBMIT_FLUSH_NS, t2 - t1);
    (void) why;
    (void) why_size;
    return 0;
@@ -5308,7 +5221,6 @@ rwa_submit(struct rwa_device *device, char *why, size_t why_size)
 int
 rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_FENCEWAIT_CALLS, RWA_PERF_FENCEWAIT_NS);
    struct pipe_fence_handle *fence;
    bool done;
 
@@ -7553,7 +7465,6 @@ rwa_render_create_fc(struct rwa_device *device,
                      const struct rwa_render_shape *shape,
                      struct rwa_render_info *info, char *why, size_t why_size)
 {
-   RWA_PERF_TIMER(RWA_PERF_RENDERCREATE_CALLS, RWA_PERF_RENDERCREATE_NS);
    RWA_LOCK(device);
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
@@ -7828,41 +7739,6 @@ rwa_render_create_fc(struct rwa_device *device,
       goto fail;
    }
 
-   /* (hakios, air drill) CoreAnimation's own fragment stage as NIR, once a process: what it writes and from what.
-    * Gated on the entry point carrying "lph", QuartzCore's uber shaders (fixed_frag_lph_cpf/_cph), because the first
-    * pipeline a process makes is usually something else. */
-   bool dump_lph = false;
-   {
-      static bool dumped;
-      const char *fe = render->finfo.entry_point;
-
-      unsigned textures_declared = 0;
-
-      for (unsigned r = 0; r < render->finfo.num_resources; r++) {
-         if (render->finfo.resources[r].kind == AIR_RESOURCE_TEXTURE)
-            textures_declared++;
-      }
-      if (!dumped && fe != NULL && textures_declared > 0 && strstr(fe, "fixed_frag") != NULL) {
-         dumped = true;
-         dump_lph = true;
-         fprintf(stderr, "air nir: fragment %s (declares %u textures):\n", fe, textures_declared);
-         nir_print_shader(fs, stderr);
-      }
-   }
-   {
-      static bool dumped_ds8, dumped_ds4;
-      const char *fe = render->finfo.entry_point;
-
-      if (fe != NULL && strstr(fe, "downsample_8_frag_lph") != NULL && !dumped_ds8) {
-         dumped_ds8 = true;
-         fprintf(stderr, "air nir: fragment %s:\n", fe);
-         nir_print_shader(fs, stderr);
-      } else if (fe != NULL && strstr(fe, "downsample_4_frag_lph") != NULL && !dumped_ds4) {
-         dumped_ds4 = true;
-         fprintf(stderr, "air nir: fragment %s:\n", fe);
-         nir_print_shader(fs, stderr);
-      }
-   }
    /* The vertex stage: translated when a module was supplied, generated otherwise. The
     * generated stage is the road with evidence behind it -- 255 fragment shaders drawn
     * over a hand-built quad (docs/air.md) -- and the only one this library has run end
@@ -7935,36 +7811,9 @@ rwa_render_create_fc(struct rwa_device *device,
        */
       const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point
                                                  : "the vertex shader";
-      if (vn != NULL && strstr(vn, "downsample") != NULL) {
-         static bool listed;
-         if (!listed) {
-            listed = true;
-            fprintf(stderr, "air nir: vertex %s:\n", vn);
-            nir_print_shader(vs, stderr);
-            for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++) {
-               const struct air_vertex_attribute *a = &render->vinfo.vertex_attributes[i];
-               if (!a->used)
-                  continue;
-               const struct rwa_vertex_attribute *d = &shape->vertex_attribute[a->index];
-               const struct rwa_vertex_format *vf =
-                  d->format ? vertex_format(d->format) : NULL;
-               fprintf(stderr, "air vertex: %s attribute %u is %s (base %s) bits %u; descriptor format %u "
-                       "%s delivers %s\n", vn, a->index,
-                       a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
-                       attribute_type_name(a->base_type), a->bit_size, d->format,
-                       vf ? vf->name : "(none)",
-                       vf ? attribute_type_name(vf->delivers) : "(none)");
-            }
-         }
-      }
       unsigned fetched = 0;
       for (unsigned i = 0; i < render->vinfo.num_vertex_attributes; i++)
          fetched += render->vinfo.vertex_attributes[i].used ? 1 : 0;
-      /* (hakios, air drill) and the vertex stage of that same pipeline */
-      if (dump_lph) {
-         fprintf(stderr, "air nir: vertex %s:\n", vn);
-         nir_print_shader(vs, stderr);
-      }
       /* (hakios) the uniform windows of both stages, after folding. */
       ubo_window_scan(fs, render->finfo.ubo_max);
       if (vs != NULL)
@@ -8235,7 +8084,6 @@ fail:
 void
 rwa_render_destroy(struct rwa_render *render)
 {
-   RWA_PERF_TIMER(RWA_PERF_RENDERDESTROY_CALLS, RWA_PERF_RENDERDESTROY_NS);
    if (!render)
       return;
    RWA_LOCK(render->device);
@@ -8807,48 +8655,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    float znear = draw->depth_range ? draw->depth_range[0] : 0.0f;
    float zfar = draw->depth_range ? draw->depth_range[1] : 1.0f;
-   /* (hakios, air drill) the first large draw's vertex data and elements: positions fetched as zero, or read with the
-    * wrong stride, land outside the clip volume and every surface comes back black with one pixel at (0,0). */
-   {
-      static unsigned told_v;
-
-      if (w >= 256 && h >= 256 && told_v < 3 && vst->count && draw->vertex_streams != NULL) {
-         for (unsigned k = 0; k < vst->stream_count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
-            if (!(vst->stream_mask & (1u << k)) || draw->vertex_streams[k].buffer == NULL)
-               continue;
-            const uint8_t *base = rwa_buffer_map(draw->vertex_streams[k].buffer);
-            const float *f = base != NULL ? (const float *) (base + draw->vertex_streams[k].offset) : NULL;
-
-            told_v++;
-            if (f != NULL) {
-               fprintf(stderr, "air draw vertices: stream %u stride %u bytes %u offset %u; first 12 floats "
-                       "%g %g %g %g | %g %g %g %g | %g %g %g %g\n", k, vst->stride[k], vst->bytes[k],
-                       (unsigned) draw->vertex_streams[k].offset, f[0], f[1], f[2], f[3], f[4], f[5],
-                       f[6], f[7], f[8], f[9], f[10], f[11]);
-            } else {
-               fprintf(stderr, "air draw vertices: stream %u has no mapping\n", k);
-            }
-            for (unsigned e = 0; e < vst->count && e < 4; e++) {
-               fprintf(stderr, "air draw element %u: buffer %u offset %u format %u\n", e,
-                       vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
-                       vst->element[e].src_format);
-            }
-            /* (hakios, air drill) the buffer ARGUMENTS: the uniform block the vertex stage reads its viewport out
-             * of. Zero here, or a non-zero offset read from 0, is every vertex at NDC (-1,+1) -- pixel (0,0). */
-            for (unsigned b = 0; b < draw->vertex_buffer_table_count && b < 8; b++) {
-               const struct rwa_buffer_bind *bind = &draw->vertex_buffer_table[b];
-               const float *u;
-
-               if (bind->buffer == NULL || (vst->stream_mask & (1u << b)))
-                  continue;
-               u = (const float *) (rwa_buffer_map(bind->buffer) + bind->offset);
-               fprintf(stderr, "air draw argument %u: offset %u, first 8 floats %g %g %g %g %g %g %g %g\n", b,
-                       bind->offset, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
-            }
-            break;
-         }
-      }
-   }
    /* (hakios, air drill) a textured display draw's vertex inputs, once a second: every buffer argument
     * with its first eight floats and each stream's first twelve words. What the fragment stage samples is
     * `m.xy * texcoord + m.zw` from one of those arguments, so this says what the UV really is. */
@@ -8926,19 +8732,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             break;
          }
          fprintf(stderr, "\n");
-      }
-   }
-   /* (hakios, air drill) one line per size, the first four times: a surface that comes back with one pixel at (0,0) is
-    * panfrost's scissor for a zero-size viewport, and this says which of the three sizes was zero. */
-   {
-      static unsigned told;
-
-      if (w >= 128 && h >= 128 && told < 4) {
-         told++;
-         fprintf(stderr, "air draw: pass %ux%u, attachment 0 is %ux%u (bind %#x), prim %u, %u vertices, "
-                 "%u colour attachments\n", w, h, draw->color[0]->res->width0,
-                 draw->color[0]->res->height0, draw->color[0]->res->bind, (unsigned) prim,
-                 draw->vertex_count, draw->color_count);
       }
    }
    {
@@ -9438,7 +9231,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           render->finfo.entry_point != NULL &&
           strstr(render->finfo.entry_point, "luma_boost") != NULL) {
          hide_big = true;
-         rwa_perf_add(RWA_PERF_LUMA_SKIPPED, 1);
       }
       if (!hide_big && RWA_ENV("RWA_HIDE_BIG") && draw->fragment.textures != NULL) {
          for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
@@ -9471,12 +9263,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!hide_big)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
       else {
-         static unsigned long hidden;
-
-         hidden++;
-         if ((hidden % 120) == 1)
-            fprintf(stderr, "air hidebig: %lu draws that sample a 1200-wide surface had no fragment\n",
-                    hidden);
       }
    }
    if (air_time_on())

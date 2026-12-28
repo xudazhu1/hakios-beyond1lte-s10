@@ -542,389 +542,6 @@ rw_print(const char *fmt, ...)
 	}
 }
 
-/* (gl1263) temporary: print a fragment buffer's bound block as floats at an extra offset
- * (the UBO field the shader reads) for the map-layer colour diagnostic. */
-static void
-rw_vk_show_floats(const char *what, const char *frag, unsigned seq, id buf,
-                  size_t off, size_t add, unsigned n)
-{
-	const uint32_t *p;
-	unsigned long len;
-	char bits[192];
-	unsigned o = 0;
-
-	if (buf == nil) {
-		rw_print("vkcolor #%u %s %s=nil\n", seq, frag, what);
-		return;
-	}
-	p = (const uint32_t *)[buf contents];
-	len = (unsigned long)[buf length];
-	if (p == NULL || (off & 3) != 0 || off + add + (size_t) n * 4 > len) {
-		rw_print("vkcolor #%u %s %s=out(len=%lu off=%zu add=%zu)\n",
-		         seq, frag, what, len, off, add);
-		return;
-	}
-	bits[0] = '\0';
-	for (unsigned i = 0; i < n; i++) {
-		float f;
-		uint32_t u = p[(off + add) / 4 + i];
-
-		memcpy(&f, &u, 4);
-		o += snprintf(bits + o, sizeof(bits) - o, "%s%.4g", i ? "," : "", (double)f);
-	}
-	rw_print("vkcolor #%u %s %s=(%s)\n", seq, frag, what, bits);
-}
-
-/* (hakios, air drill, gl1123/gl1124) Where the render thread's other milliseconds go: the Metal
- * plugin's own entry points, timed once a second when RWA_TIME is set (mtl_time=1). */
-struct air_plugin_stat {
-	unsigned long n;
-	unsigned long long sum_ns, max_ns;
-};
-
-/* (gl1269, temporary) Per-second timing for the two apps whose frame rate is being
- * brought to 60: MobileSlideShow and Maps report once a second (ap_commit.n is commits,
- * i.e. frames) whether or not mtl_time was set at boot.  Remove with the temporary
- * diagnostics once the frame rate is confirmed. */
-static unsigned long rwa_surface_copy_gpu_ok;
-static unsigned long rwa_surface_copy_cpu_fallback;
-
-/*
- * (gl1289, gl1290, temporary diagnostics) Where the window server's render thread is when CoreAnimation
- * stops submitting new frames. In usb-console-gl1288.txt (04:55:35 onward, fresh boot) fb show
- * ran n=120 in 2 s (the FPS counter read 60) while mali perf client 1 (backboardd) said
- * "submit n=0": the window server kept presenting old lock-screen surfaces, the screen was frozen
- * while the system behind it worked.  The watchdog thread reports a thread's stage held over 1.5 s,
- * or presents still coming with no commit for over 2 s, to /dev/console.  gl1290: the stage is kept
- * per thread (gl1289's single stage was overwritten to "idle" by another thread's commit, hiding a
- * blocked one), and commit's parts are timed apart.
- */
-#define AIR_DG_THREADS  64
-struct air_dg_thread {
-	uintptr_t tid;
-	uint64_t start_ms;
-	char stage[128];
-};
-static struct air_dg_thread air_dg_threads[AIR_DG_THREADS];
-static pthread_mutex_t air_dg_threads_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile uint64_t air_dg_last_commit_ms;
-static volatile uint64_t air_dg_last_present_ms;
-static volatile uint64_t air_dg_last_report_ms;
-static char air_dg_pipe[200] = "-";
-
-static uint64_t
-air_dg_now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t) ts.tv_sec * 1000ull + (uint64_t) (ts.tv_nsec / 1000000);
-}
-
-static void
-air_dg_begin(const char *stage)
-{
-	uintptr_t tid = (uintptr_t) pthread_self();
-	struct air_dg_thread *slot = NULL;
-	unsigned i;
-
-	pthread_mutex_lock(&air_dg_threads_lock);
-	for (i = 0; i < AIR_DG_THREADS; i++) {
-		if (air_dg_threads[i].tid == tid) {
-			slot = &air_dg_threads[i];
-			break;
-		}
-		if (slot == NULL && air_dg_threads[i].tid == 0)
-			slot = &air_dg_threads[i];
-	}
-	if (slot == NULL)
-		slot = &air_dg_threads[(unsigned) (tid % AIR_DG_THREADS)];
-	if (slot->tid != tid) {
-		slot->tid = tid;
-		slot->stage[0] = '\0';
-	}
-	snprintf(slot->stage, sizeof(slot->stage), "%s", stage != NULL ? stage : "?");
-	slot->start_ms = air_dg_now_ms();
-	pthread_mutex_unlock(&air_dg_threads_lock);
-}
-
-static void
-air_dg_end(void)
-{
-	uintptr_t tid = (uintptr_t) pthread_self();
-	unsigned i;
-
-	pthread_mutex_lock(&air_dg_threads_lock);
-	for (i = 0; i < AIR_DG_THREADS; i++) {
-		if (air_dg_threads[i].tid == tid) {
-			air_dg_threads[i].start_ms = 0;
-			snprintf(air_dg_threads[i].stage, sizeof(air_dg_threads[i].stage), "idle");
-			break;
-		}
-	}
-	pthread_mutex_unlock(&air_dg_threads_lock);
-}
-
-static void
-air_dg_slow(const char *what, uint64_t t0, unsigned long long limit_ms)
-{
-	uint64_t t1 = air_dg_now_ms();
-
-	air_dg_end();
-	if (t1 - t0 >= limit_ms)
-		rw_print("air slow: %s %llu ms %s\n", what,
-		         (unsigned long long) (t1 - t0), air_dg_pipe);
-}
-
-/* (gl1292) one work item of commit (draw, dispatch, blit, resolve) that took 100 ms or more:
- * says which pipeline it was on, air_dg_pipe being that item's pipeline now. */
-static void
-air_dg_work_slow(const char *kind, uint64_t t0)
-{
-	uint64_t t1 = air_dg_now_ms();
-
-	if (t1 - t0 >= 100)
-		rw_print("air slow: %s work %llu ms %s\n", kind,
-		         (unsigned long long) (t1 - t0), air_dg_pipe);
-}
-
-static void *
-air_dg_watchdog(void *unused)
-{
-	(void) unused;
-	for (;;) {
-		struct timespec nap = { 0, 250000000 };
-		uint64_t now, lc, lp, last;
-		unsigned i;
-		int reported = 0;
-
-		nanosleep(&nap, NULL);
-		now = air_dg_now_ms();
-		lc = __atomic_load_n(&air_dg_last_commit_ms, __ATOMIC_ACQUIRE);
-		lp = __atomic_load_n(&air_dg_last_present_ms, __ATOMIC_ACQUIRE);
-		last = __atomic_load_n(&air_dg_last_report_ms, __ATOMIC_ACQUIRE);
-		if (last != 0 && now - last < 2000)
-			continue;
-		pthread_mutex_lock(&air_dg_threads_lock);
-		for (i = 0; i < AIR_DG_THREADS; i++) {
-			struct air_dg_thread *t = &air_dg_threads[i];
-
-			if (t->tid != 0 && t->start_ms != 0 && now - t->start_ms >= 1500) {
-				__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
-				rw_print("CA STALL[stage held]: thread %#lx stage=\"%s\" held=%llu ms; "
-				         "last commit %llu ms ago; last present %llu ms ago; last pipeline \"%s\"\n",
-				         (unsigned long) t->tid, t->stage,
-				         (unsigned long long) (now - t->start_ms),
-				         (unsigned long long) (lc != 0 && now > lc ? now - lc : 0),
-				         (unsigned long long) (lp != 0 && now > lp ? now - lp : 0), air_dg_pipe);
-				reported = 1;
-				break;
-			}
-		}
-		pthread_mutex_unlock(&air_dg_threads_lock);
-		if (reported)
-			continue;
-		if (lc != 0 && now - lc >= 2000) {
-			__atomic_store_n(&air_dg_last_report_ms, now, __ATOMIC_RELEASE);
-			rw_print("CA STALL[%s]: last commit %llu ms ago; last present %llu ms ago; last pipeline \"%s\"\n",
-			         (lp != 0 && now - lp < 1000) ? "presenting but no commit" : "no commit",
-			         (unsigned long long) (now - lc),
-			         (unsigned long long) (lp != 0 && now > lp ? now - lp : 0), air_dg_pipe);
-		}
-	}
-	return NULL;
-}
-
-static void
-air_dg_watchdog_start(void)
-{
-	static int started;
-	const char *prog = getprogname();
-	pthread_t th;
-
-	if (started || prog == NULL || strcmp(prog, "backboardd") != 0)
-		return;
-	started = 1;
-	air_dg_last_commit_ms = air_dg_now_ms();
-	air_dg_last_present_ms = air_dg_now_ms();
-	if (pthread_create(&th, NULL, air_dg_watchdog, NULL) == 0)
-		pthread_detach(th);
-}
-
-static int
-air_perf_target(void)
-{
-	static int target = -1;
-
-	if (target < 0) {
-		const char *prog = getprogname();
-
-		target = prog != NULL && (strcmp(prog, "MobileSlideShow") == 0 ||
-					  strcmp(prog, "Maps") == 0);
-	}
-	return target;
-}
-
-static int
-air_plugin_time_on(void)
-{
-	return RWA_ENV("RWA_TIME") || air_perf_target();
-}
-
-static unsigned long long
-air_plugin_ns(const struct timespec *a, const struct timespec *b)
-{
-	return (unsigned long long) (b->tv_sec - a->tv_sec) * 1000000000ull +
-	       (unsigned long long) (b->tv_nsec - a->tv_nsec);
-}
-
-static void
-air_plugin_add(struct air_plugin_stat *st, unsigned long long ns)
-{
-	st->n++;
-	st->sum_ns += ns;
-	if (ns > st->max_ns)
-		st->max_ns = ns;
-}
-
-static struct air_plugin_stat ap_commit, ap_run, ap_wait, ap_submit, ap_finish, ap_record, ap_state, ap_encoder, ap_create, ap_destroy;
-static struct timespec ap_last;
-
-/* (gl1270, temporary diagnostics) the fields of rwa_perf_read, in the order of
- * enum rwa_perf_field in tools/mesa/air/air_metal.h. */
-enum {
-	APF_SUBMIT_CALLS = 0,
-	APF_SUBMIT_LOCK_NS,
-	APF_SUBMIT_FLUSH_NS,
-	APF_TEXWRITE_CALLS,
-	APF_TEXWRITE_NS,
-	APF_TEXWRITE_BYTES,
-	APF_TEXREAD_CALLS,
-	APF_TEXREAD_NS,
-	APF_TEXCREATE_CALLS,
-	APF_TEXCREATE_NS,
-	APF_TEXFROMSURF_CALLS,
-	APF_TEXFROMSURF_NS,
-	APF_TEXDESTROY_CALLS,
-	APF_TEXDESTROY_NS,
-	APF_BUFCREATE_CALLS,
-	APF_BUFCREATE_NS,
-	APF_BUFDESTROY_CALLS,
-	APF_BUFDESTROY_NS,
-	APF_RENDERCREATE_CALLS,
-	APF_RENDERCREATE_NS,
-	APF_RENDERDESTROY_CALLS,
-	APF_RENDERDESTROY_NS,
-	APF_FENCEWAIT_CALLS,
-	APF_FENCEWAIT_NS,
-	APF_SURFACETARGET_CALLS,
-	APF_SURFACETARGET_NS,
-	APF_LUMA_SKIPPED,
-	APF_TEXALLOC_CALLS,
-	APF_TEXALLOC_NS,
-	APF_TEXDESTROY_SCRUB_NS,
-	APF_TEXDESTROY_VIEW_NS,
-	APF_TEXDESTROY_SURFACE_NS,
-	APF_TEXDESTROY_RES_NS,
-	APF_COUNT,
-};
-
-/* Set from mesa.perf_read once the compiler library is loaded (the mesa struct is
- * declared below this point). */
-static void (*air_perf_read_fn)(unsigned long long *);
-
-/* (hakios, gl1128/gl1132) CA encode-side calls the plugin sees outside -commit: the set* bindings,
- * the render encoder creation, and resource/command-buffer creation and destruction. */
-#define AP_TIME_DECL() struct timespec _apt0, _apt1; int _apt_on = air_plugin_time_on()
-#define AP_TIME_START() do { if (_apt_on) clock_gettime(CLOCK_MONOTONIC, &_apt0); } while (0)
-#define AP_TIME_STOP() do { if (_apt_on) { clock_gettime(CLOCK_MONOTONIC, &_apt1); \
-	air_plugin_add(&ap_state, air_plugin_ns(&_apt0, &_apt1)); } } while (0)
-#define AP_TIME_DECL_CREATE() struct timespec _apc0, _apc1; int _apc_on = air_plugin_time_on()
-#define AP_TIME_START_CREATE() do { if (_apc_on) clock_gettime(CLOCK_MONOTONIC, &_apc0); } while (0)
-#define AP_TIME_STOP_CREATE() do { if (_apc_on) { clock_gettime(CLOCK_MONOTONIC, &_apc1); \
-	air_plugin_add(&ap_create, air_plugin_ns(&_apc0, &_apc1)); } } while (0)
-#define AP_TIME_DECL_DESTROY() struct timespec _apd0, _apd1; int _apd_on = air_plugin_time_on()
-#define AP_TIME_START_DESTROY() do { if (_apd_on) clock_gettime(CLOCK_MONOTONIC, &_apd0); } while (0)
-#define AP_TIME_STOP_DESTROY() do { if (_apd_on) { clock_gettime(CLOCK_MONOTONIC, &_apd1); \
-	air_plugin_add(&ap_destroy, air_plugin_ns(&_apd0, &_apd1)); } } while (0)
-
-static void
-air_plugin_tick(void)
-{
-	struct timespec now;
-
-	if (!air_plugin_time_on())
-		return;
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (ap_last.tv_sec == 0) {
-		ap_last = now;
-		return;
-	}
-	if (air_plugin_ns(&ap_last, &now) < 1000000000ull)
-		return;
-	unsigned long long dt_ns = air_plugin_ns(&ap_last, &now);
-	ap_last = now;
-	if (ap_commit.n != 0) {
-		rw_print("air plugin: %llu ms, %lu commits (%.1f/s), commit avg/max %llu/%llu us, "
-		         "runDraw %lu calls total %llu avg/max %llu/%llu us, "
-		         "waitFence avg/max %llu/%llu us, submit avg/max %llu/%llu us, "
-		         "finish %lu calls avg/max %llu/%llu us, "
-		         "record %lu calls avg/max %llu/%llu us, "
-		         "state %lu calls avg/max %llu/%llu us, encoder %lu calls avg/max %llu/%llu us, "
-		         "create %lu calls avg/max %llu/%llu us, destroy %lu calls avg/max %llu/%llu us, "
-		         "copy gpu=%lu cpu=%lu\n",
-		         dt_ns / 1000000, ap_commit.n,
-		         dt_ns ? (double) ap_commit.n * 1e9 / (double) dt_ns : 0.0,
-		         ap_commit.sum_ns / ap_commit.n / 1000, ap_commit.max_ns / 1000,
-		         ap_run.n, ap_run.sum_ns / 1000,
-		         ap_run.n ? ap_run.sum_ns / ap_run.n / 1000 : 0, ap_run.max_ns / 1000,
-		         ap_wait.n ? ap_wait.sum_ns / ap_wait.n / 1000 : 0, ap_wait.max_ns / 1000,
-		         ap_submit.n ? ap_submit.sum_ns / ap_submit.n / 1000 : 0, ap_submit.max_ns / 1000,
-		         ap_finish.n, ap_finish.n ? ap_finish.sum_ns / ap_finish.n / 1000 : 0, ap_finish.max_ns / 1000,
-		         ap_record.n, ap_record.n ? ap_record.sum_ns / ap_record.n / 1000 : 0, ap_record.max_ns / 1000,
-		         ap_state.n, ap_state.n ? ap_state.sum_ns / ap_state.n / 1000 : 0, ap_state.max_ns / 1000,
-		         ap_encoder.n, ap_encoder.n ? ap_encoder.sum_ns / ap_encoder.n / 1000 : 0, ap_encoder.max_ns / 1000,
-		         ap_create.n, ap_create.n ? ap_create.sum_ns / ap_create.n / 1000 : 0, ap_create.max_ns / 1000,
-		         ap_destroy.n, ap_destroy.n ? ap_destroy.sum_ns / ap_destroy.n / 1000 : 0, ap_destroy.max_ns / 1000,
-		         rwa_surface_copy_gpu_ok, rwa_surface_copy_cpu_fallback);
-		if (air_perf_read_fn != NULL) {
-			unsigned long long pf[APF_COUNT];
-
-			memset(pf, 0, sizeof(pf));
-			air_perf_read_fn(pf);
-			rw_print("air perf: sub n=%llu lock=%llu us flush=%llu us; fencewait n=%llu %llu us; "
-			         "texwrite n=%llu %llu KB %llu us; texread n=%llu %llu us; "
-			         "texcreate n=%llu %llu us; fromsurface n=%llu %llu us; texdestroy n=%llu %llu us; "
-			         "bufcreate n=%llu %llu us; bufdestroy n=%llu %llu us; "
-			         "rendercreate n=%llu %llu us; renderdestroy n=%llu %llu us; "
-			         "surftarget n=%llu %llu us; texalloc n=%llu %llu us; "
-			         "dparts scrub=%llu view=%llu surface=%llu res=%llu us; luma_skip=%llu\n",
-			         pf[APF_SUBMIT_CALLS], pf[APF_SUBMIT_LOCK_NS] / 1000,
-			         pf[APF_SUBMIT_FLUSH_NS] / 1000,
-			         pf[APF_FENCEWAIT_CALLS], pf[APF_FENCEWAIT_NS] / 1000,
-			         pf[APF_TEXWRITE_CALLS], pf[APF_TEXWRITE_BYTES] / 1024,
-			         pf[APF_TEXWRITE_NS] / 1000,
-			         pf[APF_TEXREAD_CALLS], pf[APF_TEXREAD_NS] / 1000,
-			         pf[APF_TEXCREATE_CALLS], pf[APF_TEXCREATE_NS] / 1000,
-			         pf[APF_TEXFROMSURF_CALLS], pf[APF_TEXFROMSURF_NS] / 1000,
-			         pf[APF_TEXDESTROY_CALLS], pf[APF_TEXDESTROY_NS] / 1000,
-			         pf[APF_BUFCREATE_CALLS], pf[APF_BUFCREATE_NS] / 1000,
-			         pf[APF_BUFDESTROY_CALLS], pf[APF_BUFDESTROY_NS] / 1000,
-			         pf[APF_RENDERCREATE_CALLS], pf[APF_RENDERCREATE_NS] / 1000,
-			         pf[APF_RENDERDESTROY_CALLS], pf[APF_RENDERDESTROY_NS] / 1000,
-			         pf[APF_SURFACETARGET_CALLS], pf[APF_SURFACETARGET_NS] / 1000,
-			         pf[APF_TEXALLOC_CALLS], pf[APF_TEXALLOC_NS] / 1000,
-			         pf[APF_TEXDESTROY_SCRUB_NS] / 1000, pf[APF_TEXDESTROY_VIEW_NS] / 1000,
-			         pf[APF_TEXDESTROY_SURFACE_NS] / 1000, pf[APF_TEXDESTROY_RES_NS] / 1000,
-			         pf[APF_LUMA_SKIPPED]);
-		}
-	}
-	ap_commit = ap_run = ap_wait = ap_submit = ap_finish = ap_record = ap_state = ap_encoder = ap_create =
-	    ap_destroy = (struct air_plugin_stat) { 0 };
-	rwa_surface_copy_gpu_ok = 0;
-	rwa_surface_copy_cpu_fallback = 0;
-}
-
 /* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
  * crash loop with no backtrace is located by the last numbered line, so both sides count in one
  * sequence and every step around the calls into the library says so. The line goes into the
@@ -1128,8 +745,6 @@ mesa_available(void)
 	/* optional: a library without them keeps the old synchronous -commit */
 	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
-	*(void **)&mesa.perf_read = dlsym(mesa.handle, "rwa_perf_read");
-	air_perf_read_fn = mesa.perf_read;
 	*(void **)&mesa.function_constant_index = dlsym(mesa.handle, "rwa_function_constant_index");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
@@ -1162,24 +777,6 @@ struct rw_fc_value {
 };
 static char rw_fc_key;
 static pthread_mutex_t rw_vk_lib_lock = PTHREAD_MUTEX_INITIALIZER;
-static int rw_lib_note_count, rw_spec_note_count, rw_pipe_note_count;
-
-static void
-rw_note_limited(int *count, int max, const char *fmt, ...)
-{
-	int n = __sync_fetch_and_add(count, 1);
-	char buf[512];
-	va_list ap;
-
-	if (n >= max)
-		return;
-	va_start(ap, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-	/* (gl1258) rw_print writes /dev/console itself; NSLog would only duplicate every
-	 * line on the daemons' console. */
-	rw_print("[hakiosair] %s\n", buf);
-}
 
 static const char *
 rw_function_name(id function)
@@ -1317,9 +914,6 @@ rw_fc_from_values(id function, id values, bool verbose)
 	/* These two private arrays are the complete view of the constants, including a copy
 	 * made by a descriptor (a copied MTLFunctionConstantValues never calls the setters). */
 	if (![values respondsToSelector:selIndexed] || ![values respondsToSelector:selNamed]) {
-		rw_note_limited(&rw_spec_note_count, 8,
-		    "function constants: %s: values have no indexed/named arrays",
-		    rw_function_name(function));
 		[out release];
 		return nil;
 	}
@@ -1365,46 +959,16 @@ rw_fc_from_values(id function, id values, bool verbose)
 				    sel_registerName("name"));
 				if (![name isKindOfClass:[NSString class]] ||
 				    !rw_fc_named_index(function, declared, name, &index)) {
-					rw_note_limited(&rw_spec_note_count, 8,
-					    "function constants: %s: named %s not in the module",
-					    rw_function_name(function),
-					    [name isKindOfClass:[NSString class]] ?
-					    [name UTF8String] : "(?)");
 					continue;
 				}
 			}
 			size = rw_fc_type_bytes(type);
 			if (bytes == NULL || size == 0 || size > sizeof(uint64_t)) {
-				rw_note_limited(&rw_spec_note_count, 8,
-				    "function constants: %s: constant %u type %lu size %u unsupported",
-				    rw_function_name(function), index, (unsigned long)type, size);
 				continue;
 			}
 			struct rw_fc_value value = { .index = index, .bits = 0 };
 
 			memcpy(&value.bits, bytes, size);
-			if (verbose) {
-				static unsigned printed;
-
-				if (printed < 64) {
-					const char *vname = "?";
-					id nmobj;
-
-					if ([v respondsToSelector:sel_registerName("name")]) {
-						nmobj = ((id (*)(id, SEL))objc_msgSend)(v,
-						    sel_registerName("name"));
-						if ([nmobj isKindOfClass:[NSString class]])
-							vname = [nmobj UTF8String];
-					}
-					printed++;
-					rw_print("[hakiosair] fcin %s %s idx=%u type=%lu "
-					         "size=%u bits=%llx name=%s\n",
-					         rw_function_name(function),
-					         group ? "named" : "indexed", index,
-					         (unsigned long)type, size,
-					         (unsigned long long)value.bits, vname);
-				}
-			}
 			[out appendBytes:&value length:sizeof(value)];
 		}
 	}
@@ -1482,79 +1046,19 @@ rw_image_is_photos(void *address)
 	return false;
 }
 
-/* (gl1267) temporary: a constantValues call from outside VectorKit/Photos, so a
- * missing framework is diagnosed from one boot's log. */
-static void
-rw_fc_miss_note(void *caller, NSString *name)
-{
-	static char seen[16][320];
-	static unsigned nseen;
-	const char *img = rw_image_name(caller);
-	const char *fn = name != nil ? [name UTF8String] : "?";
-	char key[320];
-
-	snprintf(key, sizeof(key), "%s|%s", img, fn);
-	for (unsigned i = 0; i < nseen; i++)
-		if (strcmp(seen[i], key) == 0)
-			return;
-	if (nseen >= 16)
-		return;
-	snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
-	rw_print("[hakiosair] fcs ignored caller=%s fn=%s\n", img, fn);
-}
-
 static void
 rw_fc_attach_photos(id function, id values, void *caller, NSString *name)
 {
-	static char seen[32][512];
-	static unsigned nseen;
-	const char *fname = name != nil ? [name UTF8String] : "?";
-	const char *caller_image = rw_image_name(caller);
 	NSData *constants;
-	NSData *bitcode = nil;
-	unsigned long bc_len = 0;
-	const struct rw_fc_value *fv;
-	unsigned fn = 0, off = 0;
-	char sig[160];
-	char key[512];
-	bool dup = false;
 
+	(void) caller;
+	(void) name;
 	if (function == nil || values == nil)
 		return;
 	constants = rw_fc_from_values(function, values, true);
 	if (constants != nil && [constants length] > 0)
 		objc_setAssociatedObject(function, &rw_fc_key, constants,
 					 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	if ([function respondsToSelector:sel_registerName("bitcodeData")]) {
-		bitcode = ((NSData *(*)(id, SEL))objc_msgSend)(function,
-		    sel_registerName("bitcodeData"));
-		if (bitcode != nil && [bitcode isKindOfClass:[NSData class]])
-			bc_len = (unsigned long)[bitcode length];
-	}
-	if (constants != nil) {
-		fv = [constants bytes];
-		fn = (unsigned)([constants length] / sizeof(struct rw_fc_value));
-	}
-	for (unsigned k = 0; k < fn && off < sizeof(sig) - 24; k++) {
-		if (fv[k].bits == 0)
-			continue;
-		off += snprintf(sig + off, sizeof(sig) - off, "%s%u=%llx", off ? "," : "",
-		                fv[k].index, (unsigned long long)fv[k].bits);
-	}
-	sig[off] = '\0';
-	snprintf(key, sizeof(key), "%s|%s|%lu|%s|%s", caller_image, fname, bc_len,
-		 constants == nil ? "nil" : "ok", sig);
-	for (unsigned k = 0; k < nseen; k++)
-		if (strcmp(seen[k], key) == 0) {
-			dup = true;
-			break;
-		}
-	if (!dup && nseen < 32) {
-		snprintf(seen[nseen++], sizeof(seen[0]), "%s", key);
-		rw_print("[hakiosair] fcp %s n=%u caller=%s bc=%lu%s%s%s\n", fname, fn,
-		         caller_image, bc_len, constants == nil ? " decode=nil" : "",
-		         sig[0] ? " nz=" : "", sig);
-	}
 	[constants release];
 }
 
@@ -1567,7 +1071,6 @@ rw_vk_make_function(id library, NSString *name, id values, NSError **error)
 {
 	id function;
 	NSData *constants = nil;
-	unsigned count = 0;
 
 	if (error != NULL)
 		*error = nil;
@@ -1576,58 +1079,13 @@ rw_vk_make_function(id library, NSString *name, id values, NSError **error)
 	function = ((id (*)(id, SEL, NSString *))objc_msgSend)(library,
 	    sel_registerName("newFunctionWithName:"), name);
 	if (function == nil) {
-		rw_note_limited(&rw_spec_note_count, 8,
-		    "VectorKit function %s: plain newFunctionWithName: returned nil",
-		    [name UTF8String]);
 		return nil;
 	}
 	if (values != nil) {
 		constants = rw_fc_from_values(function, values, false);
-		if (constants != nil)
-			count = (unsigned)([constants length] / sizeof(struct rw_fc_value));
 		if (constants != nil && [constants length] > 0)
 			objc_setAssociatedObject(function, &rw_fc_key, constants,
 						 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		/* (gl1262) temporary: every distinct VectorKit function specialization and its
-		 * nonzero function constants (the ones VectorKit sets true in the 64-entry table) */
-		{
-			const char *fname = [name UTF8String];
-
-			if (constants != nil && fname != NULL && strstr(fname, "::") != NULL) {
-				static char seen[64][192];
-				static unsigned seen_n;
-				char sig[150];
-				char key[192];
-				unsigned off = 0;
-				const struct rw_fc_value *fv = [constants bytes];
-				unsigned fn = (unsigned)([constants length] /
-				                         sizeof(struct rw_fc_value));
-				bool dup = false;
-
-				for (unsigned k = 0; k < fn && off < sizeof(sig) - 24; k++) {
-					if (fv[k].bits == 0)
-						continue;
-					off += snprintf(sig + off, sizeof(sig) - off, "%s%u=%llx",
-					                off ? "," : "", fv[k].index,
-					                (unsigned long long)fv[k].bits);
-				}
-				sig[off] = '\0';
-				snprintf(key, sizeof(key), "%s|%s", fname, sig);
-				for (unsigned k = 0; k < seen_n; k++)
-					if (strcmp(seen[k], key) == 0) {
-						dup = true;
-						break;
-					}
-				if (!dup && seen_n < 64) {
-					snprintf(seen[seen_n++], sizeof(seen[0]), "%s", key);
-					rw_print("[hakiosair] vk fcs %s n=%u%s%s\n", fname, fn,
-					         sig[0] ? " nz=" : "", sig);
-				}
-			}
-		}
-		rw_note_limited(&rw_spec_note_count, 8,
-		    "VectorKit function %s: %u constants%s",
-		    [name UTF8String], count, constants == nil ? " (not decoded)" : "");
 		[constants release];
 	}
 	return function;
@@ -1700,8 +1158,6 @@ rw_vector_library_subclass(id library, const char *why)
 		sub = objc_allocateClassPair(base, name, 0);
 		if (sub == Nil) {
 			pthread_mutex_unlock(&rw_vk_lib_lock);
-			rw_note_limited(&rw_lib_note_count, 64,
-			    "VectorKit library: objc_allocateClassPair failed");
 			return;
 		}
 		class_addMethod(sub, sel_registerName("newFunctionWithName:constantValues:error:"),
@@ -1718,9 +1174,6 @@ rw_vector_library_subclass(id library, const char *why)
 	}
 	object_setClass(library, vk_subclass);
 	pthread_mutex_unlock(&rw_vk_lib_lock);
-	rw_note_limited(&rw_lib_note_count, 64,
-	    "VectorKit library subclassed (%s, base %s)", why,
-	    vk_base != Nil ? class_getName(vk_base) : "?");
 }
 
 /* (gl1257) A library whose function names carry VectorKit/Alloy shader names belongs to
@@ -1771,11 +1224,6 @@ rw_library_created(const char *entry, id library, NSString *detail, void *caller
 		vk = true;
 	if (rw_library_looks_vectorkit(library))
 		vk = true;
-	rw_note_limited(&rw_lib_note_count, 128,
-	    "library %s caller=%s detail=%s -> %s%s",
-	    entry, image, detail != nil ? [detail UTF8String] : "-",
-	    library != nil ? class_getName(object_getClass(library)) : "nil",
-	    vk ? " [VectorKit]" : "");
 	if (library != nil && vk)
 		rw_vector_library_subclass(library, entry);
 }
@@ -1811,7 +1259,6 @@ rw_lib_fn_values(id self, SEL cmd, NSString *name, id values, NSError **error)
 		return rw_vk_make_function(self, name, values, error);
 	}
 	if (values != nil)
-		rw_fc_miss_note(caller, name);
 	return ((id (*)(id, SEL, NSString *, id, NSError **))rw_lib_orig_fn_values)(
 	    self, cmd, name, values, error);
 }
@@ -1836,7 +1283,6 @@ rw_lib_fn_values_pipeline(id self, SEL cmd, NSString *name, id values, id pipeli
 		return rw_vk_make_function(self, name, values, error);
 	}
 	if (values != nil)
-		rw_fc_miss_note(caller, name);
 	return ((id (*)(id, SEL, NSString *, id, id, NSError **))
 	    rw_lib_orig_fn_values_pipeline)(self, cmd, name, values, pipelineLibrary, error);
 }
@@ -1865,7 +1311,6 @@ rw_lib_fn_values_async(id self, SEL cmd, NSString *name, id values,
 		return;
 	}
 	if (values != nil)
-		rw_fc_miss_note(caller, name);
 	((void (*)(id, SEL, NSString *, id, void (^)(id, NSError *)))
 	    rw_lib_orig_fn_values_async)(self, cmd, name, values, handler);
 }
@@ -1906,8 +1351,6 @@ ensure_library_constants(void)
 		method_setImplementation(m, (IMP)rw_lib_fn_values_async);
 		installed |= 4;
 	}
-	rw_note_limited(&notes, 4, "library constants hook installed=%d in %s",
-	    installed, getprogname());
 }
 
 /*
@@ -2684,7 +2127,6 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 		if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
 					      why, sizeof(why)) == 0) {
 			rwa_surface_gpu_pending = 1;
-			rwa_surface_copy_gpu_ok++;
 			return;
 		}
 		if (e->rot == 0)
@@ -2697,7 +2139,6 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 		RW_ONCE("surface copy back needs rwa_texture_read, which this library lacks\n");
 		return;
 	}
-	rwa_surface_copy_cpu_fallback++;
 	if (e->rot == 1 || e->rot == 3) {
 		size_t need = (size_t)e->width * (size_t)e->height * 4;
 		pthread_mutex_lock(&rwa_rot_scratch_lock);
@@ -3026,203 +2467,6 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	return tex;
 }
 
-/* (gl1264) temporary: texture creations by shape, to match the 128x128 R8
- * alphaTexture and the 256x256 fmt-40 texture seen in draws. */
-static void
-rwa_tex_shape_note(const char *what, unsigned fmt, unsigned w, unsigned h,
-		   unsigned usage, unsigned type)
-{
-	static unsigned long long seen[96];
-	static unsigned nseen;
-
-	if (nseen >= 96)
-		return;
-	{
-		unsigned long long key = ((unsigned long long) fmt << 40) ^
-		    ((unsigned long long) w << 20) ^ ((unsigned long long) h << 4) ^
-		    (usage & 0xf);
-		unsigned i;
-
-		for (i = 0; i < nseen; i++)
-			if (seen[i] == key)
-				return;
-		seen[nseen++] = key;
-		rw_print("tex create: fmt=%u %ux%u usage=%#x type=%u (%s)\n",
-		         fmt, w, h, usage, type, what);
-	}
-}
-
-/* (gl1264) temporary: texture uploads (replaceRegion) with a fingerprint, so a 128x128
- * R8 alphaTexture that arrives all zero is distinguishable from one with real data. */
-static void
-rwa_tex_bytes_note(unsigned fmt, unsigned w, unsigned h, const unsigned char *bytes,
-		   size_t stride, unsigned rw, unsigned rh)
-{
-	static unsigned long long seen[96];
-	static unsigned nseen;
-
-	if (bytes == NULL || nseen >= 96)
-		return;
-	{
-		unsigned long long key = ((unsigned long long) fmt << 40) ^
-		    ((unsigned long long) w << 20) ^ ((unsigned long long) h << 4) ^
-		    (rw & 0xf) ^ ((unsigned long long) rh << 32);
-		unsigned i;
-
-		for (i = 0; i < nseen; i++)
-			if (seen[i] == key)
-				return;
-		seen[nseen++] = key;
-	}
-	if (fmt == 10 && stride >= rw && rw != 0 && rh != 0 &&
-	    (unsigned long) rw * rh <= 65536) {
-		unsigned long long sum = 0;
-		unsigned mn = 255, mx = 0;
-		unsigned long n = (unsigned long) rw * rh;
-
-		for (unsigned y = 0; y < rh; y++)
-			for (unsigned x = 0; x < rw; x++) {
-				unsigned v = bytes[(size_t) y * stride + x];
-
-				sum += v;
-				if (v < mn) mn = v;
-				if (v > mx) mx = v;
-			}
-		rw_print("tex replace: fmt=%u tex=%ux%u region=%ux%u stride=%zu "
-		         "R8 mean=%llu min=%u max=%u p=%u,%u,%u,%u\n",
-		         fmt, w, h, rw, rh, stride, sum / n, mn, mx,
-		         bytes[0], rw > 1 ? bytes[1] : 0,
-		         rw > 2 ? bytes[2] : 0, rw > 3 ? bytes[3] : 0);
-	} else {
-		rw_print("tex replace: fmt=%u tex=%ux%u region=%ux%u stride=%zu "
-		         "first=%u,%u,%u,%u\n", fmt, w, h, rw, rh, stride,
-		         bytes[0], (rw * 4 > 1 && stride >= rw * 4) ? bytes[1] : 0,
-		         (rw * 4 > 2 && stride >= rw * 4) ? bytes[2] : 0,
-		         (rw * 4 > 3 && stride >= rw * 4) ? bytes[3] : 0);
-	}
-}
-
-static void
-rwa_blit_note(unsigned op, unsigned fa, unsigned fb, unsigned w, unsigned h,
-	      unsigned long long extra)
-{
-	(void)op; (void)fa; (void)fb; (void)w; (void)h; (void)extra;
-}
-
-/* (gl1264) temporary: read back a whole <=256x256 texture bound to a draw and print its
- * distribution and a 4x4 sample grid. This is what says whether alphaTexture (R8 128x128,
- * which decides the alpha of SolidRibbon/PolygonStroke and with it the visible width of
- * every road and route) actually holds data. */
-static unsigned
-rw_vk_tex_blocksize(unsigned fmt)
-{
-	switch (fmt) {
-	case 1: case 10: return 1;
-	case 30: case 40: case 41: case 42: case 43: return 2;
-	case 70: case 71: case 80: case 81: return 4;
-	case 110: case 115: return 8;
-	default: return 0;
-	}
-}
-
-static void
-rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigned slot)
-{
-	static unsigned probes;
-	unsigned w = 0, h = 0, fmt = 0, bpp;
-	unsigned char *pt;
-	char why[96] = { 0 };
-
-	if (probes >= 40 || tx == nil ||
-	    ![tx isKindOfClass:[HakiosMetalTexture class]] ||
-	    mesa.texture_read == NULL)
-		return;
-	w = (unsigned)[tx width];
-	h = (unsigned)[tx height];
-	fmt = (unsigned)[tx pixelFormat];
-	bpp = rw_vk_tex_blocksize(fmt);
-	if (bpp == 0 || w == 0 || h == 0 || (unsigned long) w * h > 262144)
-		return;
-	if (w <= 4 && h <= 4)
-		return;   /* the small-texture first-pixel path covers these */
-	pt = malloc((size_t) w * h * bpp);
-	if (pt == NULL)
-		return;
-	probes++;
-	if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture], 0, 0,
-	                      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ w, h, 1 },
-	                      pt, (size_t) w * bpp, why, sizeof(why)) != 0) {
-		rw_print("vktex #%u %s %s[%u] fmt=%u %ux%u read failed: %s\n",
-		         seq, frag, what, slot, fmt, w, h, why);
-		free(pt);
-		return;
-	}
-	if (fmt == 10) {
-		unsigned long long sum = 0;
-		unsigned mn = 255, mx = 0;
-		unsigned long n = (unsigned long) w * h;
-		char grid[192];
-		unsigned o = 0;
-
-		for (unsigned long i = 0; i < n; i++) {
-			unsigned v = pt[i];
-
-			sum += v;
-			if (v < mn) mn = v;
-			if (v > mx) mx = v;
-		}
-		for (unsigned gy = 0; gy < 4; gy++)
-			for (unsigned gx = 0; gx < 4; gx++) {
-				unsigned x = gx * (w - 1) / 3;
-				unsigned y = gy * (h - 1) / 3;
-
-				o += snprintf(grid + o, sizeof(grid) - o, "%s%u",
-				              (gx || gy) ? "," : "",
-				              pt[(size_t) y * w + x]);
-			}
-		rw_print("vktex #%u %s %s[%u] R8 %ux%u mean=%llu min=%u max=%u grid=%s\n",
-		         seq, frag, what, slot, w, h, sum / n, mn, mx, grid);
-	} else if (fmt == 40) {
-		unsigned long long sr = 0, sg = 0, sb = 0;
-		unsigned long n = (unsigned long) w * h;
-		char grid[256];
-		unsigned o = 0;
-
-		for (unsigned long i = 0; i < n; i++) {
-			unsigned v = (unsigned) pt[i * 2] | ((unsigned) pt[i * 2 + 1] << 8);
-
-			sr += (v >> 11) & 31;
-			sg += (v >> 5) & 63;
-			sb += v & 31;
-		}
-		for (unsigned gy = 0; gy < 4; gy++)
-			for (unsigned gx = 0; gx < 4; gx++) {
-				unsigned x = gx * (w - 1) / 3;
-				unsigned y = gy * (h - 1) / 3;
-				size_t at = ((size_t) y * w + x) * 2;
-				unsigned v = (unsigned) pt[at] | ((unsigned) pt[at + 1] << 8);
-
-				o += snprintf(grid + o, sizeof(grid) - o, "%s%u/%u/%u",
-				              (gx || gy) ? "," : "",
-				              (v >> 11) & 31, (v >> 5) & 63, v & 31);
-			}
-		rw_print("vktex #%u %s %s[%u] RGB565 %ux%u mean=%llu/%llu/%llu grid=%s\n",
-		         seq, frag, what, slot, w, h, sr / n, sg / n, sb / n, grid);
-	} else if (bpp == 4) {
-		unsigned long long s[4] = { 0, 0, 0, 0 };
-		unsigned long n = (unsigned long) w * h;
-
-		for (unsigned long i = 0; i < n; i++)
-			for (unsigned k = 0; k < 4; k++)
-				s[k] += pt[i * 4 + k];
-		rw_print("vktex #%u %s %s[%u] fmt=%u %ux%u mean bgra=%llu,%llu,%llu,%llu "
-		         "p0=%u,%u,%u,%u\n", seq, frag, what, slot, fmt, w, h,
-		         s[0] / n, s[1] / n, s[2] / n, s[3] / n,
-		         pt[0], pt[1], pt[2], pt[3]);
-	}
-	free(pt);
-}
-
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -3230,7 +2474,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	static int load_note;
 
 	ensure_spi(self);
-	rw_note_limited(&load_note, 2, "air plugin loaded in %s", getprogname());
 }
 
 /* (gl1257) Every library creation entry of the device. gl1256 only overrode the two
@@ -3295,7 +2538,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	static int init_note;
 
 	ensure_spi([self class]);
-	rw_note_limited(&init_note, 2, "device init in %s", getprogname());
 
 	/* (gl1271) panfrost's mapping-cache patch (tools/mesa/panfrost-mapping-cache.patch) keeps a
 	 * cached BO's CPU mapping only when HMC=1. Without it every BO taken from the cache is mapped
@@ -3422,22 +2664,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 		setenv("RWA_HIDESHADOW", "1", 1);
 	if (scion_boot_arg_set("mtl_noblend"))
 		setenv("RWA_NOBLEND", "1", 1);
-	/*
-	 * (hakios, metal 210) The draw census printed nothing in metal 209 although the same
-	 * boot line carried every other switch, so this says what the process actually read:
-	 * the line's length and its tail, and whether either spelling of the switch was found.
-	 */
-	{
-		const char *bline = scion_boot_line();
-		size_t blen = bline != NULL ? strlen(bline) : 0;
-
-		rw_print("bootline: %zu chars, tail <%s>\n", blen,
-		         blen > 64 ? bline + blen - 64 : (bline != NULL ? bline : "(null)"));
-		rw_print("bootline: mtl_drawbox %d, mtl_box %d, texsizes %d\n",
-		         scion_boot_arg_set("mtl_drawbox"),
-		         scion_boot_arg_set("mtl_box"),
-		         scion_boot_arg_set("mtl_texsizes"));
-	}
 	if (scion_boot_arg_set("mtl_drawbox") || scion_boot_arg_set("mtl_box"))
 		setenv("RWA_DRAWBOX", "1", 1);
 	if (scion_boot_arg_set("mtl_nofilter"))
@@ -3496,7 +2722,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	if (gpu == IO_OBJECT_NULL) {
 		/* (on the Galaxy S9 there never is: its GPU is the Mali, HakiosMali, which only the
 		 * compiler library below opens, through Mesa's panfrost) */
-		rw_print("no HakiosGPU service (no Adreno, or it was not started)\n");
 	} else {
 		kern_return_t kr = IOServiceOpen(gpu, mach_task_self(), 0, &_gpu);
 
@@ -3531,15 +2756,11 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	_target.target = 0;
 	_target.version = 0;
 	_target.name = _targetName;
-	rw_print("targetDeviceInfo answers {0, 0, \"%s\"} -- _MTLDevice's own entry "
-	         "answers NULL and Metal reads it without looking, so the precompiled pipelines "
-	         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
 	pthread_mutex_init(&_poolLock, NULL);
 	pthread_mutex_init(&_fenceLock, NULL);
 	pthread_mutex_init(&_asyncSubmitLock, NULL);
 	pthread_cond_init(&_fenceCond, NULL);
 	_fenceInit = YES;
-	air_dg_watchdog_start();
 	return self;
 }
 
@@ -3752,10 +2973,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 		const char *at = scion_boot_arg("metal_profile", NULL);
 
 		profile = at != NULL ? (NSUInteger)strtoul(at, NULL, 10) : 1;
-		rw_print("feature profile %lu, which is what Metal reads this device's "
-		         "whole capability surface out of (metal_profile= to change it; 0 claims Apple1 "
-		         "alone, 1 adds Apple2, which is the lowest rung MPS asks about)\n",
-		         (unsigned long)profile);
 	}
 	return profile;
 }
@@ -3772,7 +2989,6 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
  */
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-	static unsigned told[64];
 	BOOL answer = [super supportsFamily:family];
 	const char *forced = scion_boot_arg("mtl_family", NULL);
 	BOOL force = NO;
@@ -3795,27 +3011,16 @@ rw_vk_tex_probe(const char *what, const char *frag, unsigned seq, id tx, unsigne
 	}
 	if (force)
 		answer = YES;
-	if (family < 64 && !told[family]) {
-		told[family] = 1;
-		rw_print("supportsFamily %lu -> %s%s\n", (unsigned long) family,
-		         answer ? "YES" : "NO", force ? " (forced)" : "");
-	}
 	return answer;
 }
 
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
 {
-	static unsigned told[256];
 	BOOL answer = [super supportsFeatureSet:featureSet];
 	const char *forced = scion_boot_arg("mtl_featureset", NULL);
 
 	if (forced != NULL && strtoul(forced, NULL, 10) == (unsigned long) featureSet)
 		answer = YES;
-	if ((unsigned long) featureSet < 256 && !told[featureSet]) {
-		told[featureSet] = 1;
-		rw_print("supportsFeatureSet %lu -> %s\n", (unsigned long) featureSet,
-		         answer ? "YES" : "NO");
-	}
 	return answer;
 }
 
@@ -4220,10 +3425,6 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	 */
 	if (RWA_ENV("RWA_NOVARIANT_ICIR") && pipeline != nil &&
 	    [pipeline rangeOfString:@"Icir"].location != NSNotFound) {
-		static unsigned icirtold;
-
-		if (icirtold++ < 12)
-			rw_print("novariant: %s keeps its own module\n", [pipeline UTF8String]);
 		return nil;
 	}
 	rwa_ca_load();
@@ -4323,28 +3524,6 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 			}
 		}
 	}
-	/*
-	 * (gl1201 diagnostic, temporary) Every fragment pipeline once: the
-	 * label asked for and the module selected -- a library variant, a
-	 * strict-near stand-in, or own (the function's own module).
-	 */
-	if (!vertex && pipeline != nil) {
-		static dispatch_once_t pv_once;
-		static NSMutableSet *pv_told;
-
-		dispatch_once(&pv_once, ^{
-			pv_told = [[NSMutableSet alloc] init];
-		});
-		@synchronized (pv_told) {
-			if ([pv_told count] < 400 && ![pv_told containsObject:pipeline]) {
-				[pv_told addObject:pipeline];
-				rw_print("pipeline variant: %s label %s -> %s\n",
-				         [pipeline UTF8String],
-				         label != nil ? [label UTF8String] : "-",
-				         variant != nil && chosen != nil ? [chosen UTF8String] : "own");
-			}
-		}
-	}
 	if (!vertex)
 		rwa_choice_set(pipeline, variant != nil ? chosen : nil);
 	return variant != nil ? variant : own;
@@ -4436,16 +3615,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
-	AP_TIME_DECL_CREATE();
 	static SEL bitcode;
 
-	AP_TIME_START_CREATE();
-	{
-		NSString *dgl = [descriptor label];
-
-		if (dgl != nil)
-			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "%s", [dgl UTF8String]);
-	}
 	if (bitcode == NULL) {
 		bitcode = sel_getUid("bitcodeData");
 	}
@@ -4492,7 +3663,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				id pipe = [[e objectAtIndex:1] retain];
 
 				pthread_mutex_unlock(&rw_pipeline_lock);
-				AP_TIME_STOP_CREATE();
 				return pipe;
 			}
 		}
@@ -4692,11 +3862,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 		if (RWA_ENV("RWA_SOLIDBVCM") && plabel != nil &&
 		    strstr([plabel UTF8String], "Bvcm") != NULL) {
-			static unsigned sbold;
-
 			frag_entry = "hakios-solid";
-			if (sbold++ < 8)
-				rw_print("solidbvcm: %s -> one colour\n", [plabel UTF8String]);
 		}
 	}
 	unsigned vertex_fc_count = 0, fragment_fc_count = 0;
@@ -4709,9 +3875,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	bool fragment_fc_ok = rw_fc_split(fragment_fc, fragment_fc_count, &fragment_fc_index,
 					  &fragment_fc_bits);
 	struct rwa_render *render;
-	uint64_t air_dg_p0 = air_dg_now_ms();
 
-	air_dg_begin("pipeline render_create");
 	if (mesa.render_create_fc != NULL) {
 		render = mesa.render_create_fc(_mesa,
 		    vertex_air != nil ? [vertex_air bytes] : NULL,
@@ -4730,25 +3894,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		    [fragment_air bytes], [fragment_air length], frag_entry,
 		    &shape, &info, why, sizeof(why));
 	}
-	{
-		uint64_t air_dg_p1 = air_dg_now_ms();
-
-		air_dg_end();
-		if (air_dg_p1 - air_dg_p0 >= 300)
-			rw_print("air slow: render_create %llu ms %s -> %p\n",
-			         (unsigned long long) (air_dg_p1 - air_dg_p0), air_dg_pipe,
-			         (void *) render);
-	}
 	free(vertex_fc_index);
 	free(vertex_fc_bits);
 	free(fragment_fc_index);
 	free(fragment_fc_bits);
 	rw_trace("pipeline: render_create returned %p", (void *) render);
-
-	/* (gl1261) temporary: ground pipelines always visible despite the 12-line lid */
-	bool vk_ground_note = strstr(rw_function_name(fragment), "ground") != NULL ||
-	                      strstr(rw_function_name(vertex), "ground") != NULL;
-	static unsigned ground_pipe_notes;
 
 	if (render == NULL) {
 		if (vertex_fc_count != 0 || fragment_fc_count != 0) {
@@ -4775,17 +3925,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		 * vertex layout existed, and that number had to be counted by hand. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
-	if (vertex_fc_count != 0 || fragment_fc_count != 0) {
-		if (vk_ground_note && ground_pipe_notes++ < 32)
-			rw_print("[hakiosair] VectorKit pipeline created: %s / %s (fc %u/%u)\n",
-			         rw_function_name(vertex), rw_function_name(fragment),
-			         vertex_fc_count, fragment_fc_count);
-		else
-			rw_note_limited(&rw_pipe_note_count, 12,
-			    "VectorKit pipeline created: %s / %s (fc %u/%u)",
-			    rw_function_name(vertex), rw_function_name(fragment),
-			    vertex_fc_count, fragment_fc_count);
-	}
 	{
 		HakiosMetalRenderPipeline *pipe =
 		    [[HakiosMetalRenderPipeline alloc] initWithHakiosDevice:self
@@ -4800,7 +3939,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			[rw_pipeline_cache addObject:@[pipe_key, pipe]];
 			pthread_mutex_unlock(&rw_pipeline_lock);
 		}
-		AP_TIME_STOP_CREATE();
 		return pipe;
 	}
 }
@@ -4966,10 +4104,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
-	AP_TIME_START_CREATE();
 	if (bytes == NULL || length == 0 || descriptor == nil || _mesa == NULL ||
 	    mesa.texture_create == NULL || mesa.texture_write == NULL) {
 		return nil;
@@ -5004,16 +4140,13 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	if (deallocator != NULL) {
 		[made hakiosSetExternalBytes:bytes length:length deallocator:deallocator];
 	}
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
-	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a texture needs the compiler library\n");
 		return nil;
@@ -5029,8 +4162,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
-	rwa_tex_shape_note("create", shape.pixel_format, shape.width, shape.height,
-			   shape.usage, shape.type);
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
 
 	if (texture == NULL) {
@@ -5040,7 +4171,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
 							 texture:texture
 							   shape:&shape];
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 
@@ -5050,10 +4180,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * against each other (docs/air.md 3.3). */
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
 {
-	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
-	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a sampler needs the compiler library\n");
 		return nil;
@@ -5080,7 +4208,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	HakiosMetalSampler *made = [[HakiosMetalSampler alloc] initWithHakiosDevice:self
 							 sampler:sampler
 						      descriptor:descriptor];
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 
@@ -5098,10 +4225,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor
 {
-	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 
-	AP_TIME_START_CREATE();
 	if (descriptor == nil) {
 		rw_print("a depth/stencil state needs a descriptor\n");
 		return nil;
@@ -5157,7 +4282,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	HakiosMetalDepthStencilState *made_state = [[HakiosMetalDepthStencilState alloc] initWithHakiosDevice:self
 								     state:made
 								descriptor:descriptor];
-	AP_TIME_STOP_CREATE();
 	return made_state;
 }
 
@@ -5478,17 +4602,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	free(fc_bits);
 	if (compute == NULL) {
 		if (fc_count != 0)
-			rw_note_limited(&rw_pipe_note_count, 12,
-			    "VectorKit compute pipeline refused: %s (fc %u): %s",
-			    comp_entry != NULL ? comp_entry : "(none)", fc_count, why);
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	if (fc_count != 0)
-		rw_note_limited(&rw_pipe_note_count, 12,
-		    "VectorKit compute pipeline created: %s (fc %u)",
-		    comp_entry != NULL ? comp_entry : "(none)", fc_count);
 	return [[HakiosMetalComputePipeline alloc] initWithHakiosDevice:self
 								 compute:compute
 								    info:&info
@@ -5662,7 +4780,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
-	AP_TIME_DECL_CREATE();
 	char why[512] = { 0 };
 	struct rwd_surface took;
 	struct rwa_texture_shape shape;   /* this file's own declaration; rwd_texture_shape is the
@@ -5670,7 +4787,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					   * below is the one place the two meet */
 	struct rwa_texture *texture;
 
-	AP_TIME_START_CREATE();
 	if (_mesa == NULL) {
 		rw_print("a drawable's texture needs the compiler library\n");
 		return nil;
@@ -5923,17 +5039,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			 * the IOSurface bytes back below, so wait for it to land first. */
 			if (rwa_surface_gpu_pending && mesa.finish != NULL) {
 				char fwhy[128] = { 0 };
-				uint64_t air_dg_f0 = air_dg_now_ms(), air_dg_f1;
-				int air_dg_frc;
 
-				air_dg_begin("surface gpu finish");
-				air_dg_frc = mesa.finish(_mesa, fwhy, sizeof(fwhy));
-				air_dg_f1 = air_dg_now_ms();
-				air_dg_end();
-				if (air_dg_f1 - air_dg_f0 >= 100 || air_dg_frc != 0)
-					rw_print("air slow: surface gpu finish %llu ms rc=%d %s %s\n",
-					         (unsigned long long) (air_dg_f1 - air_dg_f0), air_dg_frc,
-					         fwhy[0] != '\0' ? fwhy : "-", air_dg_pipe);
+				(void) mesa.finish(_mesa, fwhy, sizeof(fwhy));
 				rwa_surface_gpu_pending = 0;
 			}
 			struct rwa_texture_shape copy_shape = shape;
@@ -6043,7 +5150,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	rwa_yuv_import_note(s, (unsigned) p, diag_fcc, diag_orig_fmt,
 			    shape.pixel_format, shape.width, shape.height,
 			    diag_path, 1, "");
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
@@ -6240,11 +5346,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	AP_TIME_DECL_CREATE();
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
-	AP_TIME_START_CREATE();
 	HakiosMetalBuffer *made = [[HakiosMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 
@@ -6445,8 +5548,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
-	AP_TIME_DECL_DESTROY();
-	AP_TIME_START_DESTROY();
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
 		_mesa = NULL;
@@ -6473,7 +5574,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		d(eb, el);
 		[d release];
 	}
-	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -6557,11 +5657,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
 		   bytesPerRow:(NSUInteger)bytesPerRow
 {
-	AP_TIME_DECL_CREATE();
 	char why[256] = { 0 };
 	const uint8_t *src = (const uint8_t *)[self contents];
 
-	AP_TIME_START_CREATE();
 	if (descriptor == nil || _owner == nil || [_owner mesaDevice] == NULL ||
 	    src == NULL || offset >= _length ||
 	    mesa.texture_create == NULL || mesa.texture_write == NULL) {
@@ -6602,7 +5700,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 								   texture:texture
 								     shape:&shape];
 	[made hakiosSetBackingBuffer:self offset:offset bytesPerRow:bytesPerRow];
-	AP_TIME_STOP_CREATE();
 	return made;
 }
 
@@ -6792,8 +5889,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
-	AP_TIME_DECL_DESTROY();
-	AP_TIME_START_DESTROY();
 	if (_surfaceCopy)
 		rwa_surface_copy_unregister(self);
 	if (_physTexture != NULL) {
@@ -6822,7 +5917,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		d(eb, el);
 		[d release];
 	}
-	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -6887,9 +5981,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			     (unsigned)region.size.depth };
 
 	(void)image;
-	rwa_tex_bytes_note(_shape.pixel_format, (unsigned)[self width], (unsigned)[self height],
-			   (const unsigned char *)bytes, stride, (unsigned)region.size.width,
-			   (unsigned)region.size.height);
 	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
 		rw_print("writing texels: %s\n", why);
@@ -7167,12 +6258,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
-	AP_TIME_DECL_DESTROY();
-	AP_TIME_START_DESTROY();
 	if (_state != NULL) {
 		mesa.depth_stencil_destroy(_state);
 	}
-	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -7274,71 +6362,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		snprintf(_vert, sizeof(_vert), "%s", vert != nil && [vert name] != nil
 			 ? [[vert name] UTF8String] : "(generated)");
 	}
-	/* (gl1262) temporary: VectorKit pipeline descriptors and their vertex layouts.
-	 * (gl1264) widened to 160 and carries the complete colour 0 blend state, so the
-	 * navigation-time pipelines are not lost to the startup quota. */
-	if (strstr(_frag, "::") != NULL) {
-		static unsigned vkpipe_notes;
-
-		if (vkpipe_notes++ < 160) {
-			id ca0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
-			id vd = [descriptor vertexDescriptor];
-			char ab[384], lb[256];
-			unsigned ao = 0, lo = 0;
-
-			ab[0] = lb[0] = '\0';
-			if (vd != nil) {
-				for (unsigned i = 0; i < 31; i++) {
-					id a = [[vd attributes] objectAtIndexedSubscript:i];
-
-					if (a == nil || (unsigned long)[a format] == 0)
-						continue;
-					ao += snprintf(ab + ao, sizeof(ab) - ao,
-					               "%s%u:%lu/%lu/%lu", ao ? "," : "", i,
-					               (unsigned long)[a format],
-					               (unsigned long)[a offset],
-					               (unsigned long)[a bufferIndex]);
-				}
-				for (unsigned i = 0; i < 31; i++) {
-					id l = [[vd layouts] objectAtIndexedSubscript:i];
-
-					if (l == nil || (unsigned long)[l stride] == 0)
-						continue;
-					lo += snprintf(lb + lo, sizeof(lb) - lo,
-					               "%s%u:%lu/%lu/%lu", lo ? "," : "", i,
-					               (unsigned long)[l stride],
-					               (unsigned long)[l stepFunction],
-					               (unsigned long)[l stepRate]);
-				}
-			}
-			rw_print("vkpipe: %s / %s samples=%lu c0fmt=%lu c0blend=%d "
-			         "c0rgb=%lu/%lu/%lu c0a=%lu/%lu/%lu c0mask=%lu "
-			         "depthfmt=%lu stencilfmt=%lu raster=%lu va=[%s] vl=[%s]\n",
-			         _vert, _frag, (unsigned long)[descriptor sampleCount],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 pixelFormat],
-			         ca0 == nil ? 0 : (int)[ca0 isBlendingEnabled],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 sourceRGBBlendFactor],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 destinationRGBBlendFactor],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 rgbBlendOperation],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 sourceAlphaBlendFactor],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 destinationAlphaBlendFactor],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 alphaBlendOperation],
-			         ca0 == nil ? 0UL : (unsigned long)[ca0 writeMask],
-			         (unsigned long)[descriptor depthAttachmentPixelFormat],
-			         (unsigned long)[descriptor stencilAttachmentPixelFormat],
-			         (unsigned long)[descriptor rasterSampleCount], ab, lb);
-		}
-	}
-	/* (hakios, metal 233) the fragment entry the pipeline really carries, because metal
-	 * 232's RWA_UVDEBUG matched on "fixed_frag" and changed nothing. */
-	{
-		static unsigned ftold;
-
-		if (ftold < 160) {
-			ftold++;
-			rw_print("pipeline fragment: %s\n", _frag);
-		}
-	}
 	if (info->generated_vertex_stage) {
 		rw_print("this pipeline's vertex stage was generated, so what it "
 		         "draws is the fragment shader over the whole attachment\n");
@@ -7360,12 +6383,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (void)dealloc
 {
-	AP_TIME_DECL_DESTROY();
-	AP_TIME_START_DESTROY();
 	if (_render != NULL) {
 		mesa.render_destroy(_render);
 	}
-	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -7658,10 +6678,7 @@ hakios_clear_semaphore_debt(id commandBuffer)
 
 - (id)commandBuffer
 {
-	AP_TIME_DECL_CREATE();
-	AP_TIME_START_CREATE();
 	HakiosMetalCommandBuffer *made = [[HakiosMetalCommandBuffer alloc] initWithHakiosQueue:self];
-	AP_TIME_STOP_CREATE();
 	return [made autorelease];
 }
 
@@ -7948,8 +6965,6 @@ enum {
 
 - (void)dealloc
 {
-	AP_TIME_DECL_DESTROY();
-	AP_TIME_START_DESTROY();
 	[self hakiosReturnSlot];
 	[_work release];
 	[_arena release];
@@ -7959,7 +6974,6 @@ enum {
 	[_presented release];
 	[_presentedDrawables release];
 	[_queue release];
-	AP_TIME_STOP_DESTROY();
 	[super dealloc];
 }
 
@@ -7977,12 +6991,8 @@ enum {
 
 - (id)renderCommandEncoderWithDescriptor:(id)descriptor
 {
-	struct timespec pt0, pt1;
-	int on = air_plugin_time_on();
 	id enc;
 
-	if (on)
-		clock_gettime(CLOCK_MONOTONIC, &pt0);
 	if (descriptor == nil) {
 		rw_print("a render pass needs a descriptor\n");
 		return nil;
@@ -7990,10 +7000,6 @@ enum {
 	enc = [[[HakiosMetalRenderEncoder alloc] initWithHakiosCommandBuffer:self
 								    descriptor:descriptor]
 		   autorelease];
-	if (on) {
-		clock_gettime(CLOCK_MONOTONIC, &pt1);
-		air_plugin_add(&ap_encoder, air_plugin_ns(&pt0, &pt1));
-	}
 	return enc;
 }
 
@@ -8040,15 +7046,7 @@ enum {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
-	struct timespec pt_commit0, pt0, pt1;
-	uint64_t air_dg_c0 = air_dg_now_ms(), air_dg_t;
-	uint64_t air_dg_t_sync = 0, air_dg_t_lock = 0, air_dg_t_wait = 0, air_dg_t_submit = 0, air_dg_t_finish = 0;
-	unsigned long air_dg_work = (unsigned long) [_work count];
-
 	_status = RW_CB_COMMITTED;
-	air_dg_begin("commit");
-	if (air_plugin_time_on())
-		clock_gettime(CLOCK_MONOTONIC, &pt_commit0);
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
 	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
@@ -8155,36 +7153,21 @@ enum {
 				[run addObject:w];
 		}
 	}
-	id vk_last_resolve = nil;
-
 	for (HakiosMetalWork *work in run) {
-		uint64_t air_dg_w0 = air_dg_now_ms();
-
 		if (work->isResolve) {
-			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "resolve");
-			if (work->blitA != nil)
-				vk_last_resolve = work->blitA;
 			[self runResolveWork:work];
-			air_dg_work_slow("resolve", air_dg_w0);
 			continue;
 		}
 		if (work->isBlit) {
-			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "blit");
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
-			air_dg_work_slow("blit", air_dg_w0);
 			continue;
 		}
 		if (work->render != nil) {
-			snprintf(air_dg_pipe, sizeof(air_dg_pipe), "%s",
-			         [work->render labelString] != NULL ? [work->render labelString] : "-");
 			rw_trace("commit: draw work");
-			if (air_plugin_time_on())
-				clock_gettime(CLOCK_MONOTONIC, &pt0);
 			if (![self runDraw:work why:why size:sizeof(why)]) {
 				goto done;
 			}
-			air_dg_work_slow("draw", air_dg_w0);
 			/* (gl1191) a draw into an emulated render-target IOSurface
 			 * leaves its pixels in the private 64-row copy until commit */
 			for (unsigned ci = 0; ci < work->colorCount; ci++) {
@@ -8192,10 +7175,6 @@ enum {
 
 				if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
 					[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
-			}
-			if (air_plugin_time_on()) {
-				clock_gettime(CLOCK_MONOTONIC, &pt1);
-				air_plugin_add(&ap_run, air_plugin_ns(&pt0, &pt1));
 			}
 			rw_trace("commit: draw work done");
 			continue;
@@ -8238,14 +7217,12 @@ enum {
 		 * through rwa_dispatch, and then a kernel with a set is refused by name
 		 * there and every offset is read as zero -- which is what an older library
 		 * did with one in any case, out loud. */
-		snprintf(air_dg_pipe, sizeof(air_dg_pipe), "compute dispatch");
 		int rc = mesa.dispatch_buffers != NULL
 			    ? mesa.dispatch_buffers([work->pipeline compute], &bindings,
 						    table, work->count, work->groups,
 						    work->size, why, sizeof(why))
 			    : mesa.dispatch([work->pipeline compute], &bindings, work->groups,
 					    work->size, why, sizeof(why));
-		air_dg_work_slow("dispatch", air_dg_w0);
 		if (rc != 0) {
 			rw_print("the dispatch failed: %s\n", why);
 			_error = [[NSError errorWithDomain:@"HakiosMetal" code:2
@@ -8259,11 +7236,7 @@ enum {
 	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
 	 * back into their IOSurface memory before this frame is handed to the display
 	 * (and before a later command buffer imports that surface again). */
-	air_dg_begin("commit surface sync");
-	air_dg_t = air_dg_now_ms();
 	rwa_surface_copies_sync_all();
-	air_dg_t_sync = air_dg_now_ms() - air_dg_t;
-	air_dg_begin("commit");
 	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
 	 * this command buffer have all been recorded by now, so one submit here is what the display needs
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
@@ -8296,48 +7269,23 @@ enum {
 		 * fence, then delivered its handlers as soon as the GPU was done. Wait only until
 		 * that previous frame has left the completion thread, then hand this one to the
 		 * GPU without waiting for it; the completion thread waits for it next. */
-		air_dg_begin("commit async lock");
-		air_dg_t = air_dg_now_ms();
 		[dev hakiosLockAsyncSubmit];
-		air_dg_t_lock = air_dg_now_ms() - air_dg_t;
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
-		if (air_plugin_time_on())
-			clock_gettime(CLOCK_MONOTONIC, &pt0);
-		air_dg_begin("commit waitFenceIdle");
-		air_dg_t = air_dg_now_ms();
 		[dev hakiosWaitFenceIdle];
-		air_dg_t_wait = air_dg_now_ms() - air_dg_t;
-		air_dg_begin("commit");
-		if (air_plugin_time_on()) {
-			clock_gettime(CLOCK_MONOTONIC, &pt1);
-			air_plugin_add(&ap_wait, air_plugin_ns(&pt0, &pt1));
-		}
 		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
 			[self failWith:"the GPU did not finish the previous frame"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
-		if (air_plugin_time_on())
-			clock_gettime(CLOCK_MONOTONIC, &pt0);
-		air_dg_begin("commit mesa.submit");
-		air_dg_t = air_dg_now_ms();
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-			air_dg_t_submit = air_dg_now_ms() - air_dg_t;
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
-		}
-		air_dg_t_submit = air_dg_now_ms() - air_dg_t;
-		air_dg_begin("commit");
-		if (air_plugin_time_on()) {
-			clock_gettime(CLOCK_MONOTONIC, &pt1);
-			air_plugin_add(&ap_submit, air_plugin_ns(&pt0, &pt1));
 		}
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
 			/* The fence could not be queued (the device is stopping): finish this
 			 * frame here rather than failing CoreAnimation's command buffer. */
-			air_dg_begin("commit startFence finish");
 			if (mesa.finish != NULL)
 				mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
 			[dev hakiosUnlockAsyncSubmit];
@@ -8351,93 +7299,16 @@ enum {
 		deferred = YES;
 		[dev hakiosUnlockAsyncSubmit];
 	} else if (mesa.finish != NULL) {
-		int air_dg_finish_rc = 0;
+		int finish_rc;
 
-		air_dg_begin("commit waitFenceIdle");
-		air_dg_t = air_dg_now_ms();
 		[dev hakiosWaitFenceIdle];
-		air_dg_t_wait = air_dg_now_ms() - air_dg_t;
-		air_dg_begin("commit mesa.finish");
-		/* (hakios, metal 323) how much of a frame is the GPU: this call waits for it. */
-		static unsigned long long finish_ns;
-		static unsigned long finish_count;
-		static time_t last_finish;
-		struct timespec f0, f1;
-
 		rw_trace("commit: finish begin");
-		clock_gettime(CLOCK_MONOTONIC, &f0);
-		air_dg_t = air_dg_now_ms();
-		air_dg_finish_rc = mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
-		air_dg_t_finish = air_dg_now_ms() - air_dg_t;
-		clock_gettime(CLOCK_MONOTONIC, &f1);
-		air_dg_begin("commit");
-		if (air_dg_finish_rc != 0)
+		finish_rc = mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		if (finish_rc != 0)
 			rw_print("commit: mesa.finish failed: %s\n", why[0] != '\0' ? why : "(no reason)");
 		rw_trace("commit: finish done");
-		finish_ns += (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
-			     (unsigned long long) (f1.tv_nsec - f0.tv_nsec);
-		finish_count++;
-		if (air_plugin_time_on())
-			air_plugin_add(&ap_finish, (unsigned long long) (f1.tv_sec - f0.tv_sec) * 1000000000ull +
-						   (unsigned long long) (f1.tv_nsec - f0.tv_nsec));
 		/* (gl1269) the fence was just paid for, so a queued GPU copy-back has landed */
 		rwa_surface_gpu_pending = 0;
-		{
-			time_t now = time(NULL);
-
-			if (now != last_finish) {
-				if (last_finish != 0 && finish_count != 0)
-					rw_print("commit finish: %lu commits, %llu us each, %llu us total\n",
-					         finish_count, finish_ns / finish_count / 1000, finish_ns / 1000);
-				last_finish = now;
-				finish_ns = 0;
-				finish_count = 0;
-			}
-		}
-	}
-	/* (gl1263) temporary: sample pixels of the last resolve destination after this
-	 * command buffer has run, to see what the fixed resolve order puts on screen. */
-	if (vk_last_resolve != nil &&
-	    [vk_last_resolve isKindOfClass:[HakiosMetalTexture class]] &&
-	    mesa.texture_read != NULL) {
-		static unsigned vkframe_notes;
-
-		if (vkframe_notes < 6) {
-			HakiosMetalTexture *tx = (HakiosMetalTexture *) vk_last_resolve;
-			unsigned tw = (unsigned)[tx width], th = (unsigned)[tx height];
-
-			if (tw >= 1000 && th >= 1000) {
-				unsigned pts[5][2];
-				unsigned pi;
-
-				vkframe_notes++;
-				pts[0][0] = tw / 2; pts[0][1] = th / 2;
-				pts[1][0] = tw / 4; pts[1][1] = th / 4;
-				pts[2][0] = tw * 3 / 4; pts[2][1] = th / 4;
-				pts[3][0] = tw / 4; pts[3][1] = th * 3 / 4;
-				pts[4][0] = tw * 3 / 4; pts[4][1] = th * 3 / 4;
-				rw_print("vkframe #%u: resolve target sid=%u fmt=%lu %ux%u",
-				         vkframe_notes,
-				         [(HakiosMetalTexture *) tx hakiosSurfaceID],
-				         (unsigned long)[tx pixelFormat], tw, th);
-				for (pi = 0; pi < 5; pi++) {
-					unsigned char px[4] = { 0, 0, 0, 0 };
-					unsigned org[3] = { pts[pi][0], pts[pi][1], 0 };
-					unsigned sz[3] = { 1, 1, 1 };
-					char rwhy[96] = { 0 };
-
-					if (mesa.texture_read([tx mesaTexture], 0, 0, org, sz,
-					                      px, 0, rwhy, sizeof(rwhy)) == 0)
-						rw_print(" (%u,%u)bgra=%u,%u,%u,%u",
-						         pts[pi][0], pts[pi][1],
-						         px[0], px[1], px[2], px[3]);
-					else
-						rw_print(" (%u,%u)=fail(%s)",
-						         pts[pi][0], pts[pi][1], rwhy);
-				}
-				rw_print("\n");
-			}
-		}
 	}
 	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
 	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
@@ -8646,23 +7517,6 @@ done:
 		[self hakiosDeliverHandlers];
 	}
 	rw_trace("commit: handlers delivered");
-	if (air_plugin_time_on()) {
-		clock_gettime(CLOCK_MONOTONIC, &pt1);
-		air_plugin_add(&ap_commit, air_plugin_ns(&pt_commit0, &pt1));
-		air_plugin_tick();
-	}
-	{
-		uint64_t air_dg_c1 = air_dg_now_ms();
-
-		__atomic_store_n(&air_dg_last_commit_ms, air_dg_c1, __ATOMIC_RELEASE);
-		air_dg_end();
-		if (air_dg_c1 - air_dg_c0 >= 300)
-			rw_print("air slow: commit %llu ms (work=%lu sync=%llu lock=%llu wait=%llu submit=%llu finish=%llu) %s\n",
-			         (unsigned long long) (air_dg_c1 - air_dg_c0), air_dg_work,
-			         (unsigned long long) air_dg_t_sync, (unsigned long long) air_dg_t_lock,
-			         (unsigned long long) air_dg_t_wait, (unsigned long long) air_dg_t_submit,
-			         (unsigned long long) air_dg_t_finish, air_dg_pipe);
-	}
 }
 
 /* (gl1263) run one recorded MSAA resolve at commit, in order AFTER the draws of its pass. */
@@ -8701,8 +7555,6 @@ done:
 			RW_ONCE("blit tex->tex: source or destination is not a texture of this driver\n");
 			break;
 		}
-		rwa_blit_note(1, (unsigned)[s pixelFormat], (unsigned)[d pixelFormat],
-			      (unsigned)w->blitSize.width, (unsigned)w->blitSize.height, 0);
 		rwa_blit_texture_copy(s, w->blitSrcSlice, w->blitSrcLevel, w->blitSrcOrigin,
 				      w->blitSize, d, w->blitDstSlice, w->blitDstLevel,
 				      w->blitDstOrigin, "tex->tex");
@@ -8715,8 +7567,6 @@ done:
 			RW_ONCE("blit buf->tex: destination is not a texture of this driver\n");
 			break;
 		}
-		rwa_blit_note(2, 0, (unsigned)[d pixelFormat], (unsigned)w->blitSize.width,
-			      (unsigned)w->blitSize.height, (unsigned long long)w->blitSrcRow);
 		rwa_blit_buf_tex(w);
 		break;
 	}
@@ -8727,17 +7577,13 @@ done:
 			RW_ONCE("blit tex->buf: source is not a texture of this driver\n");
 			break;
 		}
-		rwa_blit_note(3, (unsigned)[s pixelFormat], 0, (unsigned)w->blitSize.width,
-			      (unsigned)w->blitSize.height, (unsigned long long)w->blitDstRow);
 		rwa_blit_tex_buf(w);
 		break;
 	}
 	case RWA_BLIT_BUF_BUF:
-		rwa_blit_note(4, 0, 0, 0, 0, (unsigned long long)w->blitLen);
 		rwa_blit_buf_buf(w);
 		break;
 	case RWA_BLIT_FILL_BUF:
-		rwa_blit_note(5, w->blitValue, 0, 0, 0, (unsigned long long)w->blitLen);
 		rwa_blit_fill_buf(w);
 		break;
 	default:
@@ -9443,20 +8289,16 @@ done:
 {
 	char why[512] = { 0 };
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
-	uint64_t air_dg_w0 = air_dg_now_ms();
 
-	air_dg_begin("waitUntilCompleted");
 	if (_status == RW_CB_ERROR) {
 		/* (hakios, async) a fence timeout set the error on the completion thread; any
 		 * completed or presented handler kept for this thread is still owed a call */
 		[self hakiosDeliverCompletedOnly];
-		air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 		return;
 	}
 	if (![dev hakiosAsync]) {
 		if (mesa.finish == NULL) {
 			_status = RW_CB_COMPLETED;
-			air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 			return;
 		}
 		if (mesa.finish([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
@@ -9466,21 +8308,17 @@ done:
 						  userInfo:@{ NSLocalizedDescriptionKey:
 							      [NSString stringWithUTF8String:why] }] retain];
 			_status = RW_CB_ERROR;
-			air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 			return;
 		}
 		_status = RW_CB_COMPLETED;   /* the fence has been paid, and only now */
-		air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 		return;
 	}
 	/* (hakios, async) wait for the frame in flight to leave the completion thread */
-	air_dg_begin("waitUntilCompleted fence");
 	[dev hakiosWaitFenceIdle];
 	if (_status != RW_CB_ERROR && _status < RW_CB_COMPLETED) {
 		_status = RW_CB_COMPLETED;
 	}
 	[self hakiosDeliverCompletedOnly];
-	air_dg_slow("waitUntilCompleted", air_dg_w0, 300);
 }
 
 - (void)waitUntilScheduled { }
@@ -9547,7 +8385,6 @@ done:
 		_presentedDrawables = [[NSMutableArray alloc] init];
 	}
 	[_presentedDrawables addObject:(id)drawable];
-	__atomic_store_n(&air_dg_last_present_ms, air_dg_now_ms(), __ATOMIC_RELEASE);
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
@@ -10047,11 +8884,8 @@ done:
 
 - (void)setRenderPipelineState:(id)state
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	_pipeline = state;
-	AP_TIME_STOP();
 }
 
 /*
@@ -10067,14 +8901,11 @@ done:
  */
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
 		rw_print("vertex buffer %lu is past this driver's limit of %u\n",
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
-		AP_TIME_STOP();
 		return;
 	}
 	_vertexBuffers[index] = buffer;
@@ -10082,7 +8913,6 @@ done:
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 /*
@@ -10099,14 +8929,11 @@ done:
  */
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
 		rw_print("fragment buffer %lu is past this driver's limit of %u\n",
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		_complained = YES;
-		AP_TIME_STOP();
 		return;
 	}
 	_fragmentBuffers[index] = buffer;
@@ -10114,18 +8941,14 @@ done:
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 	NSUInteger offset = 0;
 	id buffer;
 
-	AP_TIME_START();
 	buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
-	AP_TIME_STOP();
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
@@ -10133,13 +8956,10 @@ done:
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 	NSUInteger offset = 0;
 	id buffer;
 
-	AP_TIME_START();
 	buffer = [_commandBuffer hakiosArenaBytes:bytes length:length offset:&offset];
-	AP_TIME_STOP();
 	if (buffer != nil) {
 		[self setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
@@ -10147,34 +8967,26 @@ done:
 
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_fragmentTextures[index] = texture;
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 - (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_fragmentSamplers[index] = sampler;
 	if (index + 1 > _fragmentSamplerCount) {
 		_fragmentSamplerCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 /*
@@ -10193,11 +9005,9 @@ done:
  */
 - (void)setViewport:(MTLViewport)viewport
 {
-	AP_TIME_DECL();
 	id first = _colorCount > 0 ? _color[0] : _depth;
 	NSUInteger w = [first width], h = [first height];
 
-	AP_TIME_START();
 	if ((viewport.originX != 0.0 || viewport.originY != 0.0 ||
 	     (NSUInteger)viewport.width != w || (NSUInteger)viewport.height != h) &&
 	    !_complained) {
@@ -10210,20 +9020,16 @@ done:
 	_depthRange[0] = (float)viewport.znear;
 	_depthRange[1] = (float)viewport.zfar;
 	_hasDepthRange = YES;
-	AP_TIME_STOP();
 }
 - (void)setScissorRect:(MTLScissorRect)rect
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	/* (hakios) Metal's rule: the rectangle clips every draw until it is set again, and one that
 	 * reaches past the attachment is clamped there. Kept and passed per draw; the library sets
 	 * Gallium's scissor from it, which is what stops a full-screen fill meant for one damaged
 	 * rectangle from painting over the layers it was not redrawing. */
 	_scissor = rect;
 	_hasScissor = YES;
-	AP_TIME_STOP();
 }
 - (void)setCullMode:(NSUInteger)mode                  { _cullMode = (unsigned)mode; }
 - (void)setFrontFacingWinding:(NSUInteger)winding     { _frontFacing = (unsigned)winding; }
@@ -10235,9 +9041,7 @@ done:
  * nil, and the library draws with its own zeroed state, which is the same thing. */
 - (void)setDepthStencilState:(id)state
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (state != nil && ![state isKindOfClass:[HakiosMetalDepthStencilState class]]) {
 		rw_print("this depth/stencil state is a %s and not one of ours, so "
 		         "it cannot be bound; this pass draws with no depth test\n",
@@ -10245,7 +9049,6 @@ done:
 		state = nil;
 	}
 	_depthStencilState = state;
-	AP_TIME_STOP();
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
@@ -10265,12 +9068,8 @@ done:
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
-	struct timespec pt0;
-	int pt_on = air_plugin_time_on();
 	HakiosMetalWork *work = [[HakiosMetalWork alloc] init];
 
-	if (pt_on)
-		clock_gettime(CLOCK_MONOTONIC, &pt0);
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
 		rw_print("this draw has %s and is dropped\n",
 		         _pipeline == nil ? "no pipeline state" : "nothing to draw into");
@@ -10378,367 +9177,7 @@ done:
 	for (unsigned i = 0; i < _vertexSamplerCount; i++) {
 		work->vertexSamplers[i] = _vertexSamplers[i];
 	}
-	/* (gl1262) temporary VectorKit draw diagnostics: the first two draws of each
-	 * distinct fragment entry (bindings, formats, buffer contents at their offsets,
-	 * small textures' first pixel), plus the entry-name sequence of the first 120
-	 * VectorKit draws so the order of layers is visible.
-	 * (gl1264) plus a stable-frame sample (three 40-draw windows once the map is up),
-	 * a 160-draw detail window opened by the first route/navigation-only entry
-	 * (TextureWithReverseAlpha, RouteLine*, PolylineOverlay*, SinglePassRoute*), and
-	 * whole-texture readback of <=256x256 textures (alphaTexture R8 128x128, the
-	 * TextureWithReverseAlpha map) with depth/stencil/cull state per draw. */
-	{
-		const char *dfrag = [_pipeline fragmentName];
-		static unsigned vk_seq;
-		static char vk_names[48][64];
-		static unsigned vk_hits[48], vk_name_count;
-		static unsigned vk_seq_notes;
-		static unsigned vk_route_window;
-
-		if (dfrag != NULL && strstr(dfrag, "::") != NULL) {
-			unsigned vi = 0;
-			int vk_snap, vk_trigger, vk_route;
-
-			vk_seq++;
-			for (; vi < vk_name_count; vi++)
-				if (strcmp(vk_names[vi], dfrag) == 0)
-					break;
-			if (vi == vk_name_count && vk_name_count < 48) {
-				snprintf(vk_names[vi], sizeof(vk_names[vi]), "%s", dfrag);
-				vk_name_count++;
-			}
-			unsigned hit = vi < vk_name_count ? vk_hits[vi]++ : 99;
-
-			/* (gl1264) after the map has loaded (first ground draws are around
-			 * seq 132), sample three whole frames of VectorKit draws. */
-			vk_snap = (vk_seq >= 600 && vk_seq < 640) ||
-			          (vk_seq >= 2000 && vk_seq < 2040) ||
-			          (vk_seq >= 8000 && vk_seq < 8040);
-			/* navigation-only entries: open a detailed window when first seen */
-			vk_trigger = strstr(dfrag, "TextureWithReverseAlpha") != NULL ||
-			             strstr(dfrag, "RouteLine") != NULL ||
-			             strstr(dfrag, "PolylineOverlay") != NULL ||
-			             strstr(dfrag, "GradientPolyline") != NULL ||
-			             strstr(dfrag, "SinglePassRoute") != NULL;
-			if (vk_trigger && vk_route_window == 0)
-				vk_route_window = 160;
-			vk_route = vk_route_window > 0;
-			if (vk_route_window > 0)
-				vk_route_window--;
-
-			if (vk_seq_notes < 120 || vk_snap || vk_route) {
-				if (vk_seq_notes < 120)
-					vk_seq_notes++;
-				rw_print("vkseq %u: %s prim=%u count=%lu c0=%s/%lu clears=%u%s\n",
-				         vk_seq, dfrag, (unsigned)primitive,
-				         (unsigned long)count,
-				         _color[0] == nil ? "nil" : "bound",
-				         _color[0] == nil ? 0UL :
-				         (unsigned long)[_color[0] pixelFormat],
-				         (unsigned)_clears,
-				         vk_snap ? " [snap]" : vk_route ? " [route]" : "");
-			}
-			if (hit < 2 || vk_snap || vk_route) {
-				rw_print("vkdraw #%u.%u: frag=%s vert=%s prim=%u vstart=%lu "
-				         "vcount=%lu color=%u load0=%u clears=%u "
-				         "clear=(%g,%g,%g,%g) resolve=%s blend=(%g,%g,%g,%g)\n",
-				         vk_seq, hit, dfrag,
-				         [_pipeline vertexName] != NULL ?
-				         [_pipeline vertexName] : "-",
-				         (unsigned)primitive, (unsigned long)start,
-				         (unsigned long)count, (unsigned)_colorCount,
-				         _colorCount > 0 ? _attachLoad[0] : 0, (unsigned)_clears,
-				         _colorCount > 0 ? _attachClear[0][0] : 0.0,
-				         _colorCount > 0 ? _attachClear[0][1] : 0.0,
-				         _colorCount > 0 ? _attachClear[0][2] : 0.0,
-				         _colorCount > 0 ? _attachClear[0][3] : 0.0,
-				         _colorCount > 0 && _resolve[0] != nil ? "yes" : "no",
-				         _blendColor[0], _blendColor[1], _blendColor[2],
-				         _blendColor[3]);
-				if (_depthStencilState != nil &&
-				    [_depthStencilState isKindOfClass:
-				        [HakiosMetalDepthStencilState class]]) {
-					HakiosMetalDepthStencilState *ds =
-					    (HakiosMetalDepthStencilState *)
-					    _depthStencilState;
-
-					rw_print("vkdraw #%u.%u state: ds rd=%d wr=%d rs=%d ws=%d "
-					         "cmp=%u cull=%u front=%u d=%s c0sid=%u\n",
-					         vk_seq, hit, (int)[ds readsDepth],
-					         (int)[ds writesDepth],
-					         (int)[ds readsStencil],
-					         (int)[ds writesStencil],
-					         [ds hakiosDepthCompare], _cullMode,
-					         _frontFacing,
-					         _depth == nil ? "nil" : "yes",
-					         (_colorCount > 0 && _color[0] != nil &&
-					          [_color[0] isKindOfClass:
-					              [HakiosMetalTexture class]]) ?
-					         [(HakiosMetalTexture *) _color[0] hakiosSurfaceID] : 0);
-				} else {
-					rw_print("vkdraw #%u.%u state: ds none cull=%u front=%u "
-					         "d=%s\n", vk_seq, hit, _cullMode,
-					         _frontFacing, _depth == nil ? "nil" : "yes");
-				}
-				for (unsigned i = 0; i < _vertexBufferCount && i < 16; i++) {
-					id bf = _vertexBuffers[i];
-					size_t off;
-					unsigned long blen;
-					const uint32_t *w;
-					uint32_t wv[8] = { 0 };
-					unsigned wn = 0;
-
-					if (bf == nil)
-						continue;
-					off = (size_t)_vertexBufferOffsets[i];
-					blen = (unsigned long)[bf length];
-					w = (const uint32_t *)[bf contents];
-					if (w != NULL && (off & 3) == 0)
-						for (; wn < 8 && off + (wn + 1) * 4 <= blen; wn++)
-							wv[wn] = w[off / 4 + wn];
-					rw_print("vkdraw #%u.%u vbuf[%u]: len=%lu off=%zu "
-					         "w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
-					         vk_seq, hit, i, blen, off, wv[0], wv[1], wv[2],
-					         wv[3], wv[4], wv[5], wv[6], wv[7]);
-				}
-				for (unsigned i = 0; i < _fragmentBufferCount && i < 16; i++) {
-					id bf = _fragmentBuffers[i];
-					size_t off;
-					unsigned long blen;
-					const uint32_t *w;
-					uint32_t wv[8] = { 0 };
-					unsigned wn = 0;
-
-					if (bf == nil)
-						continue;
-					off = (size_t)_fragmentBufferOffsets[i];
-					blen = (unsigned long)[bf length];
-					w = (const uint32_t *)[bf contents];
-					if (w != NULL && (off & 3) == 0)
-						for (; wn < 8 && off + (wn + 1) * 4 <= blen; wn++)
-							wv[wn] = w[off / 4 + wn];
-					rw_print("vkdraw #%u.%u fbuf[%u]: len=%lu off=%zu "
-					         "w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
-					         vk_seq, hit, i, blen, off, wv[0], wv[1], wv[2],
-					         wv[3], wv[4], wv[5], wv[6], wv[7]);
-				}
-				for (unsigned i = 0; i < _vertexTextureCount && i < 16; i++) {
-					id tx = _vertexTextures[i];
-
-					if (tx == nil)
-						continue;
-					rw_print("vkdraw #%u.%u vtex[%u]: fmt=%lu %lux%lu\n",
-					         vk_seq, hit, i, (unsigned long)[tx pixelFormat],
-					         (unsigned long)[tx width],
-					         (unsigned long)[tx height]);
-					if ([tx isKindOfClass:[HakiosMetalTexture class]] &&
-					    mesa.texture_read != NULL && [tx width] <= 4 &&
-					    [tx height] <= 4) {
-						unsigned char px[4] = { 0, 0, 0, 0 };
-						unsigned org[3] = { 0, 0, 0 };
-						unsigned sz[3] = { 1, 1, 1 };
-						char twhy[96] = { 0 };
-
-						if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture],
-						                      0, 0, org, sz, px, 0,
-						                      twhy, sizeof(twhy)) == 0)
-							rw_print("vkdraw #%u.%u vtex[%u] px=%u,%u,%u,%u\n",
-							         vk_seq, hit, i, px[0], px[1],
-							         px[2], px[3]);
-						else
-							rw_print("vkdraw #%u.%u vtex[%u] px=fail(%s)\n",
-							         vk_seq, hit, i, twhy);
-					} else if ([tx isKindOfClass:[HakiosMetalTexture class]]) {
-						rw_vk_tex_probe("vtex", dfrag, vk_seq, tx, i);
-					}
-				}
-				for (unsigned i = 0; i < _fragmentTextureCount && i < 16; i++) {
-					id tx = _fragmentTextures[i];
-
-					if (tx == nil)
-						continue;
-					rw_print("vkdraw #%u.%u ftex[%u]: fmt=%lu %lux%lu\n",
-					         vk_seq, hit, i, (unsigned long)[tx pixelFormat],
-					         (unsigned long)[tx width],
-					         (unsigned long)[tx height]);
-					if ([tx isKindOfClass:[HakiosMetalTexture class]] &&
-					    mesa.texture_read != NULL && [tx width] <= 4 &&
-					    [tx height] <= 4) {
-						unsigned char px[4] = { 0, 0, 0, 0 };
-						unsigned org[3] = { 0, 0, 0 };
-						unsigned sz[3] = { 1, 1, 1 };
-						char twhy[96] = { 0 };
-
-						if (mesa.texture_read([(HakiosMetalTexture *) tx mesaTexture],
-						                      0, 0, org, sz, px, 0,
-						                      twhy, sizeof(twhy)) == 0)
-							rw_print("vkdraw #%u.%u ftex[%u] px=%u,%u,%u,%u\n",
-							         vk_seq, hit, i, px[0], px[1],
-							         px[2], px[3]);
-						else
-							rw_print("vkdraw #%u.%u ftex[%u] px=fail(%s)\n",
-							         vk_seq, hit, i, twhy);
-					} else if ([tx isKindOfClass:[HakiosMetalTexture class]]) {
-						rw_vk_tex_probe("ftex", dfrag, vk_seq, tx, i);
-					}
-				}
-			}
-			/* (gl1263) map-layer colours at the offsets their shaders read.
-			 * (gl1264) and the stroke / route-overlay layers too. */
-			if (strcmp(dfrag, "Clear::clear_fragment") == 0 ||
-			    strcmp(dfrag, "Grid::grid_fragment") == 0 ||
-			    strcmp(dfrag, "PolygonFill::polygonFill_fragment") == 0 ||
-			    strcmp(dfrag, "PolygonSolidFill::polygonSolidFill_fragment") == 0 ||
-			    strcmp(dfrag, "SolidRibbon::solidRibbon_fragment") == 0 ||
-			    strcmp(dfrag, "PolygonStroke::polygonStroke_fragment") == 0 ||
-			    strcmp(dfrag, "PolygonAnimatableStroke::polygonAnimatableStroke_fragment") == 0 ||
-			    strcmp(dfrag, "TextureWithReverseAlpha::textureWithReverseAlpha_fragment") == 0 ||
-			    strstr(dfrag, "ground_fragment") != NULL) {
-				static unsigned color_notes[12];
-
-				if (strcmp(dfrag, "Clear::clear_fragment") == 0 &&
-				    color_notes[0] < 60) {
-					color_notes[0]++;
-					rw_vk_show_floats("clear", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0, 4);
-				} else if (strcmp(dfrag, "Grid::grid_fragment") == 0 &&
-				           color_notes[1] < 12) {
-					color_notes[1]++;
-					rw_vk_show_floats("style", dfrag, vk_seq,
-					                  _fragmentBufferCount > 1 ?
-					                  _fragmentBuffers[1] : nil,
-					                  _fragmentBufferCount > 1 ?
-					                  (size_t)_fragmentBufferOffsets[1] : 0,
-					                  0, 4);
-					rw_vk_show_floats("gridViewColor", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0x40, 4);
-				} else if (strcmp(dfrag, "PolygonFill::polygonFill_fragment") == 0 &&
-				           color_notes[2] < 24) {
-					color_notes[2]++;
-					rw_vk_show_floats("fill", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0x40, 4);
-				} else if (strcmp(dfrag, "PolygonSolidFill::polygonSolidFill_fragment") == 0 &&
-				           color_notes[3] < 16) {
-					color_notes[3]++;
-					rw_vk_show_floats("solidFill", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0, 4);
-				} else if (strcmp(dfrag, "SolidRibbon::solidRibbon_fragment") == 0 &&
-				           color_notes[4] < 8) {
-					color_notes[4]++;
-					rw_vk_show_floats("style", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0, 4);
-				} else if (strstr(dfrag, "ground_fragment") != NULL &&
-				           color_notes[5] < 4) {
-					color_notes[5]++;
-					if (_vertexTextureCount > 0 && _vertexTextures[0] != nil &&
-					    [_vertexTextures[0] isKindOfClass:[HakiosMetalTexture class]] &&
-					    mesa.texture_read != NULL &&
-					    [_vertexTextures[0] width] <= 16 &&
-					    [_vertexTextures[0] height] <= 16) {
-						unsigned vw = (unsigned)[_vertexTextures[0] width];
-						unsigned vh = (unsigned)[_vertexTextures[0] height];
-						unsigned char *pt = malloc((size_t)vw * vh * 4);
-						char tw[128] = { 0 };
-
-						if (pt != NULL && mesa.texture_read(
-						        [(HakiosMetalTexture *) _vertexTextures[0] mesaTexture],
-						        0, 0, (unsigned[3]){ 0, 0, 0 },
-						        (unsigned[3]){ vw, vh, 1 }, pt, 0, tw,
-						        sizeof(tw)) == 0) {
-							unsigned long long s[4] = { 0, 0, 0, 0 };
-							unsigned long n = (unsigned long)vw * vh;
-
-							for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
-								s[0] += pt[i];
-								s[1] += pt[i + 1];
-								s[2] += pt[i + 2];
-								s[3] += pt[i + 3];
-							}
-							rw_print("vkcolor #%u %s vtex0 %ux%u mean rgba="
-							         "%llu,%llu,%llu,%llu p0=%u,%u,%u,%u "
-							         "p1=%u,%u,%u,%u\n",
-							         vk_seq, dfrag, vw, vh, s[0] / n, s[1] / n,
-							         s[2] / n, s[3] / n, pt[0], pt[1], pt[2],
-							         pt[3], vw * vh > 1 ? pt[4] : 0,
-							         vw * vh > 1 ? pt[5] : 0,
-							         vw * vh > 1 ? pt[6] : 0,
-							         vw * vh > 1 ? pt[7] : 0);
-						} else if (pt != NULL) {
-							rw_print("vkcolor #%u %s vtex0 read failed: %s\n",
-							         vk_seq, dfrag, tw);
-						}
-						free(pt);
-					}
-				} else if (strcmp(dfrag, "PolygonStroke::polygonStroke_fragment") == 0 &&
-				           color_notes[6] < 12) {
-					color_notes[6]++;
-					rw_vk_show_floats("polyColor", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0x140, 4);
-				} else if (strcmp(dfrag, "PolygonAnimatableStroke::polygonAnimatableStroke_fragment") == 0 &&
-				           color_notes[7] < 12) {
-					color_notes[7]++;
-					rw_vk_show_floats("polyColor", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0x140, 4);
-					rw_vk_show_floats("animVariant", dfrag, vk_seq,
-					                  _fragmentBufferCount > 1 ?
-					                  _fragmentBuffers[1] : nil,
-					                  _fragmentBufferCount > 1 ?
-					                  (size_t)_fragmentBufferOffsets[1] : 0,
-					                  0, 4);
-					rw_vk_show_floats("animPoly", dfrag, vk_seq,
-					                  _fragmentBufferCount > 2 ?
-					                  _fragmentBuffers[2] : nil,
-					                  _fragmentBufferCount > 2 ?
-					                  (size_t)_fragmentBufferOffsets[2] : 0,
-					                  0, 4);
-				} else if (strcmp(dfrag, "TextureWithReverseAlpha::textureWithReverseAlpha_fragment") == 0 &&
-				           color_notes[8] < 8) {
-					color_notes[8]++;
-					rw_vk_show_floats("reverseAlpha", dfrag, vk_seq,
-					                  _fragmentBufferCount > 0 ?
-					                  _fragmentBuffers[0] : nil,
-					                  _fragmentBufferCount > 0 ?
-					                  (size_t)_fragmentBufferOffsets[0] : 0,
-					                  0, 4);
-				}
-			}
-		}
-	}
 	[_commandBuffer recordWork:work];
-	if (pt_on) {
-		struct timespec pt1;
-
-		clock_gettime(CLOCK_MONOTONIC, &pt1);
-		air_plugin_add(&ap_record, air_plugin_ns(&pt0, &pt1));
-	}
 	[work release];
 }
 
@@ -10795,18 +9234,14 @@ done:
  * (it has the pipeline's mask and this method has not). */
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_vertexBufferOffsets[index] = offset;
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 /* The same for the fragment stage, and now with the same answer as the vertex one: the
@@ -10816,18 +9251,14 @@ done:
  * refuse. */
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_fragmentBufferOffsets[index] = offset;
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 
 /* (gl1260) the vertex stage's tables, the same shape as the fragment ones above.
@@ -10836,18 +9267,14 @@ done:
  * with "reads texture 6 and 0 textures were bound". */
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_vertexTextures[index] = texture;
 	if (index + 1 > _vertexTextureCount) {
 		_vertexTextureCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
 {
@@ -10857,18 +9284,14 @@ done:
 }
 - (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
-	AP_TIME_DECL();
 
-	AP_TIME_START();
 	if (index >= RW_MAX_BUFFERS) {
-		AP_TIME_STOP();
 		return;
 	}
 	_vertexSamplers[index] = sampler;
 	if (index + 1 > _vertexSamplerCount) {
 		_vertexSamplerCount = (unsigned)index + 1;
 	}
-	AP_TIME_STOP();
 }
 - (void)setVertexSamplerState:(id)sampler
 		  lodMinClamp:(float)lodMin
@@ -11753,71 +10176,6 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  */
 - (void)endEncoding
 {
-	/* (hakios, metal drill) every render encoder of a frame: how many draws it held, whether it cleared,
-	 * and which surface its colour 0 is. A frame in one encoder is the case the per-pass clear is for; a
-	 * frame in several, with a LATER one clearing, would erase what the earlier ones drew. */
-	{
-		static time_t last_pass;
-		static unsigned told_pass;
-		time_t now_pass = time(NULL);
-		unsigned sid = 0;
-		unsigned w = 0, h = 0;
-
-		if (now_pass != last_pass) {
-			last_pass = now_pass;
-			told_pass = 0;
-		}
-		if (_colorCount > 0 && [_color[0] isKindOfClass:[HakiosMetalTexture class]]) {
-			sid = [(HakiosMetalTexture *) _color[0] hakiosSurfaceID];
-			w = (unsigned) [_color[0] width];
-			h = (unsigned) [_color[0] height];
-		}
-		if (told_pass < 40 && w >= 1000) {
-			told_pass++;
-			rw_print("pass: %u draw%s, %u colour attachment%s, cleared colour %s, cleared depth %s, "
-			         "attachment 0 surface %u %ux%u\n", _passDraws, _passDraws == 1 ? "" : "s",
-			         _colorCount, _colorCount == 1 ? "" : "s", _spentColor ? "yes" : "no",
-			         _spentDepth ? "yes" : "no", sid, w, h);
-		}
-	}
-	/* (gl1263) temporary: every pass and its targets, so the layer order and which
-	 * texture each pass resolves into are visible in the log. */
-	{
-		static unsigned vk_pass_notes;
-		unsigned w = 0, h = 0, sid = 0, cfmt = 0;
-		unsigned rw = 0, rh = 0, rsid = 0, rfmt = 0;
-
-		if (_colorCount > 0 &&
-		    [_color[0] isKindOfClass:[HakiosMetalTexture class]]) {
-			id c0 = _color[0];
-
-			sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
-			cfmt = (unsigned)[c0 pixelFormat];
-			w = (unsigned)[c0 width];
-			h = (unsigned)[c0 height];
-		}
-		if (_colorCount > 0 && _resolve[0] != nil &&
-		    [_resolve[0] isKindOfClass:[HakiosMetalTexture class]]) {
-			id r0 = _resolve[0];
-
-			rsid = [(HakiosMetalTexture *) r0 hakiosSurfaceID];
-			rfmt = (unsigned)[r0 pixelFormat];
-			rw = (unsigned)[r0 width];
-			rh = (unsigned)[r0 height];
-		}
-		if (vk_pass_notes < 140 && (w >= 1000 || rw >= 1000)) {
-			vk_pass_notes++;
-			rw_print("vkpass #%u: draws=%u color=%u c0 sid=%u fmt=%u %ux%u "
-			         "load0=%u clear=(%g,%g,%g,%g) resolve=%s sid=%u fmt=%u %ux%u\n",
-			         vk_pass_notes, _passDraws, (unsigned)_colorCount, sid, cfmt,
-			         w, h, _colorCount > 0 ? _attachLoad[0] : 0,
-			         _colorCount > 0 ? _attachClear[0][0] : 0.0,
-			         _colorCount > 0 ? _attachClear[0][1] : 0.0,
-			         _colorCount > 0 ? _attachClear[0][2] : 0.0,
-			         _colorCount > 0 ? _attachClear[0][3] : 0.0,
-			         _resolve[0] == nil ? "no" : "yes", rsid, rfmt, rw, rh);
-		}
-	}
 	/* (gl1263) THE RESOLVES ARE RECORDED, NOT RUN HERE. A draw is only recorded into
 	 * the command buffer's _work during encoding and runs at -commit, so calling
 	 * rwa_texture_resolve here (as this did until gl1262) resolved the multisample
