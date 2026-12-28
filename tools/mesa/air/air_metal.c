@@ -493,15 +493,15 @@ struct rwa_device {
     */
    void *default_sampler;
 
-   /* Cached CSOs for GPU-accelerated 90/270-degree rotated blit (gl1244) */
-   void *rot_vs;
+   /* Cached CSOs for GPU-accelerated 90/270-degree rotated blit (gl1249) */
+   void *rot_vs[2]; /* 0: rot==1 (90 CW), 1: rot==3 (270 CW) */
    void *rot_fs;
    void *rot_blend;
    void *rot_dsa;
    void *rot_rast;
    void *rot_velem;
    void *rot_sampler;
-   struct pipe_resource *rot_vbuf[2]; /* 0: rot==1 (90 CW), 1: rot==3 (270 CW) */
+   struct pipe_resource *rot_vbuf;
 
    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
@@ -1143,8 +1143,10 @@ rwa_device_close(struct rwa_device *device)
    }
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
-   if (device->rot_vs)
-      device->pipe->delete_vs_state(device->pipe, device->rot_vs);
+   for (unsigned i = 0; i < 2; i++) {
+      if (device->rot_vs[i])
+         device->pipe->delete_vs_state(device->pipe, device->rot_vs[i]);
+   }
    if (device->rot_fs)
       device->pipe->delete_fs_state(device->pipe, device->rot_fs);
    if (device->rot_blend)
@@ -1157,8 +1159,7 @@ rwa_device_close(struct rwa_device *device)
       device->pipe->delete_vertex_elements_state(device->pipe, device->rot_velem);
    if (device->rot_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->rot_sampler);
-   for (unsigned i = 0; i < 2; i++)
-      pipe_resource_reference(&device->rot_vbuf[i], NULL);
+   pipe_resource_reference(&device->rot_vbuf, NULL);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
    free(device);
@@ -9307,32 +9308,14 @@ unbind:
  *   rot==1 (90 CW):  sx = dy, sy = (H-1) - dx
  *   rot==3 (270 CW): sx = (W-1) - dy, sy = dx
  */
-static const float rwa_rot_verts_90[4 * 8] = {
-   -1, -1, 0, 1,   1, 1, 0, 1,
-    1, -1, 0, 1,   1, 0, 0, 1,
-   -1,  1, 0, 1,   0, 1, 0, 1,
-    1,  1, 0, 1,   0, 0, 0, 1,
-};
-
-static const float rwa_rot_verts_270[4 * 8] = {
-   -1, -1, 0, 1,   0, 0, 0, 1,
-    1, -1, 0, 1,   0, 1, 0, 1,
-   -1,  1, 0, 1,   1, 0, 0, 1,
-    1,  1, 0, 1,   1, 1, 0, 1,
-};
-
 static nir_shader *
-rot_vertex_shader(const struct nir_shader_compiler_options *options)
+rot_vertex_shader(const struct nir_shader_compiler_options *options, unsigned rot)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "rot_vs");
    nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
                                               glsl_vec4_type(), "pos_in");
    in_pos->data.location = VERT_ATTRIB_GENERIC0;
    in_pos->data.driver_location = 0;
-   nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
-                                             glsl_vec4_type(), "uv_in");
-   in_uv->data.location = VERT_ATTRIB_GENERIC1;
-   in_uv->data.driver_location = 1;
 
    nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
                                                glsl_vec4_type(), "pos_out");
@@ -9344,11 +9327,28 @@ rot_vertex_shader(const struct nir_shader_compiler_options *options)
    out_uv->data.driver_location = 1;
    out_uv->data.interpolation = INTERP_MODE_SMOOTH;
 
-   nir_store_var(&b, out_pos, nir_load_var(&b, in_pos), 0xf);
-   nir_store_var(&b, out_uv, nir_load_var(&b, in_uv), 0xf);
-   b.shader->num_inputs = 2;
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+
+   nir_def *x = nir_channel(&b, pos, 0);
+   nir_def *y = nir_channel(&b, pos, 1);
+   nir_def *half = nir_imm_float(&b, 0.5f);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *u0 = nir_fadd(&b, nir_fmul(&b, x, half), half);
+   nir_def *v0 = nir_fsub(&b, half, nir_fmul(&b, y, half));
+
+   nir_def *u, *v;
+   if (rot == 1) {
+      u = v0;
+      v = nir_fsub(&b, one, u0);
+   } else {
+      u = nir_fsub(&b, one, v0);
+      v = u0;
+   }
+   nir_store_var(&b, out_uv, nir_vec4(&b, u, v, zero, one), 0xf);
+   b.shader->num_inputs = 1;
    b.shader->num_outputs = 2;
-   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
 
@@ -9412,13 +9412,13 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
    struct rwa_device *device = dst->device;
    RWA_LOCK(device);
    struct pipe_context *pipe = device->pipe;
-   unsigned vb_idx = (rot == 3) ? 1 : 0;
+   unsigned rot_idx = (rot == 3) ? 1 : 0;
 
-   if (!device->rot_vs) {
-      nir_shader *vs = rot_vertex_shader(device->nir_options);
-      device->rot_vs = make_stage_cso(device, vs, why, why_size);
+   if (!device->rot_vs[rot_idx]) {
+      nir_shader *vs = rot_vertex_shader(device->nir_options, rot);
+      device->rot_vs[rot_idx] = make_stage_cso(device, vs, why, why_size);
       ralloc_free(vs);
-      if (!device->rot_vs)
+      if (!device->rot_vs[rot_idx])
          return -1;
    }
    if (!device->rot_fs) {
@@ -9463,21 +9463,13 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
       }
    }
    if (!device->rot_velem) {
-      struct pipe_vertex_element ve[2] = {
-         {
-            .src_offset = 0,
-            .src_stride = 32,
-            .vertex_buffer_index = 0,
-            .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
-         },
-         {
-            .src_offset = 16,
-            .src_stride = 32,
-            .vertex_buffer_index = 0,
-            .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
-         },
+      struct pipe_vertex_element ve = {
+         .src_offset = 0,
+         .src_stride = 16,
+         .vertex_buffer_index = 0,
+         .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
       };
-      device->rot_velem = pipe->create_vertex_elements_state(pipe, 2, ve);
+      device->rot_velem = pipe->create_vertex_elements_state(pipe, 1, &ve);
       if (!device->rot_velem) {
          say(why, why_size, "rotated blit failed to create vertex elements");
          return -1;
@@ -9499,15 +9491,14 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
          return -1;
       }
    }
-   if (!device->rot_vbuf[vb_idx]) {
-      const float *verts = vb_idx ? rwa_rot_verts_270 : rwa_rot_verts_90;
-      device->rot_vbuf[vb_idx] = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
-                                                    PIPE_USAGE_DEFAULT, sizeof(rwa_rot_verts_90));
-      if (!device->rot_vbuf[vb_idx]) {
+   if (!device->rot_vbuf) {
+      device->rot_vbuf = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
+                                            PIPE_USAGE_DEFAULT, sizeof(rwa_quad_verts));
+      if (!device->rot_vbuf) {
          say(why, why_size, "rotated blit failed to create vertex buffer");
          return -1;
       }
-      pipe_buffer_write(pipe, device->rot_vbuf[vb_idx], 0, sizeof(rwa_rot_verts_90), verts);
+      pipe_buffer_write(pipe, device->rot_vbuf, 0, sizeof(rwa_quad_verts), rwa_quad_verts);
    }
 
    if (!dst->surface) {
@@ -9554,17 +9545,20 @@ rwa_texture_blit_rotated(struct rwa_texture *dst, struct rwa_texture *src,
    pipe->bind_blend_state(pipe, device->rot_blend);
    pipe->bind_depth_stencil_alpha_state(pipe, device->rot_dsa);
    pipe->bind_rasterizer_state(pipe, device->rot_rast);
-   pipe->bind_vs_state(pipe, device->rot_vs);
+   pipe->bind_vs_state(pipe, device->rot_vs[rot_idx]);
    pipe->bind_fs_state(pipe, device->rot_fs);
    pipe->bind_vertex_elements_state(pipe, device->rot_velem);
 
    struct pipe_vertex_buffer vb = { 0 };
-   pipe_resource_reference(&vb.buffer.resource, device->rot_vbuf[vb_idx]);
+   pipe_resource_reference(&vb.buffer.resource, device->rot_vbuf);
    pipe->set_vertex_buffers(pipe, 1, &vb);
 
    pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, 1, 0, false, &src->view);
    void *samp = device->rot_sampler;
    pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, 1, &samp);
+
+   union pipe_color_union clear_black = { .f = { 0.0f, 0.0f, 0.0f, 1.0f } };
+   pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &clear_black, 0.0, 0);
 
    struct pipe_draw_info info = {
       .mode = MESA_PRIM_TRIANGLE_STRIP,
