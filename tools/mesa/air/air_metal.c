@@ -4274,6 +4274,15 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       case AIR_RESOURCE_TEXTURE:
       case AIR_RESOURCE_IMAGE: {
          bool stored = r->kind == AIR_RESOURCE_IMAGE;
+         /* (gl1260) A declared texture that the translated NIR never samples is not
+          * one the application has to bind (the same rule as the buffer case above;
+          * SolidRibbon::solidRibbon_fragment's routeMask, DaVinci::ground_fragment's
+          * routeMask and GlyphWithNormalHalo's byteBufferTexture are declared but
+          * never executed in the specialised shader). Images keep the old demand:
+          * their use is not marked yet. */
+         if (!member && r->kind == AIR_RESOURCE_TEXTURE && !r->null_texture &&
+             !r->ir_used)
+            break;
          if (r->index >= RWA_MAX_TEXTURES) {
             say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
                                "library fills", name, r->index, RWA_MAX_TEXTURES);
@@ -4308,6 +4317,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       }
 
       case AIR_RESOURCE_SAMPLER:
+         /* (gl1260) A sampler no NIR texture instruction uses is not one the caller
+          * has to bind either; an inline sampler is still the library's own. */
+         if (!member && !r->inline_sampler && !r->ir_used)
+            break;
          if (r->index >= RWA_MAX_TEXTURES) {
             say(why, why_size, "%s binds a sampler at index %u, past the %u slots this "
                                "library fills", name, r->index, RWA_MAX_TEXTURES);
@@ -4479,13 +4492,16 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       struct rwa_sampler *sm = NULL;
       size_t boffset = 0;
 
-      /* (gl1259) same rule as check_bindings: a direct buffer the IR never references
-       * is left unbound; binding it would dereference a NULL rwa_buffer the
-       * application never supplied. Argument-buffer members are not direct and are
-       * resolved through their set below. */
+      /* (gl1259/gl1260) same rule as check_bindings: a direct resource the IR never
+       * references is left unbound; binding it would dereference a NULL rwa_buffer or
+       * texture the application never supplied. Argument-buffer members are not
+       * direct and are resolved through their set below; images still use the old
+       * rule, and an inline sampler is built by this library itself. */
       if (r->argbuf_set == ~0u && !r->ir_used &&
           (r->kind == AIR_RESOURCE_CONSTANT_BUFFER ||
-           r->kind == AIR_RESOURCE_DEVICE_BUFFER))
+           r->kind == AIR_RESOURCE_DEVICE_BUFFER ||
+           (r->kind == AIR_RESOURCE_TEXTURE && !r->null_texture) ||
+           (r->kind == AIR_RESOURCE_SAMPLER && !r->inline_sampler)))
          continue;
 
       /* A member of an argument buffer comes from the encoder's record; everything
@@ -8355,10 +8371,23 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
       if (t->shape.pixel_format != render->shape.color_format[i]) {
-         say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
-                            "attachment %u is %u", i, t->shape.pixel_format, i,
-             render->shape.color_format[i]);
-         return -1;
+         /* (gl1260) VectorKit's ImageCopy pipeline is made for BGRA8Unorm_sRGB (81)
+          * and draws into a BGRA8Unorm (80) attachment. The two are the same base
+          * format; the sRGB/linear difference is the write conversion, not a reason
+          * to refuse the draw. */
+         const struct rwa_pixel_format *tf = pixel_format(t->shape.pixel_format);
+         const struct rwa_pixel_format *pf =
+            pixel_format(render->shape.color_format[i]);
+         bool srgb_pair = tf != NULL && pf != NULL &&
+                          util_format_is_srgb(tf->pipe) != util_format_is_srgb(pf->pipe) &&
+                          util_format_linear(tf->pipe) == util_format_linear(pf->pipe);
+
+         if (!srgb_pair) {
+            say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
+                               "attachment %u is %u", i, t->shape.pixel_format, i,
+                render->shape.color_format[i]);
+            return -1;
+         }
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;

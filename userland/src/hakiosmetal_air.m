@@ -1773,7 +1773,12 @@ struct gem_close { uint32_t handle, pad; };
 	size_t bufferOffsets[RW_MAX_BUFFERS];
 	id textures[RW_MAX_BUFFERS];
 	id samplers[RW_MAX_BUFFERS];
+	/* (gl1260) the vertex stage's textures and samplers (GlyphWithNormalHalo samples
+	 * floatBufferTexture in its vertex shader) */
+	id vertexTextures[RW_MAX_BUFFERS];
+	id vertexSamplers[RW_MAX_BUFFERS];
 	unsigned count, textureCount, samplerCount;
+	unsigned vertexTextureCount, vertexSamplerCount;
 	unsigned groups[3], size[3];
 	/* (hakios) the encoder's scissor for this draw: x, y, width, height, or hasScissor 0 */
 	int32_t scissor[4];
@@ -6539,6 +6544,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	for (unsigned i = 0; i < samplerCount && i < RW_MAX_BUFFERS; i++)
 		if (samplers[i] != nil)
 			[samplers[i] retain];
+	for (unsigned i = 0; i < vertexTextureCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexTextures[i] != nil)
+			[vertexTextures[i] retain];
+	for (unsigned i = 0; i < vertexSamplerCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexSamplers[i] != nil)
+			[vertexSamplers[i] retain];
 }
 
 - (void)dealloc
@@ -6572,6 +6583,12 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	for (unsigned i = 0; i < samplerCount && i < RW_MAX_BUFFERS; i++)
 		if (samplers[i] != nil)
 			[samplers[i] release];
+	for (unsigned i = 0; i < vertexTextureCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexTextures[i] != nil)
+			[vertexTextures[i] release];
+	for (unsigned i = 0; i < vertexSamplerCount && i < RW_MAX_BUFFERS; i++)
+		if (vertexSamplers[i] != nil)
+			[vertexSamplers[i] release];
 	[super dealloc];
 }
 @end
@@ -7703,6 +7720,8 @@ done:
 	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS] = { NULL };
 	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS] = { NULL };
 	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS] = { NULL };
+	struct rwa_texture *vertex_textures[RW_MAX_BUFFERS] = { NULL };
+	struct rwa_sampler *vertex_samplers[RW_MAX_BUFFERS] = { NULL };
 	/* and Metal's own table for each stage: the same entries as the arrays above with
 	 * the OFFSET beside each, which rwa_bindings has nowhere to put. One array for
 	 * both of the things an offset means -- which encoding of an argument buffer, and
@@ -7787,6 +7806,15 @@ done:
 	for (unsigned i = 0; i < work->samplerCount; i++) {
 		fragment_samplers[i] = [work->samplers[i] mesaSampler];
 	}
+	/* (gl1260) the vertex stage's textures and samplers (GlyphWithNormalHalo samples
+	 * floatBufferTexture in its vertex shader) */
+	for (unsigned i = 0; i < work->vertexTextureCount; i++) {
+		[work->vertexTextures[i] hakiosRefreshYUVIfNeeded];
+		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
+	}
+	for (unsigned i = 0; i < work->vertexSamplerCount; i++) {
+		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
+	}
 	struct rwa_draw draw = {
 		.color = color,
 		.color_count = work->colorCount,
@@ -7803,7 +7831,14 @@ done:
 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
 		.stencil_reference = { work->stencilReference[0], work->stencilReference[1] },
 		.depth_range = work->hasDepthRange ? work->depthRange : NULL,
-		.vertex = { .buffers = vertex_buffers, .buffer_count = work->vertexBufferCount },
+		.vertex = {
+			.buffers = vertex_buffers,
+			.buffer_count = work->vertexBufferCount,
+			.textures = vertex_textures,
+			.texture_count = work->vertexTextureCount,
+			.samplers = vertex_samplers,
+			.sampler_count = work->vertexSamplerCount,
+		},
 		/* and the streams the layout fetches from, at Metal's own indices with
 		 * Metal's own offsets; the count is what the library needs covered, which
 		 * is the highest index the pipeline fetches from plus one. */
@@ -8792,8 +8827,12 @@ done:
 	NSUInteger _fragmentBufferOffsets[RW_MAX_BUFFERS];
 	id _fragmentTextures[RW_MAX_BUFFERS];
 	id _fragmentSamplers[RW_MAX_BUFFERS];
+	/* (gl1260) vertex-stage textures and samplers, which used to be dropped */
+	id _vertexTextures[RW_MAX_BUFFERS];
+	id _vertexSamplers[RW_MAX_BUFFERS];
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount;
+	unsigned _vertexTextureCount, _vertexSamplerCount;
 	BOOL _complained;
 	/* (hakios) -setScissorRect:, which Metal makes encoder state and this driver used to drop */
 	MTLScissorRect _scissor;
@@ -9267,6 +9306,14 @@ done:
 	for (unsigned i = 0; i < _fragmentSamplerCount; i++) {
 		work->samplers[i] = _fragmentSamplers[i];
 	}
+	work->vertexTextureCount = _vertexTextureCount;
+	for (unsigned i = 0; i < _vertexTextureCount; i++) {
+		work->vertexTextures[i] = _vertexTextures[i];
+	}
+	work->vertexSamplerCount = _vertexSamplerCount;
+	for (unsigned i = 0; i < _vertexSamplerCount; i++) {
+		work->vertexSamplers[i] = _vertexSamplers[i];
+	}
 	[_commandBuffer recordWork:work];
 	if (pt_on) {
 		struct timespec pt1;
@@ -9365,28 +9412,59 @@ done:
 	AP_TIME_STOP();
 }
 
+/* (gl1260) the vertex stage's tables, the same shape as the fragment ones above.
+ * VectorKit's GlyphWithNormalHalo samples floatBufferTexture (texture 7) from its
+ * vertex shader; these setters used to drop the binding, so the draw then failed
+ * with "reads texture 6 and 0 textures were bound". */
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
 {
-	(void)texture; (void)index;   /* the contract binds textures to the fragment stage only */
+	AP_TIME_DECL();
+
+	AP_TIME_START();
+	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
+		return;
+	}
+	_vertexTextures[index] = texture;
+	if (index + 1 > _vertexTextureCount) {
+		_vertexTextureCount = (unsigned)index + 1;
+	}
+	AP_TIME_STOP();
 }
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
 {
-	(void)textures; (void)range;
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexTexture:textures[i] atIndex:range.location + i];
+	}
 }
 - (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index
 {
-	(void)sampler; (void)index;
+	AP_TIME_DECL();
+
+	AP_TIME_START();
+	if (index >= RW_MAX_BUFFERS) {
+		AP_TIME_STOP();
+		return;
+	}
+	_vertexSamplers[index] = sampler;
+	if (index + 1 > _vertexSamplerCount) {
+		_vertexSamplerCount = (unsigned)index + 1;
+	}
+	AP_TIME_STOP();
 }
 - (void)setVertexSamplerState:(id)sampler
 		  lodMinClamp:(float)lodMin
 		  lodMaxClamp:(float)lodMax
 		      atIndex:(NSUInteger)index
 {
-	(void)sampler; (void)lodMin; (void)lodMax; (void)index;
+	(void)lodMin; (void)lodMax;
+	[self setVertexSamplerState:sampler atIndex:index];
 }
 - (void)setVertexSamplerStates:(const id *)samplers withRange:(NSRange)range
 {
-	(void)samplers; (void)range;
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexSamplerState:samplers[i] atIndex:range.location + i];
+	}
 }
 - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range
 {

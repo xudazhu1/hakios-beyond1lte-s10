@@ -6480,11 +6480,71 @@ run_static_initializers(struct air_ctx *c)
  * the module, because the alternative to over-refusing one draw is dropping a write.
  */
 static void
+resource_mark_used(struct air_shader_info *info, enum air_resource_kind kind,
+                   unsigned index, bool dynamic)
+{
+   bool named = false;
+
+   if (!dynamic) {
+      for (unsigned i = 0; i < info->num_resources; i++) {
+         struct air_resource *r = &info->resources[i];
+
+         if (r->kind == kind && r->index == index) {
+            r->ir_used = true;
+            named = true;
+         }
+      }
+   }
+   if (!named) {
+      for (unsigned i = 0; i < info->num_resources; i++)
+         if (info->resources[i].kind == kind)
+            info->resources[i].ir_used = true;
+   }
+}
+
+static void
 device_writes_from_ir(nir_shader *nir, struct air_shader_info *info)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            /* (gl1260) A texture/sampler the translated NIR really samples. VectorKit
+             * declares many textures its specialised shader never touches and leaves
+             * them unbound (SolidRibbon::solidRibbon_fragment's routeMask at texture 1,
+             * DaVinci::ground_fragment's routeMask at texture 3, GlyphWithNormalHalo's
+             * byteBufferTexture at texture 6); those declarations must not be demanded
+             * from the application. A deref/handle/offset source is a dynamic index
+             * this scan cannot attribute, so it marks every resource of that kind.
+             */
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               bool dynamic_tex = false, dynamic_smp = false;
+
+               for (unsigned s = 0; s < tex->num_srcs; s++) {
+                  switch (tex->src[s].src_type) {
+                  case nir_tex_src_texture_deref:
+                  case nir_tex_src_texture_deref_intrinsic:
+                  case nir_tex_src_texture_offset:
+                  case nir_tex_src_texture_handle:
+                     dynamic_tex = true;
+                     break;
+                  case nir_tex_src_sampler_deref:
+                  case nir_tex_src_sampler_deref_intrinsic:
+                  case nir_tex_src_sampler_offset:
+                  case nir_tex_src_sampler_handle:
+                     dynamic_smp = true;
+                     break;
+                  default:
+                     break;
+                  }
+               }
+               resource_mark_used(info, AIR_RESOURCE_TEXTURE, tex->texture_index,
+                                  dynamic_tex);
+               if (nir_tex_instr_need_sampler(tex))
+                  resource_mark_used(info, AIR_RESOURCE_SAMPLER, tex->sampler_index,
+                                     dynamic_smp);
+               continue;
+            }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
 
