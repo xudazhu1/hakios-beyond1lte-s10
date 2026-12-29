@@ -2794,7 +2794,6 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 {
 	static int load_note;
 
-	perf_init_bundle();
 	ensure_spi(self);
 }
 
