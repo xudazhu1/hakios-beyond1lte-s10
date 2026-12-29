@@ -2008,6 +2008,8 @@ struct mali_jobs {
 	bool room_wanted;
 	bool paused, worker_has;
 	unsigned running;
+	bool kept_vf;                   /* (gl1325) previous job was a vertex chain that skipped END flush */
+	uint32_t kept_owner;            /* owner of that vertex chain */
 };
 
 enum { MQ_WAITERS = 1, MQ_ROOM = 2, MQ_PAUSER = 4, MQ_WORKER = 8 };
@@ -2508,6 +2510,9 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 #define SLOT_ENDS(slot) ((1u << (slot)) | (1u << ((slot) + 16)))
 
 static uint32_t mali_direct = 2;        /* (gl1322) 2: ISR direct + same-slot JS_NEXT; 1: ISR direct; 0: worker */
+static uint32_t mali_pair = 2;          /* (gl1325) 0: full flush; 1: skip V->F mid flush; 2: also skip F->V END flush */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_pair, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_pair, 0,
+    "0: flush both ends; 1: skip V->F mid L2 flush; 2: also skip F->V END L2 flush");
 static bool direct_failed, direct_recovering, worker_watches;
 static uint64_t busy_since;
 
@@ -2584,6 +2589,25 @@ direct_start(void)
 		if (second && rd(mali, js + JS_COMMAND_NEXT) != 0) {
 			break;
 		}
+		const struct mali_job *after = &mq.job[(j - mq.job + 1) % MALI_QUEUE];
+		const bool has_next_same = j->seq != mq.queued_seq && j->owner != 0 && after->owner == j->owner;
+		bool keep_start = false, keep_end = false;
+
+		if (mali_pair >= 1) {
+			/* Same-batch V->F: CPU wrote F descriptors before V started (V's START already invalidated L2). */
+			keep_start = mq.kept_vf && j->fragment && j->owner != 0 && mq.kept_owner == j->owner;
+			if (!j->fragment && has_next_same && after->fragment) {
+				keep_end = true;
+			} else if (mali_pair >= 2 && j->fragment && has_next_same) {
+				/* Next job is same client's next batch V: its START CLEAN_INVALIDATE covers this F's END. */
+				keep_end = true;
+			}
+		}
+		mq.kept_vf = keep_end && !j->fragment;
+		mq.kept_owner = mq.kept_vf ? j->owner : 0;
+
+		const uint32_t config = JS_CONFIG & ~((keep_start ? JS_CONFIG_START : 0) | (keep_end ? JS_CONFIG_END : 0));
+
 		j->state = MJ_ON;
 		j->began = mach_absolute_time();
 		mq.running++;
@@ -2600,7 +2624,7 @@ direct_start(void)
 		wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(j->chain >> 32));
 		wr(mali, js + JS_AFFINITY_NEXT_LO, shader_mask);
 		wr(mali, js + JS_AFFINITY_NEXT_HI, 0);
-		wr(mali, js + JS_CONFIG_NEXT, JS_CONFIG);
+		wr(mali, js + JS_CONFIG_NEXT, config);
 		wr(mali, js + JS_COMMAND_NEXT, 1);
 	}
 	return wake;
@@ -2744,6 +2768,8 @@ direct_recover(void)
 		}
 	}
 	direct_recovering = direct_failed = false;
+	mq.kept_vf = false;
+	mq.kept_owner = 0;
 	return wake | direct_start() | MQ_PAUSER;
 }
 
@@ -3175,6 +3201,10 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_direct", &mali_direct, sizeof(mali_direct));
 	if (mali_direct > 2) {
 		mali_direct = 2;
+	}
+	(void)PE_parse_boot_argn("mali_pair", &mali_pair, sizeof(mali_pair));
+	if (mali_pair > 2) {
+		mali_pair = 2;
 	}
 	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step))) {
 		last_step = STEPS;
