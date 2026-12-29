@@ -632,10 +632,113 @@ perf_bundle_init_once(void)
 	}
 }
 
+/* (gl1348 diagnostic) lightweight main-thread dladdr PC sampler for bili-universal */
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <unistd.h>
+
+static void *
+bili_uprof_thread(void *arg)
+{
+	(void)arg;
+	thread_act_array_t list = NULL;
+	mach_msg_type_number_t cnt = 0;
+	if (task_threads(mach_task_self(), &list, &cnt) != KERN_SUCCESS || cnt == 0) {
+		return NULL;
+	}
+	thread_act_t main_th = list[0];
+	for (mach_msg_type_number_t i = 1; i < cnt; i++) {
+		mach_port_deallocate(mach_task_self(), list[i]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)list, cnt * sizeof(thread_act_t));
+
+	struct {
+		char label[72];
+		uint32_t count;
+	} slots[32];
+	uint32_t nslots = 0, total = 0;
+
+	for (;;) {
+		usleep(5000);
+		arm_thread_state64_t ts;
+		mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+		if (thread_get_state(main_th, ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) == KERN_SUCCESS) {
+			uintptr_t pc = (uintptr_t)ts.__pc;
+			Dl_info di;
+			char lbl[72];
+			if (pc != 0 && dladdr((void *)pc, &di) != 0 && di.dli_fname != NULL) {
+				const char *bn = strrchr(di.dli_fname, '/');
+				bn = bn ? bn + 1 : di.dli_fname;
+				if (di.dli_sname != NULL && di.dli_sname[0] != '\0') {
+					snprintf(lbl, sizeof(lbl), "%.20s:%.48s", bn, di.dli_sname);
+				} else {
+					snprintf(lbl, sizeof(lbl), "%.24s+0x%lx", bn,
+					    (unsigned long)(pc - (uintptr_t)di.dli_fbase));
+				}
+			} else {
+				snprintf(lbl, sizeof(lbl), "0x%lx", (unsigned long)pc);
+			}
+			int found = 0;
+			for (uint32_t i = 0; i < nslots; i++) {
+				if (strcmp(slots[i].label, lbl) == 0) {
+					slots[i].count++;
+					found = 1;
+					break;
+				}
+			}
+			if (!found && nslots < 32) {
+				snprintf(slots[nslots].label, sizeof(slots[nslots].label), "%s", lbl);
+				slots[nslots].count = 1;
+				nslots++;
+			}
+			total++;
+		}
+		if (total >= 400) {
+			/* pick top 4 */
+			uint32_t top_i[4] = { 0, 0, 0, 0 };
+			uint32_t top_c[4] = { 0, 0, 0, 0 };
+			for (uint32_t i = 0; i < nslots; i++) {
+				for (int k = 0; k < 4; k++) {
+					if (slots[i].count > top_c[k]) {
+						for (int m = 3; m > k; m--) {
+							top_c[m] = top_c[m - 1];
+							top_i[m] = top_i[m - 1];
+						}
+						top_c[k] = slots[i].count;
+						top_i[k] = i;
+						break;
+					}
+				}
+			}
+			rw_print("bili_uprof: n=%u top: %s(%u) %s(%u) %s(%u) %s(%u)\n", total,
+			    top_c[0] ? slots[top_i[0]].label : "-", top_c[0],
+			    top_c[1] ? slots[top_i[1]].label : "-", top_c[1],
+			    top_c[2] ? slots[top_i[2]].label : "-", top_c[2],
+			    top_c[3] ? slots[top_i[3]].label : "-", top_c[3]);
+			nslots = 0;
+			total = 0;
+		}
+	}
+	return NULL;
+}
+
 static void
 perf_init_bundle(void)
 {
 	pthread_once(&perf_bundle_once, perf_bundle_init_once);
+	static int uprof_started = 0;
+	if (!uprof_started) {
+		const char *pn = getprogname();
+		if ((pn != NULL && strncmp(pn, "bili-", 5) == 0) || strstr(perf_bundle, "bilianime") != NULL) {
+			uprof_started = 1;
+			pthread_t th;
+			pthread_attr_t attr;
+			pthread_attr_init(&attr);
+			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			pthread_create(&th, &attr, bili_uprof_thread, NULL);
+			pthread_attr_destroy(&attr);
+		}
+	}
 }
 
 static int
