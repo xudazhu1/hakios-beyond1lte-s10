@@ -562,6 +562,9 @@ enum perf_res {
 	PERF_RES_TEXNEW = 0, PERF_RES_SURFNEW, PERF_RES_TEXWRITE, PERF_RES_PIPE, PERF_RES_BUF,
 	PERF_RES_ENCODE, PERF_RES_N
 };
+enum perf_work {
+	PERF_WORK_DRAW = 0, PERF_WORK_BLIT, PERF_WORK_RESOLVE, PERF_WORK_COMP, PERF_WORK_N
+};
 #define PERF_GAPS 512
 
 struct perf_diag {
@@ -579,6 +582,12 @@ struct perf_diag {
 	uint32_t worst_draws;
 	uint32_t res_n[PERF_RES_N];
 	uint64_t res_sum_us[PERF_RES_N], res_max_us[PERF_RES_N], res_bytes[PERF_RES_N];
+	/* (gl1299 diagnostic) what the run stage (the recorded works, run at commit) spent its time on */
+	uint32_t work_n[PERF_WORK_N];
+	uint64_t work_sum_ns[PERF_WORK_N], work_max_ns[PERF_WORK_N];
+	uint64_t slow_work_ns;
+	uint32_t slow_work_kind;
+	char slow_work_info[96];
 };
 
 static struct perf_diag perf;
@@ -633,10 +642,12 @@ perf_reset_locked(uint64_t now)
 	perf.window_end_ns = now;
 }
 
+static const char *const perf_work_names[PERF_WORK_N] = { "draw", "blit", "resolve", "comp" };
+
 static void
 perf_maybe_print(uint64_t now)
 {
-	char l1[1200], l2[512], l3[768];
+	char l1[1200], l2[1024], l3[768];
 	int do_print = 0, do_worst = 0;
 	uint32_t p50 = 0, p95 = 0, gmax = 0;
 	double rate = 0.0;
@@ -708,14 +719,24 @@ perf_maybe_print(uint64_t now)
 				    (double) perf.res_max_us[PERF_RES_ENCODE] / 1000.0);
 				snprintf(l2, sizeof(l2),
 				    "perf worst: commit=%.2f ms (run=%.2f sync=%.2f wait=%.2f submit=%.2f "
-				    "finish=%.2f) draws=%u\n",
+				    "finish=%.2f) draws=%u; run avg ms: draw=%.2f blit=%.2f resolve=%.2f "
+				    "comp=%.2f (n=%u/%u/%u/%u); slow work %s %.2f ms %s\n",
 				    (double) perf.worst_commit_us / 1000.0,
 				    (double) perf.worst_stage_us[PERF_ST_RUN] / 1000.0,
 				    (double) perf.worst_stage_us[PERF_ST_SYNC] / 1000.0,
 				    (double) perf.worst_stage_us[PERF_ST_WAIT] / 1000.0,
 				    (double) perf.worst_stage_us[PERF_ST_SUBMIT] / 1000.0,
 				    (double) perf.worst_stage_us[PERF_ST_FINISH] / 1000.0,
-				    perf.worst_draws);
+				    perf.worst_draws,
+				    n ? (double) perf.work_sum_ns[PERF_WORK_DRAW] / n / 1000000.0 : 0.0,
+				    n ? (double) perf.work_sum_ns[PERF_WORK_BLIT] / n / 1000000.0 : 0.0,
+				    n ? (double) perf.work_sum_ns[PERF_WORK_RESOLVE] / n / 1000000.0 : 0.0,
+				    n ? (double) perf.work_sum_ns[PERF_WORK_COMP] / n / 1000000.0 : 0.0,
+				    perf.work_n[PERF_WORK_DRAW], perf.work_n[PERF_WORK_BLIT],
+				    perf.work_n[PERF_WORK_RESOLVE], perf.work_n[PERF_WORK_COMP],
+				    perf.slow_work_kind < PERF_WORK_N ? perf_work_names[perf.slow_work_kind] : "?",
+				    (double) perf.slow_work_ns / 1000000.0,
+				    perf.slow_work_info[0] != '\0' ? perf.slow_work_info : "-");
 				do_worst = 1;
 			} else {
 				snprintf(l1, sizeof(l1),
@@ -777,7 +798,9 @@ perf_commit_begin(uint64_t now)
 
 static void
 perf_commit_end(uint64_t t0_ns, uint64_t prev_commit_ns, unsigned works,
-                const uint64_t stage_ns[PERF_ST_N])
+                const uint64_t stage_ns[PERF_ST_N],
+                const uint64_t wk_ns[PERF_WORK_N], const uint32_t wk_n[PERF_WORK_N],
+                uint64_t slow_ns, unsigned slow_kind, const char *slow_info)
 {
 	uint64_t t1_ns = perf_now_ns();
 	uint64_t commit_us = t1_ns > t0_ns ? (t1_ns - t0_ns) / 1000 : 0;
@@ -826,6 +849,18 @@ perf_commit_end(uint64_t t0_ns, uint64_t prev_commit_ns, unsigned works,
 		perf.worst_draws = works;
 		for (i = 0; i < PERF_ST_N; i++)
 			perf.worst_stage_us[i] = stage_us[i];
+	}
+	for (i = 0; i < PERF_WORK_N; i++) {
+		perf.work_n[i] += wk_n[i];
+		perf.work_sum_ns[i] += wk_ns[i];
+		if (wk_ns[i] > perf.work_max_ns[i])
+			perf.work_max_ns[i] = wk_ns[i];
+	}
+	if (slow_ns > perf.slow_work_ns) {
+		perf.slow_work_ns = slow_ns;
+		perf.slow_work_kind = slow_kind;
+		snprintf(perf.slow_work_info, sizeof(perf.slow_work_info), "%s",
+		    slow_info != NULL ? slow_info : "-");
 	}
 	pthread_mutex_unlock(&perf_lock);
 	perf_maybe_print(t1_ns);
@@ -7382,6 +7417,23 @@ enum {
 	unsigned gl_p_works = (unsigned) [_work count];
 	uint64_t gl_p_st[PERF_ST_N] = { 0 };
 	uint64_t gl_p_s0;
+	/* (gl1299 diagnostic) run stage split by work kind, and the slowest single work of the frame */
+	uint64_t gl_p_wk_ns[PERF_WORK_N] = { 0 };
+	uint32_t gl_p_wk_n[PERF_WORK_N] = { 0 };
+	uint64_t gl_p_slow_ns = 0;
+	unsigned gl_p_slow_kind = PERF_WORK_DRAW;
+	char gl_p_slow_info[96] = "-";
+#define PERF_RUN_WORK(kind_, capture_) do { \
+	uint64_t _wn = perf_now_ns() - gl_p_w0; \
+	gl_p_st[PERF_ST_RUN] += _wn; \
+	gl_p_wk_ns[(kind_)] += _wn; \
+	gl_p_wk_n[(kind_)]++; \
+	if (_wn > gl_p_slow_ns) { \
+		gl_p_slow_ns = _wn; \
+		gl_p_slow_kind = (kind_); \
+		capture_; \
+	} \
+} while (0)
 
 	_status = RW_CB_COMMITTED;
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
@@ -7495,19 +7547,23 @@ enum {
 
 		if (work->isResolve) {
 			[self runResolveWork:work];
-			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+			PERF_RUN_WORK(PERF_WORK_RESOLVE,
+			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "resolve"));
 			continue;
 		}
 		if (work->isBlit) {
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
-			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+			PERF_RUN_WORK(PERF_WORK_BLIT,
+			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "blit op=%u", work->blitOp));
 			continue;
 		}
 		if (work->render != nil) {
 			rw_trace("commit: draw work");
 			if (![self runDraw:work why:why size:sizeof(why)]) {
-				gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+				PERF_RUN_WORK(PERF_WORK_DRAW,
+				    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "draw failed prim=%u v=%u tex=%u",
+				        work->primitive, work->vertexCount, work->textureCount));
 				goto done;
 			}
 			/* (gl1191) a draw into an emulated render-target IOSurface
@@ -7518,7 +7574,18 @@ enum {
 				if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
 					[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
 			}
-			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+			PERF_RUN_WORK(PERF_WORK_DRAW,
+			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
+			        "draw %ux%u prim=%u v=%u idx=%u tex=%u",
+			        (work->colorCount > 0 && work->color[0] != nil &&
+			         [work->color[0] respondsToSelector:@selector(width)]) ?
+			            (unsigned) [work->color[0] width] : 0,
+			        (work->colorCount > 0 && work->color[0] != nil &&
+			         [work->color[0] respondsToSelector:@selector(height)]) ?
+			            (unsigned) [work->color[0] height] : 0,
+			        work->primitive, work->vertexCount,
+			        work->indexBuffer != nil ? work->vertexCount : 0,
+			        work->textureCount));
 			rw_trace("commit: draw work done");
 			continue;
 		}
@@ -7573,10 +7640,18 @@ enum {
 							      [NSString stringWithUTF8String:why] }]
 				     retain];
 			_status = RW_CB_ERROR;
-			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+			PERF_RUN_WORK(PERF_WORK_COMP,
+			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
+			        "comp failed groups=%ux%ux%u nbuf=%u ntex=%u",
+			        work->groups[0], work->groups[1], work->groups[2],
+			        work->count, work->textureCount));
 			goto done;
 		}
-		gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
+		PERF_RUN_WORK(PERF_WORK_COMP,
+		    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
+		        "comp groups=%ux%ux%u nbuf=%u ntex=%u",
+		        work->groups[0], work->groups[1], work->groups[2],
+		        work->count, work->textureCount));
 	}
 	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
 	 * back into their IOSurface memory before this frame is handed to the display
@@ -7876,7 +7951,9 @@ done:
 		[self hakiosDeliverHandlers];
 	}
 	rw_trace("commit: handlers delivered");
-	perf_commit_end(gl_p_t0, gl_p_prev, gl_p_works, gl_p_st);
+	perf_commit_end(gl_p_t0, gl_p_prev, gl_p_works, gl_p_st,
+	    gl_p_wk_ns, gl_p_wk_n, gl_p_slow_ns, gl_p_slow_kind, gl_p_slow_info);
+#undef PERF_RUN_WORK
 }
 
 /* (gl1263) run one recorded MSAA resolve at commit, in order AFTER the draws of its pass. */
