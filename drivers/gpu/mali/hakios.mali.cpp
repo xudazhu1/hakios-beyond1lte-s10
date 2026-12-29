@@ -1060,7 +1060,7 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 	uint64_t seq;
 	uint64_t t_all0 = mach_absolute_time(), t_disp0 = 0, t_disp1 = 0, t_surf0 = 0, t_surf1 = 0;
 	uint64_t t_lock0 = 0, t_lock1 = 0, t_buf1 = 0, t_room1 = 0;
-	uint32_t flushed_bufs = 0;
+	uint32_t flushed_bufs = 0, hit_sid = 0, hit_dr = 0, hit_pr = 0;
 
 	if (chain_count == 0 || chain_count > 128 || request->chains == 0 || count > 4096) {
 		return kIOReturnBadArgument;
@@ -1100,15 +1100,22 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 
 			IOLockLock(gMaliLock);
 			for (uint32_t i = 0; i < count; i++) {
-				b = buffer(handles[i] & ~kMaliSubmitFlags);
-				if (b == NULL || b->surface == NULL || (handles[i] & kMaliSubmitSampled)) {
+				if ((handles[i] & kMaliSubmitWritten) == 0) {
 					continue;
 				}
-				if (__sync_fetch_and_add(&b->surface->displayRead, 0) > 0) {
+				b = buffer(handles[i] & ~kMaliSubmitFlags);
+				if (b == NULL || b->surface == NULL) {
+					continue;
+				}
+				int32_t dr = __sync_fetch_and_add(&b->surface->displayRead, 0);
+				if (dr > 0) {
 					displaying = true;
+					hit_sid = b->surface->sid;
+					hit_dr = (uint32_t)dr;
 					break;
 				}
-				if (__sync_fetch_and_add(&b->surface->panelRead, 0) > 0) {
+				int32_t pr = __sync_fetch_and_add(&b->surface->panelRead, 0);
+				if (pr > 0) {
 					if (panelStart != 0) {
 						uint64_t pns = 0;
 						absolutetime_to_nanoseconds(mach_absolute_time() - panelStart, &pns);
@@ -1118,6 +1125,8 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 					}
 					panelOnly = true;
 					displaying = true;
+					hit_sid = b->surface->sid;
+					hit_pr = (uint32_t)pr;
 					break;
 				}
 			}
@@ -1206,9 +1215,9 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 			absolutetime_to_nanoseconds(t_lock1 - t_lock0, &lock_ns);
 			absolutetime_to_nanoseconds(t_buf1 - t_lock1, &buf_ns);
 			absolutetime_to_nanoseconds(t_room1 - t_buf1, &room_ns);
-			hakios_say("mali_slow: submitMany %llu.%llums (disp=%llu.%llu surf=%llu.%llu lock=%llu.%llu buf=%llu.%llu[%u] room=%llu.%llu ch=%u h=%u own=%u)\n",
+			hakios_say("mali_slow: submitMany %llu.%llums (disp=%llu.%llu[sid=%u,dr=%u,pr=%u] surf=%llu.%llu lock=%llu.%llu buf=%llu.%llu[%u] room=%llu.%llu ch=%u h=%u own=%u)\n",
 			    tot_ns / 1000000ull, (tot_ns % 1000000ull) / 100000ull,
-			    disp_ns / 1000000ull, (disp_ns % 1000000ull) / 100000ull,
+			    disp_ns / 1000000ull, (disp_ns % 1000000ull) / 100000ull, hit_sid, hit_dr, hit_pr,
 			    surf_ns / 1000000ull, (surf_ns % 1000000ull) / 100000ull,
 			    lock_ns / 1000000ull, (lock_ns % 1000000ull) / 100000ull,
 			    buf_ns / 1000000ull, (buf_ns % 1000000ull) / 100000ull, flushed_bufs,
