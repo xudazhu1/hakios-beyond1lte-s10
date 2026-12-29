@@ -2831,6 +2831,97 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_direct, CTLTYPE_INT | CTLFLAG_RW | CTLF
     sysctl_mali_direct, "I", "0: worker thread; 1: ISR direct; 2: ISR direct + same-slot JS_NEXT");
 
 static void
+mali_worker_start(void);
+
+/*
+ * (gl1323, B1L-0478) Deferred batch unmap/reap of closed BOs: closeBuffer() drops its metadata here and returns
+ * immediately without holding gMaliLock across hakios_mali_wait()/job_lock()/as0_update(). mali_worker reaps completed
+ * BOs in batches (32 while busy, 1 when idle) with a single as0_update() per batch.
+ */
+#define MALI_LATE       256
+static LCK_MTX_DECLARE(mali_late_lock, &mali_lock_group);
+static struct mali_late {
+	uint64_t gpu, size, seq;
+	void *cookie;
+} mali_late[MALI_LATE];
+static uint32_t mali_late_count;
+static void (*mali_late_release)(void *cookie);
+
+bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie, void (*release)(void *cookie));
+
+bool
+hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie, void (*release)(void *cookie))
+{
+	bool queued = false;
+
+	mali_worker_start();
+	lck_mtx_lock(&mali_late_lock);
+	if (mali_late_count < MALI_LATE) {
+		mali_late_release = release;
+		mali_late[mali_late_count++] = (struct mali_late) { gpu, size, seq, cookie };
+		queued = true;
+	}
+	lck_mtx_unlock(&mali_late_lock);
+	if (queued) {
+		q_lock();
+		bool running = mq.running != 0;
+		q_unlock();
+		if (!running) {
+			wakeup((caddr_t)&mq.count);
+		}
+	}
+	return queued;
+}
+
+static void
+mali_reap(uint32_t least)
+{
+	struct mali_late done[64];
+	uint32_t n = 0;
+	uint64_t finished;
+
+	q_lock();
+	finished = mq.done_seq;
+	q_unlock();
+	lck_mtx_lock(&mali_late_lock);
+	for (uint32_t i = 0; i < mali_late_count && n < least; i++) {
+		n += mali_late[i].seq <= finished;
+	}
+	if (n < least) {
+		lck_mtx_unlock(&mali_late_lock);
+		return;
+	}
+	n = 0;
+	for (uint32_t i = 0; i < mali_late_count && n < 64;) {
+		if (mali_late[i].seq <= finished) {
+			done[n++] = mali_late[i];
+			mali_late[i] = mali_late[--mali_late_count];
+		} else {
+			i++;
+		}
+	}
+	void (*release)(void *) = mali_late_release;
+	lck_mtx_unlock(&mali_late_lock);
+	if (n == 0) {
+		return;
+	}
+	job_lock();
+	lck_mtx_lock(&mali_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		unmap_pages(done[i].gpu, done[i].size);
+	}
+	as0_update(pt_transtab, pt_transcfg());
+	for (uint32_t i = 0; i < n; i++) {
+		(void)mali_va_free(&mali_va, done[i].gpu, done[i].size);
+	}
+	lck_mtx_unlock(&mali_lock);
+	job_unlock();
+	for (uint32_t i = 0; i < n; i++) {
+		release(done[i].cookie);
+	}
+}
+
+static void
 mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
@@ -2840,6 +2931,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		uint64_t ended;
 		unsigned wake;
 
+		mali_reap(1);
 		q_lock();
 		while (mq.count == 0 || direct()) {
 			uint64_t deadline;
@@ -2851,7 +2943,21 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 				worker_watches = false;
 				q_unlock();
 				direct_look();
+				mali_reap(32);
 				q_lock();
+				continue;
+			}
+			if (__atomic_load_n(&mali_late_count, __ATOMIC_RELAXED) != 0) {
+				uint32_t before = __atomic_load_n(&mali_late_count, __ATOMIC_RELAXED);
+
+				q_unlock();
+				mali_reap(1);
+				q_lock();
+				if (__atomic_load_n(&mali_late_count, __ATOMIC_RELAXED) != before) {
+					continue;
+				}
+			}
+			if (mq.running) {
 				continue;
 			}
 			if (!gov_on || gov_level == 0) {

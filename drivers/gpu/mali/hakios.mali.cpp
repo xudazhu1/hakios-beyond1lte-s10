@@ -64,6 +64,7 @@ bool hakios_mali_map_read_only(uint64_t gpu, uint64_t phys);
 bool hakios_mali_map_pages(uint64_t gpu, const uint64_t *phys, uint32_t count, bool writable);
 void hakios_mali_mapped(void);
 void hakios_mali_unmap(uint64_t gpu, uint64_t size);
+bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie, void (*release)(void *cookie));
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue_for(uint64_t chain, bool fragment, uint32_t owner);
 void hakios_mali_room(void);
@@ -390,7 +391,6 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fSyncEpoch;             /* (gl1316) bumped by kMaliSyncNext; starts at 1 */
 	task_t                  fTask;
 	struct mali_buffer * buffer(uint32_t handle);
-	void freeBuffer(struct mali_buffer * b);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
 	    uint32_t flags);
@@ -446,24 +446,6 @@ HakiosMaliUserClient::buffer(uint32_t handle)
 }
 
 /* With the lock held. */
-void
-HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
-{
-	/* not while a job queued or running may still use it (jobs are run in a queue) */
-	if (b->last_seq != 0) {
-		(void)hakios_mali_wait(b->last_seq, 2ull * NSEC_PER_SEC);
-	}
-	hakios_mali_unmap(b->address, b->size);
-	if (b->user) {
-		b->memory->complete();          /* (the client's pages unwired) */
-	}
-	b->memory->release();
-	if (b->surface != NULL) {
-		MiniIOSurfaceDrop(b->surface);
-	}
-	bzero(b, sizeof(*b));
-}
-
 /*
  * A handle and GPU addresses for `size` bytes of `memory` from byte `from` on, every page entered into the GPU's tables.
  * `flags` are Linux's PANFROST_BO_*: without NOEXEC the GPU may run code from it, and its addresses do not cross a 16 MB
@@ -1045,45 +1027,114 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	return kIOReturnSuccess;
 }
 
+struct mali_late_cookie {
+	IOMemoryDescriptor *memory;
+	MiniIOSurface *surface;
+	bool user;
+};
+
+static void
+releaseLateBuffer(void *cookie)
+{
+	struct mali_late_cookie * c = (struct mali_late_cookie *) cookie;
+
+	if (c->user) {
+		c->memory->complete();
+	}
+	c->memory->release();
+	if (c->surface != NULL) {
+		MiniIOSurfaceDrop(c->surface);
+	}
+	IOFreeData(c, sizeof(*c));
+}
+
+static void
+retireDetachedBuffer(uint64_t address, uint64_t size, uint64_t seq, IOMemoryDescriptor * memory,
+    MiniIOSurface * surface, bool user)
+{
+	struct mali_late_cookie * c = (struct mali_late_cookie *) IOMallocData(sizeof(*c));
+
+	if (c != NULL) {
+		c->memory = memory;
+		c->surface = surface;
+		c->user = user;
+		if (hakios_mali_unmap_later(address, size, seq, c, releaseLateBuffer)) {
+			return;
+		}
+		IOFreeData(c, sizeof(*c));
+	}
+	if (seq != 0) {
+		(void)hakios_mali_wait(seq, 2ull * NSEC_PER_SEC);
+	}
+	hakios_mali_unmap(address, size);
+	if (user) {
+		memory->complete();
+	}
+	memory->release();
+	if (surface != NULL) {
+		MiniIOSurfaceDrop(surface);
+	}
+}
+
 /*
- * A buffer given back (DRM_IOCTL_GEM_CLOSE): not while a job queued or running may still use it, and that is waited
- * for without the lock (it was waited for, up to 2 s, with it).
+ * (gl1323) A buffer given back (DRM_IOCTL_GEM_CLOSE): detach under gMaliLock and hand unmap + release to
+ * hakios_mali_unmap_later() so closeBuffer() returns immediately without blocking on the GPU or holding gMaliLock.
  */
 IOReturn
 HakiosMaliUserClient::closeBuffer(uint32_t handle)
 {
 	struct mali_buffer * b;
-	uint64_t seq;
+	uint64_t address, size, seq;
+	IOMemoryDescriptor * memory;
+	MiniIOSurface * surface;
+	bool user;
 
 	IOLockLock(gMaliLock);
 	b = buffer(handle);
-	seq = b != NULL ? b->last_seq : 0;
-	IOLockUnlock(gMaliLock);
 	if (b == NULL) {
+		IOLockUnlock(gMaliLock);
 		return kIOReturnNotFound;
 	}
-	if (seq != 0) {
-		(void)hakios_mali_wait(seq, 2ull * NSEC_PER_SEC);
-	}
-	IOLockLock(gMaliLock);
-	b = buffer(handle);
-	if (b != NULL) {
-		freeBuffer(b);
-	}
+	address = b->address;
+	size = b->size;
+	seq = b->last_seq;
+	memory = b->memory;
+	surface = b->surface;
+	user = b->user;
+	bzero(b, sizeof(*b));
 	IOLockUnlock(gMaliLock);
-	return b != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+	retireDetachedBuffer(address, size, seq, memory, surface, user);
+	return kIOReturnSuccess;
 }
 
 IOReturn
 HakiosMaliUserClient::clientClose(void)
 {
-	IOLockLock(gMaliLock);
-	for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
-		if (fBuffers[i].memory != NULL) {
-			freeBuffer(&fBuffers[i]);
+	for (;;) {
+		uint64_t address = 0, size = 0, seq = 0;
+		IOMemoryDescriptor * memory = NULL;
+		MiniIOSurface * surface = NULL;
+		bool user = false;
+
+		IOLockLock(gMaliLock);
+		for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
+			if (fBuffers[i].memory != NULL) {
+				address = fBuffers[i].address;
+				size = fBuffers[i].size;
+				seq = fBuffers[i].last_seq;
+				memory = fBuffers[i].memory;
+				surface = fBuffers[i].surface;
+				user = fBuffers[i].user;
+				bzero(&fBuffers[i], sizeof(fBuffers[i]));
+				break;
+			}
 		}
+		IOLockUnlock(gMaliLock);
+		if (memory == NULL) {
+			break;
+		}
+		retireDetachedBuffer(address, size, seq, memory, surface, user);
 	}
-	IOLockUnlock(gMaliLock);
 	hakios_mali_forget(fOwner);
 	terminate();
 	return kIOReturnSuccess;
