@@ -632,7 +632,7 @@ perf_bundle_init_once(void)
 	}
 }
 
-/* (gl1348 diagnostic) lightweight main-thread dladdr PC sampler for bili-universal */
+/* (gl1348/gl1349 diagnostic) lightweight active-only main-thread dladdr + fp backtrace sampler for bili-universal */
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <unistd.h>
@@ -653,10 +653,10 @@ bili_uprof_thread(void *arg)
 	vm_deallocate(mach_task_self(), (vm_address_t)list, cnt * sizeof(thread_act_t));
 
 	struct {
-		char label[72];
+		char label[48];
 		uint32_t count;
-	} slots[32];
-	uint32_t nslots = 0, total = 0;
+	} mod_slots[32], bt_slots[64];
+	uint32_t nmod = 0, nbt = 0, total = 0, active = 0;
 
 	for (;;) {
 		usleep(5000);
@@ -665,58 +665,131 @@ bili_uprof_thread(void *arg)
 		if (thread_get_state(main_th, ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) == KERN_SUCCESS) {
 			uintptr_t pc = (uintptr_t)ts.__pc;
 			Dl_info di;
-			char lbl[72];
+			total++;
+			int is_idle = 0;
+			const char *top_mod = "unknown";
+			uintptr_t bili_off = 0;
 			if (pc != 0 && dladdr((void *)pc, &di) != 0 && di.dli_fname != NULL) {
 				const char *bn = strrchr(di.dli_fname, '/');
 				bn = bn ? bn + 1 : di.dli_fname;
-				if (di.dli_sname != NULL && di.dli_sname[0] != '\0') {
-					snprintf(lbl, sizeof(lbl), "%.20s:%.48s", bn, di.dli_sname);
-				} else {
-					snprintf(lbl, sizeof(lbl), "%.24s+0x%lx", bn,
-					    (unsigned long)(pc - (uintptr_t)di.dli_fbase));
+				top_mod = bn;
+				if (di.dli_sname != NULL &&
+				    (strcmp(di.dli_sname, "mach_msg2_trap") == 0 ||
+				     strcmp(di.dli_sname, "mach_msg_trap") == 0 ||
+				     strcmp(di.dli_sname, "semaphore_timedwait_trap") == 0 ||
+				     strcmp(di.dli_sname, "semaphore_wait_trap") == 0 ||
+				     strcmp(di.dli_sname, "__ulock_wait") == 0)) {
+					is_idle = 1;
 				}
-			} else {
-				snprintf(lbl, sizeof(lbl), "0x%lx", (unsigned long)pc);
-			}
-			int found = 0;
-			for (uint32_t i = 0; i < nslots; i++) {
-				if (strcmp(slots[i].label, lbl) == 0) {
-					slots[i].count++;
-					found = 1;
-					break;
+				if (!is_idle && strcmp(bn, "bili-universal") == 0) {
+					bili_off = (pc - (uintptr_t)di.dli_fbase) & ~0x3fUL;
 				}
 			}
-			if (!found && nslots < 32) {
-				snprintf(slots[nslots].label, sizeof(slots[nslots].label), "%s", lbl);
-				slots[nslots].count = 1;
-				nslots++;
+			if (!is_idle) {
+				active++;
+				/* record top module */
+				int found = 0;
+				for (uint32_t i = 0; i < nmod; i++) {
+					if (strcmp(mod_slots[i].label, top_mod) == 0) {
+						mod_slots[i].count++;
+						found = 1;
+						break;
+					}
+				}
+				if (!found && nmod < 32) {
+					snprintf(mod_slots[nmod].label, sizeof(mod_slots[nmod].label), "%.40s", top_mod);
+					mod_slots[nmod].count = 1;
+					nmod++;
+				}
+				/* walk fp up to 12 frames to find nearest bili-universal caller */
+				uintptr_t fp = (uintptr_t)ts.__fp;
+				if (bili_off == 0) {
+					uintptr_t lr = (uintptr_t)ts.__lr;
+					if (lr != 0 && dladdr((void *)lr, &di) != 0 && di.dli_fname != NULL) {
+						const char *bn = strrchr(di.dli_fname, '/');
+						bn = bn ? bn + 1 : di.dli_fname;
+						if (strcmp(bn, "bili-universal") == 0) {
+							bili_off = (lr - (uintptr_t)di.dli_fbase) & ~0x3fUL;
+						}
+					}
+				}
+				for (int depth = 0; depth < 12 && bili_off == 0 && fp != 0 && (fp & 7) == 0; depth++) {
+					uintptr_t pair[2] = { 0, 0 };
+					vm_size_t got = 0;
+					if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(pair),
+					    (vm_address_t)pair, &got) != KERN_SUCCESS || got != sizeof(pair)) {
+						break;
+					}
+					uintptr_t next_fp = pair[0];
+					uintptr_t ret_pc = pair[1];
+					if (ret_pc != 0 && dladdr((void *)ret_pc, &di) != 0 && di.dli_fname != NULL) {
+						const char *bn = strrchr(di.dli_fname, '/');
+						bn = bn ? bn + 1 : di.dli_fname;
+						if (strcmp(bn, "bili-universal") == 0) {
+							bili_off = (ret_pc - (uintptr_t)di.dli_fbase) & ~0x3fUL;
+							break;
+						}
+					}
+					if (next_fp <= fp || next_fp - fp > 0x100000UL) {
+						break;
+					}
+					fp = next_fp;
+				}
+				if (bili_off != 0) {
+					char blbl[48];
+					snprintf(blbl, sizeof(blbl), "bili+0x%lx", (unsigned long)bili_off);
+					int bfound = 0;
+					for (uint32_t i = 0; i < nbt; i++) {
+						if (strcmp(bt_slots[i].label, blbl) == 0) {
+							bt_slots[i].count++;
+							bfound = 1;
+							break;
+						}
+					}
+					if (!bfound && nbt < 64) {
+						snprintf(bt_slots[nbt].label, sizeof(bt_slots[nbt].label), "%s", blbl);
+						bt_slots[nbt].count = 1;
+						nbt++;
+					}
+				}
 			}
-			total++;
 		}
 		if (total >= 400) {
-			/* pick top 4 */
-			uint32_t top_i[4] = { 0, 0, 0, 0 };
-			uint32_t top_c[4] = { 0, 0, 0, 0 };
-			for (uint32_t i = 0; i < nslots; i++) {
-				for (int k = 0; k < 4; k++) {
-					if (slots[i].count > top_c[k]) {
-						for (int m = 3; m > k; m--) {
-							top_c[m] = top_c[m - 1];
-							top_i[m] = top_i[m - 1];
-						}
-						top_c[k] = slots[i].count;
-						top_i[k] = i;
+			uint32_t mi[5] = { 0 }, mc[5] = { 0 };
+			for (uint32_t i = 0; i < nmod; i++) {
+				for (int k = 0; k < 5; k++) {
+					if (mod_slots[i].count > mc[k]) {
+						for (int m = 4; m > k; m--) { mc[m] = mc[m - 1]; mi[m] = mi[m - 1]; }
+						mc[k] = mod_slots[i].count; mi[k] = i;
 						break;
 					}
 				}
 			}
-			rw_print("bili_uprof: n=%u top: %s(%u) %s(%u) %s(%u) %s(%u)\n", total,
-			    top_c[0] ? slots[top_i[0]].label : "-", top_c[0],
-			    top_c[1] ? slots[top_i[1]].label : "-", top_c[1],
-			    top_c[2] ? slots[top_i[2]].label : "-", top_c[2],
-			    top_c[3] ? slots[top_i[3]].label : "-", top_c[3]);
-			nslots = 0;
-			total = 0;
+			uint32_t bi[5] = { 0 }, bc[5] = { 0 };
+			for (uint32_t i = 0; i < nbt; i++) {
+				for (int k = 0; k < 5; k++) {
+					if (bt_slots[i].count > bc[k]) {
+						for (int m = 4; m > k; m--) { bc[m] = bc[m - 1]; bi[m] = bi[m - 1]; }
+						bc[k] = bt_slots[i].count; bi[k] = i;
+						break;
+					}
+				}
+			}
+			if (active >= 20) {
+				rw_print("bili_umod: act=%u/%u top: %s(%u) %s(%u) %s(%u) %s(%u) %s(%u)\n", active, total,
+				    mc[0] ? mod_slots[mi[0]].label : "-", mc[0],
+				    mc[1] ? mod_slots[mi[1]].label : "-", mc[1],
+				    mc[2] ? mod_slots[mi[2]].label : "-", mc[2],
+				    mc[3] ? mod_slots[mi[3]].label : "-", mc[3],
+				    mc[4] ? mod_slots[mi[4]].label : "-", mc[4]);
+				rw_print("bili_ubt: act=%u top: %s(%u) %s(%u) %s(%u) %s(%u) %s(%u)\n", active,
+				    bc[0] ? bt_slots[bi[0]].label : "-", bc[0],
+				    bc[1] ? bt_slots[bi[1]].label : "-", bc[1],
+				    bc[2] ? bt_slots[bi[2]].label : "-", bc[2],
+				    bc[3] ? bt_slots[bi[3]].label : "-", bc[3],
+				    bc[4] ? bt_slots[bi[4]].label : "-", bc[4]);
+			}
+			nmod = 0; nbt = 0; total = 0; active = 0;
 		}
 	}
 	return NULL;
