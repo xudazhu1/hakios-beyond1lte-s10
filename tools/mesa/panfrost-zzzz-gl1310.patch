@@ -1,0 +1,69 @@
+--- a/src/gallium/drivers/panfrost/pan_bo.h
++++ b/src/gallium/drivers/panfrost/pan_bo.h
+@@ -57,6 +57,13 @@
+  * PAN_BO_SHARED if the BO has not been exported yet */
+ #define PAN_BO_SHAREABLE (1 << 5)
+ 
++/* (gl1310) a cached CPU mapping (write-back) for the client's own buffers, not the
++ * textures: hakios.mali.cpp's MALI_BO_CACHED. The uniform blocks a draw binds as
++ * user_buffers are copied out of this mapping on every draw; write-combined memory
++ * reads at about 25 MB/s, cached memory at memory speed. The kernel cleans and
++ * invalidates the BO around the jobs that read or write it. */
++#define PAN_BO_CACHED (1 << 6)
++
+ /* GPU access flags */
+ 
+ /* BO is either shared (can be accessed by more than one GPU batch) or private
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -102,6 +102,9 @@
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT;
+    if (flags & PAN_BO_INVISIBLE)
+       kmod_bo_flags |= PAN_KMOD_BO_FLAG_NO_MMAP;
++   /* (gl1310) cached mapping (MALI_BO_CACHED in hakios.mali.cpp) */
++   if (flags & PAN_BO_CACHED)
++      kmod_bo_flags |= PAN_KMOD_BO_FLAG_CACHED;
+ 
+    return kmod_bo_flags;
+ }
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -95,6 +95,10 @@
+     * is called.
+     */
+    PAN_KMOD_BO_FLAG_GPU_UNCACHED = BITFIELD_BIT(5),
++
++   /* (gl1310) ask the kernel for a cached (write-back) CPU mapping of this BO:
++    * hakios.mali.cpp's MALI_BO_CACHED (bit 2 of drm_panfrost_create_bo.flags). */
++   PAN_KMOD_BO_FLAG_CACHED = BITFIELD_BIT(6),
+ };
+ 
+ /* Allowed group priority flags. */
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -230,6 +230,12 @@
+          panfrost_flags |= PANFROST_BO_NOEXEC;
+    }
+ 
++   /* (gl1310) cached mapping: hakios.mali.cpp's MALI_BO_CACHED, bit 2 of the
++    * flags this driver's create_bo carries (the two PANFROST_BO_* bits above are
++    * bits 0 and 1 there too). */
++   if (flags & PAN_KMOD_BO_FLAG_CACHED)
++      panfrost_flags |= 1u << 2;
++
+    return panfrost_flags;
+ }
+ 
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -860,6 +860,10 @@
+       /* If the resource is never exported, we can make the BO private. */
+       if (template->bind & PIPE_BIND_SHARED)
+          flags |= PAN_BO_SHAREABLE;
++      /* (gl1310) the client's buffers (Metal's MTLBuffers: uniform blocks, vertex and
++       * index data) in cached memory; textures stay write-combined. */
++      if (template->target == PIPE_BUFFER)
++         flags |= PAN_BO_CACHED;
+ 
+       so->bo =
+          panfrost_bo_create(dev, so->image.layout.data_size, flags, label);

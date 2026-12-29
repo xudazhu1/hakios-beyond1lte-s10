@@ -958,13 +958,18 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * went black. A submission that only reads a surface is served above; this is the client's
 	 * own buffers in cached memory (flushBuffer skips surfaces and user pages).
 	 */
-	for (uint32_t i = 0; gMaliCached && i < count; i++) {
+	/*
+	 * (gl1310) and the BOs the client asked for in cached memory (MALI_BO_CACHED: panfrost's buffer
+	 * objects, Metal's buffers). Every draw copies its uniform blocks out of this mapping; a
+	 * write-combined read runs at about 25 MB/s, which was 1.78 ms a frame of the draw path's
+	 * pf_fs. Clean every such BO before the job reads it: this client does not flush its own ranges.
+	 */
+	for (uint32_t i = 0; i < count; i++) {
 		struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
 
-		if (b != NULL && b->cached) {
-			continue;       /* (metal 310) its owner flushed every range it wrote */
+		if (b != NULL && (gMaliCached || b->cached)) {
+			flushBuffer(b);
 		}
-		flushBuffer(b);
 	}
 	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {
 		IOLockUnlock(gMaliLock);
@@ -1125,9 +1130,10 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			b = buffer(r.wait.handle);
 			if (b != NULL && b->surface != NULL) {
 				flushSurface(b->surface);
-			} else if (gMaliCached && b != NULL && !b->cached) {
+			} else if (b != NULL && (gMaliCached || b->cached)) {
 				/* (hakios, metal 306) and a buffer of this client's in cached memory: what the GPU
-				 * wrote must not be hidden behind lines the processor fetched before it */
+				 * wrote must not be hidden behind lines the processor fetched before it (gl1310:
+				 * also the MALI_BO_CACHED buffers panfrost asked for, cleaned before the job too) */
 				flushBuffer(b);
 			}
 			IOLockUnlock(gMaliLock);
