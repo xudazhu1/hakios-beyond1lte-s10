@@ -7671,7 +7671,7 @@ enum {
 			}
 			PERF_RUN_WORK(PERF_WORK_DRAW,
 			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			        "draw %ux%u prim=%u v=%u idx=%u tex=%u",
+			        "draw %ux%u prim=%u v=%u idx=%u tex=%u %s",
 			        (work->colorCount > 0 && work->color[0] != nil &&
 			         [work->color[0] respondsToSelector:@selector(width)]) ?
 			            (unsigned) [work->color[0] width] : 0,
@@ -7680,7 +7680,8 @@ enum {
 			            (unsigned) [work->color[0] height] : 0,
 			        work->primitive, work->vertexCount,
 			        work->indexBuffer != nil ? work->vertexCount : 0,
-			        work->textureCount));
+			        work->textureCount,
+			        [work->render labelString] != NULL ? [work->render labelString] : "-"));
 			rw_trace("commit: draw work done");
 			continue;
 		}

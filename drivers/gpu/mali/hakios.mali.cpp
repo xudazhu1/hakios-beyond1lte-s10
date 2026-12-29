@@ -963,12 +963,43 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * objects, Metal's buffers). Every draw copies its uniform blocks out of this mapping; a
 	 * write-combined read runs at about 25 MB/s, which was 1.78 ms a frame of the draw path's
 	 * pf_fs. Clean every such BO before the job reads it: this client does not flush its own ranges.
+	 * (gl1312 diagnostic, temporary) the time and bytes this clean takes, every 2 s.
 	 */
-	for (uint32_t i = 0; i < count; i++) {
-		struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
+	{
+		static uint64_t dg_submits, dg_ns, dg_bytes, dg_bos, dg_last;
+		uint64_t dg_t0 = mach_absolute_time(), dg_t1, dg_used, dg_wall, dg_span;
+		uint32_t dg_n = 0;
+		uint64_t dg_bytes_now = 0;
 
-		if (b != NULL && (gMaliCached || b->cached)) {
-			flushBuffer(b);
+		for (uint32_t i = 0; i < count; i++) {
+			struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
+
+			if (b != NULL && (gMaliCached || b->cached)) {
+				dg_bytes_now += b->size;
+				dg_n++;
+				flushBuffer(b);
+			}
+		}
+		dg_t1 = mach_absolute_time();
+		absolutetime_to_nanoseconds(dg_t1 - dg_t0, &dg_used);
+		dg_submits++;
+		dg_ns += dg_used;
+		dg_bytes += dg_bytes_now;
+		dg_bos += dg_n;
+		if (dg_last == 0) {
+			dg_last = dg_t1;
+		}
+		nanoseconds_to_absolutetime((uint64_t) 2 * NSEC_PER_SEC, &dg_span);
+		if (dg_t1 - dg_last >= dg_span) {
+			absolutetime_to_nanoseconds(dg_t1 - dg_last, &dg_wall);
+			IOLog("mali: (gl1312 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us used of %llu us (%.1f%%), %.2f us/submit\n",
+			    (unsigned long long) dg_submits, (unsigned long long) dg_bos,
+			    (unsigned long long) (dg_bytes >> 10), (unsigned long long) (dg_ns / 1000),
+			    (unsigned long long) (dg_wall / 1000),
+			    dg_wall ? (double) dg_ns * 100.0 / (double) dg_wall : 0.0,
+			    dg_submits ? (double) dg_ns / 1000.0 / (double) dg_submits : 0.0);
+			dg_submits = dg_ns = dg_bytes = dg_bos = 0;
+			dg_last = dg_t1;
 		}
 	}
 	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {
