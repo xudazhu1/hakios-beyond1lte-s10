@@ -963,21 +963,33 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * objects, Metal's buffers). Every draw copies its uniform blocks out of this mapping; a
 	 * write-combined read runs at about 25 MB/s, which was 1.78 ms a frame of the draw path's
 	 * pf_fs. Clean every such BO before the job reads it: this client does not flush its own ranges.
-	 * (gl1314 diagnostic, temporary) the time and bytes this clean takes, every 2 s.
+	 * (gl1315 diagnostic, temporary) the time, bytes, distinct BOs and the top BO this clean
+	 * takes, every 2 s. Integer format only: the kernel's vsnprintf has no %f.
 	 */
 	{
+		static uint32_t dg_cnt[MALI_BUFFERS];
+		static uint64_t dg_sizes[MALI_BUFFERS];
 		static uint64_t dg_submits, dg_ns, dg_bytes, dg_bos, dg_last;
+		static uint32_t dg_distinct;
 		uint64_t dg_t0 = mach_absolute_time(), dg_t1, dg_used, dg_wall, dg_span;
 		uint32_t dg_n = 0;
 		uint64_t dg_bytes_now = 0;
 
 		for (uint32_t i = 0; i < count; i++) {
-			struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
+			uint32_t h = handles[i] & ~kMaliSubmitFlags;
+			struct mali_buffer * b = buffer(h);
 
 			if (b != NULL && (gMaliCached || b->cached)) {
 				dg_bytes_now += b->size;
 				dg_n++;
 				flushBuffer(b);
+				if (h >= 1 && h <= MALI_BUFFERS) {
+					if (dg_cnt[h - 1] == 0) {
+						dg_sizes[h - 1] = b->size;
+						dg_distinct++;
+					}
+					dg_cnt[h - 1]++;
+				}
 			}
 		}
 		dg_t1 = mach_absolute_time();
@@ -991,14 +1003,31 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		}
 		nanoseconds_to_absolutetime((uint64_t) 2 * NSEC_PER_SEC, &dg_span);
 		if (dg_t1 - dg_last >= dg_span) {
+			uint32_t dg_top = 0, k;
+			uint64_t dg_topc = 0;
+			uint64_t dg_permille, dg_per_submit;
+
 			absolutetime_to_nanoseconds(dg_t1 - dg_last, &dg_wall);
-			hakios_say("mali: (gl1314 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us used of %llu us (%.1f%%), %.2f us/submit, last count=%u cached=%u\n",
+			dg_permille = dg_wall ? dg_ns * 1000 / dg_wall : 0;
+			dg_per_submit = dg_submits ? dg_ns / 1000 / dg_submits : 0;
+			for (k = 0; k < MALI_BUFFERS; k++) {
+				if (dg_cnt[k] != 0) {
+					if (dg_cnt[k] > dg_topc) {
+						dg_topc = dg_cnt[k];
+						dg_top = k + 1;
+					}
+					dg_cnt[k] = 0;
+				}
+			}
+			hakios_say("mali: (gl1315 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us of %llu us (%llu permille), %llu us/submit, distinct %u, top h%u %llu KB x%llu, last count=%u cached=%u\n",
 			    (unsigned long long) dg_submits, (unsigned long long) dg_bos,
 			    (unsigned long long) (dg_bytes >> 10), (unsigned long long) (dg_ns / 1000),
-			    (unsigned long long) (dg_wall / 1000),
-			    dg_wall ? (double) dg_ns * 100.0 / (double) dg_wall : 0.0,
-			    dg_submits ? (double) dg_ns / 1000.0 / (double) dg_submits : 0.0, count, dg_n);
+			    (unsigned long long) (dg_wall / 1000), (unsigned long long) dg_permille,
+			    (unsigned long long) dg_per_submit, dg_distinct, dg_top,
+			    (unsigned long long) (dg_top != 0 ? dg_sizes[dg_top - 1] >> 10 : 0),
+			    (unsigned long long) dg_topc, count, dg_n);
 			dg_submits = dg_ns = dg_bytes = dg_bos = 0;
+			dg_distinct = 0;
 			dg_last = dg_t1;
 		}
 	}
