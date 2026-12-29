@@ -346,6 +346,8 @@ int hakios_partition_file(__unused const char *partition, __unused const char *m
 	*size = 0;
 	return ENXIO;                           /* no flash: no partition's file (the drivers say so and go on without) */
 }
+int hakios_ufs_win_take(uint64_t *u64);
+int hakios_ufs_win_take(__unused uint64_t *u64) { return 0; }
 #endif
 
 #ifndef HAKIOS_VIRTIO_BLK

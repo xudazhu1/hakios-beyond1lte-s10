@@ -1433,6 +1433,10 @@ static struct {
 	uint64_t sec, rd, wr;
 } hc_win[HC_WIN];
 static uint64_t hc_lat_n, hc_lat_sum_us, hc_lat_max_us, hc_lat4k_n, hc_lat4k_sum_us, hc_lat4k_max_us;
+/* (gl1343 diagnostic) per-window UFS latency & >10ms spike counters (protected by hc_lock) */
+static uint64_t hc_w_rd_n, hc_w_rd_bytes, hc_w_rd_us, hc_w_rd_max_us;
+static uint64_t hc_w_wr_n, hc_w_wr_bytes, hc_w_wr_us, hc_w_wr_max_us;
+static uint64_t hc_w_slow10_n, hc_w_slow10_max_us, hc_w_slow10_bytes, hc_w_slow10_wr;
 
 static uint64_t
 hc_now_s(void)
@@ -1458,8 +1462,28 @@ hc_speed_add(struct hc_slot *s, bool write, uint64_t bytes)
 	}
 	if (write) {
 		hc_win[sec % HC_WIN].wr += bytes;
+		hc_w_wr_n++;
+		hc_w_wr_bytes += bytes;
+		hc_w_wr_us += us;
+		if (us > hc_w_wr_max_us) {
+			hc_w_wr_max_us = us;
+		}
 	} else {
 		hc_win[sec % HC_WIN].rd += bytes;
+		hc_w_rd_n++;
+		hc_w_rd_bytes += bytes;
+		hc_w_rd_us += us;
+		if (us > hc_w_rd_max_us) {
+			hc_w_rd_max_us = us;
+		}
+	}
+	if (us >= 10000) {
+		hc_w_slow10_n++;
+		if (us > hc_w_slow10_max_us) {
+			hc_w_slow10_max_us = us;
+			hc_w_slow10_bytes = bytes;
+			hc_w_slow10_wr = write ? 1 : 0;
+		}
 	}
 	hc_lat_n++;
 	hc_lat_sum_us += us;
@@ -1474,6 +1498,35 @@ hc_speed_add(struct hc_slot *s, bool write, uint64_t bytes)
 		}
 	}
 	lck_mtx_unlock(&hc_lock);
+}
+
+int hakios_ufs_win_take(uint64_t *u64);
+int
+hakios_ufs_win_take(uint64_t *u64)
+{
+	int any = 0;
+
+	lck_mtx_lock(&hc_lock);
+	if (hc_w_rd_n != 0 || hc_w_wr_n != 0) {
+		u64[0] = hc_w_rd_n;
+		u64[1] = hc_w_rd_bytes;
+		u64[2] = hc_w_rd_us;
+		u64[3] = hc_w_rd_max_us;
+		u64[4] = hc_w_wr_n;
+		u64[5] = hc_w_wr_bytes;
+		u64[6] = hc_w_wr_us;
+		u64[7] = hc_w_wr_max_us;
+		u64[8] = hc_w_slow10_n;
+		u64[9] = hc_w_slow10_max_us;
+		u64[10] = hc_w_slow10_bytes;
+		u64[11] = hc_w_slow10_wr;
+		hc_w_rd_n = hc_w_rd_bytes = hc_w_rd_us = hc_w_rd_max_us = 0;
+		hc_w_wr_n = hc_w_wr_bytes = hc_w_wr_us = hc_w_wr_max_us = 0;
+		hc_w_slow10_n = hc_w_slow10_max_us = hc_w_slow10_bytes = hc_w_slow10_wr = 0;
+		any = 1;
+	}
+	lck_mtx_unlock(&hc_lock);
+	return any;
 }
 
 /*
