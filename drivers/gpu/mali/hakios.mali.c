@@ -1605,7 +1605,6 @@ static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
  * be attached the wait stays the old 50 us polling.
  */
 static bool mali_irq_on;
-static uint64_t mali_irq_lines, mali_wait_irqs;        /* (gl1303 diagnostic) */
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
 extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
@@ -1616,7 +1615,6 @@ mali_job_line(__unused void *context, __unused uint32_t intid)
 	if (mali != 0) {
 		wr(mali, JOB_INT_MASK, 0);
 	}
-	__atomic_fetch_add(&mali_irq_lines, 1, __ATOMIC_RELAXED);
 	wakeup((caddr_t)&mali_wait_event);
 }
 
@@ -1662,7 +1660,6 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 				(void)clear_wait(current_thread(), THREAD_AWAKENED);
 				return true;
 			}
-			__atomic_fetch_add(&mali_wait_irqs, 1, __ATOMIC_RELAXED);
 			(void)thread_block(NULL);
 			continue;
 		}
@@ -2351,7 +2348,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
 		uint64_t chain, seq;
-		bool fragment, report = false;
+		bool fragment;
 		uint32_t status = 0;
 
 		lck_mtx_lock(&mali_queue_lock);
@@ -2407,7 +2404,6 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
 		mali_queue_count--;
 		mali_done_seq = seq;
-		report = (mali_done_seq & 0x1fffu) == 0;        /* (gl1304 diagnostic) */
 		sec_jobs++;
 		sec_busy += ended - job_began;
 		sec_queued += job_began - queued;
@@ -2415,13 +2411,6 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
 		gov_window(ended, ended - job_began);
-		if (report) {
-			say("mali: (gl1304 diag) jobs %llu, irq lines %llu, waits on the line %llu, %s\n",
-			    (unsigned long long) seq,
-			    (unsigned long long) __atomic_load_n(&mali_irq_lines, __ATOMIC_RELAXED),
-			    (unsigned long long) __atomic_load_n(&mali_wait_irqs, __ATOMIC_RELAXED),
-			    mali_irq_on ? "interrupt armed" : "polling");
-		}
 	}
 }
 

@@ -594,9 +594,15 @@ struct perf_diag {
 	/* (gl1301 diagnostic) GPU copies the library refused; the last reason (same text once as RW_ONCE) */
 	uint32_t blit_refuse_n;
 	char blit_refuse_info[96];
+	/* (gl1305 diagnostic) draw cost breakdown: the plug-in's prep/post around rwa_render_draw
+	 * (the library's own segment sums are taken through mesa.draw_prof_take when printing) */
+	uint64_t draw_prep_ns, draw_post_ns;
+	uint32_t draw_prof_draws;
 };
 
 static struct perf_diag perf;
+/* (gl1305 diagnostic) rwa_draw_prof_take, set when the library is loaded (declared before the mesa table) */
+static void (*g_draw_prof_take)(uint64_t *);
 static pthread_mutex_t perf_lock = PTHREAD_MUTEX_INITIALIZER;
 static char perf_bundle[128] = "-";
 static pthread_once_t perf_bundle_once = PTHREAD_ONCE_INIT;
@@ -653,12 +659,13 @@ static const char *const perf_work_names[PERF_WORK_N] = { "draw", "blit", "resol
 static void
 perf_maybe_print(uint64_t now)
 {
-	char l1[1200], l2[1024], l3[768];
-	int do_print = 0, do_worst = 0;
+	char l1[1200], l2[1024], l3[768], l4[768];
+	uint64_t dp[9] = { 0 };
+	int do_print = 0, do_worst = 0, do_draw = 0;
 	uint32_t p50 = 0, p95 = 0, gmax = 0;
 	double rate = 0.0;
 
-	l1[0] = l2[0] = l3[0] = '\0';
+	l1[0] = l2[0] = l3[0] = l4[0] = '\0';
 	pthread_mutex_lock(&perf_lock);
 	if (perf.window_start_ns == 0) {
 		perf.window_start_ns = now;
@@ -675,6 +682,8 @@ perf_maybe_print(uint64_t now)
 		uint64_t dt = now - perf.window_start_ns;
 		int any_res = 0, r;
 
+		if (g_draw_prof_take != NULL)
+			g_draw_prof_take(dp);
 		for (r = 0; r < PERF_RES_N; r++)
 			if (perf.res_n[r] != 0)
 				any_res = 1;
@@ -775,6 +784,27 @@ perf_maybe_print(uint64_t now)
 			    (unsigned long long) (perf.blit_cpu_bytes / 1024),
 			    perf.blit_refuse_n,
 			    perf.blit_refuse_info[0] != '\0' ? perf.blit_refuse_info : "-");
+			if (perf.n_commit != 0 && (dp[8] != 0 || perf.draw_prep_ns != 0)) {
+				double nc = (double) perf.n_commit;
+
+				/* (gl1305 diagnostic) per frame (commit) cost, ms, like run draw above:
+				 * prep/post are the plug-in's around rwa_render_draw; the rest are its
+				 * lock wait, validation, framebuffer, state+vertex buffers, stage
+				 * bindings, clear, draw_vbo and tail. Their sum is the library call. */
+				snprintf(l4, sizeof(l4),
+				    "perf draw: draws=%u prep=%.2f post=%.2f lock=%.2f valid=%.2f "
+				    "fb=%.2f state=%.2f bind=%.2f clear=%.2f vbo=%.2f tail=%.2f "
+				    "ms/frame (prep n=%u)\n",
+				    dp[8],
+				    (double) perf.draw_prep_ns / 1e6 / nc,
+				    (double) perf.draw_post_ns / 1e6 / nc,
+				    (double) dp[0] / 1e6 / nc, (double) dp[1] / 1e6 / nc,
+				    (double) dp[2] / 1e6 / nc, (double) dp[3] / 1e6 / nc,
+				    (double) dp[4] / 1e6 / nc, (double) dp[5] / 1e6 / nc,
+				    (double) dp[6] / 1e6 / nc, (double) dp[7] / 1e6 / nc,
+				    perf.draw_prof_draws);
+				do_draw = 1;
+			}
 			do_print = 1;
 		}
 	}
@@ -785,6 +815,8 @@ perf_maybe_print(uint64_t now)
 		if (do_worst)
 			rw_print("%s", l2);
 		rw_print("%s", l3);
+		if (do_draw)
+			rw_print("%s", l4);
 	}
 }
 
@@ -1053,6 +1085,8 @@ static struct {
 					       struct rwa_render_info *, char *, size_t);
 	void (*render_destroy)(struct rwa_render *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+	/* (gl1305 diagnostic) library-side breakdown of rwa_render_draw; optional */
+	void (*draw_prof_take)(uint64_t *);
 	void (*device_flush)(struct rwa_device *);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
@@ -1141,6 +1175,8 @@ mesa_available(void)
 	*(void **)&mesa.render_create_fc = dlsym(mesa.handle, "rwa_render_create_fc");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
+	*(void **)&mesa.draw_prof_take = dlsym(mesa.handle, "rwa_draw_prof_take");
+	g_draw_prof_take = mesa.draw_prof_take;
 	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
@@ -8092,6 +8128,8 @@ done:
  * mean a struct whose fields mean different things depending on a flag. */
 - (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
 {
+	uint64_t dp_t0 = perf_now_ns(), dp_call0 = 0, dp_call1 = 0;
+
 	rw_trace("runDraw: begin");
 	if (RWA_ENV("RWA_HIDE_LINES") && work->primitive == 1) {
 		static unsigned long hidden;
@@ -8714,7 +8752,9 @@ done:
 				draw.scissor = nothing;
 			}
 		}
+		dp_call0 = perf_now_ns();
 		dread = mesa.render_draw([work->render render], &draw, why, size);
+		dp_call1 = perf_now_ns();
 		rw_trace("runDraw: render_draw returned %d", dread);
 		/* (hakios, metal 179) the pixel the modules' rim runs through, after every draw */
 		if (dread == 0 && RWA_ENV("RWA_PIXPROBE") && work->colorCount > 0 &&
@@ -8766,6 +8806,15 @@ done:
 			[self failWith:why];
 			return NO;
 		}
+	}
+	if (dp_call1 != 0) {
+		uint64_t dp_t1 = perf_now_ns();
+
+		pthread_mutex_lock(&perf_lock);
+		perf.draw_prep_ns += dp_call0 - dp_t0;
+		perf.draw_post_ns += dp_t1 - dp_call1;
+		perf.draw_prof_draws++;
+		pthread_mutex_unlock(&perf_lock);
 	}
 	rw_trace("runDraw: done");
 	return YES;

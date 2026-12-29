@@ -8398,14 +8398,47 @@ air_time_on(void)
    return on != 0;
 }
 
+/* (gl1305 diagnostic) rwa_render_draw segment counters, taken by the plug-in's perf line. */
+enum rwa_dp_seg {
+   RP_LOCK = 0, RP_VALID, RP_FB, RP_STATE, RP_BIND, RP_CLEAR, RP_VBO, RP_TAIL, RP_N
+};
+static uint64_t rwa_dp_ns[RP_N];
+static uint32_t rwa_dp_n;
+
+static inline uint64_t
+rwa_dp_now(void)
+{
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+void
+rwa_draw_prof_take(uint64_t *out)
+{
+   for (unsigned i = 0; i < RP_N; i++) {
+      out[i] = rwa_dp_ns[i];
+      rwa_dp_ns[i] = 0;
+   }
+   out[RP_N] = rwa_dp_n;
+   rwa_dp_n = 0;
+}
+
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
+   uint64_t rp_prev = rwa_dp_now(), rp_now;
    RWA_LOCK(render->device);
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
    struct timespec t_begin, t_pre, t_vbo, t_end;
+
+   rp_now = rwa_dp_now();
+   rwa_dp_ns[RP_LOCK] += rp_now - rp_prev;
+   rp_prev = rp_now;
+#define RP_MARK(seg) do { rp_now = rwa_dp_now(); rwa_dp_ns[(seg)] += rp_now - rp_prev; rp_prev = rp_now; } while (0)
 
    if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_begin);
@@ -8709,6 +8742,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                          why_size) != 0)
          return -1;
    }
+   RP_MARK(RP_VALID);
 
    /* The framebuffer, from the caller's own textures. create_surface wants a context,
     * so it is a draw-time cost and not a pipeline one, and it is released again below
@@ -8845,6 +8879,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          device->bound.fb_valid = true;
       }
    }
+   RP_MARK(RP_FB);
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
@@ -9162,6 +9197,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->bound.vb_valid = true;
    }
    rwa_trace("draw: vertex buffers bound (%u)", nvb);
+   RP_MARK(RP_STATE);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
@@ -9313,6 +9349,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          goto unbind;
       rwa_trace("draw: vertex stage bound");
    }
+   RP_MARK(RP_BIND);
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
@@ -9347,6 +9384,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
    }
+   RP_MARK(RP_CLEAR);
 
    {
       /*
@@ -9462,6 +9500,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!hide_big)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
    }
+   RP_MARK(RP_VBO);
    if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_vbo);
    rwa_trace("draw: draw_vbo returned");
@@ -9617,6 +9656,9 @@ unbind:
          }
       }
    }
+   RP_MARK(RP_TAIL);
+   rwa_dp_n++;
+#undef RP_MARK
    return rc;
 }
 

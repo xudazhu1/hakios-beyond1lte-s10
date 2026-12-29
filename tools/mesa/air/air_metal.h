@@ -236,6 +236,13 @@ int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_l
 		     const unsigned src_origin[3], const unsigned size[3],
 		     char *why, size_t why_size);
 
+/* (gl1305 diagnostic) Take and reset rwa_render_draw's segment sums: out[0..7] are
+ * lock wait, validation, framebuffer, state/vertex buffers, stage bindings, clear,
+ * draw_vbo and tail in nanoseconds; out[8] is the number of draws. Removed with the
+ * other gl1305 timing once the draw path is understood.
+ */
+void rwa_draw_prof_take(uint64_t *out);
+
 /*
  * GPU-accelerated rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
  * src (W x H) into physical dst (H x W), queued on the device context with zero CPU readback.
