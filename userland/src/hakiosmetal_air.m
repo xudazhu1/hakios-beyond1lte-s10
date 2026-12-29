@@ -542,6 +542,330 @@ rw_print(const char *fmt, ...)
 	}
 }
 
+/*
+ * (gl1297 diagnostic) Per-process frame pacing and resource timings, in every process that
+ * renders. Once a second (window measured from the first operation after the last report)
+ * three lines go to the console:
+ *   perf:        commit rate, frame-gap percentiles and late counts, commit/stage costs,
+ *                draw count and draw-encoding cost
+ *   perf worst:  the slowest commit of that second, split by stage
+ *   perf res:    texture/surface creation and upload, render pipeline and buffer creation
+ * The timing is clock_gettime(CLOCK_MONOTONIC); one mutex guards the counters for a few
+ * arithmetic operations and is always dropped before rw_print (a console write must not
+ * block the render thread of another process' queue). Diagnostic only: removed when the
+ * measurements have served their purpose.
+ */
+enum perf_stage {
+	PERF_ST_RUN = 0, PERF_ST_SYNC, PERF_ST_WAIT, PERF_ST_SUBMIT, PERF_ST_FINISH, PERF_ST_N
+};
+enum perf_res {
+	PERF_RES_TEXNEW = 0, PERF_RES_SURFNEW, PERF_RES_TEXWRITE, PERF_RES_PIPE, PERF_RES_BUF,
+	PERF_RES_ENCODE, PERF_RES_N
+};
+#define PERF_GAPS 512
+
+struct perf_diag {
+	uint64_t window_start_ns, window_end_ns;
+	uint64_t last_commit_ns;
+	uint32_t n_commit, gap_n;
+	uint32_t gap_us[PERF_GAPS];
+	uint64_t gap_max_us;
+	uint32_t late17, late20, late25, late33, late50;
+	uint64_t commit_sum_us, commit_max_us;
+	uint64_t stage_sum_us[PERF_ST_N], stage_max_us[PERF_ST_N];
+	uint64_t draws_sum;
+	uint32_t draws_max;
+	uint64_t worst_commit_us, worst_stage_us[PERF_ST_N];
+	uint32_t worst_draws;
+	uint32_t res_n[PERF_RES_N];
+	uint64_t res_sum_us[PERF_RES_N], res_max_us[PERF_RES_N], res_bytes[PERF_RES_N];
+};
+
+static struct perf_diag perf;
+static pthread_mutex_t perf_lock = PTHREAD_MUTEX_INITIALIZER;
+static char perf_bundle[128] = "-";
+static pthread_once_t perf_bundle_once = PTHREAD_ONCE_INIT;
+
+static inline uint64_t
+perf_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void
+perf_bundle_init_once(void)
+{
+	NSString *b = [[NSBundle mainBundle] bundleIdentifier];
+
+	if (b != nil && [b isKindOfClass:[NSString class]]) {
+		const char *s = [b UTF8String];
+
+		if (s != NULL && s[0] != '\0')
+			snprintf(perf_bundle, sizeof(perf_bundle), "%s", s);
+	}
+}
+
+static void
+perf_init_bundle(void)
+{
+	pthread_once(&perf_bundle_once, perf_bundle_init_once);
+}
+
+static int
+perf_u32_cmp(const void *a, const void *b)
+{
+	uint32_t x = *(const uint32_t *) a, y = *(const uint32_t *) b;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void
+perf_reset_locked(uint64_t now)
+{
+	uint64_t last = perf.last_commit_ns;
+
+	bzero(&perf, sizeof(perf));
+	perf.last_commit_ns = last;
+	perf.window_start_ns = now;
+	perf.window_end_ns = now;
+}
+
+static void
+perf_maybe_print(uint64_t now)
+{
+	char l1[1200], l2[512], l3[768];
+	int do_print = 0, do_worst = 0;
+	uint32_t p50 = 0, p95 = 0, gmax = 0;
+	double rate = 0.0;
+
+	l1[0] = l2[0] = l3[0] = '\0';
+	pthread_mutex_lock(&perf_lock);
+	if (perf.window_start_ns == 0) {
+		perf.window_start_ns = now;
+		perf.window_end_ns = now;
+		pthread_mutex_unlock(&perf_lock);
+		return;
+	}
+	if (now - perf.window_start_ns < 1000000000ull) {
+		perf.window_end_ns = now;
+		pthread_mutex_unlock(&perf_lock);
+		return;
+	}
+	{
+		uint64_t dt = now - perf.window_start_ns;
+		int any_res = 0, r;
+
+		for (r = 0; r < PERF_RES_N; r++)
+			if (perf.res_n[r] != 0)
+				any_res = 1;
+		if (perf.n_commit != 0 || any_res) {
+			if (perf.gap_n != 0) {
+				uint32_t k;
+
+				qsort(perf.gap_us, perf.gap_n, sizeof(perf.gap_us[0]), perf_u32_cmp);
+				k = (perf.gap_n - 1) * 50 / 100;
+				p50 = perf.gap_us[k];
+				k = (perf.gap_n - 1) * 95 / 100;
+				p95 = perf.gap_us[k];
+				gmax = perf.gap_us[perf.gap_n - 1];
+				if (perf.gap_max_us > gmax)
+					gmax = (uint32_t) (perf.gap_max_us > 0xffffffffull ? 0xffffffffull :
+					                   perf.gap_max_us);
+			}
+			if (dt != 0)
+				rate = (double) perf.n_commit * 1000000000.0 / (double) dt;
+			if (perf.n_commit != 0) {
+				uint32_t n = perf.n_commit;
+
+				snprintf(l1, sizeof(l1),
+				    "perf: bundle=%s commits=%u (%.1f/s) gap p50=%.1f p95=%.1f max=%.1f ms; "
+				    "late >17.5=%u >20=%u >25=%u >33=%u >50=%u; commit avg/max=%.2f/%.2f ms; "
+				    "stages avg/max ms: run=%.2f/%.2f sync=%.2f/%.2f wait=%.2f/%.2f "
+				    "submit=%.2f/%.2f finish=%.2f/%.2f; draws avg/max=%llu/%u; "
+				    "encode avg/frame=%.2f ms (%u calls avg/max=%.2f/%.2f ms)\n",
+				    perf_bundle, n, rate, p50 / 1000.0, p95 / 1000.0, gmax / 1000.0,
+				    perf.late17, perf.late20, perf.late25, perf.late33, perf.late50,
+				    (double) perf.commit_sum_us / n / 1000.0,
+				    (double) perf.commit_max_us / 1000.0,
+				    (double) perf.stage_sum_us[PERF_ST_RUN] / n / 1000.0,
+				    (double) perf.stage_max_us[PERF_ST_RUN] / 1000.0,
+				    (double) perf.stage_sum_us[PERF_ST_SYNC] / n / 1000.0,
+				    (double) perf.stage_max_us[PERF_ST_SYNC] / 1000.0,
+				    (double) perf.stage_sum_us[PERF_ST_WAIT] / n / 1000.0,
+				    (double) perf.stage_max_us[PERF_ST_WAIT] / 1000.0,
+				    (double) perf.stage_sum_us[PERF_ST_SUBMIT] / n / 1000.0,
+				    (double) perf.stage_max_us[PERF_ST_SUBMIT] / 1000.0,
+				    (double) perf.stage_sum_us[PERF_ST_FINISH] / n / 1000.0,
+				    (double) perf.stage_max_us[PERF_ST_FINISH] / 1000.0,
+				    (unsigned long long) (perf.draws_sum / n), perf.draws_max,
+				    (double) perf.res_sum_us[PERF_RES_ENCODE] / n / 1000.0,
+				    perf.res_n[PERF_RES_ENCODE],
+				    perf.res_n[PERF_RES_ENCODE] ?
+				        (double) perf.res_sum_us[PERF_RES_ENCODE] / perf.res_n[PERF_RES_ENCODE] / 1000.0 : 0.0,
+				    (double) perf.res_max_us[PERF_RES_ENCODE] / 1000.0);
+				snprintf(l2, sizeof(l2),
+				    "perf worst: commit=%.2f ms (run=%.2f sync=%.2f wait=%.2f submit=%.2f "
+				    "finish=%.2f) draws=%u\n",
+				    (double) perf.worst_commit_us / 1000.0,
+				    (double) perf.worst_stage_us[PERF_ST_RUN] / 1000.0,
+				    (double) perf.worst_stage_us[PERF_ST_SYNC] / 1000.0,
+				    (double) perf.worst_stage_us[PERF_ST_WAIT] / 1000.0,
+				    (double) perf.worst_stage_us[PERF_ST_SUBMIT] / 1000.0,
+				    (double) perf.worst_stage_us[PERF_ST_FINISH] / 1000.0,
+				    perf.worst_draws);
+				do_worst = 1;
+			} else {
+				snprintf(l1, sizeof(l1),
+				    "perf: bundle=%s commits=0 (0.0/s); resource-only window\n", perf_bundle);
+			}
+			snprintf(l3, sizeof(l3),
+			    "perf res: texNew n=%u t=%.1f max=%.1f ms; surfNew n=%u t=%.1f max=%.1f ms; "
+			    "texWrite n=%u %llu KB t=%.1f max=%.1f ms; pipeNew n=%u t=%.1f max=%.1f ms; "
+			    "bufNew n=%u t=%.1f max=%.1f ms\n",
+			    perf.res_n[PERF_RES_TEXNEW],
+			    (double) perf.res_sum_us[PERF_RES_TEXNEW] / 1000.0,
+			    (double) perf.res_max_us[PERF_RES_TEXNEW] / 1000.0,
+			    perf.res_n[PERF_RES_SURFNEW],
+			    (double) perf.res_sum_us[PERF_RES_SURFNEW] / 1000.0,
+			    (double) perf.res_max_us[PERF_RES_SURFNEW] / 1000.0,
+			    perf.res_n[PERF_RES_TEXWRITE],
+			    (unsigned long long) (perf.res_bytes[PERF_RES_TEXWRITE] / 1024),
+			    (double) perf.res_sum_us[PERF_RES_TEXWRITE] / 1000.0,
+			    (double) perf.res_max_us[PERF_RES_TEXWRITE] / 1000.0,
+			    perf.res_n[PERF_RES_PIPE],
+			    (double) perf.res_sum_us[PERF_RES_PIPE] / 1000.0,
+			    (double) perf.res_max_us[PERF_RES_PIPE] / 1000.0,
+			    perf.res_n[PERF_RES_BUF],
+			    (double) perf.res_sum_us[PERF_RES_BUF] / 1000.0,
+			    (double) perf.res_max_us[PERF_RES_BUF] / 1000.0);
+			do_print = 1;
+		}
+	}
+	perf_reset_locked(now);
+	pthread_mutex_unlock(&perf_lock);
+	if (do_print) {
+		rw_print("%s", l1);
+		if (do_worst)
+			rw_print("%s", l2);
+		rw_print("%s", l3);
+	}
+}
+
+static uint64_t
+perf_commit_begin(uint64_t now)
+{
+	uint64_t prev;
+
+	perf_init_bundle();
+	pthread_mutex_lock(&perf_lock);
+	if (perf.window_start_ns == 0) {
+		perf.window_start_ns = now;
+		perf.window_end_ns = now;
+	} else if (perf.window_end_ns != 0 && now > perf.window_end_ns &&
+	           now - perf.window_end_ns > 1500000000ull) {
+		perf_reset_locked(now);
+	}
+	perf.window_end_ns = now;
+	prev = perf.last_commit_ns;
+	perf.last_commit_ns = now;
+	pthread_mutex_unlock(&perf_lock);
+	return prev;
+}
+
+static void
+perf_commit_end(uint64_t t0_ns, uint64_t prev_commit_ns, unsigned works,
+                const uint64_t stage_ns[PERF_ST_N])
+{
+	uint64_t t1_ns = perf_now_ns();
+	uint64_t commit_us = t1_ns > t0_ns ? (t1_ns - t0_ns) / 1000 : 0;
+	uint64_t stage_us[PERF_ST_N];
+	int i;
+
+	for (i = 0; i < PERF_ST_N; i++)
+		stage_us[i] = stage_ns[i] / 1000;
+	pthread_mutex_lock(&perf_lock);
+	if (perf.window_start_ns == 0)
+		perf.window_start_ns = t0_ns;
+	if (prev_commit_ns != 0 && t0_ns > prev_commit_ns) {
+		uint64_t gap_us = (t0_ns - prev_commit_ns) / 1000;
+
+		if (gap_us <= 250000) {
+			if (perf.gap_n < PERF_GAPS)
+				perf.gap_us[perf.gap_n++] = (uint32_t) gap_us;
+			if (gap_us > perf.gap_max_us)
+				perf.gap_max_us = gap_us;
+			if (gap_us > 17500)
+				perf.late17++;
+			if (gap_us > 20000)
+				perf.late20++;
+			if (gap_us > 25000)
+				perf.late25++;
+			if (gap_us > 33333)
+				perf.late33++;
+			if (gap_us > 50000)
+				perf.late50++;
+		}
+	}
+	perf.n_commit++;
+	perf.commit_sum_us += commit_us;
+	if (commit_us > perf.commit_max_us)
+		perf.commit_max_us = commit_us;
+	for (i = 0; i < PERF_ST_N; i++) {
+		perf.stage_sum_us[i] += stage_us[i];
+		if (stage_us[i] > perf.stage_max_us[i])
+			perf.stage_max_us[i] = stage_us[i];
+	}
+	perf.draws_sum += works;
+	if (works > perf.draws_max)
+		perf.draws_max = works;
+	if (commit_us > perf.worst_commit_us) {
+		perf.worst_commit_us = commit_us;
+		perf.worst_draws = works;
+		for (i = 0; i < PERF_ST_N; i++)
+			perf.worst_stage_us[i] = stage_us[i];
+	}
+	pthread_mutex_unlock(&perf_lock);
+	perf_maybe_print(t1_ns);
+}
+
+struct perf_scope {
+	enum perf_res kind;
+	uint64_t start_ns;
+	uint64_t bytes;
+};
+
+static void
+perf_record_res(enum perf_res kind, uint64_t start_ns, uint64_t end_ns, uint64_t bytes)
+{
+	uint64_t us = end_ns > start_ns ? (end_ns - start_ns) / 1000 : 0;
+
+	pthread_mutex_lock(&perf_lock);
+	if (perf.window_start_ns == 0) {
+		perf.window_start_ns = start_ns;
+		perf.window_end_ns = end_ns;
+	} else if (perf.window_end_ns != 0 && end_ns > perf.window_end_ns &&
+	           end_ns - perf.window_end_ns > 1500000000ull) {
+		perf_reset_locked(end_ns);
+	}
+	if (end_ns > perf.window_end_ns)
+		perf.window_end_ns = end_ns;
+	perf.res_n[kind]++;
+	perf.res_sum_us[kind] += us;
+	if (us > perf.res_max_us[kind])
+		perf.res_max_us[kind] = us;
+	perf.res_bytes[kind] += bytes;
+	pthread_mutex_unlock(&perf_lock);
+}
+
+static void
+perf_scope_done(struct perf_scope *s)
+{
+	perf_record_res(s->kind, s->start_ns, perf_now_ns(), s->bytes);
+}
+
 /* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
  * crash loop with no backtrace is located by the last numbered line, so both sides count in one
  * sequence and every step around the calls into the library says so. The line goes into the
@@ -2470,6 +2794,7 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 {
 	static int load_note;
 
+	perf_init_bundle();
 	ensure_spi(self);
 }
 
@@ -3612,6 +3937,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_PIPE, perf_now_ns(), 0 };
 	static SEL bitcode;
 
 	if (bitcode == NULL) {
@@ -4142,6 +4469,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_TEXNEW, perf_now_ns(), 0 };
 	char why[256] = { 0 };
 
 	if (_mesa == NULL) {
@@ -4775,6 +5104,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_SURFNEW, perf_now_ns(), 0 };
 	char why[512] = { 0 };
 	struct rwd_surface took;
 	struct rwa_texture_shape shape;   /* this file's own declaration; rwd_texture_shape is the
@@ -5341,6 +5672,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_BUF, perf_now_ns(), 0 };
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
 	HakiosMetalBuffer *made = [[HakiosMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 	return made;
@@ -5969,6 +6302,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	  bytesPerRow:(NSUInteger)stride
 	bytesPerImage:(NSUInteger)image
 {
+	uint64_t gl_p_bytes = (uint64_t) stride * (uint64_t) region.size.height *
+		(uint64_t) (region.size.depth != 0 ? region.size.depth : 1);
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_TEXWRITE, perf_now_ns(), gl_p_bytes };
 	char why[256] = { 0 };
 	unsigned origin[3] = { (unsigned)region.origin.x, (unsigned)region.origin.y,
 			       (unsigned)region.origin.z };
@@ -7041,6 +7378,12 @@ enum {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
+	uint64_t gl_p_t0 = perf_now_ns();
+	uint64_t gl_p_prev = perf_commit_begin(gl_p_t0);
+	unsigned gl_p_works = (unsigned) [_work count];
+	uint64_t gl_p_st[PERF_ST_N] = { 0 };
+	uint64_t gl_p_s0;
+
 	_status = RW_CB_COMMITTED;
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
@@ -7149,18 +7492,23 @@ enum {
 		}
 	}
 	for (HakiosMetalWork *work in run) {
+		uint64_t gl_p_w0 = perf_now_ns();
+
 		if (work->isResolve) {
 			[self runResolveWork:work];
+			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 			continue;
 		}
 		if (work->isBlit) {
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
+			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 			continue;
 		}
 		if (work->render != nil) {
 			rw_trace("commit: draw work");
 			if (![self runDraw:work why:why size:sizeof(why)]) {
+				gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 				goto done;
 			}
 			/* (gl1191) a draw into an emulated render-target IOSurface
@@ -7171,6 +7519,7 @@ enum {
 				if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
 					[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
 			}
+			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 			rw_trace("commit: draw work done");
 			continue;
 		}
@@ -7225,13 +7574,17 @@ enum {
 							      [NSString stringWithUTF8String:why] }]
 				     retain];
 			_status = RW_CB_ERROR;
+			gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 			goto done;
 		}
+		gl_p_st[PERF_ST_RUN] += perf_now_ns() - gl_p_w0;
 	}
 	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
 	 * back into their IOSurface memory before this frame is handed to the display
 	 * (and before a later command buffer imports that surface again). */
+	gl_p_s0 = perf_now_ns();
 	rwa_surface_copies_sync_all();
+	gl_p_st[PERF_ST_SYNC] += perf_now_ns() - gl_p_s0;
 	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
 	 * this command buffer have all been recorded by now, so one submit here is what the display needs
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
@@ -7266,23 +7619,31 @@ enum {
 		 * GPU without waiting for it; the completion thread waits for it next. */
 		[dev hakiosLockAsyncSubmit];
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
+		gl_p_s0 = perf_now_ns();
 		[dev hakiosWaitFenceIdle];
+		gl_p_st[PERF_ST_WAIT] += perf_now_ns() - gl_p_s0;
 		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
 			[self failWith:"the GPU did not finish the previous frame"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
+		gl_p_s0 = perf_now_ns();
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+			gl_p_st[PERF_ST_SUBMIT] += perf_now_ns() - gl_p_s0;
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
+		gl_p_st[PERF_ST_SUBMIT] += perf_now_ns() - gl_p_s0;
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
 			/* The fence could not be queued (the device is stopping): finish this
 			 * frame here rather than failing CoreAnimation's command buffer. */
-			if (mesa.finish != NULL)
+			if (mesa.finish != NULL) {
+				gl_p_s0 = perf_now_ns();
 				mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+				gl_p_st[PERF_ST_FINISH] += perf_now_ns() - gl_p_s0;
+			}
 			[dev hakiosUnlockAsyncSubmit];
 			if (mesa.finish == NULL) {
 				[self failWith:"the completion thread could not be started"];
@@ -7296,9 +7657,13 @@ enum {
 	} else if (mesa.finish != NULL) {
 		int finish_rc;
 
+		gl_p_s0 = perf_now_ns();
 		[dev hakiosWaitFenceIdle];
+		gl_p_st[PERF_ST_WAIT] += perf_now_ns() - gl_p_s0;
 		rw_trace("commit: finish begin");
+		gl_p_s0 = perf_now_ns();
 		finish_rc = mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
+		gl_p_st[PERF_ST_FINISH] += perf_now_ns() - gl_p_s0;
 		if (finish_rc != 0)
 			rw_print("commit: mesa.finish failed: %s\n", why[0] != '\0' ? why : "(no reason)");
 		rw_trace("commit: finish done");
@@ -7512,6 +7877,7 @@ done:
 		[self hakiosDeliverHandlers];
 	}
 	rw_trace("commit: handlers delivered");
+	perf_commit_end(gl_p_t0, gl_p_prev, gl_p_works, gl_p_st);
 }
 
 /* (gl1263) run one recorded MSAA resolve at commit, in order AFTER the draws of its pass. */
@@ -9063,6 +9429,8 @@ done:
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
+	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
+		{ PERF_RES_ENCODE, perf_now_ns(), 0 };
 	HakiosMetalWork *work = [[HakiosMetalWork alloc] init];
 
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
