@@ -551,6 +551,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 		return NULL;
 	}
 	hakios_mali_mapped();
+	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
 	b->size = size;
 	return b;
 }

@@ -1258,7 +1258,6 @@ rw_lib_fn_values(id self, SEL cmd, NSString *name, id values, NSError **error)
 		}
 		return rw_vk_make_function(self, name, values, error);
 	}
-	if (values != nil)
 	return ((id (*)(id, SEL, NSString *, id, NSError **))rw_lib_orig_fn_values)(
 	    self, cmd, name, values, error);
 }
@@ -1282,7 +1281,6 @@ rw_lib_fn_values_pipeline(id self, SEL cmd, NSString *name, id values, id pipeli
 		}
 		return rw_vk_make_function(self, name, values, error);
 	}
-	if (values != nil)
 	return ((id (*)(id, SEL, NSString *, id, id, NSError **))
 	    rw_lib_orig_fn_values_pipeline)(self, cmd, name, values, pipelineLibrary, error);
 }
@@ -1310,7 +1308,6 @@ rw_lib_fn_values_async(id self, SEL cmd, NSString *name, id values,
 			handler(function, error);
 		return;
 	}
-	if (values != nil)
 	((void (*)(id, SEL, NSString *, id, void (^)(id, NSError *)))
 	    rw_lib_orig_fn_values_async)(self, cmd, name, values, handler);
 }
@@ -4601,12 +4598,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	free(fc_index);
 	free(fc_bits);
 	if (compute == NULL) {
-		if (fc_count != 0)
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
-	if (fc_count != 0)
 	return [[HakiosMetalComputePipeline alloc] initWithHakiosDevice:self
 								 compute:compute
 								    info:&info

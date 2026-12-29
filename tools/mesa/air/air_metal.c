@@ -9262,8 +9262,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 draw->vertex_count, hide_big ? "HIDDEN" : "run");
       if (!hide_big)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
-      else {
-      }
    }
    if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_vbo);
