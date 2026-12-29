@@ -121,9 +121,17 @@ struct mali_user_memory {
 /* kHakiosMaliSync: as tools/mesa/hakios-drm's hakios_drm_sync() passes it; bytes offset to offset + size of buffer `handle` */
 struct mali_sync {
 	uint32_t handle;
-	uint32_t flags;                         /* none yet: 0 */
+	uint32_t flags;                         /* kMaliSyncWhole / kMaliSyncNext, or 0 for the range above */
 	uint64_t offset, size;
 };
+/* (gl1316) The Metal frontend cleans a cached buffer at most once per commit, not at every one of the
+ * fifty-odd jobs a frame sends. kMaliSyncNext moves the client's sync epoch on (one ioctl per commit);
+ * kMaliSyncWhole cleans and invalidates the whole BO and marks it as cleaned for the current epoch;
+ * submit() then skips its own clean for a BO marked in the current epoch and still cleans every other
+ * cached BO at every submission (a client that never sends these keeps the old behaviour). A mark from
+ * an older epoch is not trusted: the buffer may have been written since, so submit cleans it again. */
+#define kMaliSyncWhole          (1u << 0)
+#define kMaliSyncNext           (1u << 1)
 
 /*
  * kHakiosMaliWritten: work the client submitted writes the pixels of the surface of buffer `handle` (tools/mesa/hakios-drm's
@@ -234,6 +242,7 @@ struct mali_buffer {
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
 	bool user;                              /* pages of the client's, wired while the buffer is there (userBuffer) */
 	bool cached;                            /* (metal 310) mapped write-back; the owner flushed what it wrote */
+	uint32_t synced_epoch;                  /* (gl1316) epoch of kMaliSyncWhole that cleaned this BO whole, 0: none */
 };
 
 static IOLock * gMaliLock;
@@ -378,6 +387,7 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fNextBuffer;
 	uint32_t                fSubmits, fFailed, fRequests;
 	uint32_t                fOwner;                 /* its number among the clients, for the queue (hakios.mali.c) */
+	uint32_t                fSyncEpoch;             /* (gl1316) bumped by kMaliSyncNext; starts at 1 */
 	task_t                  fTask;
 	struct mali_buffer * buffer(uint32_t handle);
 	void freeBuffer(struct mali_buffer * b);
@@ -421,6 +431,7 @@ HakiosMaliUserClient::start(IOService * provider)
 	}
 	IOLog("HakiosMali: a client opened the GPU\n");
 	fOwner = (uint32_t) OSIncrementAtomic((SInt32 *) &gMaliClients) + 1;
+	fSyncEpoch = 1;
 	fBuffers = IONewZero(struct mali_buffer, MALI_BUFFERS);
 	return fBuffers != NULL;
 }
@@ -793,6 +804,34 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 	struct mali_buffer * b;
 	uint64_t end;
 
+	/* (gl1316) the Metal frontend's per-commit protocol: a new epoch, then one whole-BO clean per
+	 * cached buffer it is about to use; see kMaliSyncWhole / kMaliSyncNext above. */
+	if (request->flags == kMaliSyncNext) {
+		IOLockLock(gMaliLock);
+		if (++fSyncEpoch == 0) {
+			fSyncEpoch = 1;
+		}
+		IOLockUnlock(gMaliLock);
+		return kIOReturnSuccess;
+	}
+	if (request->flags == kMaliSyncWhole) {
+		IOLockLock(gMaliLock);
+		b = buffer(request->handle);
+		if (b == NULL) {
+			IOLockUnlock(gMaliLock);
+			return kIOReturnNotFound;
+		}
+		if (b->user || b->surface != NULL) {
+			IOLockUnlock(gMaliLock);
+			return kIOReturnBadArgument;
+		}
+		if (gMaliCached || b->cached) {
+			flushBuffer(b);
+			b->synced_epoch = fSyncEpoch;
+		}
+		IOLockUnlock(gMaliLock);
+		return kIOReturnSuccess;
+	}
 	if (request->flags != 0) {
 		return kIOReturnBadArgument;
 	}
@@ -963,72 +1002,17 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * objects, Metal's buffers). Every draw copies its uniform blocks out of this mapping; a
 	 * write-combined read runs at about 25 MB/s, which was 1.78 ms a frame of the draw path's
 	 * pf_fs. Clean every such BO before the job reads it: this client does not flush its own ranges.
-	 * (gl1315 diagnostic, temporary) the time, bytes, distinct BOs and the top BO this clean
-	 * takes, every 2 s. Integer format only: the kernel's vsnprintf has no %f.
+	 * (gl1316) a BO the client cleaned whole in the current epoch (kMaliSyncWhole after kMaliSyncNext:
+	 * the Metal frontend does it once per commit per buffer, which took the 50-odd cleans a frame of
+	 * the same 256 KB buffers down to one each) needs no clean here; everything else is cleaned at
+	 * every submission as before, so a client that does not use the epoch protocol is unchanged.
 	 */
-	{
-		static uint32_t dg_cnt[MALI_BUFFERS];
-		static uint64_t dg_sizes[MALI_BUFFERS];
-		static uint64_t dg_submits, dg_ns, dg_bytes, dg_bos, dg_last;
-		static uint32_t dg_distinct;
-		uint64_t dg_t0 = mach_absolute_time(), dg_t1, dg_used, dg_wall, dg_span;
-		uint32_t dg_n = 0;
-		uint64_t dg_bytes_now = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		struct mali_buffer * b = buffer(handles[i] & ~kMaliSubmitFlags);
 
-		for (uint32_t i = 0; i < count; i++) {
-			uint32_t h = handles[i] & ~kMaliSubmitFlags;
-			struct mali_buffer * b = buffer(h);
-
-			if (b != NULL && (gMaliCached || b->cached)) {
-				dg_bytes_now += b->size;
-				dg_n++;
-				flushBuffer(b);
-				if (h >= 1 && h <= MALI_BUFFERS) {
-					if (dg_cnt[h - 1] == 0) {
-						dg_sizes[h - 1] = b->size;
-						dg_distinct++;
-					}
-					dg_cnt[h - 1]++;
-				}
-			}
-		}
-		dg_t1 = mach_absolute_time();
-		absolutetime_to_nanoseconds(dg_t1 - dg_t0, &dg_used);
-		dg_submits++;
-		dg_ns += dg_used;
-		dg_bytes += dg_bytes_now;
-		dg_bos += dg_n;
-		if (dg_last == 0) {
-			dg_last = dg_t1;
-		}
-		nanoseconds_to_absolutetime((uint64_t) 2 * NSEC_PER_SEC, &dg_span);
-		if (dg_t1 - dg_last >= dg_span) {
-			uint32_t dg_top = 0, k;
-			uint64_t dg_topc = 0;
-			uint64_t dg_permille, dg_per_submit;
-
-			absolutetime_to_nanoseconds(dg_t1 - dg_last, &dg_wall);
-			dg_permille = dg_wall ? dg_ns * 1000 / dg_wall : 0;
-			dg_per_submit = dg_submits ? dg_ns / 1000 / dg_submits : 0;
-			for (k = 0; k < MALI_BUFFERS; k++) {
-				if (dg_cnt[k] != 0) {
-					if (dg_cnt[k] > dg_topc) {
-						dg_topc = dg_cnt[k];
-						dg_top = k + 1;
-					}
-					dg_cnt[k] = 0;
-				}
-			}
-			hakios_say("mali: (gl1315 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us of %llu us (%llu permille), %llu us/submit, distinct %u, top h%u %llu KB x%llu, last count=%u cached=%u\n",
-			    (unsigned long long) dg_submits, (unsigned long long) dg_bos,
-			    (unsigned long long) (dg_bytes >> 10), (unsigned long long) (dg_ns / 1000),
-			    (unsigned long long) (dg_wall / 1000), (unsigned long long) dg_permille,
-			    (unsigned long long) dg_per_submit, dg_distinct, dg_top,
-			    (unsigned long long) (dg_top != 0 ? dg_sizes[dg_top - 1] >> 10 : 0),
-			    (unsigned long long) dg_topc, count, dg_n);
-			dg_submits = dg_ns = dg_bytes = dg_bos = 0;
-			dg_distinct = 0;
-			dg_last = dg_t1;
+		if (b != NULL && (gMaliCached || b->cached) &&
+		    !(b->synced_epoch != 0 && b->synced_epoch == fSyncEpoch)) {
+			flushBuffer(b);
 		}
 	}
 	while ((seq = hakios_mali_enqueue_for(request->jc, request->requirements & PANFROST_JD_REQ_FS, fOwner)) == 0) {

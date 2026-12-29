@@ -112,6 +112,10 @@ int hakios_drm_user_memory(int fd, const void *address, uint64_t size, uint32_t 
 /* Not libdrm's: a range of a buffer's lines cleaned and invalidated by the kernel (HakiosMali's request 0x7a), for such a
  * buffer of the process's own cached pages; -1 with errno ENOSYS where the kernel has no such request */
 int hakios_drm_sync(int fd, uint32_t handle, uint64_t offset, uint64_t size);
+/* (gl1316) the cached-BO epoch protocol: a new epoch for this client, and the whole-BO clean that marks a BO as cleaned
+ * for it (HakiosMali's request 0x7a with flags 2 and 1); -1 with ENOSYS where the kernel has none */
+int hakios_drm_sync_next(int fd);
+int hakios_drm_sync_whole(int fd, uint32_t handle, uint64_t size);
 /* Not libdrm's: 1 if no processor can write the pages at ADDRESS (SIZE bytes) from now on: each is mapped only here, in
  * memory nothing else holds, and read-only for good (its maximum protection); their lines then need cleaning only once */
 int hakios_drm_host_pages_sealed(const void *address, uint64_t size);

@@ -1407,6 +1407,40 @@ hakios_drm_sync(int fd, uint32_t handle, uint64_t offset, uint64_t size)
 }
 
 /*
+ * (gl1316) The per-commit protocol for cached buffer objects (kHakiosMaliSync flags): hakios_drm_sync_next() moves the
+ * client's sync epoch on once per commit; hakios_drm_sync_whole() cleans and invalidates the whole BO and marks it as
+ * cleaned for that epoch, so the kernel's submit() does not clean the same 256 KB buffers at every one of the fifty-odd
+ * job submissions a frame makes. A BO not marked in the current epoch is still cleaned by every submission.
+ */
+int
+hakios_drm_sync_whole(int fd, uint32_t handle, uint64_t size)
+{
+	struct { uint32_t handle, flags; uint64_t offset, size; } request = { handle, 1, 0, size };
+	int error = opened == PANFROST ? call(HAKIOS_MALI_SYNC, &request, sizeof(request)) : ENOSYS;
+
+	(void)fd;
+	if (error != 0) {
+		errno = error;
+		return -1;
+	}
+	return 0;
+}
+
+int
+hakios_drm_sync_next(int fd)
+{
+	struct { uint32_t handle, flags; uint64_t offset, size; } request = { 0, 2, 0, 0 };
+	int error = opened == PANFROST ? call(HAKIOS_MALI_SYNC, &request, sizeof(request)) : ENOSYS;
+
+	(void)fd;
+	if (error != 0) {
+		errno = error;
+		return -1;
+	}
+	return 0;
+}
+
+/*
  * Whether no processor can write the pages at `address` (`size` bytes) from now on, so that their lines, once cleaned, stay
  * clean: every region over them is mapped here only (private, its memory held by nothing else: one reference), and read-only
  * for good (its maximum protection lacks VM_PROT_WRITE, which can only be lowered). A mapping made from one of them (vm_remap,

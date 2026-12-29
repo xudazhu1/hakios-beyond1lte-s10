@@ -1095,6 +1095,9 @@ static struct {
 	int (*finish)(struct rwa_device *, char *, size_t);
 	int (*submit)(struct rwa_device *, char *, size_t);
 	int (*fence_wait)(struct rwa_device *, char *, size_t);
+	/* (gl1316) the commit boundary of the cached-BO epoch protocol (air_metal.h rwa_frame_begin);
+	 * optional: a library without it keeps the old clean-at-every-submission behaviour. */
+	void (*frame_begin)(struct rwa_device *);
 	/* (gl1270, temporary diagnostics) library-side timings for the air perf line */
 	void (*perf_read)(unsigned long long *);
 	/* (gl1256) AIR function constant lookup by name */
@@ -1187,6 +1190,7 @@ mesa_available(void)
 	/* optional: a library without them keeps the old synchronous -commit */
 	*(void **)&mesa.submit = dlsym(mesa.handle, "rwa_submit");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.frame_begin = dlsym(mesa.handle, "rwa_frame_begin");
 	*(void **)&mesa.function_constant_index = dlsym(mesa.handle, "rwa_function_constant_index");
 	if (mesa.device_open == NULL || mesa.compute_create == NULL || mesa.dispatch == NULL ||
 	    mesa.texture_create == NULL || mesa.sampler_create == NULL) {
@@ -7520,6 +7524,11 @@ enum {
 
 	_status = RW_CB_COMMITTED;
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
+	/* (gl1316) a new commit: each of its Metal buffers is cleaned out to memory once, the first
+	 * time a draw of this commit reads it, instead of at every one of the fifty-odd panfrost job
+	 * submissions a frame makes (air_metal.h rwa_frame_begin). */
+	if (mesa.frame_begin != NULL)
+		mesa.frame_begin([dev mesaDevice]);
 	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
 	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
 	 * updates are built on. */
@@ -7671,7 +7680,7 @@ enum {
 			}
 			PERF_RUN_WORK(PERF_WORK_DRAW,
 			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			        "draw %ux%u prim=%u v=%u idx=%u tex=%u %s",
+			        "draw %ux%u prim=%u v=%u idx=%u tex=%u",
 			        (work->colorCount > 0 && work->color[0] != nil &&
 			         [work->color[0] respondsToSelector:@selector(width)]) ?
 			            (unsigned) [work->color[0] width] : 0,
@@ -7680,8 +7689,7 @@ enum {
 			            (unsigned) [work->color[0] height] : 0,
 			        work->primitive, work->vertexCount,
 			        work->indexBuffer != nil ? work->vertexCount : 0,
-			        work->textureCount,
-			        [work->render labelString] != NULL ? [work->render labelString] : "-"));
+			        work->textureCount));
 			rw_trace("commit: draw work done");
 			continue;
 		}

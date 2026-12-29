@@ -61,6 +61,10 @@
 #endif
 #ifdef GALLIUM_PANFROST
 #include "panfrost/drm/panfrost_drm_public.h"
+/* (gl1316) the cached-BO epoch protocol: a buffer's panfrost BO handle (pan_resource/pan_bo) and
+ * the device's fd (pan_screen.h) feed hakios_drm_sync_whole in rwa_buffer_sync_locked below. */
+#include "panfrost/pan_resource.h"
+#include "panfrost/pan_screen.h"
 #endif
 /* for rwa_texture_from_surface: a resource over memory somebody else allocated is a
  * winsys_handle, and the one modifier an IOSurface of this port's kernel can carry is
@@ -528,6 +532,11 @@ struct rwa_device {
     * construction: a buffer joins only when something is encoded into it.
     */
    struct rwa_buffer *encoded;
+
+   /* (gl1316) the commit epoch of the cached-BO clean protocol (rwa_frame_begin), and whether
+    * the screen is panfrost (the only one with the kernel's kHakiosMaliSync). */
+   uint64_t sync_gen;
+   bool panfrost;
 };
 
 /*
@@ -588,7 +597,88 @@ struct rwa_buffer {
    struct rwa_argbuf_encoding *encodings;
    struct rwa_buffer *next_encoded;
    bool listed;
+
+   /* (gl1316) the rwa_device sync_gen this buffer's lines were cleaned for, see rwa_frame_begin */
+   uint64_t sync_gen;
 };
+
+/*
+ * (gl1316) THE CACHED-BO EPOCH PROTOCOL, see air_metal.h rwa_frame_begin and the kernel's
+ * kMaliSyncWhole / kMaliSyncNext. Every rwa_buffer is a panfrost PIPE_BUFFER in cached memory
+ * (gl1310), which the GPU does not see through the processors' caches. Cleaning such a buffer
+ * before every job submission cost 21 us a submission and about 1.05 ms a frame (gl1314/gl1315
+ * diagnostics: 1.07 cached BOs a submission, ~265 KB each, only four or five distinct handles
+ * in two seconds, the top 256 KB BO cleaned 135-3141 times in a window). A Metal commit is the
+ * boundary at which the application's writes must become visible: rwa_frame_begin advances
+ * the epoch once per commit, and the first draw or dispatch of a commit that reads a buffer
+ * has it cleaned whole once (hakios_drm_sync_whole -> the kernel marks the BO as cleaned for
+ * the current epoch, so submit() skips its own clean until the next epoch). A buffer not
+ * reached here is simply cleaned at each submission as before: slower, never stale.
+ *
+ * Takes device->lock, which every caller holds (RWA_LOCK, or rwa_submit's own lock).
+ */
+static void
+rwa_buffer_sync_locked(struct rwa_buffer *buffer)
+{
+   if (buffer == NULL || buffer->device == NULL)
+      return;
+   if (buffer->sync_gen == buffer->device->sync_gen)
+      return;
+   buffer->sync_gen = buffer->device->sync_gen;
+#ifdef GALLIUM_PANFROST
+   if (buffer->device->panfrost && buffer->res != NULL) {
+      struct panfrost_bo *bo = pan_resource(buffer->res)->bo;
+
+      if (bo != NULL) {
+         struct panfrost_device *dev = pan_device(buffer->device->screen);
+
+         (void) hakios_drm_sync_whole(0, (uint32_t) panfrost_bo_handle(bo),
+                                      (uint64_t) buffer->size);
+      }
+   }
+#endif
+   for (struct rwa_argbuf_encoding *e = buffer->encodings; e != NULL; e = e->next) {
+      for (unsigned i = 0; i < e->slots; i++) {
+         if (e->slot[i].set && !e->slot[i].destroyed &&
+             e->slot[i].kind == RWA_ARGBUF_BUFFER)
+            rwa_buffer_sync_locked(e->slot[i].buffer);
+      }
+   }
+}
+
+static void
+rwa_bindings_sync_locked(const struct rwa_bindings *bindings,
+                         const struct rwa_buffer_bind *table, unsigned table_count)
+{
+   if (bindings != NULL) {
+      for (unsigned i = 0; i < bindings->buffer_count; i++)
+         rwa_buffer_sync_locked(bindings->buffers[i]);
+   }
+   for (unsigned i = 0; i < table_count; i++)
+      rwa_buffer_sync_locked(table[i].buffer);
+}
+
+static void
+rwa_sync_epoch_advance_locked(struct rwa_device *device)
+{
+#ifdef GALLIUM_PANFROST
+   if (device->panfrost && device->screen != NULL)
+      (void) hakios_drm_sync_next(0);
+#else
+   (void) device;
+#endif
+   if (++device->sync_gen == 0)
+      device->sync_gen = 1;
+}
+
+void
+rwa_frame_begin(struct rwa_device *device)
+{
+   if (device == NULL)
+      return;
+   RWA_LOCK(device);
+   rwa_sync_epoch_advance_locked(device);
+}
 
 /* A texture, with the shape Metal asked for kept as it was given rather than as it was
  * translated: every sentence this file writes about a texture has to be one a Metal
@@ -877,6 +967,7 @@ rwa_device_open(char *why, size_t why_size)
       say(why, why_size, "out of memory making a device");
       return NULL;
    }
+   device->sync_gen = 1;      /* (gl1316) 0 means "never cleaned"; the first commit is epoch 2 */
    {
       pthread_mutexattr_t attr;
 
@@ -975,7 +1066,8 @@ rwa_device_open(char *why, size_t why_size)
       }
 
       device->screen = drivers[i].create(fd, NULL, &config);
-      device->ubo_base = !strcmp(drivers[i].name, "panfrost") ? 1 : 0;
+      device->panfrost = !strcmp(drivers[i].name, "panfrost");
+      device->ubo_base = device->panfrost ? 1 : 0;
       if (!device->screen) {
          say(why, why_size, "the kernel's %s opened but %s made no screen for it, so "
                             "this GPU is present and unusable", drivers[i].service,
@@ -1161,6 +1253,9 @@ rwa_device_flush(struct rwa_device *device)
    /* no fence asked for: this submits what the driver has batched and returns, which is all a caller that
     * is about to hand the surface to the display needs. */
    device->pipe->flush(device->pipe, NULL, 0);
+   /* (gl1316) what was submitted is done with the buffers cleaned for this epoch: the next work
+    * must clean them again (kMaliSyncNext), unless the plug-in's rwa_frame_begin already did. */
+   rwa_sync_epoch_advance_locked(device);
 }
 
 const char *
@@ -5378,6 +5473,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       .block = { group_size[0], group_size[1], group_size[2] },
       .grid = { groups[0], groups[1], groups[2] },
    };
+   /* (gl1316) the buffers this dispatch reads and writes, cleaned once for this commit */
+   rwa_bindings_sync_locked(bindings, table, table_count);
    pipe->launch_grid(pipe, &grid);
 
    /* Waited for here, and not left to rwa_finish, because this is the call that can
@@ -5394,10 +5491,15 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
 int
 rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 {
+   int rc;
+
    RWA_LOCK(device);
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
-   return finish_or_say_why(device, false, "work", why, why_size);
+   rc = finish_or_say_why(device, false, "work", why, why_size);
+   /* (gl1316) a new epoch: the next work cleans its buffers once (rwa_buffer_sync_locked) */
+   rwa_sync_epoch_advance_locked(device);
+   return rc;
 }
 
 int
@@ -5411,6 +5513,8 @@ rwa_submit(struct rwa_device *device, char *why, size_t why_size)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    device->pending_fence = fence;
    rwa_trace("submit: fence %p", (void *) fence);
+   /* (gl1316) the next work must clean its buffers again, in a new epoch */
+   rwa_sync_epoch_advance_locked(device);
    pthread_mutex_unlock(&device->lock);
    (void) why;
    (void) why_size;
@@ -9493,6 +9597,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          if (!keep)
             hide_big = true;
       }
+      /* (gl1316) every buffer this draw reads, cleaned once for this commit (rwa_frame_begin):
+       * vertex/fragment bindings (and their argument-buffer tables, whose encoded buffers come
+       * along recursively), the vertex streams and the index buffer. The kernel's submit() then
+       * skips these BOs for the rest of the epoch instead of cleaning them 50-odd times a frame. */
+      rwa_bindings_sync_locked(&draw->vertex, draw->vertex_buffer_table,
+                               draw->vertex_buffer_table_count);
+      rwa_bindings_sync_locked(&draw->fragment, draw->fragment_buffer_table,
+                               draw->fragment_buffer_table_count);
+      for (unsigned s = 0; s < draw->vertex_stream_count; s++)
+         rwa_buffer_sync_locked(draw->vertex_streams[s].buffer);
+      rwa_buffer_sync_locked(draw->index_buffer);
       if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_pre);
       rwa_trace("draw: draw_vbo %s %ux%u prim %u verts %u %s", fname, w, h, (unsigned) prim,

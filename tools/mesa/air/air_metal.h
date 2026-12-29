@@ -87,6 +87,12 @@ void *rwa_buffer_map(struct rwa_buffer *buffer);
 size_t rwa_buffer_size(struct rwa_buffer *buffer);
 void rwa_buffer_destroy(struct rwa_buffer *buffer);
 
+/* (gl1316) One Metal command buffer is one commit: begin it here. Each buffer's lines are then
+ * cleaned out to memory once, the first time a draw or dispatch of this commit reads it, instead
+ * of at every one of the many job submissions a frame makes. Call once per commit, before its work
+ * runs; optional, an older library simply has no such symbol. */
+void rwa_frame_begin(struct rwa_device *device);
+
 /*
  * AIR in, a compiled pipeline out.
  *
