@@ -1546,7 +1546,7 @@ step_serve(void)
 {
 	say("mali: 9: HakiosMali started: programs can draw with the GPU (Mesa's panfrost; drivers/gpu/mali/hakios.mali.cpp)\n");
 	if (mali_irq_start()) {
-		say("mali: 9: a job's end on the interrupt (GIC INTID %u); 200 us of polling first\n", MALI_JOB_INTID);
+		say("mali: 9: a job's end on the interrupt (GIC INTID %u)\n", MALI_JOB_INTID);
 	} else {
 		say("mali: 9: no job interrupt (GIC INTID %u); jobs wait by polling\n", MALI_JOB_INTID);
 	}
@@ -1600,8 +1600,9 @@ static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
  * gic_v3_spi_attach() (osfmk/arm64/gic_v3_irq.c). The handler runs in interrupt context: it masks the job
  * interrupt (the line stays up until its raw bits are cleared, so masking quiets it) and wakes the waiter.
  * Before a job the submit arms JOB_INT_MASK for the slot's done/fail bits; after it masks them again.
- * Jobs shorter than the first 200 us still finish in the polling loop; longer ones sleep until the line.
- * If the line cannot be attached the wait stays the old 50 us polling.
+ * (gl1304) With the line attached the waiter sleeps on it at once, without the 20 x 10 us polling first: the
+ * worker need not spin 200 us per job (gl1303's diag had 12.4% of jobs actually asleep). If the line cannot
+ * be attached the wait stays the old 50 us polling.
  */
 static bool mali_irq_on;
 static uint64_t mali_irq_lines, mali_wait_irqs;        /* (gl1303 diagnostic) */
@@ -1640,7 +1641,7 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
 	uint64_t deadline;
 
-	for (int i = 0; i < 20; i++) {
+	for (int i = 0; i < 20 && !mali_irq_on; i++) {
 		if (job_bits(rd(mali, at), mask, want)) {
 			return true;
 		}
@@ -1654,7 +1655,7 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 		if (mali_irq_on) {
 			uint64_t nap;
 
-			/* asleep until the job's line; 2 ms at most, so a lost interrupt costs that and not the job */
+			/* (gl1304) asleep until the job's line at once; 2 ms at most, so a lost interrupt costs that and not the job */
 			clock_interval_to_deadline(2, NSEC_PER_MSEC, &nap);
 			(void)assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, nap);
 			if (job_bits(rd(mali, at), mask, want)) {
@@ -2406,7 +2407,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
 		mali_queue_count--;
 		mali_done_seq = seq;
-		report = (mali_done_seq & 0x1fffu) == 0;        /* (gl1303 diagnostic) */
+		report = (mali_done_seq & 0x1fffu) == 0;        /* (gl1304 diagnostic) */
 		sec_jobs++;
 		sec_busy += ended - job_began;
 		sec_queued += job_began - queued;
@@ -2415,7 +2416,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
 		gov_window(ended, ended - job_began);
 		if (report) {
-			say("mali: (gl1303 diag) jobs %llu, irq lines %llu, waits on the line %llu, %s\n",
+			say("mali: (gl1304 diag) jobs %llu, irq lines %llu, waits on the line %llu, %s\n",
 			    (unsigned long long) seq,
 			    (unsigned long long) __atomic_load_n(&mali_irq_lines, __ATOMIC_RELAXED),
 			    (unsigned long long) __atomic_load_n(&mali_wait_irqs, __ATOMIC_RELAXED),
