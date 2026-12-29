@@ -5824,37 +5824,22 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
             unsigned *max_out)
 {
    unsigned min = UINT32_MAX, max = 0;
-   uint8_t buf[4096];
-   unsigned chunk = sizeof(buf) / index_size;
-   unsigned done = 0;
 
-   if (chunk == 0)
-      chunk = 1;
-   /* (gl1122) The buffer is usually Write-Combined (gMaliCached=0): copy a chunk
-    * to cached stack memory with memcpy before scanning, instead of doing small
-    * 16/32-bit loads straight from WC memory.
-    */
-   while (done < count) {
-      unsigned n = MIN2(count - done, chunk);
-
-      memcpy(buf, indices + (size_t) done * index_size, (size_t) n * index_size);
-      for (unsigned i = 0; i < n; i++) {
-         unsigned v;
-         if (index_size == 2) {
-            uint16_t u;
-            memcpy(&u, buf + (size_t) i * 2, sizeof(u));
-            v = u;
-         } else {
-            uint32_t u;
-            memcpy(&u, buf + (size_t) i * 4, sizeof(u));
-            v = u;
-         }
-         if (v < min)
-            min = v;
-         if (v > max)
-            max = v;
+   /* (gl1327) Metal buffers are cached (gl1310); scan directly without 4 KB stack memcpy. */
+   if (index_size == 2) {
+      const uint16_t *p = (const uint16_t *)indices;
+      for (unsigned i = 0; i < count; i++) {
+         unsigned v = p[i];
+         if (v < min) min = v;
+         if (v > max) max = v;
       }
-      done += n;
+   } else {
+      const uint32_t *p = (const uint32_t *)indices;
+      for (unsigned i = 0; i < count; i++) {
+         unsigned v = p[i];
+         if (v < min) min = v;
+         if (v > max) max = v;
+      }
    }
    *min_out = min;
    *max_out = max;
@@ -8755,14 +8740,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned w = 0, h = 0;
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
-      char what[48];
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
          return -1;
       }
-      snprintf(what, sizeof(what), "colour attachment %u", i);
-      if (!attachment_shape_fits(t, samples, what, why, why_size))
-         return -1;
+      /* (gl1327) Avoid per-draw snprintf("colour attachment %u") on the hot path. */
+      if (t->shape.type != 2 || t->layers != 1 ||
+          (t->shape.sample_count ? t->shape.sample_count : 1) != samples) {
+         char what[48];
+         snprintf(what, sizeof(what), "colour attachment %u", i);
+         if (!attachment_shape_fits(t, samples, what, why, why_size))
+            return -1;
+      }
       if (!(t->res->bind & PIPE_BIND_RENDER_TARGET)) {
          say(why, why_size, "colour attachment %u (%s) was made without "
                             "MTLTextureUsageRenderTarget", i, t->format_name);

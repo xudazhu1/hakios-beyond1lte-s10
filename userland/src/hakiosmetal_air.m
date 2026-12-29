@@ -8148,20 +8148,17 @@ done:
 				 [work->render labelString] != NULL ? [work->render labelString] : "-");
 		return YES;
 	}
-	struct rwa_texture *color[8] = { NULL };
-	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS] = { NULL };
-	struct rwa_vertex_stream vertex_streams[RW_MAX_BUFFERS] = { { NULL, 0 } };
-	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS] = { NULL };
-	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS] = { NULL };
-	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS] = { NULL };
-	struct rwa_texture *vertex_textures[RW_MAX_BUFFERS] = { NULL };
-	struct rwa_sampler *vertex_samplers[RW_MAX_BUFFERS] = { NULL };
-	/* and Metal's own table for each stage: the same entries as the arrays above with
-	 * the OFFSET beside each, which rwa_bindings has nowhere to put. One array for
-	 * both of the things an offset means -- which encoding of an argument buffer, and
-	 * which block of a buffer argument -- because Metal has one call behind both. */
-	struct rwa_buffer_bind vertex_table[RW_MAX_BUFFERS] = { { NULL, 0 } };
-	struct rwa_buffer_bind fragment_table[RW_MAX_BUFFERS] = { { NULL, 0 } };
+	/* (gl1327) Avoid zeroing ~3 KB of stack arrays per draw; populate only active [0..count) slots. */
+	struct rwa_texture *color[8];
+	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS];
+	struct rwa_vertex_stream vertex_streams[RW_MAX_BUFFERS];
+	struct rwa_buffer *fragment_buffers[RW_MAX_BUFFERS];
+	struct rwa_texture *fragment_textures[RW_MAX_BUFFERS];
+	struct rwa_sampler *fragment_samplers[RW_MAX_BUFFERS];
+	struct rwa_texture *vertex_textures[RW_MAX_BUFFERS];
+	struct rwa_sampler *vertex_samplers[RW_MAX_BUFFERS];
+	struct rwa_buffer_bind vertex_table[RW_MAX_BUFFERS];
+	struct rwa_buffer_bind fragment_table[RW_MAX_BUFFERS];
 
 	if (mesa.render_draw == NULL) {
 		snprintf(why, size, "this compiler library can compute but not yet draw");
@@ -8169,39 +8166,33 @@ done:
 		return NO;
 	}
 	for (unsigned i = 0; i < work->colorCount; i++) {
-		color[i] = [work->color[i] mesaTexture];
+		id ct = work->color[i];
+		color[i] = ct != nil ? [ct mesaTexture] : NULL;
 	}
-	/*
-	 * Metal's one vertex buffer table, split in two by the pipeline's own mask: an index
-	 * the vertex descriptor fetches attributes from is a STREAM, with its offset, and
-	 * every other index is a [[buffer(n)]] ARGUMENT of the vertex stage. The library
-	 * refuses a descriptor that claims an index the module also reads as a buffer
-	 * (air_metal.h), so the two sets cannot overlap and this split cannot drop a
-	 * binding.
-	 *
-	 * The offset is honoured on the stream side and still unimplemented on the argument
-	 * side, and that asymmetry is said out loud rather than left in a comment: the
-	 * library takes a stream's offset as Metal's own `offset:` and rwa_bindings has
-	 * nowhere to put one.
-	 */
 	unsigned stream_mask = [work->render vertexStreamMask];
+	unsigned stream_count = [work->render vertexStreamCount];
 
+	if (stream_count > RW_MAX_BUFFERS) {
+		snprintf(why, size, "this pipeline fetches from %u vertex stream slots and "
+				    "this driver's table holds %u", stream_count, RW_MAX_BUFFERS);
+		[self failWith:why];
+		return NO;
+	}
 	for (unsigned i = 0; i < work->vertexBufferCount; i++) {
-		/* Metal's own offset, for whichever of the other two things index i is: an
-		 * argument buffer (which encoding to read) or a buffer argument (which
-		 * block). The library takes it from here and judges it there, where the
-		 * shader's own address space is in hand; a stream's offset is the stream
-		 * array's below and an index is never both. */
-		[work->vertexBuffers[i] hakiosSyncExternalBytes];
-		if (!(stream_mask & (1u << i))) {
-			vertex_table[i].buffer = [work->vertexBuffers[i] mesaBuffer];
-			vertex_table[i].offset = work->vertexBufferOffsets[i];
+		id vb = work->vertexBuffers[i];
+		struct rwa_buffer *mb = NULL;
+
+		if (vb != nil) {
+			[vb hakiosSyncExternalBytes];
+			mb = [vb mesaBuffer];
 		}
 		if (i < RWA_MAX_VERTEX_BUFFERS && (stream_mask & (1u << i))) {
-			vertex_streams[i].buffer = [work->vertexBuffers[i] mesaBuffer];
+			vertex_streams[i].buffer = mb;
 			vertex_streams[i].offset = work->vertexBufferOffsets[i];
-			if (work->vertexBuffers[i] != nil &&
-			    vertex_streams[i].buffer == NULL) {
+			vertex_table[i].buffer = NULL;
+			vertex_table[i].offset = 0;
+			vertex_buffers[i] = NULL;
+			if (vb != nil && mb == NULL) {
 				snprintf(why, size, "the buffer bound as vertex stream %u did "
 						    "not come from the compiler library, so "
 						    "there is nothing to fetch vertices out "
@@ -8211,21 +8202,30 @@ done:
 			}
 			continue;
 		}
-		vertex_buffers[i] = [work->vertexBuffers[i] mesaBuffer];
+		vertex_table[i].buffer = mb;
+		vertex_table[i].offset = work->vertexBufferOffsets[i];
+		vertex_buffers[i] = mb;
+		if (i < stream_count) {
+			vertex_streams[i].buffer = NULL;
+			vertex_streams[i].offset = 0;
+		}
 	}
-	if ([work->render vertexStreamCount] > RW_MAX_BUFFERS) {
-		snprintf(why, size, "this pipeline fetches from %u vertex stream slots and "
-				    "this driver's table holds %u", [work->render
-				    vertexStreamCount], RW_MAX_BUFFERS);
-		[self failWith:why];
-		return NO;
+	for (unsigned i = work->vertexBufferCount; i < stream_count; i++) {
+		vertex_streams[i].buffer = NULL;
+		vertex_streams[i].offset = 0;
 	}
 	for (unsigned i = 0; i < work->count; i++) {
-		[work->buffers[i] hakiosSyncExternalBytes];
-		fragment_buffers[i] = [work->buffers[i] mesaBuffer];
-		fragment_table[i].buffer = fragment_buffers[i];
+		id fb = work->buffers[i];
+		struct rwa_buffer *mb = NULL;
+
+		if (fb != nil) {
+			[fb hakiosSyncExternalBytes];
+			mb = [fb mesaBuffer];
+		}
+		fragment_buffers[i] = mb;
+		fragment_table[i].buffer = mb;
 		fragment_table[i].offset = work->bufferOffsets[i];
-		if (work->buffers[i] != nil && fragment_buffers[i] == NULL) {
+		if (fb != nil && mb == NULL) {
 			snprintf(why, size, "the buffer bound at fragment buffer index %u did "
 					    "not come from the compiler library, so there is "
 					    "nothing to bind", i);
@@ -8234,20 +8234,32 @@ done:
 		}
 	}
 	for (unsigned i = 0; i < work->textureCount; i++) {
-		[work->textures[i] hakiosRefreshYUVIfNeeded];
-		fragment_textures[i] = [work->textures[i] mesaTexture];
+		id ft = work->textures[i];
+
+		if (ft != nil) {
+			[ft hakiosRefreshYUVIfNeeded];
+			fragment_textures[i] = [ft mesaTexture];
+		} else {
+			fragment_textures[i] = NULL;
+		}
 	}
 	for (unsigned i = 0; i < work->samplerCount; i++) {
-		fragment_samplers[i] = [work->samplers[i] mesaSampler];
+		id fs = work->samplers[i];
+		fragment_samplers[i] = fs != nil ? [fs mesaSampler] : NULL;
 	}
-	/* (gl1260) the vertex stage's textures and samplers (GlyphWithNormalHalo samples
-	 * floatBufferTexture in its vertex shader) */
 	for (unsigned i = 0; i < work->vertexTextureCount; i++) {
-		[work->vertexTextures[i] hakiosRefreshYUVIfNeeded];
-		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
+		id vt = work->vertexTextures[i];
+
+		if (vt != nil) {
+			[vt hakiosRefreshYUVIfNeeded];
+			vertex_textures[i] = [vt mesaTexture];
+		} else {
+			vertex_textures[i] = NULL;
+		}
 	}
 	for (unsigned i = 0; i < work->vertexSamplerCount; i++) {
-		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
+		id vs = work->vertexSamplers[i];
+		vertex_samplers[i] = vs != nil ? [vs mesaSampler] : NULL;
 	}
 	struct rwa_draw draw = {
 		.color = color,
@@ -8277,7 +8289,7 @@ done:
 		 * Metal's own offsets; the count is what the library needs covered, which
 		 * is the highest index the pipeline fetches from plus one. */
 		.vertex_streams = vertex_streams,
-		.vertex_stream_count = [work->render vertexStreamCount],
+		.vertex_stream_count = stream_count,
 		.fragment = {
 			.buffers = fragment_buffers, .buffer_count = work->count,
 			.textures = fragment_textures, .texture_count = work->textureCount,
