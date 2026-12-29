@@ -277,9 +277,9 @@ static const uint32_t mid_dt[] = {
 	2314000, 2210000, 2106000, 2002000, 1898000, 1794000, 1690000, 1586000, 1508000, 1404000, 1222000, 1066000,
 	962000, 845000, 754000, 650000, 507000,
 };
-/* Exynos M4 (cpucl2), from the S10's exynos9820.dtsi cpucl2_opp_table (520..2530 MHz enabled) */
+/* Exynos M4 (cpucl2), from the S10's exynos9820.dtsi cpucl2_opp_table (gl1352: include 2600/2730 MHz top bins if APM exposes them) */
 static const uint32_t big_dt[] = {
-	2530000, 2470000, 2340000, 2236000, 2080000, 1976000, 1820000, 1664000, 1560000, 1456000, 1378000, 1248000,
+	2730000, 2600000, 2530000, 2470000, 2340000, 2236000, 2080000, 1976000, 1820000, 1664000, 1560000, 1456000, 1378000, 1248000,
 	1144000, 1040000, 936000, 819000, 728000, 624000, 520000,
 };
 
@@ -2043,9 +2043,9 @@ cluster_setup(struct cluster *c, uint32_t asked_max, uint32_t asked_min, uint32_
 bool
 hakios_exynos_cpufreq_gov_start(void)
 {
-	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2530000, big_min = 0;
-	/* (gl1329) S10 M4 (2530 MHz) / A75 (2314 MHz) boost floors: avoid dropping to 1378/1404 MHz between 60fps frames. */
-	uint32_t touch_big = 2236000, touch_lit = 1690000, frame_big = 1976000, frame_lit = 1690000;
+	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2730000, big_min = 0;
+	/* (gl1352) S10 M4 (up to 2730 MHz) / A75 (2314 MHz) boost floors: keep M4 at 2530..2730 MHz while scrolling. */
+	uint32_t touch_big = 2730000, touch_lit = 1690000, frame_big = 2530000, frame_lit = 1690000;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
@@ -2127,7 +2127,7 @@ hakios_exynos_cpufreq_gov_start(void)
 		                        .control_mc = 83000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
-		                        .control_mc = 83000, .dt_min = 520000, .dt_max = 2530000, .dt_levels = big_dt,
+		                        .control_mc = 83000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
 		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	clusters[2] = (struct cluster){ .name = "mid", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 0,
 		                        .control_mc = 83000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
@@ -2173,7 +2173,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	cluster_setup(&clusters[0], lit_max, lit_min, 1794000, 1053000);
 	/* (with OCP: up to the busy-count limits above, or cpufreq_gov_big_oc's) */
 	cluster_setup(&clusters[1], big_max, big_min,
-	    !ocp_on ? 2530000 : big_oc != 0 ? big_oc : MAX(big_single, MAX(big_dual, big_quad)), 650000);
+	    !ocp_on ? 2730000 : big_oc != 0 ? big_oc : MAX(big_single, MAX(big_dual, big_quad)), 650000);
 	cluster_setup(&clusters[2], mid_max, mid_min, 2314000, 650000);
 	if (big_oc != 0 && clusters[1].levels[level_at_most(&clusters[1], big_oc)] != big_oc) {
 		big_oc = clusters[1].levels[level_at_most(&clusters[1], big_oc)];
