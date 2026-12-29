@@ -2040,8 +2040,12 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    if (depth_stencil)
       write = false;
 
+   /* (gl1326) Only set PIPE_BIND_SHADER_IMAGE when MTLTextureUsageShaderWrite was explicitly
+    * requested; usage == 0 ("unknown") still permits shader writes via texture->shader_write
+    * (and Panfrost's panfrost_set_shader_images() converts AFBC on demand if ever bound as an
+    * image), without disqualifying ordinary textures from AFBC and U-interleaved tiling. */
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
-                   (write ? PIPE_BIND_SHADER_IMAGE : 0) |
+                   ((write && (shape->usage & RWA_USAGE_SHADER_WRITE)) ? PIPE_BIND_SHADER_IMAGE : 0) |
                    ((shape->usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !shape->usage)
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
