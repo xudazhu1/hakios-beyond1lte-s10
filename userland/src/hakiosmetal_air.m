@@ -97,6 +97,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "hakios.drawable.h"
 #include <stdarg.h>
@@ -2767,6 +2770,70 @@ rwa_yuv_import_note(void *s, unsigned p, uint32_t fourcc, unsigned orig_fmt,
  * (R = Y, G = B = 0).  420f uses BT.601 full range (what CA's ycbcr_matrix0
  * uses), 420v BT.601 video range.
  */
+#if defined(__aarch64__)
+static inline void
+yuv420_neon_store_row(const unsigned char *yrow, unsigned char *out,
+		      int16x8_t dr_lo, int16x8_t dr_hi,
+		      int16x8_t dg_lo, int16x8_t dg_hi,
+		      int16x8_t db_lo, int16x8_t db_hi,
+		      uint8x16_t alpha, int video_range)
+{
+	uint8x16_t yv = vld1q_u8(yrow);
+	int16x8_t y_lo, y_hi;
+
+	if (video_range) {
+		uint8x8_t v75 = vdup_n_u8(75);
+		yv = vqsubq_u8(yv, vdupq_n_u8(16));
+		y_lo = vreinterpretq_s16_u16(vmull_u8(vget_low_u8(yv), v75));
+		y_hi = vreinterpretq_s16_u16(vmull_u8(vget_high_u8(yv), v75));
+	} else {
+		y_lo = vreinterpretq_s16_u16(vshll_n_u8(vget_low_u8(yv), 6));
+		y_hi = vreinterpretq_s16_u16(vshll_n_u8(vget_high_u8(yv), 6));
+	}
+	uint8x16x4_t bgra;
+	bgra.val[0] = vcombine_u8(vqrshrun_n_s16(vqaddq_s16(y_lo, db_lo), 6),
+				  vqrshrun_n_s16(vqaddq_s16(y_hi, db_hi), 6));
+	bgra.val[1] = vcombine_u8(vqrshrun_n_s16(vqaddq_s16(y_lo, dg_lo), 6),
+				  vqrshrun_n_s16(vqaddq_s16(y_hi, dg_hi), 6));
+	bgra.val[2] = vcombine_u8(vqrshrun_n_s16(vqaddq_s16(y_lo, dr_lo), 6),
+				  vqrshrun_n_s16(vqaddq_s16(y_hi, dr_hi), 6));
+	bgra.val[3] = alpha;
+	vst4q_u8(out, bgra);
+}
+#endif
+
+static void
+yuv420_scalar_tail(const unsigned char *yrow, const unsigned char *crow,
+		   unsigned char *out, unsigned x0, unsigned w, unsigned cw,
+		   int video_range)
+{
+	for (unsigned x = x0; x < w; x++) {
+		unsigned cx = x >> 1;
+		int yy = yrow[x];
+		int cb, crv, r, g, b;
+
+		if (cx >= cw)
+			cx = cw - 1;
+		cb = crow[cx * 2] - 128;
+		crv = crow[cx * 2 + 1] - 128;
+		if (video_range) {
+			int c = 298 * (yy - 16) + 128;
+
+			r = (c + 409 * crv) >> 8;
+			g = (c - 100 * cb - 208 * crv) >> 8;
+			b = (c + 516 * cb) >> 8;
+		} else {
+			r = yy + ((359 * crv + 128) >> 8);
+			g = yy - ((88 * cb + 183 * crv) >> 8);
+			b = yy + ((454 * cb + 128) >> 8);
+		}
+		out[x * 4 + 0] = (unsigned char) (b < 0 ? 0 : b > 255 ? 255 : b);
+		out[x * 4 + 1] = (unsigned char) (g < 0 ? 0 : g > 255 ? 255 : g);
+		out[x * 4 + 2] = (unsigned char) (r < 0 ? 0 : r > 255 ? 255 : r);
+		out[x * 4 + 3] = 255;
+	}
+}
+
 static int
 rwa_yuv420_upload_to_texture(struct rwa_texture *tex, void *s,
 			     unsigned w, unsigned h, int video_range,
@@ -2778,11 +2845,16 @@ rwa_yuv420_upload_to_texture(struct rwa_texture *tex, void *s,
 	static size_t (*h_of_plane)(void *, size_t);
 	static int (*lock_fn)(void *, uint32_t, uint32_t *);
 	static int (*unlock_fn)(void *, uint32_t, uint32_t *);
+	/* (gl1335) Reuse scratch BGRA staging buffer across calls to avoid per-frame multi-MB mmap/page-fault overhead. */
+	static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
+	static unsigned char *scratch_buf = NULL;
+	static size_t scratch_cap = 0;
 	const unsigned char *yp, *cp;
 	size_t yr, cr;
-	unsigned cw, ch, x, y;
-	unsigned char *buf;
-	size_t outrow;
+	unsigned cw, ch, y;
+	unsigned char *buf = NULL;
+	int use_scratch = 0;
+	size_t outrow, need;
 	unsigned origin[3] = { 0, 0, 0 };
 	unsigned size[3];
 	uint32_t seed = 0;
@@ -2825,56 +2897,104 @@ rwa_yuv420_upload_to_texture(struct rwa_texture *tex, void *s,
 		return -1;
 	}
 	outrow = (size_t) w * 4;
-	buf = (unsigned char *) malloc(outrow * h);
-	if (buf == NULL) {
-		if (locked && unlock_fn != NULL)
-			unlock_fn(s, 1u, NULL);
-		if (why != NULL && why_size > 0)
-			snprintf(why, why_size, "yuv420: out of memory for %ux%u BGRA", w, h);
-		return -1;
-	}
-	for (y = 0; y < h; y++) {
-		const unsigned char *yrow = yp + (size_t) y * yr;
-		unsigned cy = y / 2;
-		const unsigned char *crow;
-		unsigned char *out = buf + (size_t) y * outrow;
-
-		if (cy >= ch)
-			cy = ch - 1;
-		crow = cp + (size_t) cy * cr;
-		for (x = 0; x < w; x++) {
-			unsigned cx = x / 2;
-			int yy = yrow[x];
-			int cb, crv, r, g, b;
-
-			if (cx >= cw)
-				cx = cw - 1;
-			cb = crow[cx * 2] - 128;
-			crv = crow[cx * 2 + 1] - 128;
-			if (video_range) {
-				int c = 298 * (yy - 16) + 128;
-
-				r = (c + 409 * crv) >> 8;
-				g = (c - 100 * cb - 208 * crv) >> 8;
-				b = (c + 516 * cb) >> 8;
-			} else {
-				r = yy + ((359 * crv + 128) >> 8);
-				g = yy - ((88 * cb + 183 * crv) >> 8);
-				b = yy + ((454 * cb + 128) >> 8);
+	need = outrow * h;
+	if (need <= 32u * 1024u * 1024u) {
+		pthread_mutex_lock(&scratch_lock);
+		if (need > scratch_cap) {
+			unsigned char *nb = (unsigned char *) realloc(scratch_buf, need);
+			if (nb != NULL) {
+				scratch_buf = nb;
+				scratch_cap = need;
 			}
-			out[x * 4 + 0] = (unsigned char) (b < 0 ? 0 : b > 255 ? 255 : b);
-			out[x * 4 + 1] = (unsigned char) (g < 0 ? 0 : g > 255 ? 255 : g);
-			out[x * 4 + 2] = (unsigned char) (r < 0 ? 0 : r > 255 ? 255 : r);
-			out[x * 4 + 3] = 255;
+		}
+		if (need <= scratch_cap && scratch_buf != NULL) {
+			buf = scratch_buf;
+			use_scratch = 1;
+		} else {
+			pthread_mutex_unlock(&scratch_lock);
 		}
 	}
+	if (!use_scratch) {
+		buf = (unsigned char *) malloc(need);
+		if (buf == NULL) {
+			if (locked && unlock_fn != NULL)
+				unlock_fn(s, 1u, NULL);
+			if (why != NULL && why_size > 0)
+				snprintf(why, why_size, "yuv420: out of memory for %ux%u BGRA", w, h);
+			return -1;
+		}
+	}
+#if defined(__aarch64__)
+	{
+		unsigned simd_w = (w & ~15u);
+		if (simd_w > (cw & ~7u) * 2u)
+			simd_w = (cw & ~7u) * 2u;
+		uint8x8_t v128 = vdup_n_u8(128);
+		uint8x16_t alpha = vdupq_n_u8(255);
+		int16_t c_cr_r = video_range ? 102 : 90;
+		int16_t c_cb_g = video_range ? -25 : -22;
+		int16_t c_cr_g = video_range ? 52 : 46;
+		int16_t c_cb_b = video_range ? 129 : 114;
+
+		for (y = 0; y < h;) {
+			unsigned cy = y >> 1;
+			if (cy >= ch)
+				cy = ch - 1;
+			const unsigned char *crow = cp + (size_t) cy * cr;
+			const unsigned char *yrow0 = yp + (size_t) y * yr;
+			unsigned char *out0 = buf + (size_t) y * outrow;
+			int pair = (y + 1 < h) && (((y + 1) >> 1) == cy);
+			const unsigned char *yrow1 = pair ? (yrow0 + yr) : NULL;
+			unsigned char *out1 = pair ? (out0 + outrow) : NULL;
+
+			for (unsigned x = 0; x < simd_w; x += 16) {
+				uint8x8x2_t uv = vld2_u8(crow + x);
+				int16x8_t cb16 = vmovl_s8(vreinterpret_s8_u8(vsub_u8(uv.val[0], v128)));
+				int16x8_t cr16 = vmovl_s8(vreinterpret_s8_u8(vsub_u8(uv.val[1], v128)));
+				int16x8_t dr = vmulq_n_s16(cr16, c_cr_r);
+				int16x8_t dg = vmlsq_n_s16(vmulq_n_s16(cb16, c_cb_g), cr16, c_cr_g);
+				int16x8_t db = vmulq_n_s16(cb16, c_cb_b);
+				int16x8_t dr_lo = vzip1q_s16(dr, dr), dr_hi = vzip2q_s16(dr, dr);
+				int16x8_t dg_lo = vzip1q_s16(dg, dg), dg_hi = vzip2q_s16(dg, dg);
+				int16x8_t db_lo = vzip1q_s16(db, db), db_hi = vzip2q_s16(db, db);
+
+				yuv420_neon_store_row(yrow0 + x, out0 + (size_t) x * 4,
+						      dr_lo, dr_hi, dg_lo, dg_hi, db_lo, db_hi,
+						      alpha, video_range);
+				if (pair) {
+					yuv420_neon_store_row(yrow1 + x, out1 + (size_t) x * 4,
+							      dr_lo, dr_hi, dg_lo, dg_hi, db_lo, db_hi,
+							      alpha, video_range);
+				}
+			}
+			if (simd_w < w) {
+				yuv420_scalar_tail(yrow0, crow, out0, simd_w, w, cw, video_range);
+				if (pair)
+					yuv420_scalar_tail(yrow1, crow, out1, simd_w, w, cw, video_range);
+			}
+			y += pair ? 2u : 1u;
+		}
+	}
+#else
+	for (y = 0; y < h; y++) {
+		unsigned cy = y >> 1;
+		if (cy >= ch)
+			cy = ch - 1;
+		yuv420_scalar_tail(yp + (size_t) y * yr, cp + (size_t) cy * cr,
+				   buf + (size_t) y * outrow, 0, w, cw, video_range);
+	}
+#endif
 	if (locked && unlock_fn != NULL)
 		unlock_fn(s, 1u, NULL);
 	size[0] = w;
 	size[1] = h;
 	size[2] = 1;
 	rc = mesa.texture_write(tex, 0, 0, origin, size, buf, outrow, why, why_size);
-	free(buf);
+	if (use_scratch) {
+		pthread_mutex_unlock(&scratch_lock);
+	} else {
+		free(buf);
+	}
 	if (rc == 0 && seed_out != NULL)
 		*seed_out = seed;
 	return rc;
