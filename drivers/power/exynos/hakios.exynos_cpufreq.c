@@ -1810,7 +1810,8 @@ cool(struct cluster *c)
 
 		c->thermal = MIN(from + 1, c->lowest);
 	} else if (c->thermal > 0 && c->temp_mc < c->control_mc - HYSTERESIS_MC) {
-		c->thermal = c->thermal > 1 && c->levels[c->thermal - 1] < c->ceiling ? c->thermal - 1 : 0;
+		uint32_t step = (c->temp_mc < 80000 && c->thermal > 2) ? 2 : 1;
+		c->thermal = c->thermal > step && c->levels[c->thermal - step] < c->ceiling ? c->thermal - step : 0;
 	}
 	if (c->thermal != before) {
 		c->cooled++;
@@ -2044,8 +2045,8 @@ bool
 hakios_exynos_cpufreq_gov_start(void)
 {
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2730000, big_min = 0;
-	/* (gl1357) S10 M4 (2730 MHz) / A75 (2314 MHz) boost floors: hold M4 at 2730 MHz while scrolling. */
-	uint32_t touch_big = 2730000, touch_lit = 1690000, frame_big = 2730000, frame_lit = 1690000;
+	/* (gl1358) S10 M4 boost floors: 2730 MHz while touching, 2530 MHz on inertial scroll to avoid 96 C cliff. */
+	uint32_t touch_big = 2730000, touch_lit = 1690000, frame_big = 2530000, frame_lit = 1690000;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
@@ -2127,10 +2128,10 @@ hakios_exynos_cpufreq_gov_start(void)
 		                        .control_mc = 83000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
-		                        .control_mc = 88000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
+		                        .control_mc = 84000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
 		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	clusters[2] = (struct cluster){ .name = "mid", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 0,
-		                        .control_mc = 88000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
+		                        .control_mc = 84000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
 		                        .n_dt_levels = sizeof(mid_dt) / sizeof(mid_dt[0]) };
 	value = 0;
 	if (PE_parse_boot_argn("cpufreq_ocp_regs", &value, sizeof(value)) && value != 0) {

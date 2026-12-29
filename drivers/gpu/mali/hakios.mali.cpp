@@ -1058,6 +1058,9 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 	uint32_t cleaned = 0, wrote = 0;
 	struct mali_buffer * b;
 	uint64_t seq;
+	uint64_t t_all0 = mach_absolute_time(), t_disp0 = 0, t_disp1 = 0, t_surf0 = 0, t_surf1 = 0;
+	uint64_t t_lock0 = 0, t_lock1 = 0, t_buf1 = 0, t_room1 = 0;
+	uint32_t flushed_bufs = 0;
 
 	if (chain_count == 0 || chain_count > 128 || request->chains == 0 || count > 4096) {
 		return kIOReturnBadArgument;
@@ -1087,6 +1090,7 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 		}
 	}
 	gMaliSubmits += chain_count;
+	t_disp0 = mach_absolute_time();
 	/* Wait if any target surface is currently being read by display/panel. */
 	if (count > 0) {
 		uint64_t started = mach_absolute_time(), panelStart = 0, waited_ns = 0;
@@ -1128,6 +1132,8 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
 		}
 	}
+	t_disp1 = mach_absolute_time();
+	t_surf0 = t_disp1;
 	for (uint32_t i = 0; gMaliFlush && i < count;) {
 		IOLockLock(gMaliLock);
 		for (; i < count && cleaned < 16; i++) {
@@ -1147,19 +1153,25 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 		}
 		cleaned = 0;
 	}
+	t_surf1 = mach_absolute_time();
+	t_lock0 = t_surf1;
 	IOLockLock(gMaliLock);
+	t_lock1 = mach_absolute_time();
 	for (uint32_t i = 0; i < count; i++) {
 		b = buffer(handles[i] & ~kMaliSubmitFlags);
 		if (b != NULL && (gMaliCached || b->cached) &&
 		    !(b->synced_epoch != 0 && b->synced_epoch == fSyncEpoch)) {
 			flushBuffer(b);
+			flushed_bufs++;
 		}
 	}
+	t_buf1 = mach_absolute_time();
 	while ((seq = hakios_mali_enqueue_batch(chains, chain_count, fOwner)) == 0) {
 		IOLockUnlock(gMaliLock);
 		hakios_mali_room_for(chain_count);
 		IOLockLock(gMaliLock);
 	}
+	t_room1 = mach_absolute_time();
 	for (uint32_t i = 0; i < count; i++) {
 		b = buffer(handles[i] & ~kMaliSubmitFlags);
 		if (b == NULL) {
@@ -1184,6 +1196,26 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 	}
 	IOFreeData(chains, chain_count * sizeof(*chains));
 	request->out_seq = seq;
+	{
+		uint64_t tot_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t_all0, &tot_ns);
+		if (tot_ns >= 3000000ull) {
+			uint64_t disp_ns = 0, surf_ns = 0, lock_ns = 0, buf_ns = 0, room_ns = 0;
+			absolutetime_to_nanoseconds(t_disp1 - t_disp0, &disp_ns);
+			absolutetime_to_nanoseconds(t_surf1 - t_surf0, &surf_ns);
+			absolutetime_to_nanoseconds(t_lock1 - t_lock0, &lock_ns);
+			absolutetime_to_nanoseconds(t_buf1 - t_lock1, &buf_ns);
+			absolutetime_to_nanoseconds(t_room1 - t_buf1, &room_ns);
+			hakios_say("mali_slow: submitMany %llu.%llums (disp=%llu.%llu surf=%llu.%llu lock=%llu.%llu buf=%llu.%llu[%u] room=%llu.%llu ch=%u h=%u own=%u)\n",
+			    tot_ns / 1000000ull, (tot_ns % 1000000ull) / 100000ull,
+			    disp_ns / 1000000ull, (disp_ns % 1000000ull) / 100000ull,
+			    surf_ns / 1000000ull, (surf_ns % 1000000ull) / 100000ull,
+			    lock_ns / 1000000ull, (lock_ns % 1000000ull) / 100000ull,
+			    buf_ns / 1000000ull, (buf_ns % 1000000ull) / 100000ull, flushed_bufs,
+			    room_ns / 1000000ull, (room_ns % 1000000ull) / 100000ull,
+			    chain_count, count, fOwner);
+		}
+	}
 	return kIOReturnSuccess;
 }
 
@@ -1368,11 +1400,18 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	if (selector == kHakiosMaliWait || selector == kPanfrostWaitBO) {
 		uint64_t seq = r.waitseq.seq;
 		int64_t timeout = r.waitseq.timeout_ns;
+		uint64_t tw0 = mach_absolute_time(), tw1 = 0, tf1 = 0;
+		uint64_t bsize = 0;
+		bool bsurf = false;
 
 		if (selector == kPanfrostWaitBO) {
 			IOLockLock(gMaliLock);
 			b = buffer(r.wait.handle);
 			seq = b != NULL ? b->last_seq : 0;
+			if (b != NULL) {
+				bsize = b->size;
+				bsurf = (b->surface != NULL);
+			}
 			IOLockUnlock(gMaliLock);
 			timeout = r.wait.timeout_ns;
 			if (b == NULL) {
@@ -1380,6 +1419,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 			}
 		}
 		ret = seq == 0 || hakios_mali_wait(seq, timeout > 0 ? (uint64_t) timeout : 0) ? kIOReturnSuccess : kIOReturnTimeout;
+		tw1 = mach_absolute_time();
 		if (selector == kPanfrostWaitBO && ret == kIOReturnSuccess && seq != 0) {
 			/* the program is about to read what the GPU wrote: a surface's lines invalidated (flushSurface) */
 			IOLockLock(gMaliLock);
@@ -1393,6 +1433,21 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 				flushBuffer(b);
 			}
 			IOLockUnlock(gMaliLock);
+		}
+		tf1 = mach_absolute_time();
+		if (selector == kPanfrostWaitBO) {
+			uint64_t tot_ns = 0;
+			absolutetime_to_nanoseconds(tf1 - tw0, &tot_ns);
+			if (tot_ns >= 3000000ull) {
+				uint64_t w_ns = 0, f_ns = 0;
+				absolutetime_to_nanoseconds(tw1 - tw0, &w_ns);
+				absolutetime_to_nanoseconds(tf1 - tw1, &f_ns);
+				hakios_say("mali_slow: waitBO %llu.%llums (wait=%llu.%llu flush=%llu.%llu h=%u seq=%llu sz=%lluKB surf=%u own=%u)\n",
+				    tot_ns / 1000000ull, (tot_ns % 1000000ull) / 100000ull,
+				    w_ns / 1000000ull, (w_ns % 1000000ull) / 100000ull,
+				    f_ns / 1000000ull, (f_ns % 1000000ull) / 100000ull,
+				    r.wait.handle, seq, bsize / 1024ull, bsurf ? 1u : 0u, fOwner);
+			}
 		}
 		if (args->structureOutput != NULL && args->structureOutputSize >= size) {
 			memcpy(args->structureOutput, &r, size);
