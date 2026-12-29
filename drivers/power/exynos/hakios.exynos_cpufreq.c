@@ -54,7 +54,8 @@
  *   touch  every finger event of the touch screen (hakios.s6sy761.c, its polling thread, hakios_exynos_cpufreq_touch())
  *          holds the M3s at 1469000 or more and the A55s at 1690000 or more until gov_boost_ms (300) after the last one;
  *   frames while the display's presenter is given frames (MiniIOMobileFramebuffer.cpp present(),
- *          hakios_exynos_cpufreq_frame()), a frame in the last 100 ms: the M3s at 1261000 or more (gov_frame_big=).
+ *          hakios_exynos_cpufreq_frame()), a frame in the last 100 ms: the M3s at 1261000 or more (gov_frame_big=), and
+ *          the A55s at 1690000 or more (gov_frame_lit=; gl1307: their load alone kept them at 1053 MHz while frames came).
  * The caller only stamps the time, counts, and wakes this file's thread (thread_wakeup) when no boost of its kind was
  * running; it never asks the APM itself, never waits, never takes a lock. The thread, woken between its windows, raises
  * whichever cluster is under its boost at once, then goes back to waiting out the window; the load is measured over the
@@ -119,6 +120,7 @@
  *   gov_boost_lit=<kHz>      the A55s' floor while touched (1690000; 0: none)
  *   gov_boost_ms=<ms>        how long the touch boost holds after the last finger event (300; 0: no touch boost)
  *   gov_frame_big=<kHz>      the M3s' floor while frames come (1261000; 0: no frame boost)
+ *   gov_frame_lit=<kHz>      the A55s' floor while frames come (1690000; 0: no frame boost for the A55s)
  *   gov_frame_ms=<ms>        a frame this recent keeps the frame boost on (100; 20 to 1000)
  *   gov_target=<percent>     the busiest core's share wanted at the new rate (60; 30 to 95)
  *   gov_down=<windows>       windows in a row that want less before the rate comes down (5; 1 to 50)
@@ -434,6 +436,34 @@ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_big, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     frame_big_sysctl, "I", "the M3s' floor while frames come, kHz (gov_frame_big=; 0: none)");
+
+/*
+ * (gl1307) kern.hakios.gov_frame_lit: the A55s' floor while frames come (gov_frame_lit=), changed while the system runs
+ * (kHz; 0: no frame boost for them). The A55s' load is small (the slow-secondary scheduler sends them only work that has
+ * no faster core left), so without a floor their load governor sits at 1053 MHz while the app's threads run there.
+ */
+static int
+frame_lit_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int khz = (int)clusters[0].frame_khz, error;
+
+	error = sysctl_io_number(req, khz, sizeof(khz), &khz, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (khz < 0 || khz > 3000000) {
+		return EINVAL;
+	}
+	if (khz != 0 && frame_span == 0) {
+		frame_ms = 100;
+		nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_span);
+	}
+	clusters[0].frame_khz = (uint32_t)khz;
+	say("cpufreq_gov: the A55s' frame boost now %d kHz (kern.hakios.gov_frame_lit)\n", khz);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_lit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    frame_lit_sysctl, "I", "the A55s' floor while frames come, kHz (gov_frame_lit=; 0: none)");
 
 /* kern.hakios.gov_policy: gov_policy=, changed while the system runs (the USB console's "sysctl kern.hakios.gov_policy=N") */
 static int
@@ -1347,7 +1377,8 @@ boost_floor(struct cluster *c, uint64_t now)
 		return khz == 0 ? 0 : MIN(c->levels[level_at_least(c, khz)], ceiling_now(c));
 	}
 
-	if (boost_on(__atomic_load_n(&touch_last, __ATOMIC_ACQUIRE), boost_span, now)) {
+	/* (gl1307) touch_held: a finger still down holds the floor even between touch events (as the scion policies do) */
+	if (touch_held(now)) {
 		khz = MAX(khz, c->touch_khz);
 	}
 	if (boost_on(__atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), frame_span, now)) {
@@ -2012,7 +2043,7 @@ bool
 hakios_exynos_cpufreq_gov_start(void)
 {
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2530000, big_min = 0;
-	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000;
+	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000, frame_lit = 1690000;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
@@ -2036,6 +2067,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));
+	(void)PE_parse_boot_argn("gov_frame_lit", &frame_lit, sizeof(frame_lit));
 	if (PE_parse_boot_argn("gov_boost_ms", &value, sizeof(value)) && value <= 5000) {
 		boost_ms = value;
 	}
@@ -2075,7 +2107,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	if (touch_big == 0 && touch_lit == 0) {
 		boost_ms = 0;
 	}
-	if (frame_big == 0) {
+	if (frame_big == 0 && frame_lit == 0) {
 		frame_ms = 0;
 	}
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_span);
@@ -2144,6 +2176,7 @@ hakios_exynos_cpufreq_gov_start(void)
 		big_oc = clusters[1].levels[level_at_most(&clusters[1], big_oc)];
 	}
 	clusters[0].touch_khz = touch_lit;
+	clusters[0].frame_khz = frame_lit;
 	clusters[1].touch_khz = touch_big;
 	clusters[1].frame_khz = frame_big;
 	clusters[2].touch_khz = touch_big;
@@ -2183,9 +2216,10 @@ hakios_exynos_cpufreq_gov_start(void)
 	say("cpufreq_gov: every %u ms, the busiest core %u%% busy wanted, down after %u windows; cooling from %d C (big/mid), %d C "
 	    "(lit), the lowest level from %d C; a line every %u s\n", window_ms, target_load, down_windows,
 	    clusters[1].control_mc / 1000, clusters[0].control_mc / 1000, HOT_CUT_MC / 1000, log_seconds);
-	say("cpufreq_gov: boosts: touch big %u lit %u kHz for %u ms after the last finger event; frames big %u kHz while one "
-	    "came in the last %u ms; %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
-	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms, SATURATED);
+	say("cpufreq_gov: boosts: touch big %u lit %u kHz for %u ms after the last finger event; frames big %u lit %u kHz "
+	    "while one came in the last %u ms; %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
+	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms ? frame_lit : 0,
+	    frame_ms, SATURATED);
 	say("cpufreq_gov: policy %u (kern.hakios.gov_policy; 3 scion, 2 scion without parking)\n", gov_policy);
 	if (ocpg_mode != 0 && (ocp_on || ocp_regs != 0)) {
 		say("cpufreq_gov: ocp_guard: not with cpufreq_ocp or cpufreq_ocp_regs (two drivers of one block): off\n");
