@@ -224,8 +224,11 @@ int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *
  * queued with the draws already recorded. It neither waits for the GPU nor reads the
  * texels back to the processor (the previous path finished the GPU, mapped, copied and
  * uploaded again: 6 to 8 ms a call in CoreAnimation's frames). Same format only, one
- * sample per texel, no depth/stencil and distinct resources; anything else is refused by
- * name so the plug-in falls back to its read/write copy. 0, or -1 and a sentence.
+ * sample per texel, no depth/stencil; anything else is refused by name so the plug-in
+ * falls back to its read/write copy. (gl1301, gl1302) A texture copied into itself is taken
+ * too: two ordered blits through a temporary texture of the region's size (CoreAnimation
+ * copies 1x1 regions within one texture), with no processor wait; a one-sample texture has
+ * nr_samples 0 or 1 in Gallium and both are taken (gl1302). 0, or -1 and a sentence.
  */
 int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer,
 		     const unsigned dst_origin[3],
