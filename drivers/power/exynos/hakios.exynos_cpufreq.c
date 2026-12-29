@@ -184,7 +184,7 @@ extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wai
 #define SATURATED       90      /* percent: a core this busy goes at least to its cluster's touch-boost rate at once */
 #define NOT_READ_MC     (-273000)
 #define HOT_CUT_MC      96000   /* BIG's hotplug_out_threshold: the cluster to its lowest level */
-#define HYSTERESIS_MC   5000
+#define HYSTERESIS_MC   3000
 #define NO_TEMP_BIG_MAX 1794000 /* without temperatures, the M3s no faster than this */
 #define ANSWERS_LOGGED  8       /* changes whose APM answer is logged, per cluster */
 #define SPIN_LOOPS      8192    /* measure_mhz(): 32 additions each, 262144 cycles (0.1 to 0.6 ms) */
@@ -2044,8 +2044,8 @@ bool
 hakios_exynos_cpufreq_gov_start(void)
 {
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2730000, big_min = 0;
-	/* (gl1352) S10 M4 (up to 2730 MHz) / A75 (2314 MHz) boost floors: keep M4 at 2530..2730 MHz while scrolling. */
-	uint32_t touch_big = 2730000, touch_lit = 1690000, frame_big = 2530000, frame_lit = 1690000;
+	/* (gl1357) S10 M4 (2730 MHz) / A75 (2314 MHz) boost floors: hold M4 at 2730 MHz while scrolling. */
+	uint32_t touch_big = 2730000, touch_lit = 1690000, frame_big = 2730000, frame_lit = 1690000;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
@@ -2127,10 +2127,10 @@ hakios_exynos_cpufreq_gov_start(void)
 		                        .control_mc = 83000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
-		                        .control_mc = 83000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
+		                        .control_mc = 88000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
 		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	clusters[2] = (struct cluster){ .name = "mid", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 0,
-		                        .control_mc = 83000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
+		                        .control_mc = 88000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
 		                        .n_dt_levels = sizeof(mid_dt) / sizeof(mid_dt[0]) };
 	value = 0;
 	if (PE_parse_boot_argn("cpufreq_ocp_regs", &value, sizeof(value)) && value != 0) {
