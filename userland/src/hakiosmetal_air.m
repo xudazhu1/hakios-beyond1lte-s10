@@ -588,6 +588,9 @@ struct perf_diag {
 	uint64_t slow_work_ns;
 	uint32_t slow_work_kind;
 	char slow_work_info[96];
+	/* (gl1300 diagnostic) texture-to-texture copies: how many took the GPU path vs the CPU read/write path */
+	uint32_t blit_gpu_n, blit_cpu_n;
+	uint64_t blit_gpu_bytes, blit_cpu_bytes;
 };
 
 static struct perf_diag perf;
@@ -745,7 +748,7 @@ perf_maybe_print(uint64_t now)
 			snprintf(l3, sizeof(l3),
 			    "perf res: texNew n=%u t=%.1f max=%.1f ms; surfNew n=%u t=%.1f max=%.1f ms; "
 			    "texWrite n=%u %llu KB t=%.1f max=%.1f ms; pipeNew n=%u t=%.1f max=%.1f ms; "
-			    "bufNew n=%u t=%.1f max=%.1f ms\n",
+			    "bufNew n=%u t=%.1f max=%.1f ms; blitCopy gpu n=%u %llu KB cpu n=%u %llu KB\n",
 			    perf.res_n[PERF_RES_TEXNEW],
 			    (double) perf.res_sum_us[PERF_RES_TEXNEW] / 1000.0,
 			    (double) perf.res_max_us[PERF_RES_TEXNEW] / 1000.0,
@@ -761,7 +764,11 @@ perf_maybe_print(uint64_t now)
 			    (double) perf.res_max_us[PERF_RES_PIPE] / 1000.0,
 			    perf.res_n[PERF_RES_BUF],
 			    (double) perf.res_sum_us[PERF_RES_BUF] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_BUF] / 1000.0);
+			    (double) perf.res_max_us[PERF_RES_BUF] / 1000.0,
+			    perf.blit_gpu_n,
+			    (unsigned long long) (perf.blit_gpu_bytes / 1024),
+			    perf.blit_cpu_n,
+			    (unsigned long long) (perf.blit_cpu_bytes / 1024));
 			do_print = 1;
 		}
 	}
@@ -873,6 +880,25 @@ struct perf_scope {
 };
 
 static void
+perf_record_blit_copy(int gpu, uint64_t bytes)
+{
+	uint64_t now = perf_now_ns();
+
+	pthread_mutex_lock(&perf_lock);
+	if (perf.window_start_ns == 0)
+		perf.window_start_ns = now;
+	perf.window_end_ns = now;
+	if (gpu) {
+		perf.blit_gpu_n++;
+		perf.blit_gpu_bytes += bytes;
+	} else {
+		perf.blit_cpu_n++;
+		perf.blit_cpu_bytes += bytes;
+	}
+	pthread_mutex_unlock(&perf_lock);
+}
+
+static void
 perf_record_res(enum perf_res kind, uint64_t start_ns, uint64_t end_ns, uint64_t bytes)
 {
 	uint64_t us = end_ns > start_ns ? (end_ns - start_ns) / 1000 : 0;
@@ -969,6 +995,10 @@ static struct {
 			    const unsigned[3], void *, size_t, char *, size_t);
 	/* (hakios, metal 170) a multisample attachment resolved into a one-sample texture */
 	int (*texture_resolve)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
+	/* (gl1300) GPU texture-to-texture copy (same format, no processor readback) */
+	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+			    struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+			    const unsigned[3], char *, size_t);
 	/* (gl1244) GPU-accelerated 90/270-degree rotated blit into physical IOSurface texture */
 	int (*texture_blit_rotated)(struct rwa_texture *, struct rwa_texture *, unsigned, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -1068,6 +1098,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
+	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
 	*(void **)&mesa.texture_blit_rotated = dlsym(mesa.handle, "rwa_texture_blit_rotated");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
@@ -7555,7 +7586,18 @@ enum {
 			rw_trace("commit: blit work");
 			[self runBlitWork:work];
 			PERF_RUN_WORK(PERF_WORK_BLIT,
-			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "blit op=%u", work->blitOp));
+			    (work->blitOp == RWA_BLIT_TEX_TEX &&
+			     work->blitA != nil && [work->blitA isKindOfClass:[HakiosMetalTexture class]] &&
+			     work->blitB != nil && [work->blitB isKindOfClass:[HakiosMetalTexture class]]) ?
+			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
+			            "blit op=%u %ux%u fmt=%lu/%lu surf=%u/%u",
+			            work->blitOp, (unsigned) work->blitSize.width,
+			            (unsigned) work->blitSize.height,
+			            (unsigned long) [(HakiosMetalTexture *) work->blitA pixelFormat],
+			            (unsigned long) [(HakiosMetalTexture *) work->blitB pixelFormat],
+			            [(HakiosMetalTexture *) work->blitA hakiosSurfaceID],
+			            [(HakiosMetalTexture *) work->blitB hakiosSurfaceID]) :
+			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "blit op=%u", work->blitOp));
 			continue;
 		}
 		if (work->render != nil) {
@@ -11060,6 +11102,26 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 			what, w, h, d);
 		return;
 	}
+	/* (gl1300) the GPU copy first: no finish/wait, no processor readback or upload */
+	if (mesa.texture_copy != NULL && [src pixelFormat] == [dst pixelFormat]) {
+		const unsigned so[3] = { (unsigned) srcOrigin.x, (unsigned) srcOrigin.y,
+					 (unsigned) srcOrigin.z };
+		const unsigned dof[3] = { (unsigned) dstOrigin.x, (unsigned) dstOrigin.y,
+					  (unsigned) dstOrigin.z };
+		const unsigned sz[3] = { w, h, d };
+		char gwhy[256] = { 0 };
+
+		[src hakiosRefreshYUVIfNeeded];
+		if (mesa.texture_copy([dst mesaTexture], (unsigned) dstLevel, (unsigned) dstSlice,
+		                      dof, [src mesaTexture], (unsigned) srcLevel,
+		                      (unsigned) srcSlice, so, sz, gwhy, sizeof(gwhy)) == 0) {
+			perf_record_blit_copy(1, (uint64_t) w * h * bpp * d);
+			[dst hakiosMarkSurfaceDirty];
+			return;
+		}
+		RW_ONCE("blit %s: the GPU copy refused (%s); falling back to the processor\n",
+		    what, gwhy);
+	}
 	tmp = malloc((size_t) w * h * bpp);
 	if (tmp == NULL) {
 		RW_ONCE("blit %s: out of memory for a %ux%u copy\n", what, w, h);
@@ -11086,6 +11148,7 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		}
 	}
 	free(tmp);
+	perf_record_blit_copy(0, (uint64_t) w * h * bpp * d);
 	[dst hakiosMarkSurfaceDirty];
 }
 

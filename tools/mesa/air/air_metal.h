@@ -219,6 +219,21 @@ int rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *
 			size_t why_size);
 
 /*
+ * (gl1300) A GPU copy of a region between two textures of the same uncompressed format:
+ * Metal's copyFromTexture:...toTexture:..., recorded through the device's pipe->blit and
+ * queued with the draws already recorded. It neither waits for the GPU nor reads the
+ * texels back to the processor (the previous path finished the GPU, mapped, copied and
+ * uploaded again: 6 to 8 ms a call in CoreAnimation's frames). Same format only, one
+ * sample per texel, no depth/stencil and distinct resources; anything else is refused by
+ * name so the plug-in falls back to its read/write copy. 0, or -1 and a sentence.
+ */
+int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer,
+		     const unsigned dst_origin[3],
+		     struct rwa_texture *src, unsigned src_level, unsigned src_layer,
+		     const unsigned src_origin[3], const unsigned size[3],
+		     char *why, size_t why_size);
+
+/*
  * GPU-accelerated rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
  * src (W x H) into physical dst (H x W), queued on the device context with zero CPU readback.
  * (gl1269) rot=0 is the unrotated copy-back: dst is a surface target made by
