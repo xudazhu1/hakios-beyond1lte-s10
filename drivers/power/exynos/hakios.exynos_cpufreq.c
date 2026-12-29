@@ -431,7 +431,8 @@ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 		nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_span);
 	}
 	clusters[1].frame_khz = (uint32_t)khz;
-	say("cpufreq_gov: the M3s' frame boost now %d kHz (kern.hakios.gov_frame_big)\n", khz);
+	clusters[2].frame_khz = (uint32_t)khz;
+	say("cpufreq_gov: the big/mid frame boost now %d kHz (kern.hakios.gov_frame_big)\n", khz);
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_big, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
@@ -2043,7 +2044,8 @@ bool
 hakios_exynos_cpufreq_gov_start(void)
 {
 	uint32_t on = 0, value = 0, lit_max = 0, lit_min = 0, mid_max = 0, mid_min = 0, big_max = 2530000, big_min = 0;
-	uint32_t touch_big = 1469000, touch_lit = 1690000, frame_big = 1261000, frame_lit = 1690000;
+	/* (gl1329) S10 M4 (2530 MHz) / A75 (2314 MHz) boost floors: avoid dropping to 1378/1404 MHz between 60fps frames. */
+	uint32_t touch_big = 2236000, touch_lit = 1690000, frame_big = 1976000, frame_lit = 1690000;
 	thread_t thread;
 
 	if (PE_parse_boot_argn("cpufreq_gov", &on, sizeof(on)) && on == 0) {
