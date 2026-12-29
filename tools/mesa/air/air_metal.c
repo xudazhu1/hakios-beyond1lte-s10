@@ -2512,13 +2512,107 @@ rwa_texture_resolve(struct rwa_texture *dst, struct rwa_texture *src, char *why,
 }
 
 /*
+ * (gl1301) A region of a texture copied into itself: Metal's copyFromTexture:...toTexture:
+ * with the same texture on both sides (CoreAnimation copies small regions, 1x1 at a time,
+ * this way). A single pipe->blit would name the same resource as source and destination,
+ * and the regions may overlap; two blits through a temporary texture of the region's size
+ * are ordered on the GPU and read/write no processor memory. While the blit lives, the
+ * temporary resource is released through pipe_resource_reference and panfrost keeps its
+ * storage alive for the batch that still names it.
+ */
+static int
+rwa_texture_copy_via_temp(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer,
+                          const unsigned dst_origin[3],
+                          struct rwa_texture *src, unsigned src_level, unsigned src_layer,
+                          const unsigned src_origin[3], const unsigned size[3],
+                          char *why, size_t why_size)
+{
+   struct rwa_device *device = dst->device;
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_screen *screen = device->screen;
+   struct pipe_box sbox, dbox;
+
+   if (!texture_box(src, src_level, src_layer, src_origin, size, &sbox, why, why_size) ||
+       !texture_box(dst, dst_level, dst_layer, dst_origin, size, &dbox, why, why_size))
+      return -1;
+   if (sbox.width != dbox.width || sbox.height != dbox.height || sbox.depth != dbox.depth) {
+      say(why, why_size, "a copy of a %ux%ux%u region into a %ux%ux%u region",
+          sbox.width, sbox.height, sbox.depth, dbox.width, dbox.height, dbox.depth);
+      return -1;
+   }
+
+   enum pipe_texture_target target = PIPE_TEXTURE_2D;
+   if (src->res->target == PIPE_TEXTURE_3D) {
+      target = PIPE_TEXTURE_3D;
+   } else if (src->res->target == PIPE_TEXTURE_1D || src->res->target == PIPE_TEXTURE_1D_ARRAY) {
+      target = PIPE_TEXTURE_1D;
+   }
+   if (!screen->is_format_supported(screen, src->res->format, target, 0, 0,
+                                    PIPE_BIND_RENDER_TARGET) ||
+       !screen->is_format_supported(screen, src->res->format, target, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW)) {
+      say(why, why_size, "%s cannot hold a temporary %ux%u %s for a copy of a texture into itself",
+          rwa_device_name(device), sbox.width, sbox.height, src->format_name);
+      return -1;
+   }
+
+   struct pipe_resource templ = {
+      .target = target, .format = src->res->format,
+      .width0 = sbox.width,
+      .height0 = target == PIPE_TEXTURE_1D ? 1 : sbox.height,
+      .depth0 = target == PIPE_TEXTURE_3D ? sbox.depth : 1,
+      .array_size = 1, .last_level = 0, .nr_samples = 0, .nr_storage_samples = 0,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      .usage = PIPE_USAGE_DEFAULT,
+   };
+   struct pipe_resource *tmp = screen->resource_create(screen, &templ);
+   if (!tmp) {
+      say(why, why_size, "the GPU driver would not allocate a %ux%ux%u temporary texture for a "
+                         "copy of %s into itself", sbox.width, sbox.height, sbox.depth,
+          src->format_name);
+      return -1;
+   }
+   struct pipe_box tbox = { .x = 0, .y = 0, .z = 0,
+                            .width = sbox.width, .height = sbox.height, .depth = sbox.depth };
+   struct pipe_blit_info info = { 0 };
+
+   info.mask = PIPE_MASK_RGBA;
+   info.filter = PIPE_TEX_FILTER_NEAREST;
+   info.scissor_enable = false;
+   info.render_condition_enable = false;
+
+   info.dst.resource = tmp;
+   info.dst.level = 0;
+   info.dst.format = src->res->format;
+   info.dst.box = tbox;
+   info.src.resource = src->res;
+   info.src.level = src_level;
+   info.src.format = src->res->format;
+   info.src.box = sbox;
+   pipe->blit(pipe, &info);
+
+   info.dst.resource = dst->res;
+   info.dst.level = dst_level;
+   info.dst.format = dst->res->format;
+   info.dst.box = dbox;
+   info.src.resource = tmp;
+   info.src.level = 0;
+   info.src.format = dst->res->format;
+   info.src.box = tbox;
+   pipe->blit(pipe, &info);
+
+   pipe_resource_reference(&tmp, NULL);
+   return 0;
+}
+
+/*
  * (gl1300) A GPU copy of a region between two textures of the same format (air_metal.h).
  * Recorded through the same pipe->blit rwa_texture_resolve uses: the copy is ordered with
  * the draws already recorded and needs no finish_or_say_why, so the processor neither reads
  * the source back nor uploads the destination again. Refused by name for anything the
  * blit cannot do faithfully (different formats, multisample textures, depth/stencil,
- * compressed formats, a texture copied into itself), leaving the plug-in's CPU path to
- * handle those.
+ * compressed formats), leaving the plug-in's CPU path to handle those. (gl1301) A texture
+ * copied into itself goes through rwa_texture_copy_via_temp instead of being refused.
  */
 int
 rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer,
@@ -2538,10 +2632,6 @@ rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer
 
    if (dst->device != device) {
       say(why, why_size, "a copy between two textures of different devices");
-      return -1;
-   }
-   if (src->res == dst->res) {
-      say(why, why_size, "a copy of a texture into itself: the CPU path handles overlap");
       return -1;
    }
    if (src->res->format != dst->res->format) {
@@ -2566,6 +2656,25 @@ rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer
    if (pipe->blit == NULL) {
       say(why, why_size, "%s has no blit", rwa_device_name(device));
       return -1;
+   }
+   if (!device->screen->is_format_supported(device->screen, src->res->format, src->res->target,
+                                            src->res->nr_samples, src->res->nr_storage_samples,
+                                            PIPE_BIND_SAMPLER_VIEW) ||
+       !device->screen->is_format_supported(device->screen, dst->res->format, dst->res->target,
+                                            dst->res->nr_samples, dst->res->nr_storage_samples,
+                                            PIPE_BIND_RENDER_TARGET)) {
+      say(why, why_size, "%s cannot blit %s into %s: the format has no %s binding",
+          rwa_device_name(device), src->format_name, dst->format_name,
+          !device->screen->is_format_supported(device->screen, src->res->format,
+              src->res->target, src->res->nr_samples, src->res->nr_storage_samples,
+              PIPE_BIND_SAMPLER_VIEW) ? "sampled" : "render-target");
+      return -1;
+   }
+   if (src->res == dst->res) {
+      /* (gl1301) a texture copied into itself (CoreAnimation copies 1x1 regions this way) */
+      return rwa_texture_copy_via_temp(dst, dst_level, dst_layer, dst_origin,
+                                       src, src_level, src_layer, src_origin, size,
+                                       why, why_size);
    }
    if (!texture_box(src, src_level, src_layer, src_origin, size, &sbox, why, why_size) ||
        !texture_box(dst, dst_level, dst_layer, dst_origin, size, &dbox, why, why_size))

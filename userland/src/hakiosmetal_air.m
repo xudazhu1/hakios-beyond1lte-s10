@@ -591,6 +591,9 @@ struct perf_diag {
 	/* (gl1300 diagnostic) texture-to-texture copies: how many took the GPU path vs the CPU read/write path */
 	uint32_t blit_gpu_n, blit_cpu_n;
 	uint64_t blit_gpu_bytes, blit_cpu_bytes;
+	/* (gl1301 diagnostic) GPU copies the library refused; the last reason (same text once as RW_ONCE) */
+	uint32_t blit_refuse_n;
+	char blit_refuse_info[96];
 };
 
 static struct perf_diag perf;
@@ -748,7 +751,8 @@ perf_maybe_print(uint64_t now)
 			snprintf(l3, sizeof(l3),
 			    "perf res: texNew n=%u t=%.1f max=%.1f ms; surfNew n=%u t=%.1f max=%.1f ms; "
 			    "texWrite n=%u %llu KB t=%.1f max=%.1f ms; pipeNew n=%u t=%.1f max=%.1f ms; "
-			    "bufNew n=%u t=%.1f max=%.1f ms; blitCopy gpu n=%u %llu KB cpu n=%u %llu KB\n",
+			    "bufNew n=%u t=%.1f max=%.1f ms; blitCopy gpu n=%u %llu KB cpu n=%u %llu KB "
+			    "refuse n=%u %s\n",
 			    perf.res_n[PERF_RES_TEXNEW],
 			    (double) perf.res_sum_us[PERF_RES_TEXNEW] / 1000.0,
 			    (double) perf.res_max_us[PERF_RES_TEXNEW] / 1000.0,
@@ -768,7 +772,9 @@ perf_maybe_print(uint64_t now)
 			    perf.blit_gpu_n,
 			    (unsigned long long) (perf.blit_gpu_bytes / 1024),
 			    perf.blit_cpu_n,
-			    (unsigned long long) (perf.blit_cpu_bytes / 1024));
+			    (unsigned long long) (perf.blit_cpu_bytes / 1024),
+			    perf.blit_refuse_n,
+			    perf.blit_refuse_info[0] != '\0' ? perf.blit_refuse_info : "-");
 			do_print = 1;
 		}
 	}
@@ -895,6 +901,16 @@ perf_record_blit_copy(int gpu, uint64_t bytes)
 		perf.blit_cpu_n++;
 		perf.blit_cpu_bytes += bytes;
 	}
+	pthread_mutex_unlock(&perf_lock);
+}
+
+static void
+perf_record_blit_refuse(const char *why)
+{
+	pthread_mutex_lock(&perf_lock);
+	perf.blit_refuse_n++;
+	snprintf(perf.blit_refuse_info, sizeof(perf.blit_refuse_info), "%s",
+	    why != NULL && why[0] != '\0' ? why : "-");
 	pthread_mutex_unlock(&perf_lock);
 }
 
@@ -7590,13 +7606,14 @@ enum {
 			     work->blitA != nil && [work->blitA isKindOfClass:[HakiosMetalTexture class]] &&
 			     work->blitB != nil && [work->blitB isKindOfClass:[HakiosMetalTexture class]]) ?
 			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			            "blit op=%u %ux%u fmt=%lu/%lu surf=%u/%u",
+			            "blit op=%u %ux%u fmt=%lu/%lu surf=%u/%u same=%d",
 			            work->blitOp, (unsigned) work->blitSize.width,
 			            (unsigned) work->blitSize.height,
 			            (unsigned long) [(HakiosMetalTexture *) work->blitA pixelFormat],
 			            (unsigned long) [(HakiosMetalTexture *) work->blitB pixelFormat],
 			            [(HakiosMetalTexture *) work->blitA hakiosSurfaceID],
-			            [(HakiosMetalTexture *) work->blitB hakiosSurfaceID]) :
+			            [(HakiosMetalTexture *) work->blitB hakiosSurfaceID],
+			            work->blitA == work->blitB ? 1 : 0) :
 			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "blit op=%u", work->blitOp));
 			continue;
 		}
@@ -11121,6 +11138,7 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		}
 		RW_ONCE("blit %s: the GPU copy refused (%s); falling back to the processor\n",
 		    what, gwhy);
+		perf_record_blit_refuse(gwhy);
 	}
 	tmp = malloc((size_t) w * h * bpp);
 	if (tmp == NULL) {
