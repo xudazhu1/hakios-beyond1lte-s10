@@ -1997,6 +1997,7 @@ struct mali_job {
 	uint32_t owner;
 	bool fragment;
 	bool early;
+	bool with_prev;                 /* (gl1328) chained in the same SubmitMany request */
 	enum { MJ_WAITS, MJ_ON, MJ_ENDED } state;
 };
 
@@ -2009,7 +2010,8 @@ struct mali_jobs {
 	bool paused, worker_has;
 	unsigned running;
 	bool kept_vf;                   /* (gl1325) previous job was a vertex chain that skipped END flush */
-	uint32_t kept_owner;            /* owner of that vertex chain */
+	bool kept_batch;                /* (gl1328) previous job in same SubmitMany batch skipped END flush */
+	uint32_t kept_owner;            /* owner of that previous job */
 };
 
 enum { MQ_WAITERS = 1, MQ_ROOM = 2, MQ_PAUSER = 4, MQ_WORKER = 8 };
@@ -2052,7 +2054,7 @@ q_sleep(event_t event, uint64_t deadline)
 }
 
 static inline uint64_t
-mq_put(struct mali_jobs *q, uint64_t chain, bool fragment, uint32_t owner, bool early, uint64_t now)
+mq_put(struct mali_jobs *q, uint64_t chain, bool fragment, uint32_t owner, bool early, bool with_prev, uint64_t now)
 {
 	struct mali_job *j = &q->job[(q->head + q->count) % MALI_QUEUE];
 
@@ -2063,6 +2065,7 @@ mq_put(struct mali_jobs *q, uint64_t chain, bool fragment, uint32_t owner, bool 
 		.owner = owner,
 		.fragment = fragment,
 		.early = early,
+		.with_prev = with_prev,
 		.state = MJ_WAITS,
 	};
 	q->count++;
@@ -2594,17 +2597,25 @@ direct_start(void)
 		bool keep_start = false, keep_end = false;
 
 		if (mali_pair >= 1) {
-			/* Same-batch V->F: CPU wrote F descriptors before V started (V's START already invalidated L2). */
-			keep_start = mq.kept_vf && j->fragment && j->owner != 0 && mq.kept_owner == j->owner;
-			if (!j->fragment && has_next_same && after->fragment) {
+			/* (gl1328) Within a single SubmitMany batch, all descriptors were written before
+			 * the first chain started; mali_pair=2 keeps L2 live across the entire batch. */
+			if (mali_pair >= 2 && j->with_prev && mq.kept_batch &&
+			    j->owner != 0 && mq.kept_owner == j->owner) {
+				keep_start = true;
+			} else if (mq.kept_vf && j->fragment && j->owner != 0 && mq.kept_owner == j->owner) {
+				keep_start = true;
+			}
+			if (mali_pair >= 2 && has_next_same && after->with_prev) {
+				keep_end = true;
+			} else if (!j->fragment && has_next_same && after->fragment) {
 				keep_end = true;
 			} else if (mali_pair >= 2 && j->fragment && has_next_same) {
-				/* Next job is same client's next batch V: its START CLEAN_INVALIDATE covers this F's END. */
 				keep_end = true;
 			}
 		}
+		mq.kept_batch = keep_end && has_next_same && after->with_prev;
 		mq.kept_vf = keep_end && !j->fragment;
-		mq.kept_owner = mq.kept_vf ? j->owner : 0;
+		mq.kept_owner = (mq.kept_batch || mq.kept_vf) ? j->owner : 0;
 
 		const uint32_t config = JS_CONFIG & ~((keep_start ? JS_CONFIG_START : 0) | (keep_end ? JS_CONFIG_END : 0));
 
@@ -2769,6 +2780,7 @@ direct_recover(void)
 	}
 	direct_recovering = direct_failed = false;
 	mq.kept_vf = false;
+	mq.kept_batch = false;
 	mq.kept_owner = 0;
 	return wake | direct_start() | MQ_PAUSER;
 }
@@ -3078,11 +3090,59 @@ hakios_mali_enqueue_for(uint64_t chain, bool fragment, uint32_t owner)
 		q_unlock();
 		return 0;
 	}
-	seq = mq_put(&mq, chain, fragment, owner, false, mach_absolute_time());
+	seq = mq_put(&mq, chain, fragment, owner, false, false, mach_absolute_time());
 	wake = direct() ? direct_start() : MQ_WORKER;
 	q_unlock();
 	mali_wake(wake);
 	return seq;
+}
+
+/* (gl1328) Enqueue a batch of job chains from one SubmitMany call under a single q_lock(). Returns last seq, or 0 if full. */
+struct mali_batch_item {
+	uint64_t jc;
+	uint32_t requirements;
+	uint32_t pad;
+};
+uint64_t hakios_mali_enqueue_batch(const struct mali_batch_item *items, uint32_t count, uint32_t owner);
+void hakios_mali_room_for(uint32_t count);
+
+uint64_t
+hakios_mali_enqueue_batch(const struct mali_batch_item *items, uint32_t count, uint32_t owner)
+{
+	uint64_t seq = 0, now;
+	unsigned wake;
+
+	if (count == 0 || count > MALI_QUEUE) {
+		return 0;
+	}
+	mali_worker_start();
+	now = mach_absolute_time();
+	q_lock();
+	if (mq.count + count > MALI_QUEUE) {
+		q_unlock();
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		seq = mq_put(&mq, items[i].jc, (items[i].requirements & 1u) != 0, owner, false, i > 0, now);
+	}
+	wake = direct() ? direct_start() : MQ_WORKER;
+	q_unlock();
+	mali_wake(wake);
+	return seq;
+}
+
+void
+hakios_mali_room_for(uint32_t count)
+{
+	if (count > MALI_QUEUE) {
+		count = MALI_QUEUE;
+	}
+	q_lock();
+	while (mq.count + count > MALI_QUEUE) {
+		mq.room_wanted = true;
+		(void)q_sleep((event_t)&mq.head, 0);
+	}
+	q_unlock();
 }
 
 /* Wait, holding no lock of the caller's, until the queue has room for a job. */

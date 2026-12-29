@@ -116,6 +116,7 @@ int hakios_drm_sync(int fd, uint32_t handle, uint64_t offset, uint64_t size);
  * for it (HakiosMali's request 0x7a with flags 2 and 1); -1 with ENOSYS where the kernel has none */
 int hakios_drm_sync_next(int fd);
 int hakios_drm_sync_whole(int fd, uint32_t handle, uint64_t size);
+void hakios_drm_flush_submits(void);
 /* Not libdrm's: 1 if no processor can write the pages at ADDRESS (SIZE bytes) from now on: each is mapped only here, in
  * memory nothing else holds, and read-only for good (its maximum protection); their lines then need cleaning only once */
 int hakios_drm_host_pages_sealed(const void *address, uint64_t size);

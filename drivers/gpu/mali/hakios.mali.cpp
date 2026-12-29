@@ -67,7 +67,14 @@ void hakios_mali_unmap(uint64_t gpu, uint64_t size);
 bool hakios_mali_unmap_later(uint64_t gpu, uint64_t size, uint64_t seq, void *cookie, void (*release)(void *cookie));
 uint32_t hakios_mali_submit(uint64_t chain, bool fragment);
 uint64_t hakios_mali_enqueue_for(uint64_t chain, bool fragment, uint32_t owner);
+struct mali_batch_item {
+	uint64_t jc;
+	uint32_t requirements;
+	uint32_t pad;
+};
+uint64_t hakios_mali_enqueue_batch(const struct mali_batch_item *items, uint32_t count, uint32_t owner);
 void hakios_mali_room(void);
+void hakios_mali_room_for(uint32_t count);
 bool hakios_mali_refused(uint32_t owner);
 void hakios_mali_forget(uint32_t owner);
 bool hakios_mali_wait(uint64_t seq, uint64_t timeout_ns);
@@ -92,6 +99,7 @@ enum {
 	kPanfrostGetParam       = 0x44,
 	kPanfrostGetBOOffset    = 0x45,
 	kPanfrostMadvise        = 0x48,
+	kHakiosMaliSubmitMany   = 0x78,         /* (gl1328) batch submit multiple chains in one request (struct mali_submit_many) */
 	kHakiosMaliWritten      = 0x79,         /* ours: a surface's pixels written by work the client submitted (struct mali_written) */
 	kHakiosMaliSync         = 0x7a,         /* ours: a range of a buffer's lines cleaned and invalidated (struct mali_sync) */
 	kHakiosMaliUserMemory   = 0x7b,         /* ours: pages of the caller's own as a buffer, as HakiosGPU's 0x7d (struct mali_user_memory) */
@@ -194,6 +202,14 @@ struct drm_panfrost_submit {
 	uint32_t requirements;
 };
 #define PANFROST_JD_REQ_FS      (1u << 0)
+
+struct mali_submit_many {
+	uint64_t chains;                        /* user pointer to struct mali_batch_item[chain_count] */
+	uint32_t chain_count;
+	uint32_t handle_count;
+	uint64_t handles;                       /* user pointer to deduplicated uint32_t[handle_count] */
+	uint64_t out_seq;                       /* back: last queued job seq */
+};
 
 struct drm_panfrost_wait_bo {
 	uint32_t handle, pad;
@@ -398,6 +414,7 @@ class HakiosMaliUserClient : public IOUserClient
 	IOReturn userBuffer(struct mali_user_memory * request);
 	IOReturn syncBuffer(const struct mali_sync * request);
 	IOReturn submit(struct drm_panfrost_submit * request);
+	IOReturn submitMany(struct mali_submit_many * request);
 	IOReturn closeBuffer(uint32_t handle);
 
 public:
@@ -1027,6 +1044,149 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	return kIOReturnSuccess;
 }
 
+/* (gl1328) Queue multiple job chains from one request with deduplicated BO handles. */
+IOReturn
+HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
+{
+	struct mali_batch_item * chains = NULL;
+	uint32_t * handles = NULL;
+	uint32_t chain_count = request->chain_count;
+	uint32_t count = request->handle_count;
+	MiniIOSurface * clean[16];
+	MiniIOSurface * written[16];
+	uint32_t seeds[16];
+	uint32_t cleaned = 0, wrote = 0;
+	struct mali_buffer * b;
+	uint64_t seq;
+
+	if (chain_count == 0 || chain_count > 128 || request->chains == 0 || count > 4096) {
+		return kIOReturnBadArgument;
+	}
+	if (hakios_mali_refused(fOwner)) {
+		request->out_seq = 0;
+		return kIOReturnSuccess;
+	}
+	chains = (struct mali_batch_item *) IOMallocData(chain_count * sizeof(*chains));
+	if (chains == NULL) {
+		return kIOReturnNoMemory;
+	}
+	if (copyin((user_addr_t) request->chains, chains, chain_count * sizeof(*chains)) != 0) {
+		IOFreeData(chains, chain_count * sizeof(*chains));
+		return kIOReturnBadArgument;
+	}
+	if (count > 0) {
+		handles = (uint32_t *) IOMallocData(count * sizeof(uint32_t));
+		if (handles == NULL) {
+			IOFreeData(chains, chain_count * sizeof(*chains));
+			return kIOReturnNoMemory;
+		}
+		if (copyin((user_addr_t) request->handles, handles, count * sizeof(uint32_t)) != 0) {
+			IOFreeData(handles, count * sizeof(uint32_t));
+			IOFreeData(chains, chain_count * sizeof(*chains));
+			return kIOReturnBadArgument;
+		}
+	}
+	gMaliSubmits += chain_count;
+	/* Wait if any target surface is currently being read by display/panel. */
+	if (count > 0) {
+		uint64_t started = mach_absolute_time(), panelStart = 0, waited_ns = 0;
+
+		while (waited_ns < 50ull * NSEC_PER_MSEC) {
+			bool displaying = false, panelOnly = false;
+
+			IOLockLock(gMaliLock);
+			for (uint32_t i = 0; i < count; i++) {
+				b = buffer(handles[i] & ~kMaliSubmitFlags);
+				if (b == NULL || b->surface == NULL || (handles[i] & kMaliSubmitSampled)) {
+					continue;
+				}
+				if (__sync_fetch_and_add(&b->surface->displayRead, 0) > 0) {
+					displaying = true;
+					break;
+				}
+				if (__sync_fetch_and_add(&b->surface->panelRead, 0) > 0) {
+					if (panelStart != 0) {
+						uint64_t pns = 0;
+						absolutetime_to_nanoseconds(mach_absolute_time() - panelStart, &pns);
+						if (pns >= 20ull * NSEC_PER_MSEC) {
+							continue;
+						}
+					}
+					panelOnly = true;
+					displaying = true;
+					break;
+				}
+			}
+			IOLockUnlock(gMaliLock);
+			if (!displaying) {
+				break;
+			}
+			if (panelOnly && panelStart == 0) {
+				panelStart = mach_absolute_time();
+			}
+			delay_for_interval(20, NSEC_PER_USEC);
+			absolutetime_to_nanoseconds(mach_absolute_time() - started, &waited_ns);
+		}
+	}
+	for (uint32_t i = 0; gMaliFlush && i < count;) {
+		IOLockLock(gMaliLock);
+		for (; i < count && cleaned < 16; i++) {
+			uint32_t seed = 0;
+
+			b = buffer(handles[i] & ~kMaliSubmitFlags);
+			if (b != NULL && b->surface != NULL && (MiniIOSurfaceLines(b->surface, &seed) || gMaliFlush == 2) &&
+			    (clean[cleaned] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
+				seeds[cleaned++] = seed;
+			}
+		}
+		IOLockUnlock(gMaliLock);
+		for (uint32_t k = 0; k < cleaned; k++) {
+			flushSurface(clean[k]);
+			MiniIOSurfaceCleaned(clean[k], seeds[k]);
+			MiniIOSurfaceDrop(clean[k]);
+		}
+		cleaned = 0;
+	}
+	IOLockLock(gMaliLock);
+	for (uint32_t i = 0; i < count; i++) {
+		b = buffer(handles[i] & ~kMaliSubmitFlags);
+		if (b != NULL && (gMaliCached || b->cached) &&
+		    !(b->synced_epoch != 0 && b->synced_epoch == fSyncEpoch)) {
+			flushBuffer(b);
+		}
+	}
+	while ((seq = hakios_mali_enqueue_batch(chains, chain_count, fOwner)) == 0) {
+		IOLockUnlock(gMaliLock);
+		hakios_mali_room_for(chain_count);
+		IOLockLock(gMaliLock);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		b = buffer(handles[i] & ~kMaliSubmitFlags);
+		if (b == NULL) {
+			continue;
+		}
+		b->last_seq = seq;
+		if (b->surface != NULL && !(handles[i] & kMaliSubmitSampled)) {
+			b->surface->maliSeq = seq;
+			if ((handles[i] & kMaliSubmitWritten) && wrote < 16 &&
+			    (written[wrote] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
+				wrote++;
+			}
+		}
+	}
+	IOLockUnlock(gMaliLock);
+	for (uint32_t k = 0; k < wrote; k++) {
+		MiniIOSurfaceWritten(written[k]);
+		MiniIOSurfaceDrop(written[k]);
+	}
+	if (handles != NULL) {
+		IOFreeData(handles, count * sizeof(uint32_t));
+	}
+	IOFreeData(chains, chain_count * sizeof(*chains));
+	request->out_seq = seq;
+	return kIOReturnSuccess;
+}
+
 struct mali_late_cookie {
 	IOMemoryDescriptor *memory;
 	MiniIOSurface *surface;
@@ -1189,6 +1349,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		struct mali_user_memory user;
 		struct mali_sync sync;
 		struct mali_written written;
+		struct mali_submit_many submit_many;
 	} r;
 	size_t size = args->structureInputSize;
 	struct mali_buffer * b;
@@ -1243,9 +1404,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	if (selector == kHakiosMaliSync) {
 		return syncBuffer(&r.sync);
 	}
-	/* a job chain, and a buffer given back: neither holds the lock while it waits (submit, closeBuffer) */
-	if (selector == kPanfrostSubmit || selector == kDrmGemClose) {
-		ret = selector == kPanfrostSubmit ? submit(&r.submit) : closeBuffer(r.close.handle);
+	/* a job chain, batch of chains, and a buffer given back: none holds the lock while it waits */
+	if (selector == kPanfrostSubmit || selector == kHakiosMaliSubmitMany || selector == kDrmGemClose) {
+		if (selector == kPanfrostSubmit) {
+			ret = submit(&r.submit);
+		} else if (selector == kHakiosMaliSubmitMany) {
+			ret = submitMany(&r.submit_many);
+		} else {
+			ret = closeBuffer(r.close.handle);
+		}
 		if (ret == kIOReturnSuccess && args->structureOutput != NULL && args->structureOutputSize >= size) {
 			memcpy(args->structureOutput, &r, size);
 			args->structureOutputSize = (uint32_t) size;

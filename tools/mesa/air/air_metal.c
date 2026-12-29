@@ -1253,6 +1253,8 @@ rwa_device_flush(struct rwa_device *device)
    /* no fence asked for: this submits what the driver has batched and returns, which is all a caller that
     * is about to hand the surface to the display needs. */
    device->pipe->flush(device->pipe, NULL, 0);
+   if (device->panfrost)
+      hakios_drm_flush_submits();
    /* (gl1316) what was submitted is done with the buffers cleaned for this epoch: the next work
     * must clean them again (kMaliSyncNext), unless the plug-in's rwa_frame_begin already did. */
    rwa_sync_epoch_advance_locked(device);
@@ -4312,6 +4314,8 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
    struct pipe_fence_handle *fence = NULL;
    rwa_trace("finish: flush (%s)", what);
    device->pipe->flush(device->pipe, &fence, 0);
+   if (device->panfrost)
+      hakios_drm_flush_submits();
    rwa_trace("finish: flushed, fence %p", (void *) fence);
    if (!fence) {
       if (!required)
@@ -5513,6 +5517,8 @@ rwa_submit(struct rwa_device *device, char *why, size_t why_size)
 
    pthread_mutex_lock(&device->lock);
    device->pipe->flush(device->pipe, &fence, 0);
+   if (device->panfrost)
+      hakios_drm_flush_submits();
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    device->pending_fence = fence;
