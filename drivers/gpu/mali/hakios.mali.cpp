@@ -963,7 +963,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * objects, Metal's buffers). Every draw copies its uniform blocks out of this mapping; a
 	 * write-combined read runs at about 25 MB/s, which was 1.78 ms a frame of the draw path's
 	 * pf_fs. Clean every such BO before the job reads it: this client does not flush its own ranges.
-	 * (gl1312 diagnostic, temporary) the time and bytes this clean takes, every 2 s.
+	 * (gl1313 diagnostic, temporary) the time and bytes this clean takes, every 2 s.
 	 */
 	{
 		static uint64_t dg_submits, dg_ns, dg_bytes, dg_bos, dg_last;
@@ -992,7 +992,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 		nanoseconds_to_absolutetime((uint64_t) 2 * NSEC_PER_SEC, &dg_span);
 		if (dg_t1 - dg_last >= dg_span) {
 			absolutetime_to_nanoseconds(dg_t1 - dg_last, &dg_wall);
-			IOLog("mali: (gl1312 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us used of %llu us (%.1f%%), %.2f us/submit\n",
+			hakios_say("mali: (gl1313 diag) cached clean: %llu submits, %llu BOs, %llu KB, %llu us used of %llu us (%.1f%%), %.2f us/submit\n",
 			    (unsigned long long) dg_submits, (unsigned long long) dg_bos,
 			    (unsigned long long) (dg_bytes >> 10), (unsigned long long) (dg_ns / 1000),
 			    (unsigned long long) (dg_wall / 1000),
