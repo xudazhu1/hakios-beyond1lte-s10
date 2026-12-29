@@ -2122,8 +2122,9 @@ hakios_exynos_cpufreq_gov_start(void)
 		say("cpufreq_gov: no ACPM: not started (and the fixed rates not set either)\n");
 		return true;
 	}
+	/* (gl1331) S10 reads one shared ACPM SoC temperature for all clusters; match big/mid (83 C) so lit is not pinned at 546 MHz at 76 C. */
 	clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1, .index = 2, .affinity = 0,
-		                        .control_mc = 76000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
+		                        .control_mc = 83000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
 		                        .control_mc = 83000, .dt_min = 520000, .dt_max = 2530000, .dt_levels = big_dt,
