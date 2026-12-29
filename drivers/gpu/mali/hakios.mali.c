@@ -445,6 +445,7 @@ pause_us(uint32_t us)
 static bool
 gpu_reset(void)
 {
+	wr(mali, JOB_INT_MASK, 0);
 	wr(mali, GPU_INT_MASK, 0);
 	wr(mali, GPU_INT_CLEAR, IRQ_RESET_COMPLETED);
 	wr(mali, GPU_CMD, GPU_CMD_SOFT_RESET);
@@ -1538,10 +1539,17 @@ step_job_tables(void)
 }
 
 /* 9: there for programs. */
+#define MALI_JOB_INTID  320             /* (gl1303) the S10's JOB line: DTS SPI 288, GIC INTID 320 */
+static bool mali_irq_start(void);
 static bool
 step_serve(void)
 {
 	say("mali: 9: HakiosMali started: programs can draw with the GPU (Mesa's panfrost; drivers/gpu/mali/hakios.mali.cpp)\n");
+	if (mali_irq_start()) {
+		say("mali: 9: a job's end on the interrupt (GIC INTID %u); 200 us of polling first\n", MALI_JOB_INTID);
+	} else {
+		say("mali: 9: no job interrupt (GIC INTID %u); jobs wait by polling\n", MALI_JOB_INTID);
+	}
 	reached = 9;                            /* (the user client asks hakios_mali_ready()) */
 	HakiosMaliStart();
 	return true;
@@ -1585,6 +1593,41 @@ static int mali_wait_event;
 static uint32_t mali_nap_us = 50;       /* boot-arg mali_nap_us (10 to 1000) */
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
+/*
+ * (gl1303) Job completion on the GPU's interrupt instead of 50 us naps.
+ *
+ * The S10's JOB line (DTS mali@18500000, SPI 288) is GIC INTID 320, attached level-triggered through
+ * gic_v3_spi_attach() (osfmk/arm64/gic_v3_irq.c). The handler runs in interrupt context: it masks the job
+ * interrupt (the line stays up until its raw bits are cleared, so masking quiets it) and wakes the waiter.
+ * Before a job the submit arms JOB_INT_MASK for the slot's done/fail bits; after it masks them again.
+ * Jobs shorter than the first 200 us still finish in the polling loop; longer ones sleep until the line.
+ * If the line cannot be attached the wait stays the old 50 us polling.
+ */
+static bool mali_irq_on;
+static uint64_t mali_irq_lines, mali_wait_irqs;        /* (gl1303 diagnostic) */
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
+
+static void
+mali_job_line(__unused void *context, __unused uint32_t intid)
+{
+	if (mali != 0) {
+		wr(mali, JOB_INT_MASK, 0);
+	}
+	__atomic_fetch_add(&mali_irq_lines, 1, __ATOMIC_RELAXED);
+	wakeup((caddr_t)&mali_wait_event);
+}
+
+static bool
+mali_irq_start(void)
+{
+	if (gic_v3_spi_attach(MALI_JOB_INTID, false, mali_job_line, NULL) == KERN_SUCCESS) {
+		mali_irq_on = true;
+	}
+	return mali_irq_on;
+}
+
 /* (want 0: any bit of mask) */
 static inline bool
 job_bits(uint32_t value, uint32_t mask, uint32_t want)
@@ -1607,6 +1650,20 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 	while (mach_absolute_time() < deadline) {
 		if (job_bits(rd(mali, at), mask, want)) {
 			return true;
+		}
+		if (mali_irq_on) {
+			uint64_t nap;
+
+			/* asleep until the job's line; 2 ms at most, so a lost interrupt costs that and not the job */
+			clock_interval_to_deadline(2, NSEC_PER_MSEC, &nap);
+			(void)assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, nap);
+			if (job_bits(rd(mali, at), mask, want)) {
+				(void)clear_wait(current_thread(), THREAD_AWAKENED);
+				return true;
+			}
+			__atomic_fetch_add(&mali_wait_irqs, 1, __ATOMIC_RELAXED);
+			(void)thread_block(NULL);
+			continue;
 		}
 		uint64_t nap;
 
@@ -1857,6 +1914,9 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 	lck_mtx_lock(&mali_job_lock);
 	lck_mtx_lock(&mali_lock);
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
+	if (mali_irq_on) {
+		wr(mali, JOB_INT_MASK, (1u << slot) | (1u << (slot + 16)));     /* (gl1303) its end raises INTID 320 */
+	}
 	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
 	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
 	wr(mali, js + JS_AFFINITY_NEXT_LO, shader_mask);
@@ -1897,6 +1957,9 @@ hakios_mali_submit(uint64_t chain, bool fragment)
 		}
 		as0_update(pt_transtab, pt_transcfg());
 		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
+	}
+	if (mali_irq_on) {
+		wr(mali, JOB_INT_MASK, 0);      /* (gl1303) masked until the next job */
 	}
 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
 	lck_mtx_unlock(&mali_lock);
@@ -2287,7 +2350,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
 		uint64_t chain, seq;
-		bool fragment;
+		bool fragment, report = false;
 		uint32_t status = 0;
 
 		lck_mtx_lock(&mali_queue_lock);
@@ -2343,6 +2406,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		mali_queue_head = (mali_queue_head + 1) % MALI_QUEUE;
 		mali_queue_count--;
 		mali_done_seq = seq;
+		report = (mali_done_seq & 0x1fffu) == 0;        /* (gl1303 diagnostic) */
 		sec_jobs++;
 		sec_busy += ended - job_began;
 		sec_queued += job_began - queued;
@@ -2350,6 +2414,13 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 		wakeup((caddr_t)&mali_done_seq);
 		wakeup((caddr_t)&mali_queue_head);       /* (room in the queue) */
 		gov_window(ended, ended - job_began);
+		if (report) {
+			say("mali: (gl1303 diag) jobs %llu, irq lines %llu, waits on the line %llu, %s\n",
+			    (unsigned long long) seq,
+			    (unsigned long long) __atomic_load_n(&mali_irq_lines, __ATOMIC_RELAXED),
+			    (unsigned long long) __atomic_load_n(&mali_wait_irqs, __ATOMIC_RELAXED),
+			    mali_irq_on ? "interrupt armed" : "polling");
+		}
 	}
 }
 
