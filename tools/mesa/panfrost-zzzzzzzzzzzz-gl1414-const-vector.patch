@@ -1,0 +1,81 @@
+panfrost: scalarize leftover vector constants before bifrost emit and
+handle swizzled constant sources in bi_alu_src_index (gl1414)
+
+A WebGL/Metal pipeline compile on Mali-G76 SIGSEGVs in
+bi_alu_src_index(): bi_src_index() collapsed a multi-component
+nir_load_const to an immediate of component 0, bi_alu_src_index() then
+computed a non-zero swizzle offset and bi_extract() looked the immediate
+up in allocated_vec (miss), indexing NULL in release builds where the
+assert is compiled out. Split remaining vector constants with
+nir_lower_load_const_to_scalar right before emitting Bifrost IR, and
+read the swizzled component(s) directly from the constant in
+bi_alu_src_index().
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -2173,7 +2173,30 @@
+       offset = new_offset;
+    }
+ 
+-   bi_index idx = bi_extract(b, bi_src_index(&src.src), offset);
++   bi_index idx;
++
++   if (nir_src_is_const(src.src) && bitsize <= 32) {
++      /* (gl1414) bi_src_index() would turn any constant into an immediate of
++       * component 0 alone, losing the swizzle: bi_extract(imm, offset != 0)
++       * then searches allocated_vec with the immediate as key, misses and
++       * dereferences NULL. Build the 32-bit word holding the selected
++       * component(s) directly from the NIR constant instead. */
++      const nir_load_const_instr *lc =
++         nir_instr_as_load_const(src.src.ssa->parent_instr);
++      unsigned per_word = 1u << subword_shift;
++      unsigned first = offset * per_word;
++      uint32_t word = 0;
++
++      for (unsigned i = 0; i < per_word; i++) {
++         unsigned c = first + i;
++         uint32_t v = (c < lc->def.num_components) ?
++            nir_const_value_as_uint(lc->value[c], bitsize) : 0;
++         word |= v << (i * bitsize);
++      }
++      idx = bi_imm_u32(word);
++   } else {
++      idx = bi_extract(b, bi_src_index(&src.src), offset);
++   }
+ 
+    /* Compose the subword swizzle with existing (identity) swizzle */
+    assert(idx.swizzle == BI_SWIZZLE_H01);
+@@ -2193,8 +2216,15 @@
+       unsigned channels[NIR_MAX_VEC_COMPONENTS] = {0};
+ 
+       for (unsigned i = 0; i < comps; ++i) {
+-         unoffset_srcs[i] = bi_src_index(&src.src);
+-         channels[i] = src.swizzle[i];
++         if (nir_src_is_const(src.src) && bitsize <= 32) {
++            /* (gl1414) idx is the constant word at word offset `offset`; the
++             * byte lanes inside it are the low two bits of the swizzle. */
++            unoffset_srcs[i] = idx;
++            channels[i] = src.swizzle[i] & 3;
++         } else {
++            unoffset_srcs[i] = bi_src_index(&src.src);
++            channels[i] = src.swizzle[i];
++         }
+       }
+ 
+       bi_index temp = bi_temp(b->shader);
+@@ -5519,6 +5549,15 @@
+       }
+    }
+ 
++   /* (gl1414) A multi-component load_const that survived the passes above (the
++    * assert in bi_emit_load_const is compiled out with NDEBUG) is collapsed by
++    * bi_src_index() to an immediate of its first component only, and a
++    * non-zero swizzle then makes bi_extract() index NULL in allocated_vec:
++    * SIGSEGV in bi_alu_src_index. Split every remaining vector constant into
++    * scalar constants + nir_op_vecN here; the emit path already handles vecN
++    * through bi_make_vec_to()/bi_cache_collect(). */
++   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++
+    /* If nothing is pushed, all UBOs need to be uploaded */
+    ctx->ubo_mask = ~0;
+ 
