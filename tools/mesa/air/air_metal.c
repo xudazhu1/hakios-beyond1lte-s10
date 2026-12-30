@@ -2817,6 +2817,110 @@ rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_layer
    return 0;
 }
 
+/*
+ * (gl1406) Metal's -generateMipmapsForTexture:: level n+1 is made from level n by a
+ * linear blit through pipe->blit, as rwa_texture_copy does, for every layer and level.
+ * Colour formats only: multisample, depth/stencil, compressed and 3D textures are
+ * refused by name (the plug-in reports the sentence), a one-level texture is a no-op.
+ */
+int
+rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   if (!texture) {
+      say(why, why_size, "mipmap generation with no texture");
+      return -1;
+   }
+   RWA_LOCK(texture->device);
+   struct rwa_device *device = texture->device;
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_resource *res = texture->res;
+
+   if (res->last_level == 0)
+      return 0;
+   if (res->nr_samples > 1 || res->nr_storage_samples > 1) {
+      say(why, why_size, "mipmap generation for %u -> %u samples per texel: "
+          "generateMipmaps takes a one-sample texture", res->nr_samples,
+          res->nr_storage_samples);
+      return -1;
+   }
+   if (format_is_depth_stencil(res->format)) {
+      say(why, why_size, "mipmap generation for %s: depth/stencil is refused",
+          texture->format_name);
+      return -1;
+   }
+   if (util_format_is_compressed(res->format)) {
+      say(why, why_size, "mipmap generation for compressed %s is refused",
+          texture->format_name);
+      return -1;
+   }
+   if (res->target == PIPE_TEXTURE_3D) {
+      say(why, why_size, "mipmap generation for a 3D texture is refused");
+      return -1;
+   }
+   if (pipe->blit == NULL) {
+      say(why, why_size, "%s has no blit", rwa_device_name(device));
+      return -1;
+   }
+   if (!device->screen->is_format_supported(device->screen, res->format, res->target,
+                                            res->nr_samples, res->nr_storage_samples,
+                                            PIPE_BIND_SAMPLER_VIEW) ||
+       !device->screen->is_format_supported(device->screen, res->format, res->target,
+                                            res->nr_samples, res->nr_storage_samples,
+                                            PIPE_BIND_RENDER_TARGET)) {
+      say(why, why_size, "%s cannot generate mipmaps for %s: the format has no %s binding",
+          rwa_device_name(device), texture->format_name,
+          !device->screen->is_format_supported(device->screen, res->format, res->target,
+              res->nr_samples, res->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW) ?
+              "sampled" : "render-target");
+      return -1;
+   }
+
+   bool rows = res->target != PIPE_TEXTURE_1D && res->target != PIPE_TEXTURE_1D_ARRAY;
+   unsigned layers = texture->layers ? texture->layers : 1u;
+
+   for (unsigned level = 1; level <= res->last_level; level++) {
+      for (unsigned layer = 0; layer < layers; layer++) {
+         struct pipe_blit_info info = { 0 };
+
+         info.dst.resource = res;
+         info.dst.level = level;
+         info.dst.format = res->format;
+         info.dst.box.x = 0;
+         info.dst.box.width = u_minify(res->width0, level);
+         info.src.resource = res;
+         info.src.level = level - 1;
+         info.src.format = res->format;
+         info.src.box.x = 0;
+         info.src.box.width = u_minify(res->width0, level - 1);
+         if (rows) {
+            info.dst.box.y = 0;
+            info.dst.box.height = u_minify(res->height0, level);
+            info.dst.box.z = layer;
+            info.dst.box.depth = 1;
+            info.src.box.y = 0;
+            info.src.box.height = u_minify(res->height0, level - 1);
+            info.src.box.z = layer;
+            info.src.box.depth = 1;
+         } else {
+            info.dst.box.y = layer;
+            info.dst.box.height = 1;
+            info.dst.box.z = 0;
+            info.dst.box.depth = 1;
+            info.src.box.y = layer;
+            info.src.box.height = 1;
+            info.src.box.z = 0;
+            info.src.box.depth = 1;
+         }
+         info.mask = PIPE_MASK_RGBA;
+         info.filter = PIPE_TEX_FILTER_LINEAR;
+         info.scissor_enable = false;
+         info.render_condition_enable = false;
+         pipe->blit(pipe, &info);
+      }
+   }
+   return 0;
+}
+
 /* Defined with the draw path below; a readback finishes what was drawn before it reads (rwa_texture_read). */
 static int finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                              char *why, size_t why_size);
@@ -6944,6 +7048,11 @@ struct rwa_render {
     */
    void *vs_cso, *fs_cso;
    void *blend, *dsa, *rast, *velem;
+   /* (gl1406) the rasterizer state render->rast was made from, and the cull-mode
+    * variants made from it on first use: rast_cull[cull mode 1..2 - 1][winding 0/1].
+    * render->rast is the cull-none state every draw used before. */
+   struct pipe_rasterizer_state rast_base;
+   void *rast_cull[2][2];
    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
 
    /* What the vertex descriptor was turned into, empty for a stage that fetches no
@@ -8265,8 +8374,7 @@ rwa_render_create_fc(struct rwa_device *device,
     * util_framebuffer_get_num_samples) and emits with emit_msaa. So this bit is the
     * honest state for a multisample pass and not the thing that turns multisampling on.
     */
-   render->rast = device->pipe->create_rasterizer_state(device->pipe,
-      &(struct pipe_rasterizer_state){
+   render->rast_base = (struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          /* (hakios, metal 176) ONE PIXEL WIDE, BECAUSE ZERO IS NOT "THE DEFAULT".
           *
@@ -8286,7 +8394,8 @@ rwa_render_create_fc(struct rwa_device *device,
          /* Metal's default scissor is the whole attachment, and the encoder here never
           * sets one: enabling the stage with the full rectangle is the same rule, and it
           * replaces whatever a zeroed pipe_scissor_state would clamp the draws to. */
-         .scissor = 1 });
+         .scissor = 1 };
+   render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_base);
    rwa_trace("render create: fixed state %p %p %p", render->blend, render->dsa, render->rast);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
@@ -8426,6 +8535,14 @@ rwa_render_destroy(struct rwa_render *render)
       pipe->bind_rasterizer_state(pipe, NULL);
       render->device->bound.rast = NULL;
       pipe->delete_rasterizer_state(pipe, render->rast);
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      for (unsigned j = 0; j < 2; j++) {
+         if (render->rast_cull[i][j] != NULL) {
+            pipe->delete_rasterizer_state(pipe, render->rast_cull[i][j]);
+            render->rast_cull[i][j] = NULL;
+         }
+      }
    }
    if (render->velem) {
       /* Unbound before deleted, and the vertex buffer unbound with it: the context holds
@@ -9208,9 +9325,32 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          device->bound.stencil_valid = true;
       }
    }
-   if (device->bound.rast != render->rast) {
-      pipe->bind_rasterizer_state(pipe, render->rast);
-      device->bound.rast = render->rast;
+   /* (gl1406) -setCullMode: and -setFrontFacingWinding: select the rasterizer state:
+    * MTLCullModeNone=0/Front=1/Back=2 are PIPE_FACE_NONE/FRONT/BACK, and the draw's
+    * front_ccw picks the winding. A cull state is made from render->rast_base on first
+    * use; cull none keeps render->rast, so every draw that does not cull is unchanged. */
+   {
+      void *rast = render->rast;
+      unsigned cm = draw->cull_mode <= PIPE_FACE_BACK ? draw->cull_mode : 0;
+
+      if (cm == PIPE_FACE_FRONT || cm == PIPE_FACE_BACK) {
+         unsigned wi = draw->front_ccw ? 1u : 0u;
+         void **slot = &render->rast_cull[cm - 1][wi];
+
+         if (*slot == NULL) {
+            struct pipe_rasterizer_state rs = render->rast_base;
+
+            rs.cull_face = cm;
+            rs.front_ccw = wi;
+            *slot = pipe->create_rasterizer_state(pipe, &rs);
+         }
+         if (*slot != NULL)
+            rast = *slot;
+      }
+      if (device->bound.rast != rast) {
+         pipe->bind_rasterizer_state(pipe, rast);
+         device->bound.rast = rast;
+      }
    }
    if (device->bound.vs != render->vs_cso) {
       pipe->bind_vs_state(pipe, render->vs_cso);

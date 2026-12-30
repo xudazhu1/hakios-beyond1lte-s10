@@ -327,6 +327,11 @@ struct rwa_draw {
 	/* (gl1261) Metal's blend colour, -setBlendColorRed:green:blue:alpha:; four floats or
 	 * NULL for the default (0, 0, 0, 0). Appended after scissor, as air_metal.h has it. */
 	const float *blend_color;
+	/* (gl1406) MTLScissorRect-like encoder state carried into the draw: -setCullMode:
+	 * (MTLCullModeNone=0/Front=1/Back=2) and -setFrontFacingWinding: (1 for
+	 * CounterClockwise); appended, as air_metal.h has them. */
+	unsigned cull_mode;
+	int front_ccw;
 };
 
 /*
@@ -1078,6 +1083,8 @@ static struct {
 	int (*texture_copy)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			    struct rwa_texture *, unsigned, unsigned, const unsigned[3],
 			    const unsigned[3], char *, size_t);
+	/* (gl1406) Metal generateMipmapsForTexture: GPU blit from level n to n+1 */
+	int (*texture_generate_mipmaps)(struct rwa_texture *, char *, size_t);
 	/* (gl1244) GPU-accelerated 90/270-degree rotated blit into physical IOSurface texture */
 	int (*texture_blit_rotated)(struct rwa_texture *, struct rwa_texture *, unsigned, char *, size_t);
 	int (*depth_read)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -1183,6 +1190,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
 	*(void **)&mesa.texture_copy = dlsym(mesa.handle, "rwa_texture_copy");
+	*(void **)&mesa.texture_generate_mipmaps = dlsym(mesa.handle, "rwa_texture_generate_mipmaps");
 	*(void **)&mesa.texture_blit_rotated = dlsym(mesa.handle, "rwa_texture_blit_rotated");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
 	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
@@ -2251,6 +2259,8 @@ struct gem_close { uint32_t handle, pad; };
 	/* (hakios) the encoder's scissor for this draw: x, y, width, height, or hasScissor 0 */
 	int32_t scissor[4];
 	BOOL hasScissor;
+	/* (gl1406) the encoder's cull mode and winding at the time the draw was recorded */
+	unsigned cullMode, frontFacing;
 	/* (gl1191) a blit operation recorded between draws, run at commit in order */
 	BOOL isBlit;
 	/* (gl1263) an MSAA resolve recorded at endEncoding, run at commit in order AFTER the
@@ -2415,6 +2425,7 @@ enum {
 	RWA_BLIT_TEX_BUF,
 	RWA_BLIT_BUF_BUF,
 	RWA_BLIT_FILL_BUF,
+	RWA_BLIT_GEN_MIPMAPS,
 };
 
 static void rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice,
@@ -8705,6 +8716,23 @@ done:
 	case RWA_BLIT_FILL_BUF:
 		rwa_blit_fill_buf(w);
 		break;
+	case RWA_BLIT_GEN_MIPMAPS: {
+		HakiosMetalTexture *t = (HakiosMetalTexture *) w->blitA;
+		char gwhy[256] = { 0 };
+
+		if (t == nil || ![t isKindOfClass:[HakiosMetalTexture class]]) {
+			RW_ONCE("blit genmips: the texture is not one of this driver\n");
+			break;
+		}
+		if (mesa.texture_generate_mipmaps == NULL) {
+			RW_ONCE("this library has no rwa_texture_generate_mipmaps, so mipmaps "
+				"cannot be generated\n");
+			break;
+		}
+		if (mesa.texture_generate_mipmaps([t mesaTexture], gwhy, sizeof(gwhy)) != 0)
+			rw_print("mipmap generation was refused: %s\n", gwhy);
+		break;
+	}
 	default:
 		break;
 	}
@@ -8899,6 +8927,8 @@ done:
 		.fragment_buffer_table = fragment_table,
 		.fragment_buffer_table_count = work->count,
 		.blend_color = work->blendColor,
+		.cull_mode = work->cullMode,
+		.front_ccw = work->frontFacing ? 1 : 0,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -9883,7 +9913,7 @@ done:
 	 * already holds rather than starting the attachment again. */
 	BOOL _spentColor, _spentDepth, _spentStencil;
 	unsigned _passDraws;
-	/* (gl1264) recorded only, for the diagnostics: this driver still ignores both */
+	/* (gl1264) the encoder's cull mode and winding; (gl1406) passed to each recorded draw */
 	unsigned _cullMode, _frontFacing;
 }
 
@@ -10295,6 +10325,8 @@ done:
 	work->instanceCount = (unsigned)instances;
 	work->baseInstance = (unsigned)baseInstance;
 	work->hasScissor = _hasScissor;
+	work->cullMode = _cullMode;
+	work->frontFacing = _frontFacing;
 	work->scissor[0] = (int32_t) _scissor.x;
 	work->scissor[1] = (int32_t) _scissor.y;
 	work->scissor[2] = (int32_t) _scissor.width;
@@ -12155,8 +12187,13 @@ destinationOrigin:(MTLOrigin)destinationOrigin
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
-	(void) texture;
-	RW_ONCE("blit: generateMipmapsForTexture is not implemented\n");
+	HakiosMetalWork *w;
+
+	if (texture == nil)
+		return;
+	w = [self recordBlit:RWA_BLIT_GEN_MIPMAPS a:texture b:nil];
+	[_commandBuffer recordWork:w];
+	[w release];
 }
 
 - (void)updateFence:(id<MTLFence>)fence { (void) fence; }

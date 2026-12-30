@@ -242,6 +242,15 @@ int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_l
 		     const unsigned src_origin[3], const unsigned size[3],
 		     char *why, size_t why_size);
 
+/*
+ * (gl1406) Metal's -generateMipmapsForTexture:: level n+1 is made from level n by a
+ * linear blit, level by level through the last level, for every layer. Colour formats
+ * only (multisample, depth/stencil, compressed and 3D textures are refused by name).
+ * A one-level texture is a no-op returning 0. The blits go through pipe->blit like
+ * rwa_texture_copy. 0, or -1 and a sentence.
+ */
+int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size);
+
 /* (gl1305 diagnostic) Take and reset rwa_render_draw's segment sums: out[0..7] are
  * lock wait, validation, framebuffer, state/vertex buffers, stage bindings, clear,
  * draw_vbo and tail in nanoseconds; out[8] is the number of draws. Removed with the
@@ -1426,6 +1435,13 @@ struct rwa_draw {
 	 * four floats, or NULL for Metal's default (0, 0, 0, 0). Appended, as every field is,
 	 * and read only by the CONST_COLOR / CONST_ALPHA blend factors. */
 	const float *blend_color;
+
+	/* (gl1406) -setCullMode: and -setFrontFacingWinding: snapshotted at encode time:
+	 * cull_mode is Metal's MTLCullMode (0 none, 1 front, 2 back), the same numbers as
+	 * PIPE_FACE_NONE/FRONT/BACK; front_ccw is 1 for MTLWindingCounterClockwise and 0 for
+	 * MTLWindingClockwise. Appended, as every field is. */
+	unsigned cull_mode;
+	int front_ccw;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
