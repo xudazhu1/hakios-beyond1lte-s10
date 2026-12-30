@@ -65,6 +65,7 @@
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
 #include "hakios_carrier.h"
+#include "hakios_boot_gate.h"
 #include <unistd.h>
 
 static void csay(const char *format, ...);
@@ -4650,6 +4651,146 @@ home_screen_layout(void)
 	say("hakios: SpringBoard: passcode keypad %s\n", original_keypad_offset != NULL ? "moved up 41 points" : "left alone");
 }
 
+/* ---- SpringBoard boot-time UI prewarm (gl1379, event-driven IPC -> backboardd) ---------------- */
+
+static void
+sb_load_view_safe(id vc)
+{
+	if (vc == nil) {
+		return;
+	}
+	SEL load_sel = sel_registerName("loadViewIfNeeded");
+	SEL view_sel = sel_registerName("view");
+	SEL layout_sel = sel_registerName("layoutIfNeeded");
+
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), load_sel)) {
+		((void (*)(id, SEL))objc_msgSend)(vc, load_sel);
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), view_sel)) {
+		id view = ((id (*)(id, SEL))objc_msgSend)(vc, view_sel);
+
+		if (view != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), layout_sel)) {
+			((void (*)(id, SEL))objc_msgSend)(view, layout_sel);
+		}
+	}
+}
+
+static id
+sb_call_obj0_safe(id target, const char *sel_name)
+{
+	if (target == nil) {
+		return nil;
+	}
+	SEL s = sel_registerName(sel_name);
+
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(target, sel_registerName("respondsToSelector:"), s)) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(target, s);
+}
+
+static void
+sb_prewarm_control_center(void)
+{
+	Class cls = objc_getClass("SBControlCenterController");
+	if (cls == Nil) {
+		return;
+	}
+	id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
+	if (cc == nil) {
+		cc = sb_call_obj0_safe((id)cls, "sharedInstance");
+	}
+	if (cc == nil) {
+		return;
+	}
+	sb_load_view_safe(sb_call_obj0_safe(cc, "viewController"));
+}
+
+static void
+sb_prewarm_today_and_search(void)
+{
+	Class cls = objc_getClass("SBIconController");
+	if (cls == Nil) {
+		return;
+	}
+	id ic = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
+	if (ic == nil) {
+		ic = sb_call_obj0_safe((id)cls, "sharedInstance");
+	}
+	if (ic == nil) {
+		return;
+	}
+	sb_load_view_safe(sb_call_obj0_safe(ic, "todayViewController"));
+	sb_load_view_safe(sb_call_obj0_safe(ic, "overlayTodayViewController"));
+	sb_load_view_safe(sb_call_obj0_safe(ic, "searchViewController"));
+	id presenter = sb_call_obj0_safe(ic, "searchPresenter");
+	if (presenter != nil) {
+		sb_load_view_safe(sb_call_obj0_safe(presenter, "searchViewController"));
+	}
+}
+
+static void
+sb_prewarm_keyboard(void)
+{
+	Class mode_cls = objc_getClass("UITextInputMode");
+	if (mode_cls != Nil) {
+		(void)sb_call_obj0_safe((id)mode_cls, "activeInputModes");
+	}
+	Class kb_cls = objc_getClass("UIKeyboardImpl");
+	if (kb_cls != Nil) {
+		(void)sb_call_obj0_safe((id)kb_cls, "sharedInstance");
+	}
+}
+
+typedef void (*sb_prewarm_step_fn)(void);
+static const sb_prewarm_step_fn sb_prewarm_steps[] = {
+	sb_prewarm_control_center,
+	sb_prewarm_today_and_search,
+	sb_prewarm_keyboard,
+};
+
+static void
+sb_boot_prewarm_run_once(void)
+{
+	static int ran = 0;
+
+	if (__atomic_exchange_n(&ran, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	size_t n = sizeof(sb_prewarm_steps) / sizeof(sb_prewarm_steps[0]);
+
+	for (size_t i = 0; i < n; i++) {
+		sb_prewarm_steps[i]();
+	}
+	hakios_boot_ready_signal("sb");
+}
+
+static void
+sb_boot_prewarm_install(void)
+{
+	/* Run right after UIApplicationDidFinishLaunchingNotification on the main queue,
+	 * with a fallback dispatch in case the notification already fired. */
+	Class nc_cls = objc_getClass("NSNotificationCenter");
+	if (nc_cls != Nil) {
+		id nc = sb_call_obj0_safe((id)nc_cls, "defaultCenter");
+		SEL add_sel = sel_registerName("addObserverForName:object:queue:usingBlock:");
+		if (nc != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(nc, sel_registerName("respondsToSelector:"), add_sel)) {
+			Class opq_cls = objc_getClass("NSOperationQueue");
+			id main_q = opq_cls != Nil ? sb_call_obj0_safe((id)opq_cls, "mainQueue") : nil;
+			void (^blk)(id) = ^(__unused id note) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					sb_boot_prewarm_run_once();
+				});
+			};
+			((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(
+			    nc, add_sel, (id)CFSTR("UIApplicationDidFinishLaunchingNotification"), nil, main_q, blk);
+		}
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		sb_boot_prewarm_run_once();
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -4840,5 +4981,6 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.switcher", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		switcher();
 	});
+	sb_boot_prewarm_install();
 	brightness_bridge(scion_boot_line());
 }

@@ -109,6 +109,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
+#include "hakios_boot_gate.h"
 #include <unistd.h>
 #include <time.h>
 
@@ -4350,12 +4351,12 @@ rw_warm_thread_fn(void *arg)
 {
 	struct rwa_device *mdev = (struct rwa_device *)arg;
 
-	/* Wait for boot-time critical path to settle onto the lock screen. */
-	sleep(3);
-
+	/* (gl1379) Prewarm immediately under the Apple boot logo; no fixed sleep. */
 	int fd = open(RW_WARM_PATH, O_RDONLY);
-	if (fd < 0)
+	if (fd < 0) {
+		hakios_boot_ready_signal("cawarm");
 		return NULL;
+	}
 
 	uint64_t t0 = perf_now_ns();
 	unsigned total = 0, built = 0;
@@ -4462,7 +4463,22 @@ rw_warm_thread_fn(void *arg)
 		double ms = (double)(perf_now_ns() - t0) / 1e6;
 		rw_print("ca-warm: prewarmed %u/%u pipelines in %.1f ms\n", built, total, ms);
 	}
+	hakios_boot_ready_signal("cawarm");
 	return NULL;
+}
+
+static void
+rw_boot_signal_wallpaper_once(void)
+{
+	static int signaled = 0;
+	if (__atomic_load_n(&signaled, __ATOMIC_RELAXED))
+		return;
+	const char *p = getprogname();
+	if (p == NULL || strstr(p, "Poster") == NULL)
+		return;
+	if (__atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) == 0) {
+		hakios_boot_ready_signal("wallpaper");
+	}
 }
 
 static void
@@ -8565,6 +8581,7 @@ done:
 	rw_trace("commit: handlers delivered");
 	perf_commit_end(gl_p_t0, gl_p_prev, gl_p_works, gl_p_st,
 	    gl_p_wk_ns, gl_p_wk_n, gl_p_slow_ns, gl_p_slow_kind, gl_p_slow_info);
+	rw_boot_signal_wallpaper_once();
 #undef PERF_RUN_WORK
 }
 

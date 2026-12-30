@@ -46,6 +46,7 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include "scion_bootline.h"
+#include "hakios_boot_gate.h"
 #include <signal.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
@@ -556,6 +557,7 @@ my_function_uniform(void *context, unsigned index, size_t components, size_t cou
 #define CA_DETECT_DISPLAYS      0x1884da264UL   /* -[CAWindowServer _detectDisplays] */
 
 extern id objc_retain(id object);
+extern void objc_release(id object);
 
 static void (*orig_detect_displays)(id server, SEL selector);
 static int metal_by_default;    /* no camtl= on the line: the plug-in's device for the window server is kept */
@@ -2205,6 +2207,276 @@ backlight_persist_thread(void *arg)
 	return NULL;
 }
 
+/* ---- backboardd: open event-driven BootUI prewarm gate (gl1379) ------------------------------- */
+
+struct boot_gate_item {
+	char name[64];
+	char topic[128];
+	int token;
+	int ready;
+};
+
+static void (*orig_bootui_remove_overlay)(id self, SEL sel, id settings);
+static struct boot_gate_item boot_gate_items[HAKIOS_BOOT_GATE_MAX_ITEMS];
+static unsigned boot_gate_count;
+static int boot_gate_active;
+static int boot_gate_released;
+static int boot_gate_hooked;
+static pthread_mutex_t boot_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static id boot_gate_overlay;
+static SEL boot_gate_sel;
+static id boot_gate_settings;
+static struct timespec boot_gate_t0;
+
+static double
+boot_gate_elapsed_s(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (double)(now.tv_sec - boot_gate_t0.tv_sec) +
+	    (double)(now.tv_nsec - boot_gate_t0.tv_nsec) / 1e9;
+}
+
+static void
+boot_gate_add_item(const char *name)
+{
+	if (name == NULL || name[0] == '\0' || boot_gate_count >= HAKIOS_BOOT_GATE_MAX_ITEMS) {
+		return;
+	}
+	for (unsigned i = 0; i < boot_gate_count; i++) {
+		if (strcmp(boot_gate_items[i].name, name) == 0) {
+			return;
+		}
+	}
+	struct boot_gate_item *it = &boot_gate_items[boot_gate_count];
+
+	memset(it, 0, sizeof(*it));
+	snprintf(it->name, sizeof(it->name), "%s", name);
+	snprintf(it->topic, sizeof(it->topic), "%s%s", HAKIOS_BOOT_READY_PREFIX, name);
+	it->token = -1;
+	boot_gate_count++;
+}
+
+static void
+boot_gate_load_items(void)
+{
+	size_t n = sizeof(hakios_boot_gate_default_items) / sizeof(hakios_boot_gate_default_items[0]);
+
+	boot_gate_count = 0;
+	for (size_t i = 0; i < n; i++) {
+		boot_gate_add_item(hakios_boot_gate_default_items[i]);
+	}
+	FILE *fp = fopen(HAKIOS_BOOT_WARM_ITEMS_FILE, "r");
+
+	if (fp != NULL) {
+		char line[128];
+
+		while (fgets(line, sizeof(line), fp) != NULL) {
+			char *s = line;
+
+			while (*s == ' ' || *s == '\t') {
+				s++;
+			}
+			if (*s == '#' || *s == '\0' || *s == '\n' || *s == '\r') {
+				continue;
+			}
+			char *e = s;
+
+			while (*e != '\0' && *e != '\n' && *e != '\r' && *e != ' ' && *e != '\t' && *e != '#') {
+				e++;
+			}
+			*e = '\0';
+			boot_gate_add_item(s);
+		}
+		fclose(fp);
+	}
+}
+
+static void
+boot_gate_release(const char *reason)
+{
+	char detail[256] = "";
+	size_t used = 0;
+	unsigned ready_n = 0;
+	unsigned total_n = 0;
+	double elapsed = 0.0;
+	id ov = nil;
+	SEL sel = NULL;
+	id st = nil;
+
+	pthread_mutex_lock(&boot_gate_lock);
+	if (boot_gate_released) {
+		pthread_mutex_unlock(&boot_gate_lock);
+		return;
+	}
+	boot_gate_released = 1;
+	total_n = boot_gate_count;
+	elapsed = boot_gate_elapsed_s();
+	for (unsigned i = 0; i < boot_gate_count; i++) {
+		if (boot_gate_items[i].ready) {
+			ready_n++;
+		}
+		if (boot_gate_items[i].token >= 0) {
+			notify_cancel(boot_gate_items[i].token);
+			boot_gate_items[i].token = -1;
+		}
+		used += (size_t)snprintf(detail + used, sizeof(detail) - used, "%s%s=%d",
+		    i > 0 ? " " : "", boot_gate_items[i].name, boot_gate_items[i].ready);
+	}
+	ov = boot_gate_overlay;
+	sel = boot_gate_sel;
+	st = boot_gate_settings;
+	boot_gate_overlay = nil;
+	boot_gate_settings = nil;
+	pthread_mutex_unlock(&boot_gate_lock);
+
+	say("hakios: boot-gate: released in %.2fs (%s, %u/%u: %s)\n",
+	    elapsed, reason, ready_n, total_n, detail);
+
+	if (ov != nil && orig_bootui_remove_overlay != NULL) {
+		orig_bootui_remove_overlay(ov, sel, st);
+	}
+	if (st != nil) {
+		objc_release(st);
+	}
+	if (ov != nil) {
+		objc_release(ov);
+	}
+}
+
+static int
+boot_gate_all_ready_locked(void)
+{
+	for (unsigned i = 0; i < boot_gate_count; i++) {
+		if (!boot_gate_items[i].ready) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static void
+my_bootui_remove_overlay(id self, SEL sel, id settings)
+{
+	pthread_mutex_lock(&boot_gate_lock);
+	if (boot_gate_released || boot_gate_active) {
+		pthread_mutex_unlock(&boot_gate_lock);
+		orig_bootui_remove_overlay(self, sel, settings);
+		return;
+	}
+	boot_gate_active = 1;
+	clock_gettime(CLOCK_MONOTONIC, &boot_gate_t0);
+	boot_gate_load_items();
+
+	if (boot_gate_count == 0) {
+		boot_gate_released = 1;
+		pthread_mutex_unlock(&boot_gate_lock);
+		orig_bootui_remove_overlay(self, sel, settings);
+		return;
+	}
+
+	boot_gate_overlay = objc_retain(self);
+	boot_gate_sel = sel;
+	boot_gate_settings = settings != nil ? objc_retain(settings) : nil;
+	unsigned count = boot_gate_count;
+	pthread_mutex_unlock(&boot_gate_lock);
+
+	for (unsigned i = 0; i < count; i++) {
+		unsigned idx = i;
+		int tok = -1;
+		uint64_t state = 0;
+
+		if (notify_register_dispatch(boot_gate_items[idx].topic, &tok, dispatch_get_main_queue(), ^(int t) {
+			uint64_t st = 0;
+			int all_ready = 0;
+
+			pthread_mutex_lock(&boot_gate_lock);
+			if (!boot_gate_released) {
+				if (notify_get_state(t, &st) != NOTIFY_STATUS_OK || st != 0) {
+					boot_gate_items[idx].ready = 1;
+				}
+				all_ready = boot_gate_all_ready_locked();
+			}
+			pthread_mutex_unlock(&boot_gate_lock);
+			if (all_ready) {
+				boot_gate_release("all-ready");
+			}
+		}) == NOTIFY_STATUS_OK) {
+			pthread_mutex_lock(&boot_gate_lock);
+			boot_gate_items[idx].token = tok;
+			if (notify_get_state(tok, &state) == NOTIFY_STATUS_OK && state != 0) {
+				boot_gate_items[idx].ready = 1;
+			}
+			pthread_mutex_unlock(&boot_gate_lock);
+		} else {
+			pthread_mutex_lock(&boot_gate_lock);
+			boot_gate_items[idx].ready = 1;
+			pthread_mutex_unlock(&boot_gate_lock);
+		}
+	}
+
+	pthread_mutex_lock(&boot_gate_lock);
+	int immediate = !boot_gate_released && boot_gate_all_ready_locked();
+	pthread_mutex_unlock(&boot_gate_lock);
+	if (immediate) {
+		boot_gate_release("all-ready-immediate");
+		return;
+	}
+
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HAKIOS_BOOT_GATE_TIMEOUT_SEC * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		boot_gate_release("timeout");
+	});
+}
+
+static void
+boot_gate_try_hook(void)
+{
+	if (boot_gate_hooked) {
+		return;
+	}
+	SEL target = sel_registerName("removeOverlayWithAnimationSettings:");
+	unsigned int class_count = 0;
+	Class *classes = objc_copyClassList(&class_count);
+
+	if (classes == NULL) {
+		return;
+	}
+	for (unsigned int i = 0; i < class_count; i++) {
+		const char *cname = class_getName(classes[i]);
+
+		if (cname == NULL || strstr(cname, "BootUI") == NULL) {
+			continue;
+		}
+		Method m = class_getInstanceMethod(classes[i], target);
+
+		if (m != NULL) {
+			orig_bootui_remove_overlay = (void (*)(id, SEL, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)my_bootui_remove_overlay);
+			boot_gate_hooked = 1;
+			say("hakios: boot-gate: hooked -[%s removeOverlayWithAnimationSettings:]\n", cname);
+			break;
+		}
+	}
+	free(classes);
+}
+
+static void
+boot_gate_install(const char *arguments)
+{
+	if (scion_boot_arg_is_in(arguments, "boot_gate", "0")) {
+		say("hakios: boot-gate: disabled by boot_gate=0\n");
+		return;
+	}
+	boot_gate_try_hook();
+	if (!boot_gate_hooked) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			boot_gate_try_hook();
+		});
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2273,6 +2545,7 @@ hakios_init(void)
 		window_server_fixes();
 		harmony_fixes();
 		als_fixes();
+		boot_gate_install(arguments);
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the

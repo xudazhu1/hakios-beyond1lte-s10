@@ -1,11 +1,11 @@
 # HakiOS 性能优化待办笔记（2026-12-30）
 
-当前基线：`bootable-gl1376`（`dd1cdb3` / `f831e3f`）
-- 已完成：通用前台独占大核 CPU 7 + 动画期双大核动态协同 + `fb_rt` 锁大核 CPU 6 + Mali `JS0+JS1` 双槽位并行（`mali_early=1`）+ `hakiosFenceThread` RT 防反转 + 两级阶梯温控（82–95°C 保底 1820/1586/1300、96°C 软保护、100°C 硬保护）+ `backboardd` `ca-warm` Pipeline 开机预热（Run 1 `pipeNew` 173.2 -> 11.9 ms）+ `HakiosMali` `createBO` 物理页分配/刷 cache 移出 `gMaliLock`（`texNew max` 37.3 -> 6.9 ms，Run 2 掉帧腰斩至 0.47/win）。
+当前基线：`bootable-gl1378`（`933c069` / `75bda93`）
+- 已完成：通用前台独占大核 CPU 7 + 动画期双大核动态协同 + `fb_rt` 锁大核 CPU 6 + Mali `JS0+JS1` 双槽位并行（`mali_early=1`）+ `hakiosFenceThread` RT 防反转 + 两级阶梯温控（82–95°C 保底 1820/1586/1300、96°C 软保护、100°C 硬保护）+ `backboardd` `ca-warm` Pipeline 开机预热（Run 1 `pipeNew` 173.2 -> 11.9 ms）+ `HakiosMali` `createBO` 物理页分配/刷 cache 移出 `gMaliLock`（`texNew max` 37.3 -> 6.9 ms，Run 2 掉帧腰斩至 0.47/win）+ **Mesa 25.0.7 Panfrost 全局磁盘缓存（`/private/var/db/hakios-metal-cache/mesa-cache/mesa_shader_cache_db` 实机已生成 index + 50 子目录）**。
 
 ## 待办事项（按优先级顺序）
 
-### 1. Mesa Panfrost 全局磁盘缓存（当前进行中）
+### 1. ~~Mesa Panfrost 全局磁盘缓存~~（已完成，见 `bootable-gl1378`）
 - `tools/mk-mesa.sh` 硬编码了 `-Dshader-cache=disabled`，导致 `hakiosmetal_air.m` 设置的 `MESA_SHADER_CACHE_DIR` 从未生效。
 - 目标：开启 `-Dshader-cache=enabled` 并完成 Panfrost 在 Darwin 上的 `disk_cache` 适配（目录放到持久化且全用户可写的 `/private/var/db/hakios-metal-cache/mesa-cache`），覆盖所有第三方 App（B 站、酷安、浏览器、地图、小组件、壁纸扩展等）的首次冷编译。
 
