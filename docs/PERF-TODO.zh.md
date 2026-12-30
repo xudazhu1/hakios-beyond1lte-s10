@@ -17,4 +17,7 @@
   - 负一屏（`SBTodayViewController`）视图预加载。
 
 ### 3. GPU 驱动与渲染链路全面排雷（后续专项）
+- **已实锤待修雷 #1（默认动态壁纸缺块）**：`CollectionsPoster` 渲染动态壁纸其余色块时被 Metal 驱动拒绝：
+  `hakiosmetal[CollectionsPoster]: the dispatch failed: VTMTSComputeFunction reads texture 1 as a texture2d<uint> and MTLPixelFormatBGRA8Unorm is a floating-point or normalised format`
+  需要在 `hakiosmetal_air.m` / `air_metal.c` 中支持 `texture2d<uint>` 对 `BGRA8Unorm` 纹理的 bitcast/兼容视图绑定，修完后锁屏/桌面动态壁纸所有色块即可完整渲染。
 - 类似 `gl1376` 挖出的 `HakiosMali::createBO` 持全局大锁 `gMaliLock` 阻塞 `backboardd` 20 ms 的问题，后续专门全面审计 `drivers/gpu/mali/`（`hakios.mali.cpp` / `hakios.mali.c`）与 `userland/src/hakiosmetal_air.m` / `tools/mesa/air/air_metal.c` 中的全局锁、同步等待、内存映射、缓存失效与 BO 回收路径。

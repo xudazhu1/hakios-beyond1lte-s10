@@ -4692,7 +4692,9 @@ sb_call_obj0_safe(id target, const char *sel_name)
 	return ((id (*)(id, SEL))objc_msgSend)(target, s);
 }
 
-static id sb_pw_cc, sb_pw_cc_vc, sb_pw_ic, sb_pw_today, sb_pw_search, sb_pw_kb;
+static id sb_pw_cc, sb_pw_cc_vc, sb_pw_ic, sb_pw_root, sb_pw_today, sb_pw_search, sb_pw_kb, sb_pw_sp_mgr;
+static unsigned sb_pw_cc_mods;
+static int sb_pw_sp_launched;
 static int sb_idle_prevented;
 
 static void
@@ -4722,30 +4724,65 @@ static void
 sb_prewarm_control_center(void)
 {
 	Class cls = objc_getClass("SBControlCenterController");
-	if (cls == Nil) {
-		return;
+	if (cls != Nil) {
+		id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
+		if (cc == nil) {
+			cc = sb_call_obj0_safe((id)cls, "sharedInstance");
+		}
+		sb_pw_cc = cc;
+		if (cc != nil) {
+			sb_pw_cc_vc = sb_call_obj0_safe(cc, "viewController");
+			sb_load_view_safe(sb_pw_cc_vc);
+		}
 	}
-	id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
-	if (cc == nil) {
-		cc = sb_call_obj0_safe((id)cls, "sharedInstance");
-	}
-	sb_pw_cc = cc;
-	if (cc == nil) {
-		return;
-	}
-	sb_pw_cc_vc = sb_call_obj0_safe(cc, "viewController");
-	sb_load_view_safe(sb_pw_cc_vc);
 
-	/* Under the level-2999 Apple boot logo, genuinely present & dismiss Control Center
-	 * without animation so all CCUI modules & MTMaterialView blur layers materialize once. */
-	SEL pres_sel = sel_registerName("presentAnimated:");
-	SEL dism_sel = sel_registerName("dismissAnimated:");
-	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), pres_sel)) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(cc, pres_sel, NO);
-		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), dism_sel)) {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-				((void (*)(id, SEL, BOOL))objc_msgSend)(cc, dism_sel, NO);
-			});
+	/* Bypass lock-screen presentation gate: directly materialize every Control Center
+	 * module instance via CCUIModuleInstanceManager so ReplayKit/Display/NFC bundles
+	 * dlopen & load their contentViewControllers under the Apple boot logo. */
+	Class mgr_cls = objc_getClass("CCUIModuleInstanceManager");
+	if (mgr_cls == Nil) {
+		return;
+	}
+	id mgr = sb_call_obj0_safe((id)mgr_cls, "sharedInstance");
+	if (mgr == nil) {
+		return;
+	}
+	id instances = sb_call_obj0_safe(mgr, "moduleInstances");
+	if (instances == nil) {
+		Ivar iv = class_getInstanceVariable(object_getClass(mgr), "_moduleInstanceByIdentifier");
+		if (iv != NULL) {
+			id dict = object_getIvar(mgr, iv);
+			if (dict != nil) {
+				instances = sb_call_obj0_safe(dict, "allValues");
+			}
+		}
+	}
+	if (instances == nil) {
+		return;
+	}
+	SEL count_sel = sel_registerName("count");
+	SEL obj_sel = sel_registerName("objectAtIndex:");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(instances, sel_registerName("respondsToSelector:"), count_sel) ||
+	    !((BOOL (*)(id, SEL, SEL))objc_msgSend)(instances, sel_registerName("respondsToSelector:"), obj_sel)) {
+		return;
+	}
+	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(instances, count_sel);
+	for (unsigned long i = 0; i < n; i++) {
+		id inst = ((id (*)(id, SEL, unsigned long))objc_msgSend)(instances, obj_sel, i);
+		id mod = sb_call_obj0_safe(inst, "module");
+		if (mod == nil) {
+			continue;
+		}
+		id cvc = sb_call_obj0_safe(mod, "contentViewController");
+		if (cvc == nil) {
+			SEL ctx_sel = sel_registerName("contentViewControllerForContext:");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(mod, sel_registerName("respondsToSelector:"), ctx_sel)) {
+				cvc = ((id (*)(id, SEL, id))objc_msgSend)(mod, ctx_sel, nil);
+			}
+		}
+		if (cvc != nil) {
+			sb_load_view_safe(cvc);
+			sb_pw_cc_mods++;
 		}
 	}
 }
@@ -4754,37 +4791,72 @@ static void
 sb_prewarm_today_and_search(void)
 {
 	Class cls = objc_getClass("SBIconController");
-	if (cls == Nil) {
-		return;
-	}
-	id ic = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
-	if (ic == nil) {
-		ic = sb_call_obj0_safe((id)cls, "sharedInstance");
-	}
-	sb_pw_ic = ic;
-	if (ic == nil) {
-		return;
-	}
-	sb_pw_today = sb_call_obj0_safe(ic, "todayViewController");
-	if (sb_pw_today == nil) {
-		sb_pw_today = sb_call_obj0_safe(ic, "overlayTodayViewController");
-	}
-	sb_load_view_safe(sb_pw_today);
-	if (sb_pw_today != nil) {
-		SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
-		SEL end_sel = sel_registerName("endAppearanceTransition");
-		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), begin_sel) &&
-		    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), end_sel)) {
-			((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, YES, NO);
-			((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-				((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, NO, NO);
-				((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
-			});
+	if (cls != Nil) {
+		id ic = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
+		if (ic == nil) {
+			ic = sb_call_obj0_safe((id)cls, "sharedInstance");
+		}
+		sb_pw_ic = ic;
+		if (ic != nil) {
+			/* Quietly pre-layout Home Screen root folder tree. */
+			sb_pw_root = sb_call_obj0_safe(ic, "rootFolderController");
+			if (sb_pw_root == nil) {
+				sb_pw_root = sb_call_obj0_safe(ic, "_rootFolderController");
+			}
+			sb_load_view_safe(sb_pw_root);
+
+			/* Warm Today View (minus-one screen). */
+			sb_pw_today = sb_call_obj0_safe(ic, "todayViewController");
+			if (sb_pw_today == nil) {
+				sb_pw_today = sb_call_obj0_safe(ic, "overlayTodayViewController");
+			}
+			sb_load_view_safe(sb_pw_today);
+			if (sb_pw_today != nil) {
+				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
+				SEL end_sel = sel_registerName("endAppearanceTransition");
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), begin_sel) &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), end_sel)) {
+					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, YES, NO);
+					((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+						((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, NO, NO);
+						((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+					});
+				}
+			}
 		}
 	}
 
-	/* Warm Spotlight multiplexing host so the remote Spotlight service spins up under boot logo. */
+	/* Pre-launch Spotlight.app process & FBScene in background via SPUISpotlightSceneManager
+	 * so first pull-down search does not synchronously block 564 ms on scene activation. */
+	Class sp_mgr_cls = objc_getClass("SPUISpotlightSceneManager");
+	if (sp_mgr_cls != Nil) {
+		id sp_mgr = sb_call_obj0_safe((id)sp_mgr_cls, "sharedManager");
+		sb_pw_sp_mgr = sp_mgr;
+		if (sp_mgr != nil) {
+			SEL l_pri = sel_registerName("launchSpotlightIfNeededWithForegroundPriority:");
+			SEL l_plain = sel_registerName("launchSpotlightIfNeeded");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_mgr, sel_registerName("respondsToSelector:"), l_pri)) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(sp_mgr, l_pri, YES);
+				sb_pw_sp_launched = 2;
+			} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_mgr, sel_registerName("respondsToSelector:"), l_plain)) {
+				((void (*)(id, SEL))objc_msgSend)(sp_mgr, l_plain);
+				sb_pw_sp_launched = 1;
+			} else {
+				unsigned int mc = 0;
+				Method *ms = class_copyMethodList(object_getClass(sp_mgr), &mc);
+				char mline[384] = "";
+				size_t u = 0;
+				for (unsigned int i = 0; i < mc && u + 40 < sizeof(mline); i++) {
+					u += (size_t)snprintf(mline + u, sizeof(mline) - u, "%s%s",
+					    u ? " " : "", sel_getName(method_getName(ms[i])));
+				}
+				free(ms);
+				csay("hakios: sb-prewarm: SPUISpotlightSceneManager methods: %s\n", mline);
+			}
+		}
+	}
+
 	Class sp_cls = objc_getClass("SBSpotlightMultiplexingViewController");
 	if (sp_cls != Nil) {
 		id sp_shared = sb_call_obj0_safe((id)sp_cls, "sharedRemoteSearchViewControllerIfExists");
@@ -4792,7 +4864,13 @@ sb_prewarm_today_and_search(void)
 			sp_shared = sb_call_obj0_safe((id)sp_cls, "sharedRemoteSearchViewController");
 		}
 		sb_pw_search = sp_shared;
-		sb_load_view_safe(sb_pw_search);
+		if (sp_shared != nil) {
+			SEL pre_sel = sel_registerName("setPrewarmSceneInTheBackground:");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_shared, sel_registerName("respondsToSelector:"), pre_sel)) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(sp_shared, pre_sel, YES);
+			}
+			sb_load_view_safe(sp_shared);
+		}
 	}
 }
 
@@ -4832,11 +4910,11 @@ sb_boot_prewarm_run_once(void)
 	for (size_t i = 0; i < n; i++) {
 		sb_prewarm_steps[i]();
 	}
-	csay("hakios: sb-prewarm: cc=%p cc_vc=%p ic=%p today=%p search=%p kb=%p\n",
-	    (void *)sb_pw_cc, (void *)sb_pw_cc_vc, (void *)sb_pw_ic,
-	    (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
-	/* Signal ready after the brief headless present/dismiss rehearsal finishes. */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+	csay("hakios: sb-prewarm: cc_mods=%u sp_mgr=%p(launched=%d) root=%p today=%p search=%p kb=%p\n",
+	    sb_pw_cc_mods, (void *)sb_pw_sp_mgr, sb_pw_sp_launched,
+	    (void *)sb_pw_root, (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
+	/* Signal ready after brief appearance/scene spin-up settles. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		hakios_boot_ready_signal("sb");
 	});
 }
