@@ -1813,8 +1813,9 @@ cool(struct cluster *c)
 	} else if (c->temp_mc >= c->control_mc) {
 		/* one level under where it runs now (or under the last thermal ceiling) */
 		uint32_t from = c->thermal ? c->thermal : level_at_most(c, MIN(c->cur, ceiling_now(c)));
-		/* (gl1368) Keep little cores >= 1300 MHz under normal thermal stepping so touch/UI responsiveness stays crisp. */
-		uint32_t cap = (c == &clusters[0]) ? level_at_most(c, 1300000) : c->lowest;
+		/* (gl1373) Keep normal thermal stepping (< 96 C) above soft-cut floors: big >= 1820, mid >= 1586, lit >= 1300 MHz. */
+		uint32_t cap_khz = (c == &clusters[0]) ? 1300000 : (c == &clusters[1] ? 1820000 : 1586000);
+		uint32_t cap = level_at_most(c, cap_khz);
 
 		c->thermal = MIN(from + 1, MIN(cap, c->lowest));
 	} else if (c->thermal > 0 && c->temp_mc < c->control_mc - HYSTERESIS_MC) {
