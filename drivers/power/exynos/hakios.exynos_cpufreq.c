@@ -1807,8 +1807,10 @@ cool(struct cluster *c)
 	} else if (c->temp_mc >= c->control_mc) {
 		/* one level under where it runs now (or under the last thermal ceiling) */
 		uint32_t from = c->thermal ? c->thermal : level_at_most(c, MIN(c->cur, ceiling_now(c)));
+		/* (gl1368) Keep little cores >= 1300 MHz under normal thermal stepping so touch/UI responsiveness stays crisp. */
+		uint32_t cap = (c == &clusters[0]) ? level_at_most(c, 1300000) : c->lowest;
 
-		c->thermal = MIN(from + 1, c->lowest);
+		c->thermal = MIN(from + 1, MIN(cap, c->lowest));
 	} else if (c->thermal > 0 && c->temp_mc < c->control_mc - HYSTERESIS_MC) {
 		uint32_t step = (c->temp_mc < 80000 && c->thermal > 2) ? 2 : 1;
 		c->thermal = c->thermal > step && c->levels[c->thermal - step] < c->ceiling ? c->thermal - step : 0;
@@ -2123,9 +2125,9 @@ hakios_exynos_cpufreq_gov_start(void)
 		say("cpufreq_gov: no ACPM: not started (and the fixed rates not set either)\n");
 		return true;
 	}
-	/* (gl1331) S10 reads one shared ACPM SoC temperature for all clusters; match big/mid (83 C) so lit is not pinned at 546 MHz at 76 C. */
+	/* (gl1368) Raise lit control point to 85 C (recovery < 82 C) so it recovers alongside big/mid instead of sticking at 1053 MHz. */
 	clusters[0] = (struct cluster){ .name = "lit", .zone = "kern.hakios.temp.little_mc", .tmu_zone = 1, .index = 2, .affinity = 0,
-		                        .control_mc = 83000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
+		                        .control_mc = 85000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
 		                        .control_mc = 84000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
