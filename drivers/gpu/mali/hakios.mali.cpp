@@ -42,7 +42,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <mach/vm_param.h>
 #include <sys/systm.h>
 
@@ -406,6 +408,8 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fOwner;                 /* its number among the clients, for the queue (hakios.mali.c) */
 	uint32_t                fSyncEpoch;             /* (gl1316) bumped by kMaliSyncNext; starts at 1 */
 	task_t                  fTask;
+	bool                    fIsBackboardd;          /* (gl1367) backboardd client for fence-thread RT boost */
+	thread_t                fWaitBoostedThread;     /* (gl1367) cached boosted completion thread */
 	struct mali_buffer * buffer(uint32_t handle);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle,
@@ -436,6 +440,12 @@ HakiosMaliUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 
 		return false;
 	}
 	fTask = owningTask;
+	fWaitBoostedThread = THREAD_NULL;
+	{
+		char pname[24] = { 0 };
+		proc_selfname(pname, sizeof(pname));
+		fIsBackboardd = (strcmp(pname, "backboardd") == 0);
+	}
 	return true;
 }
 
@@ -1369,6 +1379,30 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 
 	/* the two waits, without holding everybody else up */
 	if (selector == kHakiosMaliWait || selector == kPanfrostWaitBO) {
+		/* (gl1367) Promote backboardd's default-priority fence completion thread to RT to prevent
+		 * 70-90 ms priority inversion stalls on fb_rt in hakiosWaitFenceIdle(). */
+		if (fIsBackboardd) {
+			thread_t cur = current_thread();
+			if (cur != fWaitBoostedThread) {
+				fWaitBoostedThread = cur;
+				thread_time_constraint_policy_data_t cur_rt;
+				mach_msg_type_number_t cnt = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+				boolean_t not_rt = TRUE;
+				if (thread_policy_get(cur, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t) &cur_rt, &cnt, &not_rt) == KERN_SUCCESS && not_rt) {
+					thread_time_constraint_policy_data_t rt;
+					uint64_t period, work, constraint;
+					nanoseconds_to_absolutetime(16666667ull, &period);
+					nanoseconds_to_absolutetime(2000000ull, &work);
+					nanoseconds_to_absolutetime(8000000ull, &constraint);
+					rt.period = (uint32_t) period;
+					rt.computation = (uint32_t) work;
+					rt.constraint = (uint32_t) constraint;
+					rt.preemptible = TRUE;
+					(void) thread_policy_set(cur, THREAD_TIME_CONSTRAINT_POLICY,
+					    (thread_policy_t) &rt, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+				}
+			}
+		}
 		uint64_t seq = r.waitseq.seq;
 		int64_t timeout = r.waitseq.timeout_ns;
 
