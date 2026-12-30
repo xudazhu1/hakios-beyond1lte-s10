@@ -112,6 +112,12 @@
 #include "hakios_boot_gate.h"
 #include <unistd.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#endif
 
 /* (gl1108) Options from the environment, read once: the draw path checked a dozen of
  * them for every draw, and getenv() walks the whole environment each time. */
@@ -551,6 +557,232 @@ rw_print(const char *fmt, ...)
 		}
 	}
 }
+
+/*
+ * (gl1411 diagnostic) SIGSEGV/SIGBUS/SIGILL fault report to the serial console.
+ *
+ * The GPU process crash loops on the WebGL stress pages die of SIGSEGV with no line on
+ * the console: libhakiosair's own fault handler (air_metal.c) prints PC/LR and its trace
+ * ring to fd 2, which is not the console in a UI process, and it is installed by the
+ * library's constructor when the compiler library is dlopened. This one is installed
+ * after that dlopen, writes fault address, PC, LR, SP, FP, the shared-cache slide, the
+ * image+offset each address belongs to and the frame-pointer return chain to
+ * /dev/console, then puts the old action back and raises the signal again. Diagnostic
+ * only: removed once the crash is fixed.
+ */
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+#define RW_CRASH_IMAGES 384
+#define RW_CRASH_SIGS 4
+struct rw_crash_image {
+	uintptr_t start, end;
+	const char *name;
+};
+static struct rw_crash_image rw_crash_images[RW_CRASH_IMAGES];
+static int rw_crash_image_count;
+static int64_t rw_crash_slide;
+static int rw_crash_sigs[RW_CRASH_SIGS] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
+static struct sigaction rw_crash_old[RW_CRASH_SIGS];
+static int rw_crash_fd = -1;
+static int rw_crash_installed;
+static volatile sig_atomic_t rw_crash_busy;
+static char rw_crash_prog[64];
+static int rw_crash_pid;
+
+static void
+rw_crash_put(char *b, size_t *n, size_t cap, const char *s)
+{
+	while (*s && *n + 1 < cap)
+		b[(*n)++] = *s++;
+}
+
+static void
+rw_crash_hex(char *b, size_t *n, size_t cap, uint64_t v)
+{
+	static const char d[] = "0123456789abcdef";
+	char t[16];
+	int k = 0;
+
+	rw_crash_put(b, n, cap, "0x");
+	if (v == 0) {
+		rw_crash_put(b, n, cap, "0");
+		return;
+	}
+	while (v != 0 && k < 16) {
+		t[k++] = d[v & 15];
+		v >>= 4;
+	}
+	while (k > 0 && *n + 1 < cap)
+		b[(*n)++] = t[--k];
+}
+
+static void
+rw_crash_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
+{
+	int i;
+
+	rw_crash_put(b, n, cap, label);
+	rw_crash_hex(b, n, cap, (uint64_t)a);
+	for (i = 0; i < rw_crash_image_count; i++) {
+		if (a >= rw_crash_images[i].start && a < rw_crash_images[i].end) {
+			rw_crash_put(b, n, cap, "=");
+			rw_crash_hex(b, n, cap, (uint64_t)(a - rw_crash_images[i].start));
+			rw_crash_put(b, n, cap, "@");
+			rw_crash_put(b, n, cap, rw_crash_images[i].name != NULL ?
+						      rw_crash_images[i].name : "?");
+			break;
+		}
+	}
+}
+
+static void
+rw_crash_line(char *line, size_t n)
+{
+	if (rw_crash_fd >= 0 && n > 0)
+		(void) write(rw_crash_fd, line, n);
+}
+
+static void
+rw_crash_handler(int sig, siginfo_t *info, void *uctx)
+{
+	char line[1024];
+	size_t n = 0;
+	ucontext_t *uc = (ucontext_t *)uctx;
+	uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
+	uintptr_t fault = info != NULL ? (uintptr_t)info->si_addr : 0;
+	int slot, i;
+
+	if (__atomic_exchange_n(&rw_crash_busy, 1, __ATOMIC_ACQ_REL)) {
+		/* A fault inside the reporter: let the original disposition take it. */
+		signal(sig, SIG_DFL);
+		raise(sig);
+		_exit(128 + sig);
+	}
+	if (uc != NULL && uc->uc_mcontext != NULL) {
+		pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+		lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+		fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+		sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+	}
+	rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
+	rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
+	rw_crash_put(line, &n, sizeof(line), " ");
+	rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
+	rw_crash_put(line, &n, sizeof(line), "]: crash ");
+	rw_crash_put(line, &n, sizeof(line),
+		     sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" :
+		     sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "signal");
+	rw_crash_put(line, &n, sizeof(line), " fault=");
+	rw_crash_hex(line, &n, sizeof(line), fault);
+	rw_crash_addr(line, &n, sizeof(line), " pc", pc);
+	rw_crash_addr(line, &n, sizeof(line), " lr", lr);
+	rw_crash_put(line, &n, sizeof(line), " sp=");
+	rw_crash_hex(line, &n, sizeof(line), sp);
+	rw_crash_put(line, &n, sizeof(line), " fp=");
+	rw_crash_hex(line, &n, sizeof(line), fp);
+	rw_crash_put(line, &n, sizeof(line), " slide=");
+	rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_slide);
+	rw_crash_put(line, &n, sizeof(line), "\n");
+	rw_crash_line(line, n);
+
+	for (i = 0; i < 24 && fp >= 0x1000 && (fp & 7) == 0; i++) {
+		uintptr_t next, ret;
+
+		if (fp < sp || fp - sp > 4u * 1024u * 1024u)
+			break;
+		next = *(const uintptr_t *)fp;
+		ret = *(const uintptr_t *)(fp + 8);
+		if (ret == 0)
+			break;
+		n = 0;
+		rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
+		rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
+		rw_crash_put(line, &n, sizeof(line), " ");
+		rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
+		rw_crash_put(line, &n, sizeof(line), "]: crash frame ");
+		rw_crash_hex(line, &n, sizeof(line), (uint64_t)i);
+		rw_crash_addr(line, &n, sizeof(line), " ret", ret);
+		rw_crash_put(line, &n, sizeof(line), "\n");
+		rw_crash_line(line, n);
+		if (next <= fp)
+			break;
+		fp = next;
+	}
+
+	for (slot = 0; slot < RW_CRASH_SIGS; slot++)
+		if (rw_crash_sigs[slot] == sig)
+			break;
+	if (slot < RW_CRASH_SIGS)
+		sigaction(sig, &rw_crash_old[slot], NULL);
+	else
+		signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void
+rw_crash_install(void)
+{
+	uint32_t count, i;
+
+	if (rw_crash_installed)
+		return;
+	rw_crash_installed = 1;
+	snprintf(rw_crash_prog, sizeof(rw_crash_prog), "%s", getprogname() != NULL ?
+								   getprogname() : "?");
+	rw_crash_pid = getpid();
+	rw_crash_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (rw_crash_fd < 0)
+		rw_crash_fd = 2;
+
+	rw_crash_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
+	count = _dyld_image_count();
+	for (i = 0; i < count && rw_crash_image_count < RW_CRASH_IMAGES; i++) {
+		const struct mach_header_64 *h =
+			(const struct mach_header_64 *)_dyld_get_image_header((uint32_t)i);
+		const struct load_command *lc;
+		uint64_t lo = ~0ull, hi = 0;
+		uint32_t c, ncmds;
+
+		if (h == NULL || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64)
+			continue;
+		ncmds = h->ncmds;
+		lc = (const struct load_command *)(h + 1);
+		for (c = 0; c < ncmds; c++) {
+			if (lc->cmd == LC_SEGMENT_64) {
+				const struct segment_command_64 *s =
+					(const struct segment_command_64 *)lc;
+				if (s->vmaddr < lo)
+					lo = s->vmaddr;
+				if (s->vmaddr + s->vmsize > hi)
+					hi = s->vmaddr + s->vmsize;
+			}
+			if (lc->cmdsize == 0)
+				break;
+			lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+		}
+		if (hi <= lo)
+			continue;
+		rw_crash_images[rw_crash_image_count].start = (uintptr_t)h;
+		rw_crash_images[rw_crash_image_count].end = (uintptr_t)h + (hi - lo);
+		rw_crash_images[rw_crash_image_count].name = _dyld_get_image_name((uint32_t)i);
+		rw_crash_image_count++;
+	}
+	{
+		static char altstack[64 * 1024] __attribute__((aligned(16)));
+		stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
+
+		(void) sigaltstack(&ss, NULL);
+	}
+	for (i = 0; i < RW_CRASH_SIGS; i++) {
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_sigaction = rw_crash_handler;
+		sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+		sigemptyset(&sa.sa_mask);
+		sigaction(rw_crash_sigs[i], &sa, &rw_crash_old[i]);
+	}
+}
+#endif
 
 /*
  * (gl1297 diagnostic) Per-process frame pacing and resource timings, in every process that
@@ -1170,6 +1402,10 @@ mesa_available(void)
 		rw_print("no compiler library: %s\n", dlerror());
 		return false;
 	}
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+	/* (gl1411 diagnostic) after the library's constructor has put its own fault handler in */
+	rw_crash_install();
+#endif
 	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
 	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
 	*(void **)&mesa.device_name = dlsym(mesa.handle, "rwa_device_name");
