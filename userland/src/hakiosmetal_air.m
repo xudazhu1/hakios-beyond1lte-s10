@@ -2574,7 +2574,7 @@ rwa_surface_copy_sync_one(const struct rwa_surface_copy *e, HakiosMetalTexture *
 	    e->phys_tex != NULL && mesa.texture_blit_rotated != NULL) {
 		if (mesa.texture_blit_rotated(e->phys_tex, [keep mesaTexture], e->rot,
 					      why, sizeof(why)) == 0) {
-			rwa_surface_gpu_pending = 1;
+			__atomic_store_n(&rwa_surface_gpu_pending, 1, __ATOMIC_RELEASE);
 			return;
 		}
 		if (e->rot == 0)
@@ -6020,11 +6020,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			/* (gl1269) a GPU copy-back queued by the previous frame has not been
 			 * waited for when the commit is asynchronous; the CPU is about to read
 			 * the IOSurface bytes back below, so wait for it to land first. */
-			if (rwa_surface_gpu_pending && mesa.finish != NULL) {
+			if (__atomic_load_n(&rwa_surface_gpu_pending, __ATOMIC_ACQUIRE) && mesa.finish != NULL) {
 				char fwhy[128] = { 0 };
 
 				(void) mesa.finish(_mesa, fwhy, sizeof(fwhy));
-				rwa_surface_gpu_pending = 0;
+				__atomic_store_n(&rwa_surface_gpu_pending, 0, __ATOMIC_RELEASE);
 			}
 			struct rwa_texture_shape copy_shape = shape;
 			if (is_rotated_bgra)
@@ -6044,7 +6044,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 				    mesa.texture_blit_rotated != NULL) {
 					char phys_why[128] = { 0 };
 
-					if (is_rotated_bgra && mesa.texture_from_surface != NULL) {
+					if (is_rotated_bgra && (row % 64) == 0 && mesa.texture_from_surface != NULL) {
 						struct rwa_texture_shape phys_shape = shape;
 
 						phys_shape.width = (unsigned)sw;
@@ -8382,7 +8382,7 @@ enum {
 			rw_print("commit: mesa.finish failed: %s\n", why[0] != '\0' ? why : "(no reason)");
 		rw_trace("commit: finish done");
 		/* (gl1269) the fence was just paid for, so a queued GPU copy-back has landed */
-		rwa_surface_gpu_pending = 0;
+		__atomic_store_n(&rwa_surface_gpu_pending, 0, __ATOMIC_RELEASE);
 	}
 	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
 	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
@@ -9640,6 +9640,8 @@ done:
 - (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why
 {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+
+	__atomic_store_n(&rwa_surface_gpu_pending, 0, __ATOMIC_RELEASE);
 
 	if (_status != RW_CB_ERROR) {
 		if (!ok) {

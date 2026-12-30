@@ -158,6 +158,10 @@ static struct g3d_rate { uint32_t mhz, m, p, s, uv; } g3d_rates[G3D_RATES_MOST] 
 static unsigned g3d_nrates = 3;                 /* a fourth only with mali_max (g3d_apm_levels()) */
 static uint32_t mali_max, mali_dvs, mali_dvs_margin = 25000, mali_dvs_floor = 800000;
 static uint32_t mali_mhz = G3D_TWO_STEP_POWER ? 156 : 260;
+static uint32_t mali_apm_gov = G3D_TWO_STEP_POWER ? 1 : 0;
+static bool apm_gov_on;
+static uint32_t apm_cur_khz, apm_switches;
+static uint64_t apm_total_busy;
 static bool pll_quiet;                          /* the governor's switches: a line only when one fails */
 static uint32_t mali_pll = !G3D_TWO_STEP_POWER; /* mali_pll=0: PLL_G3D (9820: and the clock) as the boot left it */
 
@@ -1080,22 +1084,7 @@ step_look(void)
 	    "raised its supply");
 	if (mali_acpm && (acpm_ok = hakios_acpm_init(say))) {
 		if (G3D_TWO_STEP_POWER) {
-			uint32_t cmd[4];
-
 			acpm_g3d_say("as found");
-			/* the same two requests dvfs_get/set make, with every word of the APM's answer */
-			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
-			int e1 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
-			say("mali: 1: APM get 10: %d; %#x %#x %#x %#x\n", e1, cmd[0], cmd[1], cmd[2], cmd[3]);
-			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 702000; cmd[2] = 0; cmd[3] = 0;
-			int e2 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
-			say("mali: 1: APM set 10 = 702000: %d; %#x %#x %#x %#x\n", e2, cmd[0], cmd[1], cmd[2], cmd[3]);
-			cmd[0] = EXYNOS_MALI_DVFS_INDEX; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
-			int e3 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
-			say("mali: 1: APM get 10 after: %d; %#x %#x %#x %#x\n", e3, cmd[0], cmd[1], cmd[2], cmd[3]);
-			cmd[0] = 2; cmd[1] = 0; cmd[2] = 1; cmd[3] = 0;
-			int e4 = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
-			say("mali: 1: APM get 2 (CPUCL0, for comparison): %d; %#x %#x %#x %#x\n", e4, cmd[0], cmd[1], cmd[2], cmd[3]);
 		} else {
 			b6out_known = rail_read("as found", &b6out_found);
 		}
@@ -1242,32 +1231,30 @@ step_power(void)
 		} else if (!acpm_ok) {
 			say("mali: 2: no ACPM: the G3D's clock and voltage cannot be read or moved; the domain is not touched\n");
 			return false;
-		} else if (mali_pll) {
-			/* mali_pll=1 on the 9820 asks the APM for the clock: the fastest of its levels at or below mali_mhz,
-			 * with the voltage it applies there. The APM echoes the rate it took (word 1); its FREQ_GET answers 0
-			 * for every domain, so the echo is what is checked, and PLL_G3D is read to see the reprogramming. */
+		} else if (mali_pll || mali_apm_gov) {
+			/* On the 9820, ask the APM for the initial G3D clock: mali_mhz when mali_pll=1,
+			 * or a safe mid-range startup clock (<= 433 MHz) when mali_apm_gov=1 before
+			 * dynamic DVFS takes over after step 9. */
 			uint32_t levels[G3D_APM_LEVELS], uv[G3D_APM_LEVELS], n, want = 0;
+			uint32_t target_khz = mali_pll ? (mali_mhz * 1000u) : 433000u;
 			uint32_t cmd[4];
 
 			n = hakios_acpm_dvfs_table(G3D_DVFS, levels, uv, G3D_APM_LEVELS, say);
 			for (uint32_t l = 0; l < n; l++) {
-				if (levels[l] <= mali_mhz * 1000) {
+				if (levels[l] <= target_khz) {
 					want = levels[l];
 					break;
 				}
 			}
-			if (want == 0) {
-				say("mali: 2: mali_pll=1: the APM has no G3D level at or below %u MHz\n", mali_mhz);
-			} else {
+			if (want == 0 && n > 0) {
+				want = levels[n - 1];
+			}
+			if (want != 0) {
 				cmd[0] = G3D_DVFS; cmd[1] = want; cmd[2] = 0; cmd[3] = 0;
 				int e = hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd);
-				if (e == 0 && cmd[1] == want) {
-					say("mali: 2: APM: the G3D took %u kHz (echo %#x); PLL_G3D after it:\n", want, cmd[1]);
-				} else {
-					say("mali: 2: APM: the G3D did NOT take %u kHz: %d, echo %#x %#x %#x %#x\n", want, e,
-					    cmd[0], cmd[1], cmd[2], cmd[3]);
+				if (e == 0) {
+					apm_cur_khz = want;
 				}
-				(void)pll_say("after the APM's request");
 			}
 		}
 		/* PLL_G3D, as Samsung's embedded_g3d_on writes it: the lock mode, then the G3D's mux on the PLL. M/P/S and
@@ -2501,6 +2488,12 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	q_unlock();
 	absolutetime_to_nanoseconds(busy, busy_ns);
 	absolutetime_to_nanoseconds(queued, queued_ns);
+	if (G3D_TWO_STEP_POWER && apm_gov_on && apm_cur_khz != 0) {
+		*mhz = apm_cur_khz / 1000u;
+		*switches = apm_switches;
+		*g3d_mc = hakios_exynos_tmu_zone_mc(2);
+		return 2;
+	}
 	*mhz = pll_mhz();
 	*switches = gov_on ? gov_switches : 0;
 	*g3d_mc = hakios_exynos_tmu_zone_mc(2);
@@ -2519,6 +2512,10 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_pair, CTLFLAG_RW | CTLFLAG_LOCKED | CTL
 static uint32_t mali_early = 1;         /* (gl1366) 1: overlap next pass Vertex/Tiler (JS1) with current Fragment (JS0) */
 SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_early, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_early, 0,
     "1: overlap next Vertex/Tiler (JS1) with current Fragment (JS0) within SubmitMany batch");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_apm_gov, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_apm_gov, 0,
+    "1: enable Exynos 9820 APM GPU DVFS and TMU thermal capping");
+static uint32_t apm_khz[G3D_APM_LEVELS];
+static unsigned apm_nlevels, apm_level;
 static bool direct_failed, direct_recovering, worker_watches;
 static uint64_t busy_since;
 
@@ -2565,6 +2562,7 @@ mali_ends(struct mali_job *over, uint64_t ended, uint32_t status)
 	}
 	sec_jobs++;
 	sec_busy += busy;
+	apm_total_busy += busy;
 	sec_queued += j.began > j.queued ? j.began - j.queued : 0;
 	busy_since = ended;
 	wake = mq_end(&mq, over);
@@ -3245,6 +3243,146 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	say("mali: came up to step %u of %u: the GPU is there for programs (HakiosMali)\n", reached, STEPS);
 	gov_start();
+	if (G3D_TWO_STEP_POWER && mali_acpm && acpm_ok && !mali_pll) {
+		uint32_t raw_khz[G3D_APM_LEVELS], raw_uv[G3D_APM_LEVELS];
+		uint32_t n = hakios_acpm_dvfs_table(G3D_DVFS, raw_khz, raw_uv, G3D_APM_LEVELS, say);
+		unsigned count = 0;
+
+		/* Build ascending table from 156 MHz up to Samsung's 702 MHz limit. */
+		for (int i = (int)n - 1; i >= 0 && count < G3D_APM_LEVELS; i--) {
+			if (raw_khz[i] >= 156000u && raw_khz[i] <= G3D_SAMSUNG_MAX_MHZ * 1000u) {
+				if (count == 0 || raw_khz[i] > apm_khz[count - 1]) {
+					apm_khz[count++] = raw_khz[i];
+				}
+			}
+		}
+		if (count >= 2) {
+			apm_nlevels = count;
+			apm_level = 0;
+			for (unsigned i = 0; i < count; i++) {
+				if (apm_khz[i] <= apm_cur_khz) {
+					apm_level = i;
+				}
+			}
+			if (apm_cur_khz == 0) {
+				apm_cur_khz = apm_khz[apm_level];
+			}
+			apm_gov_on = true;
+
+			uint64_t prev_busy = 0, prev_t = mach_absolute_time();
+			uint64_t frame_span = 0;
+			unsigned down_streak = 0, idle_streak = 0;
+			unsigned cap_idx = count - 1;
+
+			nanoseconds_to_absolutetime(150ull * NSEC_PER_MSEC, &frame_span);
+			for (;;) {
+				uint64_t deadline, now, cur_busy, delta_busy, elapsed;
+				uint32_t q_count;
+				bool running;
+
+				clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
+				(void)assert_wait_deadline((event_t)&apm_gov_on, THREAD_UNINT, deadline);
+				(void)thread_block(THREAD_CONTINUE_NULL);
+
+				if (!mali_apm_gov) {
+					q_lock();
+					prev_busy = apm_total_busy;
+					q_unlock();
+					prev_t = mach_absolute_time();
+					down_streak = 0;
+					idle_streak = 0;
+					continue;
+				}
+
+				now = mach_absolute_time();
+				q_lock();
+				cur_busy = apm_total_busy;
+				q_count = mq.count;
+				running = mq.running;
+				q_unlock();
+
+				delta_busy = cur_busy >= prev_busy ? cur_busy - prev_busy : 0;
+				elapsed = now > prev_t ? now - prev_t : 1;
+				prev_busy = cur_busy;
+				prev_t = now;
+
+				uint32_t load = (uint32_t)(delta_busy >= elapsed ? 100 : (delta_busy * 100) / elapsed);
+				int32_t mc = hakios_exynos_tmu_zone_mc(2);
+
+				/* TMU thermal cap with 5C hysteresis (zones: 70C->572M, 78C->433M, 85C->325M). */
+				uint32_t cap_khz = G3D_SAMSUNG_MAX_MHZ * 1000u;
+				if (mc != GOV_NOT_READ_MC) {
+					uint32_t prev_cap_khz = apm_khz[cap_idx];
+					if (mc >= 85000 || (prev_cap_khz <= 325000u && mc >= 80000)) {
+						cap_khz = 325000u;
+					} else if (mc >= 78000 || (prev_cap_khz <= 433000u && mc >= 73000)) {
+						cap_khz = 433000u;
+					} else if (mc >= 70000 || (prev_cap_khz <= 572000u && mc >= 65000)) {
+						cap_khz = 572000u;
+					}
+				}
+				cap_idx = 0;
+				for (unsigned i = 0; i < apm_nlevels; i++) {
+					if (apm_khz[i] <= cap_khz) {
+						cap_idx = i;
+					}
+				}
+
+				unsigned want = 0;
+				for (want = 0; want + 1 < apm_nlevels &&
+				    (uint64_t)load * apm_khz[apm_level] > 55ull * apm_khz[want]; want++) {
+				}
+				if (q_count >= 2 && want < apm_level + 2) {
+					want = apm_level + 2 < apm_nlevels ? apm_level + 2 : apm_nlevels - 1;
+				}
+				uint64_t last_frame = __atomic_load_n(&gov_frame_last, __ATOMIC_RELAXED);
+				if ((load >= 10 || (last_frame != 0 && now - last_frame < frame_span)) &&
+				    apm_khz[want] < 377000u) {
+					for (unsigned i = want; i < apm_nlevels; i++) {
+						want = i;
+						if (apm_khz[i] >= 377000u) {
+							break;
+						}
+					}
+				}
+				if (want > cap_idx) {
+					want = cap_idx;
+				}
+
+				bool is_idle = (delta_busy == 0 && !running && q_count == 0);
+				unsigned target = apm_level;
+				if (want > apm_level || apm_level > cap_idx) {
+					down_streak = 0;
+					idle_streak = 0;
+					target = want;
+				} else if (is_idle) {
+					if (++idle_streak >= 4) {
+						target = 0;
+						idle_streak = 0;
+						down_streak = 0;
+					}
+				} else if (want < apm_level) {
+					idle_streak = 0;
+					if (++down_streak >= 4) {
+						target = want;
+						down_streak = 0;
+					}
+				} else {
+					down_streak = 0;
+					idle_streak = 0;
+				}
+
+				if (target != apm_level) {
+					uint32_t cmd[4] = { G3D_DVFS, apm_khz[target], 0, 0 };
+					if (hakios_acpm_request(HAKIOS_ACPM_CH_DVFS, cmd) == 0) {
+						apm_level = target;
+						apm_cur_khz = apm_khz[target];
+						apm_switches++;
+					}
+				}
+			}
+		}
+	}
 }
 
 /* Called from hakios_input_init() (drivers/input/hakios.input.c) at boot. The steps run in a thread. */
@@ -3258,6 +3396,7 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_mhz", &mali_mhz, sizeof(mali_mhz));
 	(void)PE_parse_boot_argn("mali_acpm", &mali_acpm, sizeof(mali_acpm));
 	(void)PE_parse_boot_argn("mali_gov", &mali_gov, sizeof(mali_gov));
+	(void)PE_parse_boot_argn("mali_apm_gov", &mali_apm_gov, sizeof(mali_apm_gov));
 	(void)PE_parse_boot_argn("mali_max", &mali_max, sizeof(mali_max));
 	(void)PE_parse_boot_argn("mali_dvs", &mali_dvs, sizeof(mali_dvs));
 	(void)PE_parse_boot_argn("mali_dvs_margin", &mali_dvs_margin, sizeof(mali_dvs_margin));

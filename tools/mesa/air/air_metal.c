@@ -2153,14 +2153,14 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
-      /* (hakios) 16 and not 64: panfrost's own requirement is per format (16 for the YUV formats, 64 for
-       * BGRA), and refusing a 1136-byte YUV row because it is not a multiple of 64 refused a surface the GPU
-       * would have taken -- and a refusal here is a nil the window server does not test. The formats that
-       * need 64 are refused by panfrost itself, by name, further down. */
-      if (import->row_bytes % 16 != 0) {
-         say(why, why_size, "IOSurface %d has %u bytes a row, which is not a multiple of "
-                            "16: no GPU here fetches a row from an address that is not", import->id,
-             import->row_bytes);
+      /* (gl1397) Panfrost v7+ (Mali-G76) linear image import requires offset and row_stride
+       * to satisfy the format's minimum alignment: 64 bytes for 32-bit+ formats (BGRA8/RGBA8/etc.),
+       * 16 bytes for 8/16-bit and YUV plane formats. Pre-check here to avoid wasted kernel BO
+       * import/free round-trips and noisy Panfrost rejection logs. */
+      unsigned align = (texel >= 4) ? 64u : 16u;
+      if (import->row_bytes % align != 0 || import->offset % align != 0) {
+         say(why, why_size, "IOSurface %d has row_bytes=%u offset=%u (need %u-byte alignment)",
+             import->id, import->row_bytes, import->offset, align);
          free(texture);
          return NULL;
       }
