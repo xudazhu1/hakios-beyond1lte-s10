@@ -2222,6 +2222,7 @@ static unsigned boot_gate_count;
 static int boot_gate_active;
 static int boot_gate_released;
 static int boot_gate_hooked;
+static int boot_gate_dim_blocked;
 static pthread_mutex_t boot_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static id boot_gate_overlay;
 static SEL boot_gate_sel;
@@ -2229,6 +2230,57 @@ static id boot_gate_settings;
 static struct timespec boot_gate_t0;
 static dispatch_source_t boot_gate_timer;
 static void (*bks_reset_user_event_timer)(void);
+static BOOL (*orig_bs_set_property)(id self, SEL sel, id value, id key);
+static int boot_gate_bs_hooked;
+
+static BOOL
+my_bs_set_property(id self, SEL sel, id value, id key)
+{
+	if (__atomic_load_n(&boot_gate_active, __ATOMIC_RELAXED) &&
+	    !__atomic_load_n(&boot_gate_released, __ATOMIC_RELAXED) &&
+	    key != nil && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		if (CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightnessFactor"), 0) == kCFCompareEqualTo ||
+		    CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightnessFactorWithFade"), 0) == kCFCompareEqualTo) {
+			double v = 1.0;
+
+			if (value != nil && CFGetTypeID((CFTypeRef)value) == CFNumberGetTypeID()) {
+				(void)CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &v);
+			}
+			if (v <= 0.01) {
+				__atomic_fetch_add(&boot_gate_dim_blocked, 1, __ATOMIC_RELAXED);
+				return YES;
+			}
+		}
+	}
+	return orig_bs_set_property(self, sel, value, key);
+}
+
+static void
+boot_gate_hook_brightness(void)
+{
+	if (boot_gate_bs_hooked) {
+		return;
+	}
+	static const char *const bs_classes[] = {
+		"BrightnessSystem",
+		"BrightnessSystemClient",
+		"BrightnessSystemInternal",
+	};
+	SEL sel = sel_registerName("setProperty:forKey:");
+
+	for (size_t i = 0; i < sizeof(bs_classes) / sizeof(bs_classes[0]); i++) {
+		Class cls = objc_getClass(bs_classes[i]);
+		Method m = cls != Nil ? class_getInstanceMethod(cls, sel) : NULL;
+
+		if (m != NULL) {
+			orig_bs_set_property = (BOOL (*)(id, SEL, id, id))method_getImplementation(m);
+			method_setImplementation(m, (IMP)my_bs_set_property);
+			boot_gate_bs_hooked = 1;
+			say("hakios: boot-gate: hooked -[%s setProperty:forKey:]\n", bs_classes[i]);
+			break;
+		}
+	}
+}
 
 static void
 boot_gate_keep_awake(void)
@@ -2350,8 +2402,18 @@ boot_gate_release(const char *reason)
 
 	boot_gate_keep_awake();
 	(void)notify_post(HAKIOS_BOOT_GATE_RELEASED_NOTE);
-	say("hakios: boot-gate: released in %.2fs (%s, %u/%u: %s)\n",
-	    elapsed, reason, ready_n, total_n, detail);
+	if (__atomic_load_n(&boot_gate_dim_blocked, __ATOMIC_RELAXED) > 0) {
+		int wtok = 0;
+
+		if (notify_register_check("com.hakios.button.wake", &wtok) == NOTIFY_STATUS_OK) {
+			(void)notify_set_state(wtok, 2);
+			(void)notify_post("com.hakios.button.wake");
+			notify_cancel(wtok);
+		}
+	}
+	say("hakios: boot-gate: released in %.2fs (%s, %u/%u: %s, dim_blocked=%d)\n",
+	    elapsed, reason, ready_n, total_n, detail,
+	    __atomic_load_n(&boot_gate_dim_blocked, __ATOMIC_RELAXED));
 
 	if (ov != nil && orig_bootui_remove_overlay != NULL) {
 		orig_bootui_remove_overlay(ov, sel, st);
@@ -2583,9 +2645,11 @@ boot_gate_install(const char *arguments)
 		return;
 	}
 	boot_gate_try_hook();
-	if (!boot_gate_hooked) {
+	boot_gate_hook_brightness();
+	if (!boot_gate_hooked || !boot_gate_bs_hooked) {
 		dispatch_async(dispatch_get_main_queue(), ^{
 			boot_gate_try_hook();
+			boot_gate_hook_brightness();
 		});
 	}
 }
