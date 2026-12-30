@@ -3617,6 +3617,19 @@ static void rw_warm_start(struct rwa_device *mdev);
 	}
 	if (force)
 		answer = YES;
+	/* (gl1407 diagnostic; remove when WebGL is confirmed) which families a process
+	 * asks that profile 1 does not claim (Apple3 = 1003, Apple4 = 1004), once each. */
+	if (family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) {
+		static unsigned seen;
+		unsigned bit = family == (MTLGPUFamily) 1003 ? 1u : 2u;
+
+		if (!(seen & bit)) {
+			seen |= bit;
+			rw_print("supportsFamily:%ld -> %s (profile %lu)\n",
+			         (long) family, answer ? "YES" : "NO",
+			         (unsigned long) [self featureProfile]);
+		}
+	}
 	return answer;
 }
 
@@ -3624,9 +3637,28 @@ static void rw_warm_start(struct rwa_device *mdev);
 {
 	BOOL answer = [super supportsFeatureSet:featureSet];
 	const char *forced = scion_boot_arg("mtl_featureset", NULL);
+	unsigned long fs = (unsigned long) featureSet;
 
-	if (forced != NULL && strtoul(forced, NULL, 10) == (unsigned long) featureSet)
+	if (forced != NULL && strtoul(forced, NULL, 10) == fs)
 		answer = YES;
+	/* (gl1407) ANGLE, WebKit's WebGL renderer in the GPU process, asks
+	 * -supportsFeatureSet:4 (MTLFeatureSet_iOS_GPUFamily3_v1) before it will use
+	 * Metal at all. featureProfile is 1 (Apple1/Apple2 only) and answers NO there,
+	 * so no WebGL context could be made. Family 3's feature sets (3_v1=4, 3_v2=7,
+	 * 3_v3=10, 3_v4=14) are answered YES here without raising the profile: raising
+	 * it to 2 or above aborts inside Apple's initLimits on this device. */
+	if (fs == 4 || fs == 7 || fs == 10 || fs == 14) {
+		/* (gl1407 diagnostic; remove when WebGL is confirmed) */
+		static unsigned seen;
+		unsigned bit = fs == 4 ? 1u : fs == 7 ? 2u : fs == 10 ? 4u : 8u;
+
+		answer = YES;
+		if (!(seen & bit)) {
+			seen |= bit;
+			rw_print("supportsFeatureSet:%lu -> YES (profile %lu)\n", fs,
+			         (unsigned long) [self featureProfile]);
+		}
+	}
 	return answer;
 }
 
