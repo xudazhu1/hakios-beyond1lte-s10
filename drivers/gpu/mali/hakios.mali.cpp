@@ -579,7 +579,8 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
 	return b;
 }
 
-/* With the lock held. */
+/* (gl1376) Allocates physical pages and cleans cache without gMaliLock held so large
+ * background texture allocations never stall backboardd's GPU submissions or small BOs. */
 IOReturn
 HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 {
@@ -602,14 +603,18 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 		 * needs them out, and the GPU reads memory */
 		FlushPoC_DcacheRegion((vm_offset_t) memory->getBytesNoCopy(), (size_t) size);
 	}
+	IOLockLock(gMaliLock);
 	b = newBuffer(memory, 0, size, &request->handle, request->flags);
+	if (b != NULL) {
+		b->memory = memory;
+		b->cached = (request->flags & MALI_BO_CACHED) != 0;
+		request->offset = b->address;
+	}
+	IOLockUnlock(gMaliLock);
 	if (b == NULL) {
 		memory->release();
 		return kIOReturnNoMemory;
 	}
-	b->memory = memory;
-	b->cached = (request->flags & MALI_BO_CACHED) != 0;
-	request->offset = b->address;
 	return kIOReturnSuccess;
 }
 
@@ -1462,6 +1467,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		}
 		return ret;
 	}
+	/* (gl1376) allocate pages and flush cache before taking gMaliLock (createBO) */
+	if (selector == kPanfrostCreateBO) {
+		ret = createBO(&r.create);
+		if (ret == kIOReturnSuccess && args->structureOutput != NULL && args->structureOutputSize >= size) {
+			memcpy(args->structureOutput, &r, size);
+			args->structureOutputSize = (uint32_t) size;
+		}
+		return ret;
+	}
 	/* pages of the client's: wired before the lock is taken (userBuffer) */
 	if (selector == kHakiosMaliUserMemory) {
 		ret = userBuffer(&r.user);
@@ -1481,9 +1495,6 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		} else if (!hakios_mali_parameter(r.param.param, &r.param.value)) {
 			ret = kIOReturnBadArgument;
 		}
-		break;
-	case kPanfrostCreateBO:
-		ret = createBO(&r.create);
 		break;
 	case kPanfrostMmapBO:                   /* the offset is the handle: the program maps client memory of that type */
 		ret = buffer(r.mmap.handle) != NULL ? kIOReturnSuccess : kIOReturnNotFound;
