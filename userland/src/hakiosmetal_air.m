@@ -4471,12 +4471,24 @@ static void
 rw_boot_signal_wallpaper_once(void)
 {
 	static int signaled = 0;
+	static int commits = 0;
 	if (__atomic_load_n(&signaled, __ATOMIC_RELAXED))
 		return;
 	const char *p = getprogname();
 	if (p == NULL || strstr(p, "Poster") == NULL)
 		return;
-	if (__atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) == 0) {
+	int c = __atomic_add_fetch(&commits, 1, __ATOMIC_RELAXED);
+	if (c == 1) {
+		/* Static wallpapers may only commit a few frames; guarantee signal after 1.2s. */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			if (__atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) == 0) {
+				hakios_boot_ready_signal("wallpaper");
+			}
+		});
+	}
+	/* Dynamic CollectionsPoster renders multiple animated blobs across ~20+ initial commits. */
+	if (c >= 20 && __atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) == 0) {
 		hakios_boot_ready_signal("wallpaper");
 	}
 }

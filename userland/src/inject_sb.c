@@ -154,6 +154,8 @@ thread_cpu_us(void)
 	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
+static int touch_lat_full;
+
 static void
 main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
 {
@@ -164,7 +166,9 @@ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activit
 	} else if (activity == kCFRunLoopBeforeWaiting && info == NULL) {
 		commit_began = now_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && main_woke != 0) {
-		tl_say("tl: a %llu %llu %llu %llu\n", main_woke, commit_began, now_us(), thread_cpu_us() - main_cpu_woke);
+		if (touch_lat_full) {
+			tl_say("tl: a %llu %llu %llu %llu\n", main_woke, commit_began, now_us(), thread_cpu_us() - main_cpu_woke);
+		}
 		main_woke = 0;
 		turn_began = 0;
 	}
@@ -253,9 +257,8 @@ stall_watch(void *argument)
 static void
 watch_main_loop(void)
 {
-	if (!scion_boot_arg_is("touch_lat", "1")) {
-		return;
-	}
+	/* (gl1385 diag) Always enable >25ms main-thread stall stack sampling; only emit per-turn tl: a if touch_lat=1. */
+	touch_lat_full = scion_boot_arg_is("touch_lat", "1");
 	mach_timebase_info(&timebase);
 	{
 		pthread_t watcher;
