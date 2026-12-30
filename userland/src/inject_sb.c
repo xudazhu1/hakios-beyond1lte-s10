@@ -260,8 +260,10 @@ stall_watch(void *argument)
 static void
 watch_main_loop(void)
 {
-	/* (gl1385 diag) Always enable >25ms main-thread stall stack sampling; only emit per-turn tl: a if touch_lat=1. */
-	touch_lat_full = scion_boot_arg_is("touch_lat", "1");
+	if (!scion_boot_arg_is("touch_lat", "1")) {
+		return;
+	}
+	touch_lat_full = true;
 	mach_timebase_info(&timebase);
 	{
 		pthread_t watcher;
@@ -4695,9 +4697,6 @@ sb_call_obj0_safe(id target, const char *sel_name)
 	return ((id (*)(id, SEL))objc_msgSend)(target, s);
 }
 
-static id sb_pw_cc, sb_pw_cc_vc, sb_pw_ic, sb_pw_root, sb_pw_today, sb_pw_search, sb_pw_kb, sb_pw_sp_mgr;
-static unsigned sb_pw_cc_mods;
-static int sb_pw_sp_launched;
 static int sb_idle_prevented;
 
 static void
@@ -4797,7 +4796,6 @@ sb_call_void0_safe(id target, const char *sel_name)
 
 static int sb_cc_prewarming;
 static int sb_cc_pres_path;
-static int sb_cc_pres_vis;
 static BOOL (*orig_cc_can_be_presented)(id self, SEL sel);
 static BOOL (*orig_cc_allow_show)(id self, SEL sel);
 
@@ -4854,6 +4852,34 @@ sb_call_bool0_safe(id target, const char *sel_name)
 }
 
 static void
+sb_rasterize_view_offscreen(id view)
+{
+	if (view == nil) {
+		return;
+	}
+	id layer = sb_call_obj0_safe(view, "layer");
+	if (layer == nil) {
+		return;
+	}
+	SEL render_sel = sel_registerName("renderInContext:");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(layer, sel_registerName("respondsToSelector:"), render_sel)) {
+		return;
+	}
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	if (cs == NULL) {
+		return;
+	}
+	CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 64 * 4, cs,
+	    kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	if (ctx != NULL) {
+		CGContextScaleCTM(ctx, 0.1, 0.1);
+		((void (*)(id, SEL, CGContextRef))objc_msgSend)(layer, render_sel, ctx);
+		CGContextRelease(ctx);
+	}
+	CGColorSpaceRelease(cs);
+}
+
+static void
 sb_prewarm_control_center(void)
 {
 	Class cls = objc_getClass("SBControlCenterController");
@@ -4863,7 +4889,6 @@ sb_prewarm_control_center(void)
 		if (cc == nil) {
 			cc = sb_call_obj0_safe((id)cls, "sharedInstance");
 		}
-		sb_pw_cc = cc;
 		if (cc != nil) {
 			id vc = sb_call_obj0_safe(cc, "viewController");
 			if (vc == nil) {
@@ -4879,7 +4904,6 @@ sb_prewarm_control_center(void)
 					win = object_getIvar(cc, iv);
 				}
 			}
-			sb_pw_cc_vc = vc;
 			sb_load_view_safe(vc);
 			id view = sb_call_obj0_safe(vc, "view");
 
@@ -4906,7 +4930,6 @@ sb_prewarm_control_center(void)
 					sb_cc_pres_path |= 4;
 				}
 			}
-			sb_cc_pres_vis = sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
 
 			if (win == nil) {
 				win = sb_call_obj0_safe(cc, "window");
@@ -4935,20 +4958,16 @@ sb_prewarm_control_center(void)
 				}
 			}
 
-			/* At 200ms (while CC is presented), trigger module appearance so ReplayKitModule
-			 * and MediaControls fire their async CoreServices/MediaPlayer callbacks before dismiss. */
+			/* At 200ms (while CC is presented), trigger module appearance & offscreen
+			 * CALayer rasterization so CoreUI decompresses all .car icons into memory
+			 * despite the opaque AppleLogo occlusion overlay. */
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-				unsigned mid_mods = sb_prewarm_cc_modules_scan();
-				if (mid_mods > sb_pw_cc_mods) {
-					sb_pw_cc_mods = mid_mods;
-				}
+				(void)sb_prewarm_cc_modules_scan();
+				sb_rasterize_view_offscreen(view);
 			});
 
-			/* Keep CC hidden-presented for 800ms so async module init finishes before dismiss. */
+			/* Keep CC presented under AppleLogo for 800ms so async module init finishes before dismiss. */
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-				sb_cc_pres_vis = sb_cc_pres_vis ||
-				    sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
-
 				SEL dis_c = sel_registerName("dismissAnimated:completion:");
 				SEL dis_p = sel_registerName("dismissAnimated:");
 				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), dis_c)) {
@@ -4967,7 +4986,7 @@ sb_prewarm_control_center(void)
 		}
 	}
 
-	sb_pw_cc_mods = sb_prewarm_cc_modules_scan();
+	(void)sb_prewarm_cc_modules_scan();
 }
 
 static void
@@ -4979,26 +4998,25 @@ sb_prewarm_today_and_search(void)
 		if (ic == nil) {
 			ic = sb_call_obj0_safe((id)cls, "sharedInstance");
 		}
-		sb_pw_ic = ic;
 		if (ic != nil) {
 			/* Pre-materialize Home Screen root folder, first-page icons & dock views
 			 * under the Apple boot logo so first unlock does not build them on the fly. */
-			sb_pw_root = sb_call_obj0_safe(ic, "rootFolderController");
-			if (sb_pw_root == nil) {
-				sb_pw_root = sb_call_obj0_safe(ic, "_rootFolderController");
+			id root = sb_call_obj0_safe(ic, "rootFolderController");
+			if (root == nil) {
+				root = sb_call_obj0_safe(ic, "_rootFolderController");
 			}
-			sb_load_view_safe(sb_pw_root);
-			if (sb_pw_root != nil) {
+			sb_load_view_safe(root);
+			if (root != nil) {
 				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
 				SEL end_sel = sel_registerName("endAppearanceTransition");
-				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_root, sel_registerName("respondsToSelector:"), begin_sel) &&
-				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_root, sel_registerName("respondsToSelector:"), end_sel)) {
-					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_root, begin_sel, YES, NO);
-					((void (*)(id, SEL))objc_msgSend)(sb_pw_root, end_sel);
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(root, sel_registerName("respondsToSelector:"), begin_sel) &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(root, sel_registerName("respondsToSelector:"), end_sel)) {
+					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(root, begin_sel, YES, NO);
+					((void (*)(id, SEL))objc_msgSend)(root, end_sel);
 				}
-				id cur_list = sb_call_obj0_safe(sb_pw_root, "currentIconListView");
-				id dock_list = sb_call_obj0_safe(sb_pw_root, "dockListView");
-				id rf_view = sb_call_obj0_safe(sb_pw_root, "contentView");
+				id cur_list = sb_call_obj0_safe(root, "currentIconListView");
+				id dock_list = sb_call_obj0_safe(root, "dockListView");
+				id rf_view = sb_call_obj0_safe(root, "contentView");
 				if (dock_list == nil && rf_view != nil) {
 					dock_list = sb_call_obj0_safe(rf_view, "dockListView");
 				}
@@ -5010,21 +5028,21 @@ sb_prewarm_today_and_search(void)
 			}
 
 			/* Warm Today View (minus-one screen). */
-			sb_pw_today = sb_call_obj0_safe(ic, "todayViewController");
-			if (sb_pw_today == nil) {
-				sb_pw_today = sb_call_obj0_safe(ic, "overlayTodayViewController");
+			id today = sb_call_obj0_safe(ic, "todayViewController");
+			if (today == nil) {
+				today = sb_call_obj0_safe(ic, "overlayTodayViewController");
 			}
-			sb_load_view_safe(sb_pw_today);
-			if (sb_pw_today != nil) {
+			sb_load_view_safe(today);
+			if (today != nil) {
 				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
 				SEL end_sel = sel_registerName("endAppearanceTransition");
-				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), begin_sel) &&
-				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), end_sel)) {
-					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, YES, NO);
-					((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(today, sel_registerName("respondsToSelector:"), begin_sel) &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(today, sel_registerName("respondsToSelector:"), end_sel)) {
+					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(today, begin_sel, YES, NO);
+					((void (*)(id, SEL))objc_msgSend)(today, end_sel);
 					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-						((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, NO, NO);
-						((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+						((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(today, begin_sel, NO, NO);
+						((void (*)(id, SEL))objc_msgSend)(today, end_sel);
 					});
 				}
 			}
@@ -5036,27 +5054,13 @@ sb_prewarm_today_and_search(void)
 	Class sp_mgr_cls = objc_getClass("SPUISpotlightSceneManager");
 	if (sp_mgr_cls != Nil) {
 		id sp_mgr = sb_call_obj0_safe((id)sp_mgr_cls, "sharedManager");
-		sb_pw_sp_mgr = sp_mgr;
 		if (sp_mgr != nil) {
 			SEL l_pri = sel_registerName("launchSpotlightIfNeededWithForegroundPriority:");
 			SEL l_plain = sel_registerName("launchSpotlightIfNeeded");
 			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_mgr, sel_registerName("respondsToSelector:"), l_pri)) {
 				((void (*)(id, SEL, BOOL))objc_msgSend)(sp_mgr, l_pri, YES);
-				sb_pw_sp_launched = 2;
 			} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_mgr, sel_registerName("respondsToSelector:"), l_plain)) {
 				((void (*)(id, SEL))objc_msgSend)(sp_mgr, l_plain);
-				sb_pw_sp_launched = 1;
-			} else {
-				unsigned int mc = 0;
-				Method *ms = class_copyMethodList(object_getClass(sp_mgr), &mc);
-				char mline[384] = "";
-				size_t u = 0;
-				for (unsigned int i = 0; i < mc && u + 40 < sizeof(mline); i++) {
-					u += (size_t)snprintf(mline + u, sizeof(mline) - u, "%s%s",
-					    u ? " " : "", sel_getName(method_getName(ms[i])));
-				}
-				free(ms);
-				csay("hakios: sb-prewarm: SPUISpotlightSceneManager methods: %s\n", mline);
 			}
 		}
 	}
@@ -5067,7 +5071,6 @@ sb_prewarm_today_and_search(void)
 		if (sp_shared == nil) {
 			sp_shared = sb_call_obj0_safe((id)sp_cls, "sharedRemoteSearchViewController");
 		}
-		sb_pw_search = sp_shared;
 		if (sp_shared != nil) {
 			SEL pre_sel = sel_registerName("setPrewarmSceneInTheBackground:");
 			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sp_shared, sel_registerName("respondsToSelector:"), pre_sel)) {
@@ -5087,7 +5090,7 @@ sb_prewarm_keyboard(void)
 	}
 	Class kb_cls = objc_getClass("UIKeyboardImpl");
 	if (kb_cls != Nil) {
-		sb_pw_kb = sb_call_obj0_safe((id)kb_cls, "sharedInstance");
+		(void)sb_call_obj0_safe((id)kb_cls, "sharedInstance");
 	}
 }
 
@@ -5114,13 +5117,8 @@ sb_boot_prewarm_run_once(void)
 	for (size_t i = 0; i < n; i++) {
 		sb_prewarm_steps[i]();
 	}
-	csay("hakios: sb-prewarm: cc_mods=%u sp_mgr=%p(launched=%d) root=%p today=%p search=%p kb=%p\n",
-	    sb_pw_cc_mods, (void *)sb_pw_sp_mgr, sb_pw_sp_launched,
-	    (void *)sb_pw_root, (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
 	/* Signal ready after CC hidden present/dismiss (800ms) & Today settle. */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 980 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-		csay("hakios: sb-prewarm-done: cc_vc=%p cc_path=%d cc_vis=%d cc_mods=%u root=%p\n",
-		    (void *)sb_pw_cc_vc, sb_cc_pres_path, sb_cc_pres_vis, sb_pw_cc_mods, (void *)sb_pw_root);
 		hakios_boot_ready_signal("sb");
 	});
 }
