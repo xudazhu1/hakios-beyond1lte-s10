@@ -106,6 +106,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include "scion_bootline.h"
 #include <unistd.h>
@@ -1118,12 +1119,12 @@ mesa_available(void)
 		return mesa.handle != NULL;
 	}
 	tried = true;
-	/* (526) MESA'S SHADER DISK CACHE, on the one file system of this port that survives a
-	 * reboot: /private/var (the HFS+ volume, var_hfs=ufs_userdata_data). Panfrost writes
-	 * the binary it made of each shader there and reads it back on the next boot, so a cold
-	 * start compiles only what it has never seen. The library falls back to no cache when
-	 * the directory cannot be made, which is the state before this line. */
-	setenv("MESA_SHADER_CACHE_DIR", "/private/var/mesa-cache", 1);
+	/* (gl1378) MESA'S SHADER DISK CACHE: place under /private/var/db/hakios-metal-cache
+	 * (mode 1777, persistent across reboots) so both root daemons and mobile apps can
+	 * read/write the shared Panfrost shader cache. */
+	mkdir("/private/var/db/hakios-metal-cache/mesa-cache", 0777);
+	chmod("/private/var/db/hakios-metal-cache/mesa-cache", 0777);
+	setenv("MESA_SHADER_CACHE_DIR", "/private/var/db/hakios-metal-cache/mesa-cache", 1);
 	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
 	/* Panfrost's BO cache: keep a cached BO's CPU mapping until the BO is freed
 	 * (tools/mesa/panfrost-mapping-cache.patch). CoreAnimation hands its offscreen

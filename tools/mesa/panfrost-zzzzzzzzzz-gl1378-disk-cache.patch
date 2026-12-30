@@ -1,0 +1,122 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1589,8 +1589,6 @@ endif
+ with_compression = dep_zlib.found() or dep_zstd.found()
+ if with_compression
+   pre_args += '-DHAVE_COMPRESSION'
+-elif with_shader_cache
+-  error('Shader Cache requires compression')
+ endif
+ 
+ if host_machine.system() == 'windows'
+--- a/src/gallium/drivers/panfrost/pan_disk_cache.c
++++ b/src/gallium/drivers/panfrost/pan_disk_cache.c
+@@ -163,6 +163,9 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ #ifdef ENABLE_SHADER_CACHE
+    const char *renderer = screen->base.get_name(&screen->base);
+ 
++#ifdef __APPLE__
++   const char *timestamp = "hakios-mesa-25.0.7-panfrost-v2";
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(panfrost_disk_cache_init);
+    assert(note && build_id_length(note) == 20); /* sha1 */
+@@ -172,6 +175,7 @@ panfrost_disk_cache_init(struct panfrost_screen *screen)
+ 
+    char timestamp[41];
+    _mesa_sha1_format(timestamp, id_sha1);
++#endif
+ 
+    /* Consider any flags affecting the compile when caching */
+    uint64_t driver_flags = screen->dev.debug;
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -137,6 +137,9 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+     */
+    if (strcmp(driver_id, "make_check_uncompressed") == 0)
+       cache->compression_disabled = true;
++#ifndef HAVE_COMPRESSION
++   cache->compression_disabled = true;
++#endif
+ 
+    if (cache_type == DISK_CACHE_SINGLE_FILE) {
+       if (!disk_cache_load_cache_index_foz(local, cache))
+@@ -483,6 +486,9 @@ static void
+ blob_put_compressed(struct disk_cache *cache, const cache_key key,
+          const void *data, size_t size)
+ {
++#ifndef HAVE_COMPRESSION
++   (void)cache; (void)key; (void)data; (void)size;
++#else
+    MESA_TRACE_FUNC();
+ 
+    size_t max_buf = util_compress_max_compressed_len(size);
+@@ -506,12 +512,17 @@ blob_put_compressed(struct disk_cache *cache, const cache_key key,
+ 
+ out:
+    free(entry);
++#endif
+ }
+ 
+ static void *
+ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+                     size_t *size)
+ {
++#ifndef HAVE_COMPRESSION
++   (void)cache; (void)key; (void)size;
++   return NULL;
++#else
+    MESA_TRACE_FUNC();
+ 
+    /* This is what Android EGL defines as the maxValueSize in egl_cache_t
+@@ -555,6 +566,7 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+    free(entry);
+ 
+    return data;
++#endif
+ }
+ 
+ void
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -606,9 +606,13 @@ disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key,
+ 
+       memcpy(uncompressed_data, data, cache_data_size);
+    } else {
++#ifdef HAVE_COMPRESSION
+       if (!util_compress_inflate(data, cache_data_size, uncompressed_data,
+                                  cf_data->uncompressed_size))
+          goto fail;
++#else
++      goto fail;
++#endif
+    }
+ 
+    if (size)
+@@ -694,7 +698,6 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
+    bool ret = false;
+ 
+    /* Compress the cache item data */
+-   size_t max_buf = util_compress_max_compressed_len(dc_job->size);
+    size_t compressed_size;
+    void *compressed_data;
+ 
+@@ -702,6 +705,8 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
+       compressed_size = dc_job->size;
+       compressed_data = dc_job->data;
+    } else {
++#ifdef HAVE_COMPRESSION
++      size_t max_buf = util_compress_max_compressed_len(dc_job->size);
+       compressed_data = malloc(max_buf);
+       if (compressed_data == NULL)
+          return false;
+@@ -710,6 +715,9 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
+                               compressed_data, max_buf);
+       if (compressed_size == 0)
+          goto fail;
++#else
++      return false;
++#endif
+    }
+ 
+    /* Copy the driver_keys_blob, this can be used find information about the
