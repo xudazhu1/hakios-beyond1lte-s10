@@ -216,8 +216,11 @@ stall_say(thread_t thread, uint64_t ms)
 
 		if (dladdr((void *)pcs[i], &info) != 0 && info.dli_fname != NULL) {
 			const char *image = strrchr(info.dli_fname, '/');
+			bool valid_sym = info.dli_sname != NULL &&
+			    strcmp(info.dli_sname, "<redacted>") != 0 &&
+			    pcs[i] - (uintptr_t)info.dli_saddr < 0x4000;
 
-			at += info.dli_sname != NULL && pcs[i] - (uintptr_t)info.dli_saddr < 0x4000 ?
+			at += valid_sym ?
 			    snprintf(line + at, sizeof(line) - at, " %s", info.dli_sname) :
 			    snprintf(line + at, sizeof(line) - at, " %s+%#lx", image != NULL ? image + 1 : info.dli_fname, pcs[i] - (uintptr_t)info.dli_fbase);
 		} else {
@@ -4720,32 +4723,17 @@ sb_set_prevent_idle_sleep(BOOL prevent)
 	}
 }
 
-static void
-sb_prewarm_control_center(void)
+static unsigned
+sb_prewarm_cc_modules_scan(void)
 {
-	Class cls = objc_getClass("SBControlCenterController");
-	if (cls != Nil) {
-		id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
-		if (cc == nil) {
-			cc = sb_call_obj0_safe((id)cls, "sharedInstance");
-		}
-		sb_pw_cc = cc;
-		if (cc != nil) {
-			sb_pw_cc_vc = sb_call_obj0_safe(cc, "viewController");
-			sb_load_view_safe(sb_pw_cc_vc);
-		}
-	}
-
-	/* Bypass lock-screen presentation gate: directly materialize every Control Center
-	 * module instance via CCUIModuleInstanceManager so ReplayKit/Display/NFC bundles
-	 * dlopen & load their contentViewControllers under the Apple boot logo. */
+	unsigned count = 0;
 	Class mgr_cls = objc_getClass("CCUIModuleInstanceManager");
 	if (mgr_cls == Nil) {
-		return;
+		return 0;
 	}
 	id mgr = sb_call_obj0_safe((id)mgr_cls, "sharedInstance");
 	if (mgr == nil) {
-		return;
+		return 0;
 	}
 	id instances = sb_call_obj0_safe(mgr, "moduleInstances");
 	if (instances == nil) {
@@ -4758,13 +4746,13 @@ sb_prewarm_control_center(void)
 		}
 	}
 	if (instances == nil) {
-		return;
+		return 0;
 	}
 	SEL count_sel = sel_registerName("count");
 	SEL obj_sel = sel_registerName("objectAtIndex:");
 	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(instances, sel_registerName("respondsToSelector:"), count_sel) ||
 	    !((BOOL (*)(id, SEL, SEL))objc_msgSend)(instances, sel_registerName("respondsToSelector:"), obj_sel)) {
-		return;
+		return 0;
 	}
 	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(instances, count_sel);
 	for (unsigned long i = 0; i < n; i++) {
@@ -4782,9 +4770,79 @@ sb_prewarm_control_center(void)
 		}
 		if (cvc != nil) {
 			sb_load_view_safe(cvc);
-			sb_pw_cc_mods++;
+			count++;
 		}
 	}
+	return count;
+}
+
+static void
+sb_call_void0_safe(id target, const char *sel_name)
+{
+	if (target == nil) {
+		return;
+	}
+	SEL s = sel_registerName(sel_name);
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(target, sel_registerName("respondsToSelector:"), s)) {
+		((void (*)(id, SEL))objc_msgSend)(target, s);
+	}
+}
+
+static void
+sb_prewarm_control_center(void)
+{
+	Class cls = objc_getClass("SBControlCenterController");
+	if (cls != Nil) {
+		id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
+		if (cc == nil) {
+			cc = sb_call_obj0_safe((id)cls, "sharedInstance");
+		}
+		sb_pw_cc = cc;
+		if (cc != nil) {
+			id vc = sb_call_obj0_safe(cc, "viewController");
+			if (vc == nil) {
+				Ivar iv = class_getInstanceVariable(object_getClass(cc), "_viewController");
+				if (iv != NULL) {
+					vc = object_getIvar(cc, iv);
+				}
+			}
+			sb_pw_cc_vc = vc;
+			if (vc != nil) {
+				sb_load_view_safe(vc);
+				id view = sb_call_obj0_safe(vc, "view");
+				SEL set_alpha = sel_registerName("setAlpha:");
+				bool hid_alpha = false;
+				if (view != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), set_alpha)) {
+					((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 0.0);
+					hid_alpha = true;
+				}
+				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
+				SEL end_sel = sel_registerName("endAppearanceTransition");
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), begin_sel) &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), end_sel)) {
+					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(vc, begin_sel, YES, NO);
+					((void (*)(id, SEL))objc_msgSend)(vc, end_sel);
+					sb_call_void0_safe(view, "setNeedsLayout");
+					sb_call_void0_safe(view, "layoutIfNeeded");
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+						unsigned late_mods = sb_prewarm_cc_modules_scan();
+						if (late_mods > sb_pw_cc_mods) {
+							sb_pw_cc_mods = late_mods;
+						}
+						((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(vc, begin_sel, NO, NO);
+						((void (*)(id, SEL))objc_msgSend)(vc, end_sel);
+						if (hid_alpha) {
+							((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 1.0);
+						}
+					});
+				} else if (hid_alpha) {
+					((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 1.0);
+				}
+			}
+		}
+	}
+
+	sb_pw_cc_mods = sb_prewarm_cc_modules_scan();
 }
 
 static void
@@ -4798,12 +4856,33 @@ sb_prewarm_today_and_search(void)
 		}
 		sb_pw_ic = ic;
 		if (ic != nil) {
-			/* Quietly pre-layout Home Screen root folder tree. */
+			/* Pre-materialize Home Screen root folder, first-page icons & dock views
+			 * under the Apple boot logo so first unlock does not build them on the fly. */
 			sb_pw_root = sb_call_obj0_safe(ic, "rootFolderController");
 			if (sb_pw_root == nil) {
 				sb_pw_root = sb_call_obj0_safe(ic, "_rootFolderController");
 			}
 			sb_load_view_safe(sb_pw_root);
+			if (sb_pw_root != nil) {
+				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
+				SEL end_sel = sel_registerName("endAppearanceTransition");
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_root, sel_registerName("respondsToSelector:"), begin_sel) &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_root, sel_registerName("respondsToSelector:"), end_sel)) {
+					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_root, begin_sel, YES, NO);
+					((void (*)(id, SEL))objc_msgSend)(sb_pw_root, end_sel);
+				}
+				id cur_list = sb_call_obj0_safe(sb_pw_root, "currentIconListView");
+				id dock_list = sb_call_obj0_safe(sb_pw_root, "dockListView");
+				id rf_view = sb_call_obj0_safe(sb_pw_root, "contentView");
+				if (dock_list == nil && rf_view != nil) {
+					dock_list = sb_call_obj0_safe(rf_view, "dockListView");
+				}
+				sb_call_void0_safe(cur_list, "layoutIconsNow");
+				sb_call_void0_safe(cur_list, "layoutIfNeeded");
+				sb_call_void0_safe(dock_list, "layoutIconsNow");
+				sb_call_void0_safe(dock_list, "layoutIfNeeded");
+				sb_call_void0_safe(rf_view, "layoutIfNeeded");
+			}
 
 			/* Warm Today View (minus-one screen). */
 			sb_pw_today = sb_call_obj0_safe(ic, "todayViewController");
@@ -4913,8 +4992,10 @@ sb_boot_prewarm_run_once(void)
 	csay("hakios: sb-prewarm: cc_mods=%u sp_mgr=%p(launched=%d) root=%p today=%p search=%p kb=%p\n",
 	    sb_pw_cc_mods, (void *)sb_pw_sp_mgr, sb_pw_sp_launched,
 	    (void *)sb_pw_root, (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
-	/* Signal ready after brief appearance/scene spin-up settles. */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+	/* Signal ready after CC appearance transition (240ms) & Today settle. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 480 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		csay("hakios: sb-prewarm-done: cc_vc=%p cc_mods=%u root=%p\n",
+		    (void *)sb_pw_cc_vc, sb_pw_cc_mods, (void *)sb_pw_root);
 		hakios_boot_ready_signal("sb");
 	});
 }
