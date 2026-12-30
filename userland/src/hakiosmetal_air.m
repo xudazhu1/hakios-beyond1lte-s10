@@ -739,7 +739,7 @@ rw_crash_install(void)
 		const struct mach_header_64 *h =
 			(const struct mach_header_64 *)_dyld_get_image_header((uint32_t)i);
 		const struct load_command *lc;
-		uint64_t lo = ~0ull, hi = 0;
+		uint64_t text_size = 0;
 		uint32_t c, ncmds;
 
 		if (h == NULL || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64)
@@ -747,22 +747,27 @@ rw_crash_install(void)
 		ncmds = h->ncmds;
 		lc = (const struct load_command *)(h + 1);
 		for (c = 0; c < ncmds; c++) {
-			if (lc->cmd == LC_SEGMENT_64) {
+			if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
 				const struct segment_command_64 *s =
 					(const struct segment_command_64 *)lc;
-				if (s->vmaddr < lo)
-					lo = s->vmaddr;
-				if (s->vmaddr + s->vmsize > hi)
-					hi = s->vmaddr + s->vmsize;
+				/* (gl1412) Only __TEXT.  __PAGEZERO spans 4GB and a shared-cache
+				 * image's __DATA/__LINKEDIT live far from its header, so taking the
+				 * min/max of every segment made a main executable's range swallow all
+				 * dylibs loaded after it: gl1411 reported every frame as
+				 * com.apple.WebKit.GPU. */
+				if (strncmp(s->segname, "__TEXT", 16) == 0 && s->vmsize != 0) {
+					text_size = s->vmsize;
+					break;
+				}
 			}
 			if (lc->cmdsize == 0)
 				break;
 			lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
 		}
-		if (hi <= lo)
+		if (text_size == 0)
 			continue;
 		rw_crash_images[rw_crash_image_count].start = (uintptr_t)h;
-		rw_crash_images[rw_crash_image_count].end = (uintptr_t)h + (hi - lo);
+		rw_crash_images[rw_crash_image_count].end = (uintptr_t)h + (uintptr_t)text_size;
 		rw_crash_images[rw_crash_image_count].name = _dyld_get_image_name((uint32_t)i);
 		rw_crash_image_count++;
 	}
