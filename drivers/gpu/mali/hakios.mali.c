@@ -2516,6 +2516,9 @@ static uint32_t mali_direct = 2;        /* (gl1322) 2: ISR direct + same-slot JS
 static uint32_t mali_pair = 2;          /* (gl1325) 0: full flush; 1: skip V->F mid flush; 2: also skip F->V END flush */
 SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_pair, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_pair, 0,
     "0: flush both ends; 1: skip V->F mid L2 flush; 2: also skip F->V END L2 flush");
+static uint32_t mali_early = 1;         /* (gl1366) 1: overlap next pass Vertex/Tiler (JS1) with current Fragment (JS0) */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, mali_early, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &mali_early, 0,
+    "1: overlap next Vertex/Tiler (JS1) with current Fragment (JS0) within SubmitMany batch");
 static bool direct_failed, direct_recovering, worker_watches;
 static uint64_t busy_since;
 
@@ -3123,7 +3126,10 @@ hakios_mali_enqueue_batch(const struct mali_batch_item *items, uint32_t count, u
 		return 0;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		seq = mq_put(&mq, items[i].jc, (items[i].requirements & 1u) != 0, owner, false, i > 0, now);
+		bool frag = (items[i].requirements & 1u) != 0;
+		bool is_early = (mali_early != 0) && !frag && i > 0 &&
+		    (i + 1 < count) && ((items[i + 1].requirements & 1u) != 0);
+		seq = mq_put(&mq, items[i].jc, frag, owner, is_early, i > 0, now);
 	}
 	wake = direct() ? direct_start() : MQ_WORKER;
 	q_unlock();
@@ -3266,6 +3272,7 @@ hakios_mali_init(void)
 	if (mali_pair > 2) {
 		mali_pair = 2;
 	}
+	(void)PE_parse_boot_argn("mali_early", &mali_early, sizeof(mali_early));
 	if (!PE_parse_boot_argn("mali", &last_step, sizeof(last_step))) {
 		last_step = STEPS;
 	}
