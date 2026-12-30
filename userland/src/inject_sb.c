@@ -4689,6 +4689,8 @@ sb_call_obj0_safe(id target, const char *sel_name)
 	return ((id (*)(id, SEL))objc_msgSend)(target, s);
 }
 
+static id sb_pw_cc, sb_pw_cc_vc, sb_pw_ic, sb_pw_today, sb_pw_search, sb_pw_kb;
+
 static void
 sb_prewarm_control_center(void)
 {
@@ -4700,10 +4702,12 @@ sb_prewarm_control_center(void)
 	if (cc == nil) {
 		cc = sb_call_obj0_safe((id)cls, "sharedInstance");
 	}
+	sb_pw_cc = cc;
 	if (cc == nil) {
 		return;
 	}
-	sb_load_view_safe(sb_call_obj0_safe(cc, "viewController"));
+	sb_pw_cc_vc = sb_call_obj0_safe(cc, "viewController");
+	sb_load_view_safe(sb_pw_cc_vc);
 }
 
 static void
@@ -4717,16 +4721,23 @@ sb_prewarm_today_and_search(void)
 	if (ic == nil) {
 		ic = sb_call_obj0_safe((id)cls, "sharedInstance");
 	}
+	sb_pw_ic = ic;
 	if (ic == nil) {
 		return;
 	}
-	sb_load_view_safe(sb_call_obj0_safe(ic, "todayViewController"));
-	sb_load_view_safe(sb_call_obj0_safe(ic, "overlayTodayViewController"));
-	sb_load_view_safe(sb_call_obj0_safe(ic, "searchViewController"));
-	id presenter = sb_call_obj0_safe(ic, "searchPresenter");
-	if (presenter != nil) {
-		sb_load_view_safe(sb_call_obj0_safe(presenter, "searchViewController"));
+	sb_pw_today = sb_call_obj0_safe(ic, "todayViewController");
+	if (sb_pw_today == nil) {
+		sb_pw_today = sb_call_obj0_safe(ic, "overlayTodayViewController");
 	}
+	sb_load_view_safe(sb_pw_today);
+	sb_pw_search = sb_call_obj0_safe(ic, "searchViewController");
+	if (sb_pw_search == nil) {
+		id presenter = sb_call_obj0_safe(ic, "searchPresenter");
+		if (presenter != nil) {
+			sb_pw_search = sb_call_obj0_safe(presenter, "searchViewController");
+		}
+	}
+	sb_load_view_safe(sb_pw_search);
 }
 
 static void
@@ -4738,7 +4749,7 @@ sb_prewarm_keyboard(void)
 	}
 	Class kb_cls = objc_getClass("UIKeyboardImpl");
 	if (kb_cls != Nil) {
-		(void)sb_call_obj0_safe((id)kb_cls, "sharedInstance");
+		sb_pw_kb = sb_call_obj0_safe((id)kb_cls, "sharedInstance");
 	}
 }
 
@@ -4762,6 +4773,9 @@ sb_boot_prewarm_run_once(void)
 	for (size_t i = 0; i < n; i++) {
 		sb_prewarm_steps[i]();
 	}
+	csay("hakios: sb-prewarm: cc=%p cc_vc=%p ic=%p today=%p search=%p kb=%p\n",
+	    (void *)sb_pw_cc, (void *)sb_pw_cc_vc, (void *)sb_pw_ic,
+	    (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
 	hakios_boot_ready_signal("sb");
 }
 

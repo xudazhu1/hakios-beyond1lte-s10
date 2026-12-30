@@ -2227,6 +2227,19 @@ static id boot_gate_overlay;
 static SEL boot_gate_sel;
 static id boot_gate_settings;
 static struct timespec boot_gate_t0;
+static dispatch_source_t boot_gate_timer;
+static void (*bks_reset_user_event_timer)(void);
+
+static void
+boot_gate_keep_awake(void)
+{
+	if (bks_reset_user_event_timer == NULL) {
+		bks_reset_user_event_timer = (void (*)(void))dlsym(RTLD_DEFAULT, "BKSHIDServicesResetUserEventTimer");
+	}
+	if (bks_reset_user_event_timer != NULL) {
+		bks_reset_user_event_timer();
+	}
+}
 
 static double
 boot_gate_elapsed_s(void)
@@ -2324,6 +2337,10 @@ boot_gate_release(const char *reason)
 		used += (size_t)snprintf(detail + used, sizeof(detail) - used, "%s%s=%d",
 		    i > 0 ? " " : "", boot_gate_items[i].name, boot_gate_items[i].ready);
 	}
+	if (boot_gate_timer != NULL) {
+		dispatch_source_cancel(boot_gate_timer);
+		boot_gate_timer = NULL;
+	}
 	ov = boot_gate_overlay;
 	sel = boot_gate_sel;
 	st = boot_gate_settings;
@@ -2331,6 +2348,7 @@ boot_gate_release(const char *reason)
 	boot_gate_settings = nil;
 	pthread_mutex_unlock(&boot_gate_lock);
 
+	boot_gate_keep_awake();
 	say("hakios: boot-gate: released in %.2fs (%s, %u/%u: %s)\n",
 	    elapsed, reason, ready_n, total_n, detail);
 
@@ -2349,6 +2367,9 @@ static int
 boot_gate_all_ready_locked(void)
 {
 	for (unsigned i = 0; i < boot_gate_count; i++) {
+		if (!boot_gate_items[i].ready && hakios_boot_ready_check_file(boot_gate_items[i].name)) {
+			boot_gate_items[i].ready = 1;
+		}
 		if (!boot_gate_items[i].ready) {
 			return 0;
 		}
@@ -2394,15 +2415,12 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 		int tok = -1;
 		uint64_t state = 0;
 
-		if (notify_register_dispatch(boot_gate_items[idx].topic, &tok, dispatch_get_main_queue(), ^(int t) {
-			uint64_t st = 0;
+		if (notify_register_dispatch(boot_gate_items[idx].topic, &tok, dispatch_get_main_queue(), ^(__unused int t) {
 			int all_ready = 0;
 
 			pthread_mutex_lock(&boot_gate_lock);
 			if (!boot_gate_released) {
-				if (notify_get_state(t, &st) != NOTIFY_STATUS_OK || st != 0) {
-					boot_gate_items[idx].ready = 1;
-				}
+				boot_gate_items[idx].ready = 1;
 				all_ready = boot_gate_all_ready_locked();
 			}
 			pthread_mutex_unlock(&boot_gate_lock);
@@ -2412,7 +2430,8 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 		}) == NOTIFY_STATUS_OK) {
 			pthread_mutex_lock(&boot_gate_lock);
 			boot_gate_items[idx].token = tok;
-			if (notify_get_state(tok, &state) == NOTIFY_STATUS_OK && state != 0) {
+			if (hakios_boot_ready_check_file(boot_gate_items[idx].name) ||
+			    (notify_get_state(tok, &state) == NOTIFY_STATUS_OK && state != 0)) {
 				boot_gate_items[idx].ready = 1;
 			}
 			pthread_mutex_unlock(&boot_gate_lock);
@@ -2429,6 +2448,45 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 	if (immediate) {
 		boot_gate_release("all-ready-immediate");
 		return;
+	}
+
+	/* Keep the Apple boot logo brightly lit (never dim/sleep) while prewarming,
+	 * and poll marker files every 250 ms as a sandbox-safe fallback. */
+	boot_gate_keep_awake();
+	dispatch_source_t tmr = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	if (tmr != NULL) {
+		static unsigned tick = 0;
+		dispatch_source_set_timer(tmr, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+		    250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(tmr, ^{
+			int all_ready = 0;
+			int released = 0;
+
+			pthread_mutex_lock(&boot_gate_lock);
+			released = boot_gate_released;
+			if (!released) {
+				all_ready = boot_gate_all_ready_locked();
+			}
+			pthread_mutex_unlock(&boot_gate_lock);
+			if (released) {
+				return;
+			}
+			if (all_ready) {
+				boot_gate_release("all-ready");
+				return;
+			}
+			if ((++tick % 4) == 0) {
+				boot_gate_keep_awake();
+			}
+		});
+		pthread_mutex_lock(&boot_gate_lock);
+		if (!boot_gate_released) {
+			boot_gate_timer = tmr;
+			dispatch_resume(tmr);
+		} else {
+			dispatch_source_cancel(tmr);
+		}
+		pthread_mutex_unlock(&boot_gate_lock);
 	}
 
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HAKIOS_BOOT_GATE_TIMEOUT_SEC * NSEC_PER_SEC),
@@ -2546,6 +2604,8 @@ hakios_init(void)
 		const char *arguments = scion_boot_line();
 		pthread_t backlight_thread;
 
+		/* Clear stale boot-ready markers from the previous boot before Metal/ca-warm starts. */
+		hakios_boot_ready_reset_dir();
 		/* before CoreBrightness reads AppleARMBacklight: the previous run's steady brightness */
 		backlight_boot_restore();
 		if (pthread_create(&backlight_thread, NULL, backlight_persist_thread, NULL) == 0) {
