@@ -2359,6 +2359,13 @@ boot_gate_all_ready_locked(void)
 static void
 my_bootui_remove_overlay(id self, SEL sel, id settings)
 {
+	const char *cname = self != nil ? object_getClassName(self) : "";
+
+	/* Only gate the initial Apple boot logo overlay; pass all other overlays straight through. */
+	if (strstr(cname, "AppleLogo") == NULL) {
+		orig_bootui_remove_overlay(self, sel, settings);
+		return;
+	}
 	pthread_mutex_lock(&boot_gate_lock);
 	if (boot_gate_released || boot_gate_active) {
 		pthread_mutex_unlock(&boot_gate_lock);
@@ -2431,42 +2438,80 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 }
 
 static void
+boot_gate_dump_methods(const char *cname)
+{
+	Class cls = objc_getClass(cname);
+
+	if (cls == Nil) {
+		say("hakios: boot-gate: class %s not found\n", cname);
+		return;
+	}
+	unsigned int mcount = 0;
+	Method *methods = class_copyMethodList(cls, &mcount);
+	char buf[512] = "";
+	size_t used = 0;
+
+	for (unsigned int i = 0; i < mcount; i++) {
+		const char *mname = sel_getName(method_getName(methods[i]));
+
+		if (used + strlen(mname) + 2 >= sizeof(buf)) {
+			say("hakios: boot-gate: %s methods: %s\n", cname, buf);
+			used = 0;
+			buf[0] = '\0';
+		}
+		used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s", used ? " " : "", mname);
+	}
+	if (used > 0) {
+		say("hakios: boot-gate: %s methods: %s\n", cname, buf);
+	}
+	free(methods);
+}
+
+static void
 boot_gate_try_hook(void)
 {
 	if (boot_gate_hooked) {
 		return;
 	}
-	SEL target = sel_registerName("removeOverlayWithAnimationSettings:");
-	unsigned int class_count = 0;
-	Class *classes = objc_copyClassList(&class_count);
+	static const char *const cls_names[] = {
+		"BKDisplayRenderOverlayAppleLogo",
+		"BKDisplayRenderOverlay",
+	};
+	static const char *const sel_names[] = {
+		"dismissWithAnimationSettings:",
+		"_dismissWithAnimationSettings:",
+		"dismissWithAnimation:",
+	};
 
-	if (classes == NULL) {
-		return;
-	}
-	for (unsigned int i = 0; i < class_count && !boot_gate_hooked; i++) {
-		unsigned int mcount = 0;
-		Method *methods = class_copyMethodList(classes[i], &mcount);
+	for (size_t c = 0; c < sizeof(cls_names) / sizeof(cls_names[0]) && !boot_gate_hooked; c++) {
+		Class cls = objc_getClass(cls_names[c]);
 
-		if (methods == NULL) {
+		if (cls == Nil) {
 			continue;
 		}
-		for (unsigned int j = 0; j < mcount; j++) {
-			if (method_getName(methods[j]) == target) {
-				const char *cname = class_getName(classes[i]);
+		for (size_t s = 0; s < sizeof(sel_names) / sizeof(sel_names[0]); s++) {
+			SEL sel = sel_registerName(sel_names[s]);
+			unsigned int mcount = 0;
+			Method *methods = class_copyMethodList(cls, &mcount);
 
-				orig_bootui_remove_overlay = (void (*)(id, SEL, id))method_getImplementation(methods[j]);
-				method_setImplementation(methods[j], (IMP)my_bootui_remove_overlay);
-				boot_gate_hooked = 1;
-				say("hakios: boot-gate: hooked -[%s removeOverlayWithAnimationSettings:]\n",
-				    cname ? cname : "?");
+			for (unsigned int j = 0; j < mcount; j++) {
+				if (method_getName(methods[j]) == sel) {
+					orig_bootui_remove_overlay = (void (*)(id, SEL, id))method_getImplementation(methods[j]);
+					method_setImplementation(methods[j], (IMP)my_bootui_remove_overlay);
+					boot_gate_hooked = 1;
+					say("hakios: boot-gate: hooked -[%s %s]\n", cls_names[c], sel_names[s]);
+					break;
+				}
+			}
+			free(methods);
+			if (boot_gate_hooked) {
 				break;
 			}
 		}
-		free(methods);
 	}
-	free(classes);
 	if (!boot_gate_hooked) {
-		say("hakios: boot-gate: removeOverlayWithAnimationSettings: not found in %u classes\n", class_count);
+		boot_gate_dump_methods("BKDisplayRenderOverlayAppleLogo");
+		boot_gate_dump_methods("BKDisplayRenderOverlay");
 	}
 }
 
