@@ -4522,6 +4522,10 @@ rw_boot_signal_wallpaper_once(void)
 static void
 rw_warm_start(struct rwa_device *mdev)
 {
+	/* (gl1403) Skip boot-time background pipeline prewarm (Mesa disk shader cache stays active). */
+	const char *en = getenv("RWA_BOOT_WARM");
+	if (en == NULL || *en != '1')
+		return;
 	if (!rw_warm_is_backboardd() || mdev == NULL)
 		return;
 	pthread_mutex_lock(&rw_warm_lock);

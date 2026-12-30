@@ -5142,6 +5142,10 @@ sb_reset_user_event_timer(void)
 static void
 sb_boot_prewarm_install(void)
 {
+	/* (gl1403) Boot prewarm disabled by default for fast boot; set boot_gate=1 to re-enable. */
+	if (!scion_boot_arg_is("boot_gate", "1")) {
+		return;
+	}
 	int rel_tok = 0;
 
 	notify_register_dispatch(HAKIOS_BOOT_GATE_RELEASED_NOTE, &rel_tok, dispatch_get_main_queue(), ^(int t) {

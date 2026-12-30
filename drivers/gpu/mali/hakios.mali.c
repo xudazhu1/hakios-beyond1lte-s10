@@ -3324,15 +3324,16 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 				uint32_t load = (uint32_t)(delta_busy >= elapsed ? 100 : (delta_busy * 100) / elapsed);
 				int32_t mc = mali_temp_mc();
 
-				/* TMU thermal cap with 5C hysteresis (zones: 70C->572M, 78C->433M, 85C->325M). */
+				/* (gl1403) TMU thermal cap with 5C hysteresis tuned for Exynos 9820 junction temp
+				 * (zones: 92C->572M, 96C->433M, 100C->325M). */
 				uint32_t cap_khz = G3D_SAMSUNG_MAX_MHZ * 1000u;
 				if (mc != GOV_NOT_READ_MC) {
 					uint32_t prev_cap_khz = apm_khz[cap_idx];
-					if (mc >= 85000 || (prev_cap_khz <= 325000u && mc >= 80000)) {
+					if (mc >= 100000 || (prev_cap_khz <= 325000u && mc >= 95000)) {
 						cap_khz = 325000u;
-					} else if (mc >= 78000 || (prev_cap_khz <= 433000u && mc >= 73000)) {
+					} else if (mc >= 96000 || (prev_cap_khz <= 433000u && mc >= 91000)) {
 						cap_khz = 433000u;
-					} else if (mc >= 70000 || (prev_cap_khz <= 572000u && mc >= 65000)) {
+					} else if (mc >= 92000 || (prev_cap_khz <= 572000u && mc >= 87000)) {
 						cap_khz = 572000u;
 					}
 				}

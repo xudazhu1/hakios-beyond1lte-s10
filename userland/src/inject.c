@@ -2594,7 +2594,8 @@ boot_gate_try_hook(void)
 static void
 boot_gate_install(const char *arguments)
 {
-	if (scion_boot_arg_is_in(arguments, "boot_gate", "0")) {
+	/* (gl1403) Boot prewarm gate disabled by default for fast boot; set boot_gate=1 to re-enable. */
+	if (!scion_boot_arg_is_in(arguments, "boot_gate", "1")) {
 		return;
 	}
 	boot_gate_try_hook();
