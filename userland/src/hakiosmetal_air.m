@@ -6501,6 +6501,19 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 @implementation HakiosMetalBuffer
 
+/* (gl1409) ANGLE attributes every Metal resource to the WebContent process with
+ * -setOwnerWithIdentity: (MTLResourceSPI; WebKit's rx::mtl::setOwnerWithIdentity in
+ * mtl_resource_spi.h). A resource that does not answer it makes the WebKit GPU process
+ * throw NSInvalidArgumentException inside RemoteGraphicsContextGL (gl1408 log: userabort
+ * after glTexImage2D -> setOwnerWithIdentity: through objc forwarding), so every WebGL
+ * page kills the GPU process. Ownership accounting is not implemented here: answer
+ * KERN_NOT_SUPPORTED (46), as NativeMetal's bridge does. */
+- (int)setOwnerWithIdentity:(unsigned)identity
+{
+	(void) identity;
+	return 46;
+}
+
 + (void)load
 {
 	Protocol *p = objc_getProtocol("MTLBuffer");
@@ -6799,6 +6812,14 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 @end
 
 @implementation HakiosMetalTexture
+/* (gl1409) see -[HakiosMetalBuffer setOwnerWithIdentity:]: ANGLE sends this MTLResourceSPI
+ * message after -newTextureWithDescriptor:, and an unrecognized selector here aborts the
+ * WebKit GPU process on every WebGL texture creation. */
+- (int)setOwnerWithIdentity:(unsigned)identity
+{
+	(void) identity;
+	return 46;
+}
 - (unsigned)hakiosSurfaceID { return _surfaceID; }
 - (void)hakiosSetSurfaceID:(unsigned)surface { _surfaceID = surface; }
 - (void)hakiosSetSurface:(void *)surface plane:(NSUInteger)plane { _surface = surface; _surfacePlane = plane; }
