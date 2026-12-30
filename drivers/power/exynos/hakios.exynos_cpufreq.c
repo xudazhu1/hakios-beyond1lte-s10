@@ -183,7 +183,8 @@ extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wai
 #define DOWN_WINDOWS    5       /* windows in a row that want less before the rate comes down (gov_down=) */
 #define SATURATED       90      /* percent: a core this busy goes at least to its cluster's touch-boost rate at once */
 #define NOT_READ_MC     (-273000)
-#define HOT_CUT_MC      96000   /* BIG's hotplug_out_threshold: the cluster to its lowest level */
+#define HOT_SOFT_MC     96000   /* (gl1372) soft thermal cut: drop to mid-low safe frequency without freezing UI */
+#define HOT_CUT_MC      100000  /* (gl1372) hard thermal cut: cluster to its lowest level at 100 C */
 #define HYSTERESIS_MC   3000
 #define NO_TEMP_BIG_MAX 1794000 /* without temperatures, the M3s no faster than this */
 #define ANSWERS_LOGGED  8       /* changes whose APM answer is logged, per cluster */
@@ -1804,6 +1805,11 @@ cool(struct cluster *c)
 		c->thermal = 0;
 	} else if (c->temp_mc >= HOT_CUT_MC) {
 		c->thermal = c->lowest;
+	} else if (c->temp_mc >= HOT_SOFT_MC) {
+		/* (gl1372) Soft cut at 96 C: shed heat quickly while keeping UI responsive. */
+		uint32_t soft_khz = (c == &clusters[0]) ? 1157000 : (c == &clusters[1] ? 1560000 : 1508000);
+		uint32_t soft_lvl = level_at_most(c, soft_khz);
+		c->thermal = MAX(c->thermal, MIN(soft_lvl, c->lowest));
 	} else if (c->temp_mc >= c->control_mc) {
 		/* one level under where it runs now (or under the last thermal ceiling) */
 		uint32_t from = c->thermal ? c->thermal : level_at_most(c, MIN(c->cur, ceiling_now(c)));
@@ -2130,10 +2136,10 @@ hakios_exynos_cpufreq_gov_start(void)
 		                        .control_mc = 85000, .dt_min = 455000, .dt_max = 1950000, .dt_levels = lit_dt,
 		                        .n_dt_levels = sizeof(lit_dt) / sizeof(lit_dt[0]) };
 	clusters[1] = (struct cluster){ .name = "big", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 4, .affinity = 1,
-		                        .control_mc = 84000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
+		                        .control_mc = 82000, .dt_min = 520000, .dt_max = 2730000, .dt_levels = big_dt,
 		                        .n_dt_levels = sizeof(big_dt) / sizeof(big_dt[0]) };
 	clusters[2] = (struct cluster){ .name = "mid", .zone = "kern.hakios.temp.big_mc", .tmu_zone = 0, .index = 3, .affinity = 0,
-		                        .control_mc = 84000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
+		                        .control_mc = 82000, .dt_min = 507000, .dt_max = 2314000, .dt_levels = mid_dt,
 		                        .n_dt_levels = sizeof(mid_dt) / sizeof(mid_dt[0]) };
 	value = 0;
 	if (PE_parse_boot_argn("cpufreq_ocp_regs", &value, sizeof(value)) && value != 0) {
