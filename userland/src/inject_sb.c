@@ -4788,11 +4788,82 @@ sb_call_void0_safe(id target, const char *sel_name)
 	}
 }
 
+static int sb_cc_prewarming;
+static int sb_cc_pres_path;
+static int sb_cc_pres_vis;
+static BOOL (*orig_cc_can_be_presented)(id self, SEL sel);
+static BOOL (*orig_cc_allow_show)(id self, SEL sel);
+
+static BOOL
+my_cc_can_be_presented(id self, SEL sel)
+{
+	if (__atomic_load_n(&sb_cc_prewarming, __ATOMIC_RELAXED)) {
+		return YES;
+	}
+	return orig_cc_can_be_presented(self, sel);
+}
+
+static BOOL
+my_cc_allow_show(id self, SEL sel)
+{
+	if (__atomic_load_n(&sb_cc_prewarming, __ATOMIC_RELAXED)) {
+		return YES;
+	}
+	return orig_cc_allow_show(self, sel);
+}
+
+static void
+sb_cc_hook_gates_once(Class cls)
+{
+	static int hooked = 0;
+
+	if (hooked || cls == Nil) {
+		return;
+	}
+	hooked = 1;
+	Method m1 = class_getInstanceMethod(cls, sel_registerName("canBePresented"));
+	if (m1 != NULL) {
+		orig_cc_can_be_presented = (BOOL (*)(id, SEL))method_getImplementation(m1);
+		method_setImplementation(m1, (IMP)my_cc_can_be_presented);
+	}
+	Method m2 = class_getInstanceMethod(cls, sel_registerName("allowShowTransition"));
+	if (m2 != NULL) {
+		orig_cc_allow_show = (BOOL (*)(id, SEL))method_getImplementation(m2);
+		method_setImplementation(m2, (IMP)my_cc_allow_show);
+	}
+}
+
+static BOOL
+sb_call_bool0_safe(id target, const char *sel_name)
+{
+	if (target == nil) {
+		return NO;
+	}
+	SEL s = sel_registerName(sel_name);
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(target, sel_registerName("respondsToSelector:"), s)) {
+		return NO;
+	}
+	return ((BOOL (*)(id, SEL))objc_msgSend)(target, s);
+}
+
+static void
+sb_set_alpha_safe(id view, double a)
+{
+	if (view == nil) {
+		return;
+	}
+	SEL s = sel_registerName("setAlpha:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), s)) {
+		((void (*)(id, SEL, double))objc_msgSend)(view, s, a);
+	}
+}
+
 static void
 sb_prewarm_control_center(void)
 {
 	Class cls = objc_getClass("SBControlCenterController");
 	if (cls != Nil) {
+		sb_cc_hook_gates_once(cls);
 		id cc = sb_call_obj0_safe((id)cls, "sharedInstanceIfExists");
 		if (cc == nil) {
 			cc = sb_call_obj0_safe((id)cls, "sharedInstance");
@@ -4806,39 +4877,81 @@ sb_prewarm_control_center(void)
 					vc = object_getIvar(cc, iv);
 				}
 			}
-			sb_pw_cc_vc = vc;
-			if (vc != nil) {
-				sb_load_view_safe(vc);
-				id view = sb_call_obj0_safe(vc, "view");
-				SEL set_alpha = sel_registerName("setAlpha:");
-				bool hid_alpha = false;
-				if (view != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), set_alpha)) {
-					((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 0.0);
-					hid_alpha = true;
-				}
-				SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
-				SEL end_sel = sel_registerName("endAppearanceTransition");
-				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), begin_sel) &&
-				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), end_sel)) {
-					((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(vc, begin_sel, YES, NO);
-					((void (*)(id, SEL))objc_msgSend)(vc, end_sel);
-					sb_call_void0_safe(view, "setNeedsLayout");
-					sb_call_void0_safe(view, "layoutIfNeeded");
-					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-						unsigned late_mods = sb_prewarm_cc_modules_scan();
-						if (late_mods > sb_pw_cc_mods) {
-							sb_pw_cc_mods = late_mods;
-						}
-						((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(vc, begin_sel, NO, NO);
-						((void (*)(id, SEL))objc_msgSend)(vc, end_sel);
-						if (hid_alpha) {
-							((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 1.0);
-						}
-					});
-				} else if (hid_alpha) {
-					((void (*)(id, SEL, double))objc_msgSend)(view, set_alpha, 1.0);
+			id win = sb_call_obj0_safe(cc, "window");
+			if (win == nil) {
+				Ivar iv = class_getInstanceVariable(object_getClass(cc), "_window");
+				if (iv != NULL) {
+					win = object_getIvar(cc, iv);
 				}
 			}
+			sb_pw_cc_vc = vc;
+			sb_load_view_safe(vc);
+			id view = sb_call_obj0_safe(vc, "view");
+			sb_set_alpha_safe(win, 0.0);
+			sb_set_alpha_safe(view, 0.0);
+
+			__atomic_store_n(&sb_cc_prewarming, 1, __ATOMIC_RELEASE);
+
+			SEL pres_c = sel_registerName("presentAnimated:completion:");
+			SEL pres_p = sel_registerName("presentAnimated:");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), pres_c)) {
+				((void (*)(id, SEL, BOOL, id))objc_msgSend)(cc, pres_c, NO, nil);
+				sb_cc_pres_path = 1;
+			} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), pres_p)) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(cc, pres_p, NO);
+				sb_cc_pres_path = 2;
+			}
+
+			int vis = sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
+			if (!vis && vc != nil) {
+				SEL vc_pres = sel_registerName("presentAnimated:withCompletionHandler:");
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), vc_pres)) {
+					((void (*)(id, SEL, BOOL, id))objc_msgSend)(vc, vc_pres, NO, nil);
+					sb_cc_pres_path |= 4;
+				}
+			}
+			sb_cc_pres_vis = sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
+
+			/* Re-hide window in case presentAnimated: just created _window lazily. */
+			if (win == nil) {
+				win = sb_call_obj0_safe(cc, "window");
+				if (win == nil) {
+					Ivar iv = class_getInstanceVariable(object_getClass(cc), "_window");
+					if (iv != NULL) {
+						win = object_getIvar(cc, iv);
+					}
+				}
+				sb_set_alpha_safe(win, 0.0);
+			}
+			sb_call_void0_safe(win, "layoutIfNeeded");
+			sb_call_void0_safe(view, "setNeedsLayout");
+			sb_call_void0_safe(view, "layoutIfNeeded");
+
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 260 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				unsigned late_mods = sb_prewarm_cc_modules_scan();
+				if (late_mods > sb_pw_cc_mods) {
+					sb_pw_cc_mods = late_mods;
+				}
+				sb_cc_pres_vis = sb_cc_pres_vis ||
+				    sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
+
+				SEL dis_c = sel_registerName("dismissAnimated:completion:");
+				SEL dis_p = sel_registerName("dismissAnimated:");
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), dis_c)) {
+					((void (*)(id, SEL, BOOL, id))objc_msgSend)(cc, dis_c, NO, nil);
+				} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), dis_p)) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(cc, dis_p, NO);
+				}
+				if ((sb_cc_pres_path & 4) && vc != nil) {
+					SEL vc_dis = sel_registerName("dismissAnimated:withCompletionHandler:");
+					if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, sel_registerName("respondsToSelector:"), vc_dis)) {
+						((void (*)(id, SEL, BOOL, id))objc_msgSend)(vc, vc_dis, NO, nil);
+					}
+				}
+				__atomic_store_n(&sb_cc_prewarming, 0, __ATOMIC_RELEASE);
+				sb_set_alpha_safe(win, 1.0);
+				sb_set_alpha_safe(view, 1.0);
+			});
 		}
 	}
 
@@ -4992,10 +5105,10 @@ sb_boot_prewarm_run_once(void)
 	csay("hakios: sb-prewarm: cc_mods=%u sp_mgr=%p(launched=%d) root=%p today=%p search=%p kb=%p\n",
 	    sb_pw_cc_mods, (void *)sb_pw_sp_mgr, sb_pw_sp_launched,
 	    (void *)sb_pw_root, (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
-	/* Signal ready after CC appearance transition (240ms) & Today settle. */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 480 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-		csay("hakios: sb-prewarm-done: cc_vc=%p cc_mods=%u root=%p\n",
-		    (void *)sb_pw_cc_vc, sb_pw_cc_mods, (void *)sb_pw_root);
+	/* Signal ready after CC hidden present/dismiss (260ms) & Today settle. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		csay("hakios: sb-prewarm-done: cc_vc=%p cc_path=%d cc_vis=%d cc_mods=%u root=%p\n",
+		    (void *)sb_pw_cc_vc, sb_cc_pres_path, sb_cc_pres_vis, sb_pw_cc_mods, (void *)sb_pw_root);
 		hakios_boot_ready_signal("sb");
 	});
 }
