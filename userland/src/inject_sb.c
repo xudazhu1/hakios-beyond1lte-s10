@@ -4770,6 +4770,13 @@ sb_prewarm_cc_modules_scan(void)
 		}
 		if (cvc != nil) {
 			sb_load_view_safe(cvc);
+			SEL b_sel = sel_registerName("beginAppearanceTransition:animated:");
+			SEL e_sel = sel_registerName("endAppearanceTransition");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cvc, sel_registerName("respondsToSelector:"), b_sel) &&
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(cvc, sel_registerName("respondsToSelector:"), e_sel)) {
+				((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(cvc, b_sel, YES, NO);
+				((void (*)(id, SEL))objc_msgSend)(cvc, e_sel);
+			}
 			count++;
 		}
 	}
@@ -4927,11 +4934,31 @@ sb_prewarm_control_center(void)
 			sb_call_void0_safe(view, "setNeedsLayout");
 			sb_call_void0_safe(view, "layoutIfNeeded");
 
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 260 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-				unsigned late_mods = sb_prewarm_cc_modules_scan();
-				if (late_mods > sb_pw_cc_mods) {
-					sb_pw_cc_mods = late_mods;
+			/* Eagerly trigger MediaPlayer +initialize while CC is hidden-presented. */
+			static const char *const mp_classes[] = {
+				"MPVolumeController",
+				"MPAVRoutingController",
+				"MPRequestResponseController",
+				"MRUControlCenterViewController",
+			};
+			for (size_t i = 0; i < sizeof(mp_classes) / sizeof(mp_classes[0]); i++) {
+				Class c = objc_getClass(mp_classes[i]);
+				if (c != Nil) {
+					(void)((id (*)(Class, SEL))objc_msgSend)(c, sel_registerName("class"));
 				}
+			}
+
+			/* At 200ms (while CC is presented), trigger module appearance so ReplayKitModule
+			 * and MediaControls fire their async CoreServices/MediaPlayer callbacks before dismiss. */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				unsigned mid_mods = sb_prewarm_cc_modules_scan();
+				if (mid_mods > sb_pw_cc_mods) {
+					sb_pw_cc_mods = mid_mods;
+				}
+			});
+
+			/* Keep CC hidden-presented for 800ms so async module init finishes before dismiss. */
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 				sb_cc_pres_vis = sb_cc_pres_vis ||
 				    sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
 
@@ -5105,12 +5132,28 @@ sb_boot_prewarm_run_once(void)
 	csay("hakios: sb-prewarm: cc_mods=%u sp_mgr=%p(launched=%d) root=%p today=%p search=%p kb=%p\n",
 	    sb_pw_cc_mods, (void *)sb_pw_sp_mgr, sb_pw_sp_launched,
 	    (void *)sb_pw_root, (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
-	/* Signal ready after CC hidden present/dismiss (260ms) & Today settle. */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+	/* Signal ready after CC hidden present/dismiss (800ms) & Today settle. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 980 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		csay("hakios: sb-prewarm-done: cc_vc=%p cc_path=%d cc_vis=%d cc_mods=%u root=%p\n",
 		    (void *)sb_pw_cc_vc, sb_cc_pres_path, sb_cc_pres_vis, sb_pw_cc_mods, (void *)sb_pw_root);
 		hakios_boot_ready_signal("sb");
 	});
+}
+
+static void
+sb_reset_user_event_timer(void)
+{
+	typedef void (*reset_fn_t)(void);
+	static reset_fn_t fn;
+	static int looked_up;
+
+	if (!looked_up) {
+		looked_up = 1;
+		fn = (reset_fn_t)dlsym(RTLD_DEFAULT, "BKSHIDServicesResetUserEventTimer");
+	}
+	if (fn != NULL) {
+		fn();
+	}
 }
 
 static void
@@ -5119,7 +5162,13 @@ sb_boot_prewarm_install(void)
 	int rel_tok = 0;
 
 	notify_register_dispatch(HAKIOS_BOOT_GATE_RELEASED_NOTE, &rel_tok, dispatch_get_main_queue(), ^(int t) {
-		sb_set_prevent_idle_sleep(NO);
+		/* Refresh idle timer & hold prevent-idle-sleep for 2s after release so
+		 * lock-screen does not immediately dim right as the Apple logo fades. */
+		sb_reset_user_event_timer();
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			sb_reset_user_event_timer();
+			sb_set_prevent_idle_sleep(NO);
+		});
 		notify_cancel(t);
 	});
 	/* Safety fuse: always release prevent-idle-sleep even if boot-gate is disabled. */
