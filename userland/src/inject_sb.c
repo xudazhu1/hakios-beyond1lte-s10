@@ -5145,13 +5145,8 @@ sb_boot_prewarm_install(void)
 	int rel_tok = 0;
 
 	notify_register_dispatch(HAKIOS_BOOT_GATE_RELEASED_NOTE, &rel_tok, dispatch_get_main_queue(), ^(int t) {
-		/* Refresh idle timer & hold prevent-idle-sleep for 2s after release so
-		 * lock-screen does not immediately dim right as the Apple logo fades. */
 		sb_reset_user_event_timer();
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-			sb_reset_user_event_timer();
-			sb_set_prevent_idle_sleep(NO);
-		});
+		sb_set_prevent_idle_sleep(NO);
 		notify_cancel(t);
 	});
 	/* Safety fuse: always release prevent-idle-sleep even if boot-gate is disabled. */

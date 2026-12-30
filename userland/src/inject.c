@@ -2221,8 +2221,8 @@ static struct boot_gate_item boot_gate_items[HAKIOS_BOOT_GATE_MAX_ITEMS];
 static unsigned boot_gate_count;
 static int boot_gate_active;
 static int boot_gate_released;
+static int boot_gate_hold_dim;
 static int boot_gate_hooked;
-static int boot_gate_dim_blocked;
 static pthread_mutex_t boot_gate_lock = PTHREAD_MUTEX_INITIALIZER;
 static id boot_gate_overlay;
 static SEL boot_gate_sel;
@@ -2236,7 +2236,8 @@ static BOOL
 my_bs_set_property(id self, SEL sel, id value, id key)
 {
 	if (__atomic_load_n(&boot_gate_active, __ATOMIC_RELAXED) &&
-	    !__atomic_load_n(&boot_gate_released, __ATOMIC_RELAXED) &&
+	    (!__atomic_load_n(&boot_gate_released, __ATOMIC_RELAXED) ||
+	     __atomic_load_n(&boot_gate_hold_dim, __ATOMIC_RELAXED)) &&
 	    key != nil && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
 		if (CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightnessFactor"), 0) == kCFCompareEqualTo ||
 		    CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightnessFactorWithFade"), 0) == kCFCompareEqualTo) {
@@ -2246,7 +2247,6 @@ my_bs_set_property(id self, SEL sel, id value, id key)
 				(void)CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &v);
 			}
 			if (v <= 0.01) {
-				__atomic_fetch_add(&boot_gate_dim_blocked, 1, __ATOMIC_RELAXED);
 				return YES;
 			}
 		}
@@ -2358,6 +2358,7 @@ boot_gate_release(void)
 		pthread_mutex_unlock(&boot_gate_lock);
 		return;
 	}
+	__atomic_store_n(&boot_gate_hold_dim, 1, __ATOMIC_RELEASE);
 	boot_gate_released = 1;
 	for (unsigned i = 0; i < boot_gate_count; i++) {
 		if (boot_gate_items[i].token >= 0) {
@@ -2378,7 +2379,9 @@ boot_gate_release(void)
 
 	boot_gate_keep_awake();
 	(void)notify_post(HAKIOS_BOOT_GATE_RELEASED_NOTE);
-	if (__atomic_load_n(&boot_gate_dim_blocked, __ATOMIC_RELAXED) > 0) {
+	/* Unconditionally wake SpringBoard into normal lock-screen awake timeout,
+	 * and hold dim-blocking for 2s to absorb any late boot-phase idle dim. */
+	{
 		int wtok = 0;
 
 		if (notify_register_check("com.hakios.button.wake", &wtok) == NOTIFY_STATUS_OK) {
@@ -2387,6 +2390,19 @@ boot_gate_release(void)
 			notify_cancel(wtok);
 		}
 	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		int wtok = 0;
+
+		boot_gate_keep_awake();
+		if (notify_register_check("com.hakios.button.wake", &wtok) == NOTIFY_STATUS_OK) {
+			(void)notify_set_state(wtok, 2);
+			(void)notify_post("com.hakios.button.wake");
+			notify_cancel(wtok);
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		__atomic_store_n(&boot_gate_hold_dim, 0, __ATOMIC_RELEASE);
+	});
 
 	if (ov != nil && orig_bootui_remove_overlay != NULL) {
 		orig_bootui_remove_overlay(ov, sel, st);
@@ -2433,7 +2449,8 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 	boot_gate_load_items();
 
 	if (boot_gate_count == 0) {
-		boot_gate_released = 1;
+		__atomic_store_n(&boot_gate_hold_dim, 1, __ATOMIC_RELEASE);
+	boot_gate_released = 1;
 		pthread_mutex_unlock(&boot_gate_lock);
 		orig_bootui_remove_overlay(self, sel, settings);
 		return;
