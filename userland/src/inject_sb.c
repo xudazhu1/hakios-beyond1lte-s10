@@ -4854,18 +4854,6 @@ sb_call_bool0_safe(id target, const char *sel_name)
 }
 
 static void
-sb_set_alpha_safe(id view, double a)
-{
-	if (view == nil) {
-		return;
-	}
-	SEL s = sel_registerName("setAlpha:");
-	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, sel_registerName("respondsToSelector:"), s)) {
-		((void (*)(id, SEL, double))objc_msgSend)(view, s, a);
-	}
-}
-
-static void
 sb_prewarm_control_center(void)
 {
 	Class cls = objc_getClass("SBControlCenterController");
@@ -4894,9 +4882,10 @@ sb_prewarm_control_center(void)
 			sb_pw_cc_vc = vc;
 			sb_load_view_safe(vc);
 			id view = sb_call_obj0_safe(vc, "view");
-			sb_set_alpha_safe(win, 0.0);
-			sb_set_alpha_safe(view, 0.0);
 
+			/* Keep alpha=1.0 under the opaque AppleLogo overlay so CoreAnimation
+			 * and backboardd do NOT cull CC layers and actually build all blur/icon
+			 * textures and Metal pipelines before boot-gate releases. */
 			__atomic_store_n(&sb_cc_prewarming, 1, __ATOMIC_RELEASE);
 
 			SEL pres_c = sel_registerName("presentAnimated:completion:");
@@ -4919,7 +4908,6 @@ sb_prewarm_control_center(void)
 			}
 			sb_cc_pres_vis = sb_call_bool0_safe(cc, "isVisible") || sb_call_bool0_safe(cc, "isPresented");
 
-			/* Re-hide window in case presentAnimated: just created _window lazily. */
 			if (win == nil) {
 				win = sb_call_obj0_safe(cc, "window");
 				if (win == nil) {
@@ -4928,7 +4916,6 @@ sb_prewarm_control_center(void)
 						win = object_getIvar(cc, iv);
 					}
 				}
-				sb_set_alpha_safe(win, 0.0);
 			}
 			sb_call_void0_safe(win, "layoutIfNeeded");
 			sb_call_void0_safe(view, "setNeedsLayout");
@@ -4976,8 +4963,6 @@ sb_prewarm_control_center(void)
 					}
 				}
 				__atomic_store_n(&sb_cc_prewarming, 0, __ATOMIC_RELEASE);
-				sb_set_alpha_safe(win, 1.0);
-				sb_set_alpha_safe(view, 1.0);
 			});
 		}
 	}
