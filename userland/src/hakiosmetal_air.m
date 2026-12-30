@@ -558,6 +558,7 @@ rw_print(const char *fmt, ...)
 	}
 }
 
+/* diag_start_xudaz */
 /*
  * (gl1411 diagnostic) SIGSEGV/SIGBUS/SIGILL fault report to the serial console.
  *
@@ -864,6 +865,7 @@ rw_crash_install(void)
 	}
 }
 #endif
+/* diag_end_xudaz */
 
 /*
  * (gl1297 diagnostic) Per-process frame pacing and resource timings, in every process that
@@ -1473,9 +1475,6 @@ mesa_available(void)
 	chmod("/private/var/db/hakios-metal-cache/mesa-cache", 0777);
 	setenv("MESA_SHADER_CACHE_DIR", "/private/var/db/hakios-metal-cache/mesa-cache", 1);
 	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
-	/* (gl1417 diag) Disable Mesa's persistent shader disk cache so every Bifrost
-	 * compile is re-run and the temporary bi_extract diagnostics print. */
-	setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 	/* Panfrost's BO cache: keep a cached BO's CPU mapping until the BO is freed
 	 * (tools/mesa/panfrost-mapping-cache.patch). CoreAnimation hands its offscreen
 	 * surfaces back through the cache many times a second; without this every reuse
@@ -1487,8 +1486,10 @@ mesa_available(void)
 		return false;
 	}
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+	/* diag_start_xudaz */
 	/* (gl1411 diagnostic) after the library's constructor has put its own fault handler in */
 	rw_crash_install();
+	/* diag_end_xudaz */
 #endif
 	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
 	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
@@ -3984,6 +3985,7 @@ rw_is_webkit_process(void)
 	if ((family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) &&
 	    rw_is_webkit_process())
 		answer = YES;
+	/* diag_start_xudaz */
 	/* (gl1407 diagnostic; remove when WebGL is confirmed) which families a process
 	 * asks that profile 1 does not claim (Apple3 = 1003, Apple4 = 1004), once each. */
 	if (family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) {
@@ -3997,6 +3999,7 @@ rw_is_webkit_process(void)
 			         (unsigned long) [self featureProfile]);
 		}
 	}
+	/* diag_end_xudaz */
 	return answer;
 }
 
@@ -4015,16 +4018,18 @@ rw_is_webkit_process(void)
 	 * 3_v3=10, 3_v4=14) are answered YES here without raising the profile: raising
 	 * it to 2 or above aborts inside Apple's initLimits on this device. */
 	if (fs == 4 || fs == 7 || fs == 10 || fs == 14) {
+		answer = YES;
+		/* diag_start_xudaz */
 		/* (gl1407 diagnostic; remove when WebGL is confirmed) */
 		static unsigned seen;
 		unsigned bit = fs == 4 ? 1u : fs == 7 ? 2u : fs == 10 ? 4u : 8u;
 
-		answer = YES;
 		if (!(seen & bit)) {
 			seen |= bit;
 			rw_print("supportsFeatureSet:%lu -> YES (profile %lu)\n", fs,
 			         (unsigned long) [self featureProfile]);
 		}
+		/* diag_end_xudaz */
 	}
 	return answer;
 }
@@ -4961,10 +4966,14 @@ rw_warm_start(struct rwa_device *mdev)
 static bool
 rw_pipeline_cache_on(void)
 {
-	/* (gl1417 diag) Disable the in-process pipeline cache so every pipeline
-	 * rebuild goes through rwa_render_create_fc and the Bifrost compiler while
-	 * diagnosing the bi_extract missing-vector crash. Re-enable afterwards. */
-	return false;
+	static int on = -1;
+
+	if (on < 0) {
+		const char *v = getenv("RWA_PIPE_CACHE");
+
+		on = v == NULL || v[0] != '0';
+	}
+	return on != 0;
 }
 
 static NSString *
@@ -7170,7 +7179,9 @@ rw_texture_slice_count(const struct rwa_texture_shape *shape)
 	}
 }
 
+/* diag_start_xudaz */
 static unsigned long rw_texture_view_logs;
+/* diag_end_xudaz */
 
 @implementation HakiosMetalTexture
 /* (gl1409) see -[HakiosMetalBuffer setOwnerWithIdentity:]: ANGLE sends this MTLResourceSPI
@@ -7645,6 +7656,7 @@ static unsigned long rw_texture_view_logs;
 	if (view == nil)
 		return nil;
 
+	/* diag_start_xudaz */
 	if (rw_texture_view_logs < 64) {
 		rw_texture_view_logs++;
 		rw_print("texture view: parent %lux%lu fmt %lu type %lu mips %lu slices %lu -> "
@@ -7661,6 +7673,7 @@ static unsigned long rw_texture_view_logs;
 			 (unsigned long)view->_viewSlice,
 			 format != _shape.pixel_format ? " (format differs from parent)" : "");
 	}
+	/* diag_end_xudaz */
 	return view;
 }
 

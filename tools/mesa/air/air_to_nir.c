@@ -919,6 +919,97 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
    return ptr.offset ? ptr.offset : nir_imm_int(&c->b, 0);
 }
 
+/* (gl1418) AIR's read-only `addrspace(2)` constant globals live in
+ * nir->constant_data and were read through nir_intrinsic_load_constant. The
+ * Bifrost compiler has no emitter for that intrinsic: panfrost's
+ * bi_emit_intrinsic() had no case for it, so it emitted nothing and never
+ * registered the multi-component def in allocated_vec; a consumer taking word
+ * 1 then dereferenced NULL in bi_extract() (the gl1414 SIGSEGV, only masked by
+ * the gl1416 fallback). The bytes are known here at translation time, so fold
+ * the read: a constant offset becomes a constant, and an indexed offset
+ * becomes a select over the aligned candidate slots (bounded; a table too
+ * large to unroll is refused by name instead of reaching the backend).
+ */
+#define AIR_CONST_DATA_MAX_CANDIDATES 256
+
+static uint64_t
+air_const_data_u64(const uint8_t *data, uint32_t size, uint64_t off,
+                   unsigned nbytes)
+{
+   uint64_t v = 0;
+
+   for (unsigned i = 0; i < nbytes && i < 8; i++) {
+      if (off + i >= size)
+         break;
+      v |= (uint64_t)data[off + i] << (8 * i);
+   }
+   return v;
+}
+
+static nir_def *
+air_const_data_imm(struct air_ctx *c, uint64_t off, unsigned comps, unsigned bits)
+{
+   const uint8_t *data = c->nir->constant_data;
+   const uint32_t size = c->nir->constant_data_size;
+   const unsigned nbytes = bits / 8;
+   nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
+
+   memset(cv, 0, sizeof(cv));
+   for (unsigned i = 0; i < comps; i++) {
+      uint64_t v = air_const_data_u64(data, size,
+                                      off + (uint64_t)i * nbytes, nbytes);
+      switch (bits) {
+      case 8: cv[i].u8 = (uint8_t)v; break;
+      case 16: cv[i].u16 = (uint16_t)v; break;
+      case 32: cv[i].u32 = (uint32_t)v; break;
+      case 64: cv[i].u64 = v; break;
+      default: break;
+      }
+   }
+   return nir_build_imm(&c->b, comps, bits, cv);
+}
+
+static nir_def *
+air_load_constant_data(struct air_ctx *c, nir_def *off, unsigned comps,
+                       unsigned bits, unsigned align)
+{
+   const uint32_t size = c->nir->constant_data_size;
+   const unsigned access = (comps * bits + 7) / 8;
+   const nir_src off_src = nir_src_for_ssa(off);
+   const nir_const_value *off_cv = nir_src_as_const_value(off_src);
+
+   if (off_cv != NULL) {
+      uint64_t abs = nir_const_value_as_uint(*off_cv, off->bit_size);
+      return air_const_data_imm(c, abs, comps, bits);
+   }
+
+   if (!c->nir->constant_data || size < access)
+      return nir_imm_zero(&c->b, comps, bits);
+   if (align == 0)
+      align = 1;
+
+   const uint64_t last = size - access;
+   const uint64_t ncand = last / align + 1;
+   if (ncand > AIR_CONST_DATA_MAX_CANDIDATES) {
+      air_error(c, "instruction: indexed read of %u-byte constant data at "
+                   "alignment %u needs %llu candidates (limit %u)",
+                size, align, (unsigned long long)ncand,
+                AIR_CONST_DATA_MAX_CANDIDATES);
+      return NULL;
+   }
+
+   nir_def *res = nir_imm_zero(&c->b, comps, bits);
+   for (uint64_t abs = 0; abs <= last; abs += align) {
+      nir_def *val = air_const_data_imm(c, abs, comps, bits);
+      nir_def *cond = nir_ieq(&c->b, off,
+                              nir_imm_intN_t(&c->b, abs, off->bit_size));
+      res = nir_bcsel(&c->b, cond, val, res);
+      if (abs > last - align)
+         break;
+   }
+   return res;
+}
+
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
@@ -978,8 +1069,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_CONSTANT_DATA:
-      res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
-                              .align_mul = align);
+      res = air_load_constant_data(c, off, comps, bits, align);
+      if (!res)
+         return NULL;
       break;
    case AIR_PTR_FUNCTION_CONSTANT: {
       /* its value is known at pipeline creation, so the load is that value */
