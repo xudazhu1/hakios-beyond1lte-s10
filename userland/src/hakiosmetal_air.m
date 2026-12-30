@@ -3583,6 +3583,22 @@ static void rw_warm_start(struct rwa_device *mdev);
 	return profile;
 }
 
+/* (gl1408) whether this process is one WebKit/Safari's WebGL runs in: the GPU process
+ * (com.apple.WebKit.GPU), its web content processes, or the browser itself. */
+static BOOL
+rw_is_webkit_process(void)
+{
+	static int verdict = -1;
+
+	if (verdict < 0) {
+		const char *name = getprogname();
+
+		verdict = (name != NULL &&
+		           (strstr(name, "WebKit") != NULL || strstr(name, "Safari") != NULL)) ? 1 : 0;
+	}
+	return verdict == 1;
+}
+
 /*
  * (hakios, metal 184) WHAT CORE ANIMATION ASKS THIS DEVICE BEFORE IT USES MULTISAMPLING.
  *
@@ -3616,6 +3632,15 @@ static void rw_warm_start(struct rwa_device *mdev);
 		}
 	}
 	if (force)
+		answer = YES;
+	/* (gl1408) WebKit's GPU process asks for Apple4 (1004) and Apple3 (1003) when it
+	 * starts; with both answered NO, ANGLE marks the Metal renderer unavailable and
+	 * every WebGL context is lost at creation (gl1407 log: supportsFamily:1004 -> NO,
+	 * supportsFamily:1003 -> NO). Answer YES for these two families in WebKit/Safari
+	 * processes only; other processes keep profile 1's answers so MPS and the rest do
+	 * not choose higher-family paths this driver cannot promise. */
+	if ((family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) &&
+	    rw_is_webkit_process())
 		answer = YES;
 	/* (gl1407 diagnostic; remove when WebGL is confirmed) which families a process
 	 * asks that profile 1 does not claim (Apple3 = 1003, Apple4 = 1004), once each. */
