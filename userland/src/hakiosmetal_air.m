@@ -8287,6 +8287,17 @@ enum {
 			        work->count, work->textureCount));
 			goto done;
 		}
+		/* (gl1401) Mark writable _surfaceCopy targets dirty after compute dispatch. */
+		for (unsigned i = 0; i < work->textureCount; i++) {
+			id tObj = work->textures[i];
+
+			if (tObj != nil && [tObj isKindOfClass:[HakiosMetalTexture class]]) {
+				NSUInteger u = [(HakiosMetalTexture *)tObj usage];
+
+				if ((u & 0x2) != 0 || u == 0)
+					[(HakiosMetalTexture *)tObj hakiosMarkSurfaceDirty];
+			}
+		}
 		PERF_RUN_WORK(PERF_WORK_COMP,
 		    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
 		        "comp groups=%ux%ux%u nbuf=%u ntex=%u",

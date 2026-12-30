@@ -838,6 +838,7 @@ pan_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	for (i = 0; i < pan_syncobj_count && pan_syncobjs[i] != SYNCOBJ_FREE; i++) {
 	}
@@ -871,6 +872,7 @@ pan_drmSyncobjDestroy(int fd, uint32_t handle)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	if ((fence = pan_syncobj(handle)) != NULL) {
 		*fence = SYNCOBJ_FREE;
@@ -892,6 +894,7 @@ pan_drmSyncobjReset(int fd, const uint32_t *handles, uint32_t count)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	for (uint32_t i = 0; i < count; i++) {
 		if ((fence = pan_syncobj(handles[i])) != NULL) {
@@ -918,6 +921,7 @@ pan_drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_ns
 	if (opened != PANFROST) {
 		return -ENOSYS;
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	for (;;) {
 		given = 0;
@@ -1053,6 +1057,7 @@ pan_drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	if ((file = fcntl(connection_fd, F_DUPFD_CLOEXEC, 0)) < 0) {
 		return -1;
 	}
@@ -1086,6 +1091,7 @@ pan_drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	if ((fence = pan_syncobj(handle)) == NULL) {
 		pthread_mutex_unlock(&lock);
@@ -1672,6 +1678,7 @@ pan_drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count)
 	if (opened != PANFROST) {
 		return none();
 	}
+	(void)flush_submits();
 	pthread_mutex_lock(&lock);
 	for (uint32_t i = 0; i < count; i++) {
 		if ((fence = pan_syncobj(handles[i])) == NULL) {

@@ -2263,6 +2263,21 @@ pll_mhz(void)
 #define GOV_NOT_READ_MC (-273000)
 #define GOV_LEVELS      g3d_nrates
 extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);       /* 2: the G3D's (hakios.exynos_tmu.c; stubs.c) */
+extern int32_t hakios_acpm_tmu_celsius(void);                  /* (gl1401) APM TMU fallback when exynos_tmu is off */
+
+static inline int32_t
+mali_temp_mc(void)
+{
+	int32_t mc = hakios_exynos_tmu_zone_mc(2);
+
+	if (mc == GOV_NOT_READ_MC) {
+		int32_t c = hakios_acpm_tmu_celsius();
+		if (c > -200 && c < 150) {
+			mc = c * 1000;
+		}
+	}
+	return mc;
+}
 static uint32_t mali_gov;
 /*
  * mali_gov_frame=<MHz> (also kern.hakios.mali_gov_frame): the clock floor while frames are coming. A frame is one given
@@ -2491,12 +2506,12 @@ hakios_mali_second(uint64_t *busy_ns, uint32_t *jobs, uint64_t *queued_ns, uint3
 	if (G3D_TWO_STEP_POWER && apm_gov_on && apm_cur_khz != 0) {
 		*mhz = apm_cur_khz / 1000u;
 		*switches = apm_switches;
-		*g3d_mc = hakios_exynos_tmu_zone_mc(2);
+		*g3d_mc = mali_temp_mc();
 		return 2;
 	}
 	*mhz = pll_mhz();
 	*switches = gov_on ? gov_switches : 0;
-	*g3d_mc = hakios_exynos_tmu_zone_mc(2);
+	*g3d_mc = mali_temp_mc();
 	return gov_on ? 2 : 1;
 }
 
@@ -3307,7 +3322,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 				prev_t = now;
 
 				uint32_t load = (uint32_t)(delta_busy >= elapsed ? 100 : (delta_busy * 100) / elapsed);
-				int32_t mc = hakios_exynos_tmu_zone_mc(2);
+				int32_t mc = mali_temp_mc();
 
 				/* TMU thermal cap with 5C hysteresis (zones: 70C->572M, 78C->433M, 85C->325M). */
 				uint32_t cap_khz = G3D_SAMSUNG_MAX_MHZ * 1000u;

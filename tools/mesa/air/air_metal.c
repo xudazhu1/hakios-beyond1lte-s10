@@ -2153,12 +2153,18 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
          free(texture);
          return NULL;
       }
-      /* (gl1397) Panfrost v7+ (Mali-G76) linear image import requires offset and row_stride
-       * to satisfy the format's minimum alignment: 64 bytes for 32-bit+ formats (BGRA8/RGBA8/etc.),
-       * 16 bytes for 8/16-bit and YUV plane formats. Pre-check here to avoid wasted kernel BO
-       * import/free round-trips and noisy Panfrost rejection logs. */
-      unsigned align = (texel >= 4) ? 64u : 16u;
-      if (import->row_bytes % align != 0 || import->offset % align != 0) {
+      /* (gl1401) Match Panfrost v7+ (Mali-G76) pan_layout.c format_minimum_alignment():
+       * under DRM_FORMAT_MOD_LINEAR, only multi-planar YUV formats allow 16B (or 1B for
+       * 10-bit YUV); every other linear format (including R8/RG8/BGRA8) requires 64-byte
+       * alignment for both row_bytes and offset. */
+      unsigned align = 64u;
+      if (fmt->pipe == PIPE_FORMAT_R10_G10B10_420_UNORM ||
+          fmt->pipe == PIPE_FORMAT_R10_G10B10_422_UNORM) {
+         align = 1u;
+      } else if (util_format_is_yuv(fmt->pipe)) {
+         align = 16u;
+      }
+      if (align > 1u && (import->row_bytes % align != 0 || import->offset % align != 0)) {
          say(why, why_size, "IOSurface %d has row_bytes=%u offset=%u (need %u-byte alignment)",
              import->id, import->row_bytes, import->offset, align);
          free(texture);

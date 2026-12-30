@@ -793,31 +793,42 @@ flushPhysical(uint64_t phys, uint64_t length)
  * physical segments because a buffer here is an IOMemoryDescriptor, not necessarily the
  * IOBufferMemoryDescriptor createBO made.
  */
+/* (gl1401) Lock-free helper to clean a retained IOMemoryDescriptor outside gMaliLock. */
 static void
-flushBuffer(struct mali_buffer * b)
+flushMemory(IOMemoryDescriptor * memory, uint64_t size)
 {
-	if (b == NULL || b->memory == NULL || b->surface != NULL || b->user) {
+	if (memory == NULL || size == 0) {
 		return;
 	}
-	for (uint64_t offset = 0; offset < b->size;) {
+	for (uint64_t offset = 0; offset < size;) {
 		IOByteCount length = 0;
-		addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+		addr64_t phys = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
 
 		if (phys == 0 || length == 0) {
 			break;
 		}
-		if (length > b->size - offset) {
-			length = (IOByteCount) (b->size - offset);
+		if (length > size - offset) {
+			length = (IOByteCount) (size - offset);
 		}
 		flushPhysical(phys, length);
 		offset += length;
 	}
 }
 
+static void
+flushBuffer(struct mali_buffer * b)
+{
+	if (b == NULL || b->memory == NULL || b->surface != NULL || b->user) {
+		return;
+	}
+	flushMemory(b->memory, b->size);
+}
+
 IOReturn
 HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 {
 	IOMemoryDescriptor * memory = NULL;
+	uint64_t flush_size = 0;
 	struct mali_buffer * b;
 	uint64_t end;
 
@@ -842,11 +853,17 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 			IOLockUnlock(gMaliLock);
 			return kIOReturnBadArgument;
 		}
-		if (gMaliCached || b->cached) {
-			flushBuffer(b);
+		if ((gMaliCached || b->cached) && b->memory != NULL) {
+			memory = b->memory;
+			memory->retain();
+			flush_size = b->size;
 			b->synced_epoch = fSyncEpoch;
 		}
 		IOLockUnlock(gMaliLock);
+		if (memory != NULL) {
+			flushMemory(memory, flush_size);
+			memory->release();
+		}
 		return kIOReturnSuccess;
 	}
 	if (request->flags != 0) {
@@ -862,8 +879,10 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 	if (b->user) {
 		memory = b->memory;
 		memory->retain();
-	} else if (gMaliCached) {
-		flushBuffer(b);
+	} else if ((gMaliCached || b->cached) && b->memory != NULL && b->surface == NULL) {
+		memory = b->memory;
+		memory->retain();
+		flush_size = b->size;
 	} else if (b->surface != NULL && gMaliFlush && b->surface->kpixels != NULL && b->surface->scanPhys == 0 &&
 	    request->offset < b->surface->info.allocSize) {
 		uint64_t stop = end < b->surface->info.allocSize ? end : b->surface->info.allocSize;
@@ -871,6 +890,11 @@ HakiosMaliUserClient::syncBuffer(const struct mali_sync * request)
 		FlushPoC_DcacheRegion((vm_offset_t) b->surface->kpixels + request->offset, (size_t) (stop - request->offset));
 	}
 	IOLockUnlock(gMaliLock);
+	if (memory != NULL && flush_size != 0) {
+		flushMemory(memory, flush_size);
+		memory->release();
+		return kIOReturnSuccess;
+	}
 	for (uint64_t at = request->offset; memory != NULL && at < end;) {
 		IOByteCount length = 0;
 		addr64_t phys = memory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
@@ -1071,7 +1095,7 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 	uint32_t chain_count = request->chain_count;
 	uint32_t count = request->handle_count;
 	MiniIOSurface * clean[16];
-	MiniIOSurface * written[16];
+	MiniIOSurface * written[64];
 	uint32_t seeds[16];
 	uint32_t cleaned = 0, wrote = 0;
 	struct mali_buffer * b;
@@ -1168,14 +1192,31 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 		}
 		cleaned = 0;
 	}
-	IOLockLock(gMaliLock);
-	for (uint32_t i = 0; i < count; i++) {
-		b = buffer(handles[i] & ~kMaliSubmitFlags);
-		if (b != NULL && (gMaliCached || b->cached) &&
-		    !(b->synced_epoch != 0 && b->synced_epoch == fSyncEpoch)) {
-			flushBuffer(b);
+	/* (gl1401) Clean cached BOs outside gMaliLock so large flushes never block other clients. */
+	for (uint32_t i = 0; i < count;) {
+		IOMemoryDescriptor * flush_mem[16];
+		uint64_t flush_sz[16];
+		uint32_t nf = 0;
+
+		IOLockLock(gMaliLock);
+		for (; i < count && nf < 16; i++) {
+			b = buffer(handles[i] & ~kMaliSubmitFlags);
+			if (b != NULL && (gMaliCached || b->cached) &&
+			    b->memory != NULL && b->surface == NULL && !b->user &&
+			    !(b->synced_epoch != 0 && b->synced_epoch == fSyncEpoch)) {
+				b->memory->retain();
+				flush_mem[nf] = b->memory;
+				flush_sz[nf] = b->size;
+				nf++;
+			}
+		}
+		IOLockUnlock(gMaliLock);
+		for (uint32_t k = 0; k < nf; k++) {
+			flushMemory(flush_mem[k], flush_sz[k]);
+			flush_mem[k]->release();
 		}
 	}
+	IOLockLock(gMaliLock);
 	while ((seq = hakios_mali_enqueue_batch(chains, chain_count, fOwner)) == 0) {
 		IOLockUnlock(gMaliLock);
 		hakios_mali_room_for(chain_count);
@@ -1189,7 +1230,7 @@ HakiosMaliUserClient::submitMany(struct mali_submit_many * request)
 		b->last_seq = seq;
 		if (b->surface != NULL && !(handles[i] & kMaliSubmitSampled)) {
 			b->surface->maliSeq = seq;
-			if ((handles[i] & kMaliSubmitWritten) && wrote < 16 &&
+			if ((handles[i] & kMaliSubmitWritten) && wrote < 64 &&
 			    (written[wrote] = MiniIOSurfaceCopy(b->surface->sid)) != NULL) {
 				wrote++;
 			}
@@ -1245,7 +1286,7 @@ retireDetachedBuffer(uint64_t address, uint64_t size, uint64_t seq, IOMemoryDesc
 		IOFreeData(c, sizeof(*c));
 	}
 	if (seq != 0) {
-		(void)hakios_mali_wait(seq, 2ull * NSEC_PER_SEC);
+		(void)hakios_mali_wait(seq, 3500ull * NSEC_PER_MSEC);
 	}
 	hakios_mali_unmap(address, size);
 	if (user) {
