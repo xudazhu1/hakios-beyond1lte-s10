@@ -1,0 +1,73 @@
+panfrost: write bi_extract diagnostics to /dev/console and fd 2, and add an
+unconditional Bifrost compile marker (gl1417 diag)
+
+With Mesa's shader disk cache and the Metal plug-in's pipeline cache both
+active, repeated WebGL runs reuse previously compiled pipelines and the
+bi_extract miss diagnostic never executes. Route the diagnostic line to
+both /dev/console and fd 2, and print one unconditional
+`hakiosair[diag] compile#N` line at the start of every Bifrost variant
+compile so the log channel itself can be verified. Temporary diagnostics
+only; remove together with the gl1416 patch once the real producer is
+fixed.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -156,6 +156,19 @@
+ static const struct nir_instr *bi_diag_cur_instr;
+ static unsigned bi_diag_miss_count;
+ 
++static void
++bi_diag_emit(const char *line, size_t n)
++{
++   int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++   if (fd >= 0) {
++      ssize_t wr = write(fd, line, n);
++      (void)wr;
++      close(fd);
++   }
++   ssize_t wr2 = write(2, line, n);
++   (void)wr2;
++}
++
+ static const char *
+ bi_diag_instr_name(const struct nir_instr *instr, char *buf, size_t len)
+ {
+@@ -240,12 +253,22 @@
+                           i, s->ssa->index);
+       }
+    }
+-   int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+-   if (fd >= 0) {
+-      ssize_t wr = write(fd, line, (size_t)n);
+-      (void)wr;
+-      close(fd);
+-   }
++   bi_diag_emit(line, (size_t)n);
++}
++
++/* (gl1417 diag) Unconditional marker: every Bifrost variant compile prints one
++ * line, proving the diagnostic channel works even when no bi_extract miss occurs. */
++static void
++bi_diag_compile(void)
++{
++   static unsigned bi_diag_compile_count;
++   if (bi_diag_compile_count >= 64)
++      return;
++   bi_diag_compile_count++;
++   char line[96];
++   int n = snprintf(line, sizeof(line), "hakiosair[diag] compile#%u\n",
++                    bi_diag_compile_count);
++   bi_diag_emit(line, (size_t)n);
+ }
+ 
+ /* Builds a 64-bit hash table key for an index */
+@@ -5628,6 +5651,9 @@
+                        struct util_dynarray *binary, struct bi_shader_info info,
+                        enum bi_idvs_mode idvs)
+ {
++   /* (gl1417 diag) unconditional marker to confirm the diagnostic log channel. */
++   bi_diag_compile();
++
+    bi_context *ctx = rzalloc(NULL, bi_context);
+ 
+    /* There may be another program in the dynarray, start at the end */

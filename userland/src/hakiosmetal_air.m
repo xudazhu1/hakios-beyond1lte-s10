@@ -1473,6 +1473,9 @@ mesa_available(void)
 	chmod("/private/var/db/hakios-metal-cache/mesa-cache", 0777);
 	setenv("MESA_SHADER_CACHE_DIR", "/private/var/db/hakios-metal-cache/mesa-cache", 1);
 	setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+	/* (gl1417 diag) Disable Mesa's persistent shader disk cache so every Bifrost
+	 * compile is re-run and the temporary bi_extract diagnostics print. */
+	setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 	/* Panfrost's BO cache: keep a cached BO's CPU mapping until the BO is freed
 	 * (tools/mesa/panfrost-mapping-cache.patch). CoreAnimation hands its offscreen
 	 * surfaces back through the cache many times a second; without this every reuse
@@ -4958,14 +4961,10 @@ rw_warm_start(struct rwa_device *mdev)
 static bool
 rw_pipeline_cache_on(void)
 {
-	static int on = -1;
-
-	if (on < 0) {
-		const char *v = getenv("RWA_PIPE_CACHE");
-
-		on = v == NULL || v[0] != '0';
-	}
-	return on != 0;
+	/* (gl1417 diag) Disable the in-process pipeline cache so every pipeline
+	 * rebuild goes through rwa_render_create_fc and the Bifrost compiler while
+	 * diagnosing the bi_extract missing-vector crash. Re-enable afterwards. */
+	return false;
 }
 
 static NSString *
