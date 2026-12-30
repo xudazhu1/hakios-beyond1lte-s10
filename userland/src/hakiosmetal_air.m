@@ -3089,13 +3089,70 @@ static void rw_warm_start(struct rwa_device *mdev);
 
 - (id)newLibraryWithData:(NSData *)data error:(NSError **)error
 {
+	uint64_t t0 = perf_now_ns();
 	void *caller = __builtin_return_address(0);
 	id library = [super newLibraryWithData:data error:error];
+	double ms = (double)(perf_now_ns() - t0) / 1e6;
 	NSString *detail = [NSString stringWithFormat:@"data=%lu",
 	    (unsigned long)[data length]];
 
+	if (ms >= 3.0)
+		rw_print("[gl1375-lib] newLibraryWithData len=%lu %.1f ms\n",
+		    (unsigned long)[data length], ms);
 	rw_library_created("newLibraryWithData", library, detail, caller, false);
 	return library;
+}
+
+- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error
+{
+	uint64_t t0 = perf_now_ns();
+	id library = [super newLibraryWithSource:source options:options error:error];
+	double ms = (double)(perf_now_ns() - t0) / 1e6;
+	NSArray *fns = [library respondsToSelector:@selector(functionNames)] ? [library functionNames] : nil;
+	NSString *first = [fns count] > 0 ? [fns objectAtIndex:0] : @"-";
+
+	rw_print("[gl1375-lib] newLibraryWithSource src=%lu fns=%lu(%s) %.1f ms\n",
+	    (unsigned long)[source length], (unsigned long)[fns count],
+	    [first UTF8String], ms);
+	return library;
+}
+
+- (void)newLibraryWithSource:(NSString *)source options:(id)options completionHandler:(void (^)(id, NSError *))handler
+{
+	uint64_t t0 = perf_now_ns();
+	NSUInteger slen = [source length];
+	void (^wrapped)(id, NSError *) = ^(id lib, NSError *err) {
+		double ms = (double)(perf_now_ns() - t0) / 1e6;
+		NSArray *fns = [lib respondsToSelector:@selector(functionNames)] ? [lib functionNames] : nil;
+		NSString *first = [fns count] > 0 ? [fns objectAtIndex:0] : @"-";
+		rw_print("[gl1375-lib] newLibraryWithSource(async) src=%lu fns=%lu(%s) %.1f ms\n",
+		    (unsigned long)slen, (unsigned long)[fns count], [first UTF8String], ms);
+		if (handler != nil)
+			handler(lib, err);
+	};
+	[super newLibraryWithSource:source options:options completionHandler:wrapped];
+}
+
+- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
+{
+	uint64_t t0 = perf_now_ns();
+	id library = [super newLibraryWithStitchedDescriptor:descriptor error:error];
+	double ms = (double)(perf_now_ns() - t0) / 1e6;
+
+	rw_print("[gl1375-lib] newLibraryWithStitchedDescriptor %.1f ms\n", ms);
+	return library;
+}
+
+- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(void (^)(id, NSError *))handler
+{
+	uint64_t t0 = perf_now_ns();
+	void (^wrapped)(id, NSError *) = ^(id lib, NSError *err) {
+		double ms = (double)(perf_now_ns() - t0) / 1e6;
+		rw_print("[gl1375-lib] newLibraryWithStitchedDescriptor(async) %.1f ms\n", ms);
+		if (handler != nil)
+			handler(lib, err);
+	};
+	[super newLibraryWithStitchedDescriptor:descriptor completionHandler:wrapped];
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
@@ -5073,7 +5130,14 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
+	uint64_t tex_t0 = perf_now_ns();
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+	double tex_ms = (double)(perf_now_ns() - tex_t0) / 1e6;
+
+	if (tex_ms >= 5.0) {
+		rw_print("[gl1375-tex] newTexture %ux%u fmt=%u mip=%u use=%#x %.1f ms\n",
+		    shape.width, shape.height, shape.pixel_format, shape.mip_levels, shape.usage, tex_ms);
+	}
 	if (texture == NULL) {
 		return nil;
 	}
@@ -5116,7 +5180,14 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		.sample_count = (unsigned)[descriptor sampleCount],
 		.usage = (unsigned)[descriptor usage],
 	};
+	uint64_t tex_t0 = perf_now_ns();
 	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
+	double tex_ms = (double)(perf_now_ns() - tex_t0) / 1e6;
+
+	if (tex_ms >= 5.0) {
+		rw_print("[gl1375-tex] newTexture %ux%u fmt=%u mip=%u use=%#x %.1f ms\n",
+		    shape.width, shape.height, shape.pixel_format, shape.mip_levels, shape.usage, tex_ms);
+	}
 
 	if (texture == NULL) {
 		rw_print("%s\n", why);
