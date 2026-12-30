@@ -412,6 +412,12 @@ pause_us(uint32_t us)
 #define GPU_TILER_CONFIG    0xf08
 #define GPU_L2_MMU_CONFIG   0xf0c
 #define L2_MMU_LIMIT_EXTERNAL (0xfu << 24)    /* outstanding external reads [25:24], writes [27:26]: 0, no limit */
+/* mainline panfrost_regs.h / panfrost_gpu_init_quirks(): the G76's hw_features_g76 has
+ * HW_FEATURE_TLS_HASHING (SHADER_CONFIG bit 17) and HW_FEATURE_IDVS_GROUP_SIZE (JM_CONFIG
+ * bits 16..21, default 0xF); the G72 has neither. */
+#define SC_TLS_HASH_ENABLE   (1u << 17)
+#define JM_IDVS_GROUP_SIZE_SHIFT 16
+#define JM_DEFAULT_IDVS_GROUP_SIZE 0xfu
 #define RESET_WAIT_US       100000
 #define CORES_WAIT_US       50000
 
@@ -448,7 +454,10 @@ pause_us(uint32_t us)
  * A reset as Linux panfrost makes it (panfrost_gpu_soft_reset(), panfrost_gpu_init_quirks()): interrupts masked, the
  * reset's own interrupt cleared, a soft reset, and a hard one (GPU_CMD = 2) if that does not finish. Afterwards two
  * settings are written again, since a reset clears them: COHERENCY_ENABLE = none, and, as panfrost does on a G72,
- * the L2_MMU_CONFIG limits on outstanding external reads and writes cleared. False if no reset finished.
+ * the L2_MMU_CONFIG limits on outstanding external reads and writes cleared. On the G76 (gl1405) the two
+ * panfrost_gpu_init_quirks() settings from hw_features_g76 are written too: SHADER_CONFIG |= SC_TLS_HASH_ENABLE
+ * and JM_CONFIG's IDVS group size = JM_DEFAULT_IDVS_GROUP_SIZE (0xF); the G72 (MALI_GPU_ID 0x6221) has neither
+ * feature, so the write is compiled only for the G76. False if no reset finished.
  */
 static bool
 gpu_reset(void)
@@ -467,6 +476,13 @@ gpu_reset(void)
 	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
 	wr(mali, COHERENCY_ENABLE, COHERENCY_NONE);
 	wr(mali, GPU_L2_MMU_CONFIG, rd(mali, GPU_L2_MMU_CONFIG) & ~L2_MMU_LIMIT_EXTERNAL);
+#if MALI_GPU_ID == 0x7211u
+	/* mainline panfrost_gpu_init_quirks(): hw_features_g76's HW_FEATURE_TLS_HASHING and
+	 * HW_FEATURE_IDVS_GROUP_SIZE. Read-modify-write keeps any other bits. */
+	wr(mali, GPU_SHADER_CONFIG, rd(mali, GPU_SHADER_CONFIG) | SC_TLS_HASH_ENABLE);
+	wr(mali, GPU_JM_CONFIG, (rd(mali, GPU_JM_CONFIG) & ~(0x3fu << JM_IDVS_GROUP_SIZE_SHIFT)) |
+	    (JM_DEFAULT_IDVS_GROUP_SIZE << JM_IDVS_GROUP_SIZE_SHIFT));
+#endif
 	return true;
 }
 
@@ -1469,8 +1485,9 @@ step_reset(void)
 		say("mali: 5: GPU_ID %#x, but it did not finish a reset (GPU_INT_RAWSTAT %#x)\n", gpu_id, rd(mali, GPU_INT_RAWSTAT));
 		return false;
 	}
-	say("mali: 5: reset; COHERENCY_ENABLE reads %#x, L2_MMU_CONFIG %#x\n", rd(mali, COHERENCY_ENABLE),
-	    rd(mali, GPU_L2_MMU_CONFIG));
+	say("mali: 5: reset; COHERENCY_ENABLE reads %#x, L2_MMU_CONFIG %#x, JM_CONFIG %#x, SHADER_CONFIG %#x\n",
+	    rd(mali, COHERENCY_ENABLE), rd(mali, GPU_L2_MMU_CONFIG), rd(mali, GPU_JM_CONFIG),
+	    rd(mali, GPU_SHADER_CONFIG));
 	return true;
 }
 
