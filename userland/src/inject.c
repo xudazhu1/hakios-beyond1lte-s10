@@ -2443,23 +2443,31 @@ boot_gate_try_hook(void)
 	if (classes == NULL) {
 		return;
 	}
-	for (unsigned int i = 0; i < class_count; i++) {
-		const char *cname = class_getName(classes[i]);
+	for (unsigned int i = 0; i < class_count && !boot_gate_hooked; i++) {
+		unsigned int mcount = 0;
+		Method *methods = class_copyMethodList(classes[i], &mcount);
 
-		if (cname == NULL || strstr(cname, "BootUI") == NULL) {
+		if (methods == NULL) {
 			continue;
 		}
-		Method m = class_getInstanceMethod(classes[i], target);
+		for (unsigned int j = 0; j < mcount; j++) {
+			if (method_getName(methods[j]) == target) {
+				const char *cname = class_getName(classes[i]);
 
-		if (m != NULL) {
-			orig_bootui_remove_overlay = (void (*)(id, SEL, id))method_getImplementation(m);
-			method_setImplementation(m, (IMP)my_bootui_remove_overlay);
-			boot_gate_hooked = 1;
-			say("hakios: boot-gate: hooked -[%s removeOverlayWithAnimationSettings:]\n", cname);
-			break;
+				orig_bootui_remove_overlay = (void (*)(id, SEL, id))method_getImplementation(methods[j]);
+				method_setImplementation(methods[j], (IMP)my_bootui_remove_overlay);
+				boot_gate_hooked = 1;
+				say("hakios: boot-gate: hooked -[%s removeOverlayWithAnimationSettings:]\n",
+				    cname ? cname : "?");
+				break;
+			}
 		}
+		free(methods);
 	}
 	free(classes);
+	if (!boot_gate_hooked) {
+		say("hakios: boot-gate: removeOverlayWithAnimationSettings: not found in %u classes\n", class_count);
+	}
 }
 
 static void
