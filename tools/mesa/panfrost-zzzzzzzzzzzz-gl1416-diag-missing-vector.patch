@@ -1,0 +1,170 @@
+panfrost: temporary bi_extract diagnostics for missing allocated_vec entries
+(gl1416 diag)
+
+A WebGL/Metal pipeline compile on Mali-G76 still SIGSEGVs in
+bi_alu_src_index(): a non-constant multi-word vector def is not found in
+allocated_vec when bi_extract() asks for a non-zero word offset. Log the
+current NIR instruction (ALU/tex details, every source index/swizzle,
+and the matching producer instruction + def shape) to /dev/console and
+return `vec` instead of dereferencing NULL, so one device run reveals
+which emit path forgot bi_cache_collect()/bi_split_def(). Temporary
+diagnostics only; remove once the real producer is fixed.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -25,6 +25,10 @@
+  *      Alyssa Rosenzweig <alyssa.rosenzweig@collabora.com>
+  */
+ 
++#include <fcntl.h>
++#include <stdio.h>
++#include <unistd.h>
++
+ #include "compiler/glsl/glsl_to_nir.h"
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -145,6 +149,105 @@
+    b->shader->current_block->unconditional_jumps = true;
+ }
+ 
++/* (gl1416 diag) Temporary diagnostics for a multi-word vector source that was
++ * never registered in allocated_vec. Logs the NIR consumer and producer of the
++ * missing vector to /dev/console so the offending emit path can be identified.
++ * Removed once the real producer is fixed. */
++static const struct nir_instr *bi_diag_cur_instr;
++static unsigned bi_diag_miss_count;
++
++static const char *
++bi_diag_instr_name(const struct nir_instr *instr, char *buf, size_t len)
++{
++   if (!instr) {
++      snprintf(buf, len, "null");
++   } else if (instr->type == nir_instr_type_alu) {
++      snprintf(buf, len, "alu:%s", nir_op_infos[nir_instr_as_alu(instr)->op].name);
++   } else if (instr->type == nir_instr_type_intrinsic) {
++      snprintf(buf, len, "intr:%s",
++               nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name);
++   } else if (instr->type == nir_instr_type_tex) {
++      snprintf(buf, len, "tex:%d", (int)nir_instr_as_tex(instr)->op);
++   } else if (instr->type == nir_instr_type_load_const) {
++      snprintf(buf, len, "load_const");
++   } else if (instr->type == nir_instr_type_phi) {
++      snprintf(buf, len, "phi");
++   } else {
++      snprintf(buf, len, "type:%d", (int)instr->type);
++   }
++   return buf;
++}
++
++static void
++bi_diag_miss(bi_index vec, unsigned channel)
++{
++   if (bi_diag_miss_count >= 96)
++      return;
++   bi_diag_miss_count++;
++
++   char line[2048];
++   char cbuf[48], pbuf[48];
++   int n = snprintf(line, sizeof(line),
++                    "hakiosair[bi_extract] MISS#%u vec(value=%u swz=%u off=%u type=%u)"
++                    " channel=%u cur=%s\n",
++                    bi_diag_miss_count, vec.value, (unsigned)vec.swizzle,
++                    (unsigned)vec.offset, (unsigned)vec.type, channel,
++                    bi_diag_instr_name(bi_diag_cur_instr, cbuf, sizeof(cbuf)));
++   const struct nir_instr *cur = bi_diag_cur_instr;
++   if (cur && cur->type == nir_instr_type_alu) {
++      const nir_alu_instr *alu = nir_instr_as_alu(cur);
++      unsigned srcs = nir_op_infos[alu->op].num_inputs;
++      n += snprintf(line + n, sizeof(line) - n,
++                    " out(idx=%u ncomp=%u bits=%u) srcs=%u",
++                    alu->def.index, alu->def.num_components,
++                    alu->def.bit_size, srcs);
++      for (unsigned i = 0; i < srcs && i < 4; i++) {
++         const nir_src *s = &alu->src[i].src;
++         unsigned sidx = s->ssa ? s->ssa->index : 0xffffffffu;
++         n += snprintf(line + n, sizeof(line) - n,
++                       " s%u(idx=%u swz=%u%u%u%u%s%s)", i, sidx,
++                       alu->src[i].swizzle[0], alu->src[i].swizzle[1],
++                       alu->src[i].swizzle[2], alu->src[i].swizzle[3],
++                       nir_src_is_const(*s) ? " const" : "",
++                       sidx == vec.value ? " match" : "");
++         if (sidx == vec.value && s->ssa) {
++            const struct nir_instr *pi = s->ssa->parent_instr;
++            n += snprintf(line + n, sizeof(line) - n,
++                          " prod=%s pidx=%u pncomp=%u pbits=%u",
++                          bi_diag_instr_name(pi, pbuf, sizeof(pbuf)),
++                          s->ssa->index, s->ssa->num_components,
++                          s->ssa->bit_size);
++            if (pi->type == nir_instr_type_intrinsic)
++               n += snprintf(line + n, sizeof(line) - n, " pintr=%d",
++                             (int)nir_instr_as_intrinsic(pi)->intrinsic);
++            if (pi->type == nir_instr_type_alu) {
++               const nir_alu_instr *palu = nir_instr_as_alu(pi);
++               n += snprintf(line + n, sizeof(line) - n, " pop=%s",
++                             nir_op_infos[palu->op].name);
++            }
++         }
++      }
++   } else if (cur && cur->type == nir_instr_type_tex) {
++      const nir_tex_instr *tex = nir_instr_as_tex(cur);
++      n += snprintf(line + n, sizeof(line) - n,
++                    " texop=%d out(idx=%u ncomp=%u bits=%u)",
++                    (int)tex->op, tex->def.index, tex->def.num_components,
++                    tex->def.bit_size);
++      for (unsigned i = 0; i < tex->num_srcs && i < 4; i++) {
++         const nir_src *s = &tex->src[i].src;
++         if (s->ssa)
++            n += snprintf(line + n, sizeof(line) - n, " ts%u(idx=%u)",
++                          i, s->ssa->index);
++      }
++   }
++   int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++   if (fd >= 0) {
++      ssize_t wr = write(fd, line, (size_t)n);
++      (void)wr;
++      close(fd);
++   }
++}
++
+ /* Builds a 64-bit hash table key for an index */
+ static uint64_t
+ bi_index_to_key(bi_index idx)
+@@ -173,10 +276,17 @@
+     * should be caught by the following assertion. It is too difficult to
+     * ensure bi_extract is only called for real vectors.
+     */
+-   if (components == NULL && channel == 0)
++   if (components == NULL) {
++      if (channel == 0)
++         return vec;
++
++      /* (gl1416 diag) missing bi_cache_collect() for a multi-word vector: log
++       * the NIR consumer/producer and fall back to `vec` so the run can
++       * continue and collect all missing sites. */
++      bi_diag_miss(vec, channel);
+       return vec;
++   }
+ 
+-   assert(components != NULL && "missing bi_cache_collect()");
+    return components[channel];
+ }
+ 
+@@ -4355,6 +4465,9 @@
+ static void
+ bi_emit_instr(bi_builder *b, struct nir_instr *instr)
+ {
++   const struct nir_instr *prev = bi_diag_cur_instr;
++   bi_diag_cur_instr = instr;
++
+    switch (instr->type) {
+    case nir_instr_type_load_const:
+       bi_emit_load_const(b, nir_instr_as_load_const(instr));
+@@ -4383,6 +4496,8 @@
+    default:
+       unreachable("should've been lowered");
+    }
++
++   bi_diag_cur_instr = prev;
+ }
+ 
+ static bi_block *
