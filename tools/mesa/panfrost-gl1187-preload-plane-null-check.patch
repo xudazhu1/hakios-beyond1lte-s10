@@ -1,0 +1,25 @@
+panfrost: v7 preload only guards a null plane (gl1169/gl1179/gl1187 merged at gl1404)
+
+gl1169 restricted the v7 preload reswizzle to AFBC resources, gl1179 extended
+it to non-linear resources and gl1187 reverted the modifier restriction again
+after a native linear BGRA8 preload was shown to sample zero. The net change
+of the three is only the view->planes[0] != NULL guard; keep just that.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -960,8 +960,13 @@
+          if (fb->rts[i].preload) {
+             const struct pan_image_view *view = fb->rts[i].view;
+ #if PAN_ARCH == 7
+-            /* v7 requires AFBC reswizzle. */
+-            if (!panfrost_format_is_yuv(view->format) &&
++            /* v7 requires AFBC reswizzle for every AFBC-supported, non-YUV
++             * format. gl1169 and gl1179 tried to exempt linear/u-tiled BGRA8
++             * targets, but gl1187 showed a native linear BGRA8 preload samples
++             * zero, so the modifier restriction was reverted: only the null
++             * plane guard remains (gl1169/gl1179/gl1187 merged at gl1404). */
++            if (view->planes[0] != NULL &&
++                !panfrost_format_is_yuv(view->format) &&
+                 panfrost_format_supports_afbc(PAN_ARCH, view->format)) {
+                struct pan_image_view *pview = &patched_views[patched_count++];
+                *pview = *view;

@@ -1,0 +1,160 @@
+panfrost: Mesa 25.1.2/25.1.5 backports (gl1404)
+
+Backported from upstream Mesa, adapted to 25.0.7:
+- 25.1.5 "panfrost: Fix Panfrost BO leak in error handling path":
+  panfrost_resource_from_handle() and
+  panfrost_resource_create_with_modifier() error paths use
+  panfrost_resource_destroy() instead of FREE(), releasing the BO,
+  scanout, shadow image, index cache, damage tile map and range;
+  a forward declaration is used since the destroy function is defined
+  later in 25.0.7.
+- 25.1.5 "panfrost: Add missing util_range_init()":
+  panfrost_resource_from_handle() now initializes
+  rsc->valid_buffer_range (util_range_init) right after
+  pipe_reference_init().
+- 25.1.2 "panfrost, panvk: fix G31 use of SHADER_MODE_EARLY_ZS_ALWAYS"
+  (Gallium part): pan_preload_emit_pre_post_dcd() computes "always"
+  from the full-screen extent and only uses SHADER_MODE_EARLY_ZS_ALWAYS
+  for Bifrost v7.2+ (cache->gpu_id >= 0x7200) / arch 8..12; v7.0/v7.1
+  uses SHADER_MODE_ALWAYS/INTERSECT. On Mali-G76 (0x72xx, v7.2) the same
+  EARLY_ZS_ALWAYS path as before is kept.
+
+--- a/src/gallium/drivers/panfrost/pan_fb_preload.c
++++ b/src/gallium/drivers/panfrost/pan_fb_preload.c
+@@ -1269,7 +1269,15 @@
+       enum pipe_format fmt = fb->zs.view.zs
+                                 ? fb->zs.view.zs->planes[0]->layout.format
+                                 : fb->zs.view.s->planes[0]->layout.format;
+-      bool always = false;
++      /* On some GPUs (e.g. G31), we must use SHADER_MODE_ALWAYS rather than
++       * SHADER_MODE_INTERSECT for full screen operations. Since the full
++       * screen rectangle will always intersect, this won't affect
++       * performance. The UNUSED tag is because some PAN_ARCH variants do not
++       * need this test.
++       */
++      UNUSED bool always = !fb->extent.minx && !fb->extent.miny &&
++                           fb->extent.maxx == (fb->width - 1) &&
++                           fb->extent.maxy == (fb->height - 1);
+ 
+       /* If we're dealing with a combined ZS resource and only one
+        * component is cleared, we need to reload the whole surface
+@@ -1280,19 +1288,38 @@
+           fb->zs.clear.z != fb->zs.clear.s)
+          always = true;
+ 
+-      /* We could use INTERSECT on Bifrost v7 too, but
++      /* We could use INTERSECT on Bifrost v7-v12 too, but
+        * EARLY_ZS_ALWAYS has the advantage of reloading the ZS tile
+        * buffer one or more tiles ahead, making ZS data immediately
+        * available for any ZS tests taking place in other shaders.
+        * Thing's haven't been benchmarked to determine what's
+        * preferable (saving bandwidth vs having ZS preloaded
+        * earlier), so let's leave it like that for now.
++       *
++       * On v13+, we don't have EARLY_ZS_ALWAYS instead we use
++       * PREPASS_ALWAYS / PREPASS_INTERSECT.
+        */
++#if PAN_ARCH >= 13
++      fb->bifrost.pre_post.modes[dcd_idx] =
++         always ? MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS
++                : MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_INTERSECT;
++#elif PAN_ARCH > 7 && PAN_ARCH <= 12
+       fb->bifrost.pre_post.modes[dcd_idx] =
+-         PAN_ARCH > 6
+-            ? MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS
+-         : always ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS
+-                  : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
++         MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
++#else
++      /* EARLY_ZS_ALWAYS was introduced in 7.2, so we have to check the
++       * GPU id to find if it's supported, not just PAN_ARCH.
++       * The PAN_ARCH check is redundant but allows the compiler to optimize
++       * when PAN_ARCH < 7.
++       */
++      if (PAN_ARCH >= 7 && cache->gpu_id >= 0x7200)
++         fb->bifrost.pre_post.modes[dcd_idx] =
++            MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
++      else
++         fb->bifrost.pre_post.modes[dcd_idx] =
++            always ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS
++                   : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
++#endif
+    } else {
+       fb->bifrost.pre_post.modes[dcd_idx] =
+          always_write ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -90,6 +90,11 @@
+                                     height);
+ }
+ 
++/* (gl1404) defined below; needed by the error paths of from_handle and
++ * create_with_modifier so they go through the full destroy (BO unref etc.). */
++static void
++panfrost_resource_destroy(struct pipe_screen *screen, struct pipe_resource *pt);
++
+ static struct pipe_resource *
+ panfrost_resource_from_handle(struct pipe_screen *pscreen,
+                               const struct pipe_resource *templat,
+@@ -110,6 +115,7 @@
+    *prsc = *templat;
+ 
+    pipe_reference_init(&prsc->reference, 1);
++   util_range_init(&rsc->valid_buffer_range);
+    prsc->screen = pscreen;
+ 
+    uint64_t mod = whandle->modifier == DRM_FORMAT_MOD_INVALID
+@@ -139,7 +145,7 @@
+       pan_image_layout_init(dev->arch, &rsc->image.layout, &explicit_layout);
+ 
+    if (!valid) {
+-      FREE(rsc);
++      panfrost_resource_destroy(pscreen, &rsc->base);
+       return NULL;
+    }
+ 
+@@ -148,7 +154,7 @@
+     * memory space to mmap it etc.
+     */
+    if (!rsc->bo) {
+-      FREE(rsc);
++      panfrost_resource_destroy(pscreen, &rsc->base);
+       return NULL;
+    }
+ 
+@@ -825,7 +831,7 @@
+ 
+       if (!so->scanout) {
+          mesa_loge("Failed to create scanout resource\n");
+-         FREE(so);
++         panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+       assert(handle.type == WINSYS_HANDLE_TYPE_FD);
+@@ -833,7 +839,7 @@
+       close(handle.handle);
+ 
+       if (!so->bo) {
+-         FREE(so);
++         panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+ 
+@@ -855,7 +861,7 @@
+          panfrost_bo_create(dev, so->image.layout.data_size, flags, label);
+ 
+       if (!so->bo) {
+-         FREE(so);
++         panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+ 
+@@ -866,7 +872,7 @@
+ 
+    if (drm_is_afbc(so->image.layout.modifier)) {
+       if (panfrost_resource_init_afbc_headers(so)) {
+-         FREE(so);
++         panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+       }
+    }
