@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #define HAKIOS_BOOT_READY_PREFIX       "com.hakios.boot.ready."
+#define HAKIOS_BOOT_GATE_RELEASED_NOTE "com.hakios.boot.gate.released"
 #define HAKIOS_BOOT_READY_DIR          "/private/var/db/hakios-metal-cache/boot-ready"
 #define HAKIOS_BOOT_WARM_ITEMS_FILE    "/private/var/db/hakios-boot-warm.items"
 #define HAKIOS_BOOT_GATE_MAX_ITEMS     32

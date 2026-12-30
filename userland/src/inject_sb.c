@@ -4690,6 +4690,30 @@ sb_call_obj0_safe(id target, const char *sel_name)
 }
 
 static id sb_pw_cc, sb_pw_cc_vc, sb_pw_ic, sb_pw_today, sb_pw_search, sb_pw_kb;
+static int sb_idle_prevented;
+
+static void
+sb_set_prevent_idle_sleep(BOOL prevent)
+{
+	typedef void (*prevent_fn_t)(BOOL, id);
+	static prevent_fn_t fn;
+	static int looked_up;
+
+	if (!looked_up) {
+		looked_up = 1;
+		fn = (prevent_fn_t)dlsym(RTLD_DEFAULT, "SBWorkspaceSetPreventIdleSleepForReason");
+	}
+	if (fn == NULL) {
+		return;
+	}
+	if (prevent && !sb_idle_prevented) {
+		sb_idle_prevented = 1;
+		fn(YES, (id)CFSTR("hakios.boot-gate"));
+	} else if (!prevent && sb_idle_prevented) {
+		sb_idle_prevented = 0;
+		fn(NO, (id)CFSTR("hakios.boot-gate"));
+	}
+}
 
 static void
 sb_prewarm_control_center(void)
@@ -4708,6 +4732,19 @@ sb_prewarm_control_center(void)
 	}
 	sb_pw_cc_vc = sb_call_obj0_safe(cc, "viewController");
 	sb_load_view_safe(sb_pw_cc_vc);
+
+	/* Under the level-2999 Apple boot logo, genuinely present & dismiss Control Center
+	 * without animation so all CCUI modules & MTMaterialView blur layers materialize once. */
+	SEL pres_sel = sel_registerName("presentAnimated:");
+	SEL dism_sel = sel_registerName("dismissAnimated:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), pres_sel)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cc, pres_sel, NO);
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cc, sel_registerName("respondsToSelector:"), dism_sel)) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				((void (*)(id, SEL, BOOL))objc_msgSend)(cc, dism_sel, NO);
+			});
+		}
+	}
 }
 
 static void
@@ -4730,14 +4767,30 @@ sb_prewarm_today_and_search(void)
 		sb_pw_today = sb_call_obj0_safe(ic, "overlayTodayViewController");
 	}
 	sb_load_view_safe(sb_pw_today);
-	sb_pw_search = sb_call_obj0_safe(ic, "searchViewController");
-	if (sb_pw_search == nil) {
-		id presenter = sb_call_obj0_safe(ic, "searchPresenter");
-		if (presenter != nil) {
-			sb_pw_search = sb_call_obj0_safe(presenter, "searchViewController");
+	if (sb_pw_today != nil) {
+		SEL begin_sel = sel_registerName("beginAppearanceTransition:animated:");
+		SEL end_sel = sel_registerName("endAppearanceTransition");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), begin_sel) &&
+		    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb_pw_today, sel_registerName("respondsToSelector:"), end_sel)) {
+			((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, YES, NO);
+			((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(sb_pw_today, begin_sel, NO, NO);
+				((void (*)(id, SEL))objc_msgSend)(sb_pw_today, end_sel);
+			});
 		}
 	}
-	sb_load_view_safe(sb_pw_search);
+
+	/* Warm Spotlight multiplexing host so the remote Spotlight service spins up under boot logo. */
+	Class sp_cls = objc_getClass("SBSpotlightMultiplexingViewController");
+	if (sp_cls != Nil) {
+		id sp_shared = sb_call_obj0_safe((id)sp_cls, "sharedRemoteSearchViewControllerIfExists");
+		if (sp_shared == nil) {
+			sp_shared = sb_call_obj0_safe((id)sp_cls, "sharedRemoteSearchViewController");
+		}
+		sb_pw_search = sp_shared;
+		sb_load_view_safe(sb_pw_search);
+	}
 }
 
 static void
@@ -4768,6 +4821,9 @@ sb_boot_prewarm_run_once(void)
 	if (__atomic_exchange_n(&ran, 1, __ATOMIC_ACQ_REL) != 0) {
 		return;
 	}
+	/* Keep screen brightly lit on the Apple logo while boot-gate holds. */
+	sb_set_prevent_idle_sleep(YES);
+
 	size_t n = sizeof(sb_prewarm_steps) / sizeof(sb_prewarm_steps[0]);
 
 	for (size_t i = 0; i < n; i++) {
@@ -4776,12 +4832,27 @@ sb_boot_prewarm_run_once(void)
 	csay("hakios: sb-prewarm: cc=%p cc_vc=%p ic=%p today=%p search=%p kb=%p\n",
 	    (void *)sb_pw_cc, (void *)sb_pw_cc_vc, (void *)sb_pw_ic,
 	    (void *)sb_pw_today, (void *)sb_pw_search, (void *)sb_pw_kb);
-	hakios_boot_ready_signal("sb");
+	/* Signal ready after the brief headless present/dismiss rehearsal finishes. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		hakios_boot_ready_signal("sb");
+	});
 }
 
 static void
 sb_boot_prewarm_install(void)
 {
+	int rel_tok = 0;
+
+	notify_register_dispatch(HAKIOS_BOOT_GATE_RELEASED_NOTE, &rel_tok, dispatch_get_main_queue(), ^(int t) {
+		sb_set_prevent_idle_sleep(NO);
+		notify_cancel(t);
+	});
+	/* Safety fuse: always release prevent-idle-sleep even if boot-gate is disabled. */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HAKIOS_BOOT_GATE_TIMEOUT_SEC + 3) * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), ^{
+		sb_set_prevent_idle_sleep(NO);
+	});
+
 	/* Run right after UIApplicationDidFinishLaunchingNotification on the main queue,
 	 * with a fallback dispatch in case the notification already fired. */
 	Class nc_cls = objc_getClass("NSNotificationCenter");

@@ -2349,6 +2349,7 @@ boot_gate_release(const char *reason)
 	pthread_mutex_unlock(&boot_gate_lock);
 
 	boot_gate_keep_awake();
+	(void)notify_post(HAKIOS_BOOT_GATE_RELEASED_NOTE);
 	say("hakios: boot-gate: released in %.2fs (%s, %u/%u: %s)\n",
 	    elapsed, reason, ready_n, total_n, detail);
 
@@ -2382,8 +2383,8 @@ my_bootui_remove_overlay(id self, SEL sel, id settings)
 {
 	const char *cname = self != nil ? object_getClassName(self) : "";
 
-	/* Only gate the initial Apple boot logo overlay; pass all other overlays straight through. */
-	if (strstr(cname, "AppleLogo") == NULL) {
+	/* Gate both initial AppleLogo and respawn Spinny boot overlays; pass other overlays through. */
+	if (strstr(cname, "AppleLogo") == NULL && strstr(cname, "Spinny") == NULL) {
 		orig_bootui_remove_overlay(self, sel, settings);
 		return;
 	}
@@ -2532,8 +2533,9 @@ boot_gate_try_hook(void)
 		return;
 	}
 	static const char *const cls_names[] = {
-		"BKDisplayRenderOverlayAppleLogo",
 		"BKDisplayRenderOverlay",
+		"BKDisplayRenderOverlayAppleLogo",
+		"BKDisplayRenderOverlaySpinny",
 	};
 	static const char *const sel_names[] = {
 		"dismissWithAnimationSettings:",
