@@ -45,6 +45,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+extern "C" void hakios_sb_anim_pulse(void); /* osfmk/kern/sched_prim.c (gl1371) */
 #include <mach/vm_param.h>
 #include <sys/systm.h>
 
@@ -409,6 +410,7 @@ class HakiosMaliUserClient : public IOUserClient
 	uint32_t                fSyncEpoch;             /* (gl1316) bumped by kMaliSyncNext; starts at 1 */
 	task_t                  fTask;
 	bool                    fIsBackboardd;          /* (gl1367) backboardd client for fence-thread RT boost */
+	bool                    fIsSpringBoard;         /* (gl1371) SpringBoard client for dynamic animation yield */
 	thread_t                fWaitBoostedThread;     /* (gl1367) cached boosted completion thread */
 	struct mali_buffer * buffer(uint32_t handle);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
@@ -445,6 +447,7 @@ HakiosMaliUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 
 		char pname[24] = { 0 };
 		proc_selfname(pname, sizeof(pname));
 		fIsBackboardd = (strcmp(pname, "backboardd") == 0);
+		fIsSpringBoard = (strcmp(pname, "SpringBoard") == 0);
 	}
 	return true;
 }
@@ -1443,6 +1446,9 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	}
 	/* a job chain, batch of chains, and a buffer given back: none holds the lock while it waits */
 	if (selector == kPanfrostSubmit || selector == kHakiosMaliSubmitMany || selector == kDrmGemClose) {
+		if (fIsSpringBoard && selector != kDrmGemClose) {
+			hakios_sb_anim_pulse();
+		}
 		if (selector == kPanfrostSubmit) {
 			ret = submit(&r.submit);
 		} else if (selector == kHakiosMaliSubmitMany) {
