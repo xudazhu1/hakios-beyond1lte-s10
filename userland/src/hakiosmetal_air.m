@@ -3030,6 +3030,8 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 	return tex;
 }
 
+static void rw_warm_start(struct rwa_device *mdev);
+
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -3301,6 +3303,8 @@ rwa_yuv420_to_bgra(struct rwa_device *dev, void *s,
 		_mesa = mesa.device_open(why, sizeof(why));
 		rw_print("the compiler library %s\n",
 		         _mesa != NULL ? mesa.device_name(_mesa) : why);
+		if (_mesa != NULL)
+			rw_warm_start(_mesa);
 	}
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on
@@ -4113,6 +4117,378 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 static NSMutableArray *rw_pipeline_cache;       /* of @[key, pipeline] */
 static pthread_mutex_t rw_pipeline_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/*
+ * (gl1374) Persistent warm-up cache for backboardd CoreAnimation render pipelines.
+ * On cold boot, backboardd compiles ~45 unique render pipelines on first unlock,
+ * Control Center, Today View, and Spotlight (~173 ms total pipeNew). We record
+ * each compiled pipeline's inputs to /private/var/db/hakios-metal-cache/ca-warm-v1.bin
+ * and precompile them on a background thread after boot so first-use animations hit
+ * an already-compiled rwa_render without running AIR->NIR->Bifrost on the render thread.
+ */
+#define RW_WARM_PATH     "/private/var/db/hakios-metal-cache/ca-warm-v1.bin"
+#define RW_WARM_MAGIC    0x57524D31u
+#define RW_WARM_VERSION  1u
+#define RW_WARM_MAX      160u
+
+struct rw_warm_disk_hdr {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t key_len;
+	uint32_t vert_entry_len;
+	uint32_t frag_entry_len;
+	uint32_t vert_air_len;
+	uint32_t frag_air_len;
+	uint32_t vfc_count;
+	uint32_t ffc_count;
+	uint32_t reserved;
+	struct rwa_render_shape shape;
+};
+
+struct rw_warm_ready_slot {
+	char *key;
+	struct rwa_render *render;
+	struct rwa_render_info info;
+};
+
+static pthread_mutex_t rw_warm_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t rw_warm_rec_hash[RW_WARM_MAX];
+static uint32_t rw_warm_rec_len[RW_WARM_MAX];
+static unsigned rw_warm_rec_count;
+static uint64_t rw_warm_live_hash[RW_WARM_MAX * 2];
+static uint32_t rw_warm_live_len[RW_WARM_MAX * 2];
+static unsigned rw_warm_live_count;
+static struct rw_warm_ready_slot rw_warm_ready[RW_WARM_MAX];
+static unsigned rw_warm_ready_count;
+static bool rw_warm_started;
+
+static bool
+rw_warm_is_backboardd(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		const char *p = getprogname();
+		cached = (p != NULL && strcmp(p, "backboardd") == 0 && getenv("RW_WARM_OFF") == NULL) ? 1 : 0;
+	}
+	return cached != 0;
+}
+
+static uint64_t
+rw_warm_fnv1a(const char *s, uint32_t len)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (uint32_t i = 0; i < len; i++) {
+		h ^= (uint8_t)s[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+/* Strip leading "d=0x...|" so the key is stable across reboots. */
+static const char *
+rw_warm_key_strip(const char *full_key, uint32_t *out_len)
+{
+	if (full_key == NULL)
+		return NULL;
+	const char *bar = strchr(full_key, '|');
+	const char *k = (bar != NULL && bar[1] != '\0') ? (bar + 1) : full_key;
+	size_t n = strlen(k);
+	if (n == 0 || n > 4096)
+		return NULL;
+	*out_len = (uint32_t)n;
+	return k;
+}
+
+static bool
+rw_warm_hash_has(const uint64_t *hashes, const uint32_t *lens, unsigned count,
+		 uint64_t h, uint32_t len)
+{
+	for (unsigned i = 0; i < count; i++) {
+		if (hashes[i] == h && lens[i] == len)
+			return true;
+	}
+	return false;
+}
+
+static void
+rw_warm_mark_live_locked(const char *key, uint32_t len)
+{
+	uint64_t h = rw_warm_fnv1a(key, len);
+	if (rw_warm_live_count < RW_WARM_MAX * 2 &&
+	    !rw_warm_hash_has(rw_warm_live_hash, rw_warm_live_len, rw_warm_live_count, h, len)) {
+		rw_warm_live_hash[rw_warm_live_count] = h;
+		rw_warm_live_len[rw_warm_live_count] = len;
+		rw_warm_live_count++;
+	}
+}
+
+static struct rwa_render *
+rw_warm_take(NSString *pipe_key, struct rwa_render_info *out_info)
+{
+	if (!rw_warm_is_backboardd() || pipe_key == nil)
+		return NULL;
+	uint32_t klen = 0;
+	const char *k = rw_warm_key_strip([pipe_key UTF8String], &klen);
+	if (k == NULL)
+		return NULL;
+
+	struct rwa_render *found = NULL;
+	pthread_mutex_lock(&rw_warm_lock);
+	rw_warm_mark_live_locked(k, klen);
+	for (unsigned i = 0; i < rw_warm_ready_count; i++) {
+		if (rw_warm_ready[i].key != NULL &&
+		    strlen(rw_warm_ready[i].key) == klen &&
+		    memcmp(rw_warm_ready[i].key, k, klen) == 0) {
+			found = rw_warm_ready[i].render;
+			*out_info = rw_warm_ready[i].info;
+			free(rw_warm_ready[i].key);
+			rw_warm_ready[i].key = NULL;
+			rw_warm_ready[i].render = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&rw_warm_lock);
+	return found;
+}
+
+static void
+rw_warm_record(NSString *pipe_key,
+	       const char *vert_entry, const char *frag_entry,
+	       NSData *vertex_air, NSData *fragment_air,
+	       const uint32_t *vfc_idx, const uint64_t *vfc_bits, unsigned vfc_count,
+	       const uint32_t *ffc_idx, const uint64_t *ffc_bits, unsigned ffc_count,
+	       const struct rwa_render_shape *shape)
+{
+	if (!rw_warm_is_backboardd() || pipe_key == nil || fragment_air == nil)
+		return;
+	uint32_t klen = 0;
+	const char *k = rw_warm_key_strip([pipe_key UTF8String], &klen);
+	if (k == NULL)
+		return;
+
+	size_t vlen = vertex_air != nil ? [vertex_air length] : 0;
+	size_t flen = [fragment_air length];
+	size_t velen = vert_entry != NULL ? strlen(vert_entry) : 0;
+	size_t felen = frag_entry != NULL ? strlen(frag_entry) : 0;
+	if (flen == 0 || flen > 262144 || vlen > 262144 || velen > 512 || felen > 512 ||
+	    vfc_count > 256 || ffc_count > 256)
+		return;
+
+	uint64_t h = rw_warm_fnv1a(k, klen);
+	pthread_mutex_lock(&rw_warm_lock);
+	rw_warm_mark_live_locked(k, klen);
+	if (rw_warm_rec_count >= RW_WARM_MAX ||
+	    rw_warm_hash_has(rw_warm_rec_hash, rw_warm_rec_len, rw_warm_rec_count, h, klen)) {
+		pthread_mutex_unlock(&rw_warm_lock);
+		return;
+	}
+	rw_warm_rec_hash[rw_warm_rec_count] = h;
+	rw_warm_rec_len[rw_warm_rec_count] = klen;
+	rw_warm_rec_count++;
+	pthread_mutex_unlock(&rw_warm_lock);
+
+	struct rw_warm_disk_hdr hdr;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic = RW_WARM_MAGIC;
+	hdr.version = RW_WARM_VERSION;
+	hdr.key_len = klen;
+	hdr.vert_entry_len = (uint32_t)velen;
+	hdr.frag_entry_len = (uint32_t)felen;
+	hdr.vert_air_len = (uint32_t)vlen;
+	hdr.frag_air_len = (uint32_t)flen;
+	hdr.vfc_count = vfc_count;
+	hdr.ffc_count = ffc_count;
+	hdr.shape = *shape;
+
+	size_t total = sizeof(hdr) + klen + velen + felen + vlen + flen +
+	    (size_t)vfc_count * (sizeof(uint32_t) + sizeof(uint64_t)) +
+	    (size_t)ffc_count * (sizeof(uint32_t) + sizeof(uint64_t));
+	uint8_t *buf = malloc(total);
+	if (buf == NULL)
+		return;
+	uint8_t *p = buf;
+	memcpy(p, &hdr, sizeof(hdr)); p += sizeof(hdr);
+	memcpy(p, k, klen); p += klen;
+	if (velen) { memcpy(p, vert_entry, velen); p += velen; }
+	if (felen) { memcpy(p, frag_entry, felen); p += felen; }
+	if (vlen) { memcpy(p, [vertex_air bytes], vlen); p += vlen; }
+	memcpy(p, [fragment_air bytes], flen); p += flen;
+	if (vfc_count) {
+		memcpy(p, vfc_idx, vfc_count * sizeof(uint32_t)); p += vfc_count * sizeof(uint32_t);
+		memcpy(p, vfc_bits, vfc_count * sizeof(uint64_t)); p += vfc_count * sizeof(uint64_t);
+	}
+	if (ffc_count) {
+		memcpy(p, ffc_idx, ffc_count * sizeof(uint32_t)); p += ffc_count * sizeof(uint32_t);
+		memcpy(p, ffc_bits, ffc_count * sizeof(uint64_t)); p += ffc_count * sizeof(uint64_t);
+	}
+
+	int fd = open(RW_WARM_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd >= 0) {
+		ssize_t wr = write(fd, buf, total);
+		(void)wr;
+		close(fd);
+	}
+	free(buf);
+}
+
+static bool
+rw_warm_read_exact(int fd, void *dst, size_t n)
+{
+	uint8_t *p = (uint8_t *)dst;
+	size_t got = 0;
+	while (got < n) {
+		ssize_t r = read(fd, p + got, n - got);
+		if (r <= 0)
+			return false;
+		got += (size_t)r;
+	}
+	return true;
+}
+
+static void *
+rw_warm_thread_fn(void *arg)
+{
+	struct rwa_device *mdev = (struct rwa_device *)arg;
+
+	/* Wait for boot-time critical path to settle onto the lock screen. */
+	sleep(3);
+
+	int fd = open(RW_WARM_PATH, O_RDONLY);
+	if (fd < 0)
+		return NULL;
+
+	uint64_t t0 = perf_now_ns();
+	unsigned total = 0, built = 0;
+	while (total < RW_WARM_MAX) {
+		struct rw_warm_disk_hdr hdr;
+		if (!rw_warm_read_exact(fd, &hdr, sizeof(hdr)))
+			break;
+		if (hdr.magic != RW_WARM_MAGIC || hdr.version != RW_WARM_VERSION ||
+		    hdr.key_len == 0 || hdr.key_len > 4096 ||
+		    hdr.vert_entry_len > 512 || hdr.frag_entry_len > 512 ||
+		    hdr.vert_air_len > 262144 || hdr.frag_air_len == 0 || hdr.frag_air_len > 262144 ||
+		    hdr.vfc_count > 256 || hdr.ffc_count > 256)
+			break;
+
+		size_t pay = (size_t)hdr.key_len + hdr.vert_entry_len + hdr.frag_entry_len +
+		    hdr.vert_air_len + hdr.frag_air_len +
+		    (size_t)hdr.vfc_count * (sizeof(uint32_t) + sizeof(uint64_t)) +
+		    (size_t)hdr.ffc_count * (sizeof(uint32_t) + sizeof(uint64_t));
+		uint8_t *buf = malloc(pay);
+		if (buf == NULL)
+			break;
+		if (!rw_warm_read_exact(fd, buf, pay)) {
+			free(buf);
+			break;
+		}
+		total++;
+
+		const uint8_t *p = buf;
+		const char *key = (const char *)p; p += hdr.key_len;
+		char ventry[513], fentry[513];
+		if (hdr.vert_entry_len) { memcpy(ventry, p, hdr.vert_entry_len); ventry[hdr.vert_entry_len] = '\0'; p += hdr.vert_entry_len; }
+		else ventry[0] = '\0';
+		if (hdr.frag_entry_len) { memcpy(fentry, p, hdr.frag_entry_len); fentry[hdr.frag_entry_len] = '\0'; p += hdr.frag_entry_len; }
+		else fentry[0] = '\0';
+		const void *vair = hdr.vert_air_len ? (const void *)p : NULL; p += hdr.vert_air_len;
+		const void *fair = (const void *)p; p += hdr.frag_air_len;
+		const uint32_t *vfc_idx = hdr.vfc_count ? (const uint32_t *)p : NULL; p += hdr.vfc_count * sizeof(uint32_t);
+		const uint64_t *vfc_bits = hdr.vfc_count ? (const uint64_t *)p : NULL; p += hdr.vfc_count * sizeof(uint64_t);
+		const uint32_t *ffc_idx = hdr.ffc_count ? (const uint32_t *)p : NULL; p += hdr.ffc_count * sizeof(uint32_t);
+		const uint64_t *ffc_bits = hdr.ffc_count ? (const uint64_t *)p : NULL;
+
+		uint64_t h = rw_warm_fnv1a(key, hdr.key_len);
+		bool skip = false;
+		pthread_mutex_lock(&rw_warm_lock);
+		if (rw_warm_rec_count < RW_WARM_MAX &&
+		    !rw_warm_hash_has(rw_warm_rec_hash, rw_warm_rec_len, rw_warm_rec_count, h, hdr.key_len)) {
+			rw_warm_rec_hash[rw_warm_rec_count] = h;
+			rw_warm_rec_len[rw_warm_rec_count] = hdr.key_len;
+			rw_warm_rec_count++;
+		}
+		if (rw_warm_hash_has(rw_warm_live_hash, rw_warm_live_len, rw_warm_live_count, h, hdr.key_len) ||
+		    rw_warm_ready_count >= RW_WARM_MAX) {
+			skip = true;
+		}
+		pthread_mutex_unlock(&rw_warm_lock);
+
+		if (!skip) {
+			struct rwa_render_info info;
+			char why[256] = { 0 };
+			memset(&info, 0, sizeof(info));
+			struct rwa_render *r = NULL;
+			if (mesa.render_create_fc != NULL) {
+				r = mesa.render_create_fc(mdev,
+				    vair, hdr.vert_air_len, hdr.vert_entry_len ? ventry : NULL,
+				    vfc_idx, vfc_bits, hdr.vfc_count,
+				    fair, hdr.frag_air_len, hdr.frag_entry_len ? fentry : NULL,
+				    ffc_idx, ffc_bits, hdr.ffc_count,
+				    &hdr.shape, &info, why, sizeof(why));
+			} else if (mesa.render_create != NULL) {
+				r = mesa.render_create(mdev,
+				    vair, hdr.vert_air_len, hdr.vert_entry_len ? ventry : NULL,
+				    fair, hdr.frag_air_len, hdr.frag_entry_len ? fentry : NULL,
+				    &hdr.shape, &info, why, sizeof(why));
+			}
+			if (r != NULL) {
+				char *kcopy = malloc(hdr.key_len + 1);
+				if (kcopy != NULL) {
+					memcpy(kcopy, key, hdr.key_len);
+					kcopy[hdr.key_len] = '\0';
+					pthread_mutex_lock(&rw_warm_lock);
+					if (rw_warm_ready_count < RW_WARM_MAX &&
+					    !rw_warm_hash_has(rw_warm_live_hash, rw_warm_live_len, rw_warm_live_count, h, hdr.key_len)) {
+						rw_warm_ready[rw_warm_ready_count].key = kcopy;
+						rw_warm_ready[rw_warm_ready_count].render = r;
+						rw_warm_ready[rw_warm_ready_count].info = info;
+						rw_warm_ready_count++;
+						built++;
+						r = NULL;
+						kcopy = NULL;
+					}
+					pthread_mutex_unlock(&rw_warm_lock);
+					free(kcopy);
+				}
+				if (r != NULL && mesa.render_destroy != NULL)
+					mesa.render_destroy(r);
+			}
+			/* Yield briefly between compiles so foreground rendering stays smooth. */
+			usleep(4000);
+		}
+		free(buf);
+	}
+	close(fd);
+	if (total > 0) {
+		double ms = (double)(perf_now_ns() - t0) / 1e6;
+		rw_print("ca-warm: prewarmed %u/%u pipelines in %.1f ms\n", built, total, ms);
+	}
+	return NULL;
+}
+
+static void
+rw_warm_start(struct rwa_device *mdev)
+{
+	if (!rw_warm_is_backboardd() || mdev == NULL)
+		return;
+	pthread_mutex_lock(&rw_warm_lock);
+	if (rw_warm_started) {
+		pthread_mutex_unlock(&rw_warm_lock);
+		return;
+	}
+	rw_warm_started = true;
+	pthread_mutex_unlock(&rw_warm_lock);
+
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&tid, &attr, rw_warm_thread_fn, mdev) != 0) {
+		pthread_mutex_lock(&rw_warm_lock);
+		rw_warm_started = false;
+		pthread_mutex_unlock(&rw_warm_lock);
+	}
+	pthread_attr_destroy(&attr);
+}
+
 static bool
 rw_pipeline_cache_on(void)
 {
@@ -4439,26 +4815,37 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 					&vertex_fc_bits);
 	bool fragment_fc_ok = rw_fc_split(fragment_fc, fragment_fc_count, &fragment_fc_index,
 					  &fragment_fc_bits);
-	struct rwa_render *render;
+	struct rwa_render *render = rw_warm_take(pipe_key, &info);
+	bool warm_hit = (render != NULL);
 
-	if (mesa.render_create_fc != NULL) {
-		render = mesa.render_create_fc(_mesa,
-		    vertex_air != nil ? [vertex_air bytes] : NULL,
-		    vertex_air != nil ? [vertex_air length] : 0,
-		    vert_entry,
-		    vertex_fc_index, vertex_fc_bits, vertex_fc_ok ? vertex_fc_count : 0,
-		    [fragment_air bytes], [fragment_air length], frag_entry,
-		    fragment_fc_index, fragment_fc_bits,
-		    fragment_fc_ok ? fragment_fc_count : 0,
-		    &shape, &info, why, sizeof(why));
-	} else {
-		render = mesa.render_create(_mesa,
-		    vertex_air != nil ? [vertex_air bytes] : NULL,
-		    vertex_air != nil ? [vertex_air length] : 0,
-		    vert_entry,
-		    [fragment_air bytes], [fragment_air length], frag_entry,
-		    &shape, &info, why, sizeof(why));
+	if (render == NULL) {
+		if (mesa.render_create_fc != NULL) {
+			render = mesa.render_create_fc(_mesa,
+			    vertex_air != nil ? [vertex_air bytes] : NULL,
+			    vertex_air != nil ? [vertex_air length] : 0,
+			    vert_entry,
+			    vertex_fc_index, vertex_fc_bits, vertex_fc_ok ? vertex_fc_count : 0,
+			    [fragment_air bytes], [fragment_air length], frag_entry,
+			    fragment_fc_index, fragment_fc_bits,
+			    fragment_fc_ok ? fragment_fc_count : 0,
+			    &shape, &info, why, sizeof(why));
+		} else {
+			render = mesa.render_create(_mesa,
+			    vertex_air != nil ? [vertex_air bytes] : NULL,
+			    vertex_air != nil ? [vertex_air length] : 0,
+			    vert_entry,
+			    [fragment_air bytes], [fragment_air length], frag_entry,
+			    &shape, &info, why, sizeof(why));
+		}
+		if (render != NULL) {
+			rw_warm_record(pipe_key, vert_entry, frag_entry,
+			    vertex_air, fragment_air,
+			    vertex_fc_index, vertex_fc_bits, vertex_fc_ok ? vertex_fc_count : 0,
+			    fragment_fc_index, fragment_fc_bits, fragment_fc_ok ? fragment_fc_count : 0,
+			    &shape);
+		}
 	}
+	(void)warm_hit;
 	free(vertex_fc_index);
 	free(vertex_fc_bits);
 	free(fragment_fc_index);
