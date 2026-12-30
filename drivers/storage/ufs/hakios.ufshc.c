@@ -1378,6 +1378,21 @@ hc_wait(struct hc_slot *s, const char *what, bool count)
 		}
 		us = hc_us_since(started);
 		if (us > TIMEOUT_MS * 1000ULL) {
+			/* (gl1402) Re-check completion once before declaring timeout: under heavy boot CPU load
+			 * a thread can be preempted for >10s after hc_done_sign() returned 0 while the controller
+			 * already finished (doorbell=0, OCS=0, UTRLCNR set). Never kill a healthy UFS path. */
+			if ((by = hc_done_sign(s)) != 0) {
+				if (by == HC_BY_DB + 1 && hc_mode != HC_OWN) {
+					break;
+				}
+				bool ok;
+				lck_mtx_lock(&hc_lock);
+				ok = hc_finish(s, by - 1);
+				lck_mtx_unlock(&hc_lock);
+				if (ok) {
+					break;
+				}
+			}
 			hc_say("ufs: native: slot %u (%s) not done in %u s (doorbell %08x, IS %08x, HCS %08x): "
 			    "this path is off from now on\n", s->number, what, TIMEOUT_MS / 1000, hc_read(UFSHC_UTRLDBR),
 			    hc_read(UFSHC_IS), hc_read(UFSHC_HCS));

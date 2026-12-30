@@ -5491,13 +5491,17 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
    rwa_bindings_sync_locked(bindings, table, table_count);
    pipe->launch_grid(pipe, &grid);
 
-   /* Waited for here, and not left to rwa_finish, because this is the call that can
-    * say which dispatch did not come back -- and because the buffers are mapped the
-    * whole time, so a caller that read them before the fence would read what it wrote
-    * and call it a result. rwa_finish is for a caller that wants to wait again, or to
-    * wait for work dispatched through another pipeline of the same device.
-    */
-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+   /* (gl1402) On hardware GPU (Panfrost), allow compute dispatches to pipeline with
+    * subsequent dispatches/draws and synchronize at commit (rwa_submit/rwa_finish).
+    * Software rasterizers or RWA_COMPUTE_SYNC=1 still synchronize immediately. */
+   static int compute_sync = -1;
+   if (compute_sync < 0) {
+      const char *v = getenv("RWA_COMPUTE_SYNC");
+      compute_sync = (v && *v == '1') ? 1 : 0;
+   }
+   int rc = 0;
+   if (device->software || compute_sync)
+      rc = finish_or_say_why(device, true, "dispatch", why, why_size);
    unbind_stage(device, PIPE_SHADER_COMPUTE, &bound);
    return rc;
 }
@@ -8510,6 +8514,17 @@ enum rwa_dp_seg {
 static uint64_t rwa_dp_ns[RP_N];
 static uint32_t rwa_dp_n;
 
+static inline bool
+rwa_draw_prof_on(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("RWA_DRAW_PROF");
+      on = (v && *v == '1') ? 1 : 0;
+   }
+   return on != 0;
+}
+
 static inline uint64_t
 rwa_dp_now(void)
 {
@@ -8534,16 +8549,19 @@ int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
-   uint64_t rp_prev = rwa_dp_now(), rp_now;
+   const bool dp_on = rwa_draw_prof_on();
+   uint64_t rp_prev = dp_on ? rwa_dp_now() : 0, rp_now;
    RWA_LOCK(render->device);
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
    struct timespec t_begin, t_pre, t_vbo, t_end;
 
-   rp_now = rwa_dp_now();
-   rwa_dp_ns[RP_LOCK] += rp_now - rp_prev;
-   rp_prev = rp_now;
-#define RP_MARK(seg) do { rp_now = rwa_dp_now(); rwa_dp_ns[(seg)] += rp_now - rp_prev; rp_prev = rp_now; } while (0)
+   if (dp_on) {
+      rp_now = rwa_dp_now();
+      rwa_dp_ns[RP_LOCK] += rp_now - rp_prev;
+      rp_prev = rp_now;
+   }
+#define RP_MARK(seg) do { if (dp_on) { rp_now = rwa_dp_now(); rwa_dp_ns[(seg)] += rp_now - rp_prev; rp_prev = rp_now; } } while (0)
 
    if (air_time_on())
       clock_gettime(CLOCK_MONOTONIC, &t_begin);

@@ -612,9 +612,23 @@ static pthread_mutex_t perf_lock = PTHREAD_MUTEX_INITIALIZER;
 static char perf_bundle[128] = "-";
 static pthread_once_t perf_bundle_once = PTHREAD_ONCE_INIT;
 
+static inline int
+perf_enabled(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *v = getenv("RWA_PERF");
+		on = (v != NULL && *v == '1') ? 1 : 0;
+	}
+	return on;
+}
+
 static inline uint64_t
 perf_now_ns(void)
 {
+	if (!perf_enabled())
+		return 0;
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -664,6 +678,8 @@ static const char *const perf_work_names[PERF_WORK_N] = { "draw", "blit", "resol
 static void
 perf_maybe_print(uint64_t now)
 {
+	if (!perf_enabled())
+		return;
 	char l1[1200], l2[1024], l3[768], l4[768];
 	uint64_t dp[9] = { 0 };
 	int do_print = 0, do_worst = 0, do_draw = 0;
@@ -828,6 +844,8 @@ perf_maybe_print(uint64_t now)
 static uint64_t
 perf_commit_begin(uint64_t now)
 {
+	if (!perf_enabled())
+		return 0;
 	uint64_t prev;
 
 	perf_init_bundle();
@@ -852,6 +870,8 @@ perf_commit_end(uint64_t t0_ns, uint64_t prev_commit_ns, unsigned works,
                 const uint64_t wk_ns[PERF_WORK_N], const uint32_t wk_n[PERF_WORK_N],
                 uint64_t slow_ns, unsigned slow_kind, const char *slow_info)
 {
+	if (!perf_enabled())
+		return;
 	uint64_t t1_ns = perf_now_ns();
 	uint64_t commit_us = t1_ns > t0_ns ? (t1_ns - t0_ns) / 1000 : 0;
 	uint64_t stage_us[PERF_ST_N];
@@ -925,6 +945,8 @@ struct perf_scope {
 static void
 perf_record_blit_copy(int gpu, uint64_t bytes)
 {
+	if (!perf_enabled())
+		return;
 	uint64_t now = perf_now_ns();
 
 	pthread_mutex_lock(&perf_lock);
@@ -944,6 +966,8 @@ perf_record_blit_copy(int gpu, uint64_t bytes)
 static void
 perf_record_blit_refuse(const char *why)
 {
+	if (!perf_enabled())
+		return;
 	pthread_mutex_lock(&perf_lock);
 	perf.blit_refuse_n++;
 	snprintf(perf.blit_refuse_info, sizeof(perf.blit_refuse_info), "%s",
@@ -954,6 +978,8 @@ perf_record_blit_refuse(const char *why)
 static void
 perf_record_res(enum perf_res kind, uint64_t start_ns, uint64_t end_ns, uint64_t bytes)
 {
+	if (!perf_enabled())
+		return;
 	uint64_t us = end_ns > start_ns ? (end_ns - start_ns) / 1000 : 0;
 
 	pthread_mutex_lock(&perf_lock);
@@ -9376,7 +9402,7 @@ done:
 			return NO;
 		}
 	}
-	if (dp_call1 != 0) {
+	if (perf_enabled() && dp_call1 != 0) {
 		uint64_t dp_t1 = perf_now_ns();
 
 		pthread_mutex_lock(&perf_lock);
