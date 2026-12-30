@@ -2313,7 +2313,29 @@ struct gem_close { uint32_t handle, pad; };
 	uint64_t _extHash;
 	void (^_extDeallocator)(void *, NSUInteger);
 	NSUInteger _rotation;
+	/* (gl1410) Texture views: another MTLTexture over the same rwa_texture. ANGLE makes a
+	 * level/slice view of every storage it creates; returning nil here left ANGLE holding a
+	 * nil MTLTexture and WebGL drew nothing (gl1409 log: "a texture view is not implemented";
+	 * page: glError 1282). A view owns no rwa_texture: _parentView keeps the root alive. */
+	HakiosMetalTexture *_parentView;   /* retained; nil for a root texture */
+	BOOL _ownsTexture;                 /* NO for a view: _texture belongs to the root */
+	NSUInteger _viewLevel;             /* absolute base mip level in _texture */
+	NSUInteger _viewSlice;             /* absolute base slice (cube face / array layer) */
+	NSUInteger _parentRelativeLevel;   /* base level relative to _parentView */
+	NSUInteger _parentRelativeSlice;   /* base slice relative to _parentView */
+	MTLTextureSwizzleChannels _viewSwizzle;
 }
+- (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device
+			      parent:(HakiosMetalTexture *)parent
+			       shape:(const struct rwa_texture_shape *)shape
+			       level:(NSUInteger)level
+			       slice:(NSUInteger)slice
+			     swizzle:(MTLTextureSwizzleChannels)swizzle;
+- (id)hakiosNewViewWithPixelFormat:(NSUInteger)format
+			textureType:(NSUInteger)type
+			     levels:(NSRange)levels
+			     slices:(NSRange)slices
+			    swizzle:(MTLTextureSwizzleChannels)swizzle;
 - (void)hakiosSetRotation:(NSUInteger)rot;
 - (void)hakiosSetPhysTexture:(struct rwa_texture *)phys;
 - (struct rwa_texture *)hakiosPhysTexture;
@@ -6811,6 +6833,29 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 @end
 
+/* (gl1410) Number of slices (cube faces or array layers) a texture shape spans. The numbers
+ * are MTLTextureType's: 1DArray 1, 2DArray 3, Cube 5, CubeArray 6, 2DMultisampleArray 8. */
+static NSUInteger
+rw_texture_slice_count(const struct rwa_texture_shape *shape)
+{
+	NSUInteger layers = shape->array_length ? shape->array_length : 1;
+
+	switch (shape->type) {
+	case 5:                       /* MTLTextureTypeCube */
+		return 6;
+	case 6:                       /* MTLTextureTypeCubeArray */
+		return 6 * layers;
+	case 1:                       /* MTLTextureType1DArray */
+	case 3:                       /* MTLTextureType2DArray */
+	case 8:                       /* MTLTextureType2DMultisampleArray */
+		return layers;
+	default:
+		return 1;
+	}
+}
+
+static unsigned long rw_texture_view_logs;
+
 @implementation HakiosMetalTexture
 /* (gl1409) see -[HakiosMetalBuffer setOwnerWithIdentity:]: ANGLE sends this MTLResourceSPI
  * message after -newTextureWithDescriptor:, and an unrecognized selector here aborts the
@@ -6988,6 +7033,37 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 	_texture = texture;
 	_shape = *shape;
 	_yuvRange = -1;
+	_ownsTexture = YES;
+	_viewSwizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+						     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+	return self;
+}
+
+/* (gl1410) A view over the parent's rwa_texture: no second allocation and no second owner.
+ * level/slice are relative to the parent, and are folded into absolute offsets so that
+ * -replaceRegion:/-getBytes: reach the right mip and slice of the root texture. */
+- (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device
+			      parent:(HakiosMetalTexture *)parent
+			       shape:(const struct rwa_texture_shape *)shape
+			       level:(NSUInteger)level
+			       slice:(NSUInteger)slice
+			     swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	self = [super init];
+	if (self == nil)
+		return nil;
+
+	_owner = device;
+	_parentView = [parent retain];
+	_texture = parent->_texture;
+	_shape = *shape;
+	_yuvRange = -1;
+	_ownsTexture = NO;
+	_viewLevel = parent->_viewLevel + level;
+	_viewSlice = parent->_viewSlice + slice;
+	_parentRelativeLevel = level;
+	_parentRelativeSlice = slice;
+	_viewSwizzle = swizzle;
 	return self;
 }
 
@@ -7008,8 +7084,13 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		[_backingBuffer release];
 		_backingBuffer = nil;
 	}
-	if (_texture != NULL) {
+	if (_ownsTexture && _texture != NULL) {
 		mesa.texture_destroy(_texture);
+		_texture = NULL;
+	}
+	if (_parentView != nil) {
+		[_parentView release];
+		_parentView = nil;
 	}
 	if (_extDeallocator != NULL) {
 		void (^d)(void *, NSUInteger) = _extDeallocator;
@@ -7038,9 +7119,9 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 - (NSUInteger)usage                { return _shape.usage; }
 - (BOOL)isFramebufferOnly          { return NO; }
 - (BOOL)allowGPUOptimizedContents  { return NO; }
-- (id)parentTexture                { return nil; }
-- (NSUInteger)parentRelativeLevel  { return 0; }
-- (NSUInteger)parentRelativeSlice  { return 0; }
+- (id)parentTexture                { return _parentView; }
+- (NSUInteger)parentRelativeLevel  { return _parentRelativeLevel; }
+- (NSUInteger)parentRelativeSlice  { return _parentRelativeSlice; }
 - (id)buffer                       { return _backingBuffer; }
 - (NSUInteger)bufferOffset         { return _backingOffset; }
 - (NSUInteger)bufferBytesPerRow    { return _backingRowBytes; }
@@ -7089,8 +7170,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			     (unsigned)region.size.depth };
 
 	(void)image;
-	if (mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
-			       stride, why, sizeof(why)) != 0) {
+	if (mesa.texture_write(_texture, (unsigned)(_viewLevel + level), (unsigned)(_viewSlice + slice),
+			       origin, size, bytes, stride, why, sizeof(why)) != 0) {
 		rw_print("writing texels: %s\n", why);
 	} else if (_surfaceCopy) {
 		[self hakiosMarkSurfaceDirty];
@@ -7120,8 +7201,8 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			     (unsigned)region.size.depth };
 
 	(void)image;
-	if (mesa.texture_read(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
-			      stride, why, sizeof(why)) != 0) {
+	if (mesa.texture_read(_texture, (unsigned)(_viewLevel + level), (unsigned)(_viewSlice + slice),
+			      origin, size, bytes, stride, why, sizeof(why)) != 0) {
 		rw_print("reading texels: %s\n", why);
 	}
 }
@@ -7150,37 +7231,150 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		         "older than this driver and cannot say what a depth buffer holds\n");
 		return NO;
 	}
-	if (mesa.depth_read(_texture, 0, 0, origin, size, depth, stencil, why,
-			    sizeof(why)) != 0) {
+	if (mesa.depth_read(_texture, (unsigned)_viewLevel, (unsigned)_viewSlice, origin, size,
+			    depth, stencil, why, sizeof(why)) != 0) {
 		rw_print("reading the depth of a texture: %s\n", why);
 		return NO;
 	}
 	return YES;
 }
 
-/* A view of a texture is another texture over the same memory, and the compiler library has
- * no call for that yet; nil is the honest answer, and it is better than a view that aliases
- * nothing. */
-- (id)newTextureViewWithPixelFormat:(NSUInteger)format { (void)format; return nil; }
-
 /*
- * THE REST OF WHAT <MTLTexture>, <MTLTextureSPI>, <MTLResource> AND <MTLResourceSPI>
- * REQUIRE: 27 methods with no answer anywhere in this chain before this section. The same
- * three kinds as everywhere else -- served, true by construction, or refused out loud.
+ * (gl1410) Texture views. A view is a second MTLTexture over the same rwa_texture: the
+ * compiler library has no call that makes one, so the C++ side is a HakiosMetalTexture that
+ * shares _texture (no allocation, no destroy) and records the level/slice/format shape of
+ * the view. ANGLE makes these for mip/level/slice views, sRGB linear views and stencil views;
+ * returning nil made WebGL's render targets and texture uploads hold a nil MTLTexture.
  *
- * The two view calls are the only ones here that hand nothing back, and they say so: a view
- * is a second texture over the first one's memory, and rwa has no call that makes one. A
- * view that aliased nothing would be found much later, by a picture that did not change.
+ * The base level/slice is folded into absolute offsets for -replaceRegion: and -getBytes:.
+ * Shaders and render passes still see the whole root rwa_texture (air_metal.h's bindings
+ * carry no level/slice), so a sub-level view used directly as a render target or sampler is
+ * an approximation for now; the log below says which views are actually asked for.
  */
+- (id)hakiosNewViewWithPixelFormat:(NSUInteger)format
+			textureType:(NSUInteger)type
+			     levels:(NSRange)levels
+			     slices:(NSRange)slices
+			    swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	const NSUInteger parentLevels = _shape.mip_levels ? _shape.mip_levels : 1;
+	const NSUInteger parentSlices = rw_texture_slice_count(&_shape);
+	struct rwa_texture_shape shape = _shape;
+	NSUInteger width, height, depth, layers;
+	HakiosMetalTexture *view;
+
+	if (type > 9 /* MTLTextureTypeTextureBuffer */) {
+		rw_print("texture view refused: texture type %lu is not a Metal texture type\n",
+			 (unsigned long)type);
+		return nil;
+	}
+	if (type == 9) {
+		rw_print("texture view refused: MTLTextureTypeTextureBuffer is not served\n");
+		return nil;
+	}
+	if (levels.length == 0 || levels.location > parentLevels ||
+	    levels.length > parentLevels - levels.location) {
+		rw_print("texture view refused: levels %lu+%lu outside the parent's %lu\n",
+			 (unsigned long)levels.location, (unsigned long)levels.length,
+			 (unsigned long)parentLevels);
+		return nil;
+	}
+	if (slices.length == 0 || slices.location > parentSlices ||
+	    slices.length > parentSlices - slices.location) {
+		rw_print("texture view refused: slices %lu+%lu outside the parent's %lu (type %lu)\n",
+			 (unsigned long)slices.location, (unsigned long)slices.length,
+			 (unsigned long)parentSlices, (unsigned long)_shape.type);
+		return nil;
+	}
+
+	width = _shape.width >> levels.location;
+	height = _shape.height >> levels.location;
+	if (width == 0)
+		width = 1;
+	if (height == 0)
+		height = 1;
+	depth = _shape.depth ? _shape.depth : 1;
+	if (type == 7) {               /* MTLTextureType3D */
+		depth >>= levels.location;
+		if (depth == 0)
+			depth = 1;
+	} else if (type == 2 || type == 3 || type == 4 || type == 8) {
+		depth = 1;             /* 2D, 2DArray, 2DMultisample, 2DMultisampleArray */
+	}
+	if (type == 1 || type == 3 || type == 8)       /* 1DArray, 2DArray, 2DMultisampleArray */
+		layers = slices.length;
+	else if (type == 6)                            /* MTLTextureTypeCubeArray */
+		layers = (slices.length + 5) / 6;
+	else
+		layers = 1;
+	if (layers == 0)
+		layers = 1;
+
+	shape.pixel_format = (unsigned)format;
+	shape.type = (unsigned)type;
+	shape.width = (unsigned)width;
+	shape.height = (unsigned)height;
+	shape.depth = (unsigned)depth;
+	shape.array_length = (unsigned)layers;
+	shape.mip_levels = (unsigned)levels.length;
+	shape.sample_count = _shape.sample_count ? _shape.sample_count : 1;
+	shape.usage = _shape.usage;
+
+	view = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner
+							 parent:self
+							  shape:&shape
+							  level:(NSUInteger)levels.location
+							  slice:(NSUInteger)slices.location
+							swizzle:swizzle];
+	if (view == nil)
+		return nil;
+
+	if (rw_texture_view_logs < 64) {
+		rw_texture_view_logs++;
+		rw_print("texture view: parent %lux%lu fmt %lu type %lu mips %lu slices %lu -> "
+			 "%lux%lu fmt %lu type %lu mips %lu layers %lu "
+			 "(levels %lu+%lu slices %lu+%lu, abs level %lu slice %lu)%s\n",
+			 (unsigned long)_shape.width, (unsigned long)_shape.height,
+			 (unsigned long)_shape.pixel_format, (unsigned long)_shape.type,
+			 (unsigned long)parentLevels, (unsigned long)parentSlices,
+			 (unsigned long)width, (unsigned long)height, (unsigned long)format,
+			 (unsigned long)type, (unsigned long)levels.length,
+			 (unsigned long)layers, (unsigned long)levels.location,
+			 (unsigned long)levels.length, (unsigned long)slices.location,
+			 (unsigned long)slices.length, (unsigned long)view->_viewLevel,
+			 (unsigned long)view->_viewSlice,
+			 format != _shape.pixel_format ? " (format differs from parent)" : "");
+	}
+	return view;
+}
+
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format
+{
+	NSRange levels = NSMakeRange(0, _shape.mip_levels ? _shape.mip_levels : 1);
+	NSRange slices = NSMakeRange(0, rw_texture_slice_count(&_shape));
+
+	return [self hakiosNewViewWithPixelFormat:format
+				      textureType:_shape.type
+					   levels:levels
+					   slices:slices
+					  swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+										 MTLTextureSwizzleGreen,
+										 MTLTextureSwizzleBlue,
+										 MTLTextureSwizzleAlpha)];
+}
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
 			     slices:(NSRange)slices
 {
-	(void)format; (void)type; (void)levels; (void)slices;
-	RW_ONCE("a texture view is not implemented (the compiler library has no "
-		"call that makes a second texture over the same memory); nil\n");
-	return nil;
+	return [self hakiosNewViewWithPixelFormat:format
+				      textureType:type
+					   levels:levels
+					   slices:slices
+					  swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+										 MTLTextureSwizzleGreen,
+										 MTLTextureSwizzleBlue,
+										 MTLTextureSwizzleAlpha)];
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
@@ -7188,9 +7382,11 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	(void)swizzle;
-	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
-					    slices:slices];
+	return [self hakiosNewViewWithPixelFormat:format
+				      textureType:type
+					   levels:levels
+					   slices:slices
+					  swizzle:swizzle];
 }
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
@@ -7206,8 +7402,7 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
 - (MTLTextureSwizzleChannels)swizzle
 {
-	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
-					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+	return _viewSwizzle;
 }
 - (unsigned int)swizzleKey { return 0; }   /* the key of "nothing is swizzled" */
 /* Nothing here is a view, so every texture is its own root, and nil is what Apple's own
