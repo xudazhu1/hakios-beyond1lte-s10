@@ -571,7 +571,11 @@ rw_print(const char *fmt, ...)
  * only: removed once the crash is fixed.
  */
 #if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-#define RW_CRASH_IMAGES 384
+/* (gl1413) 384 was too small: the GPU process loads more than that (the shared cache
+ * alone has ~2700 images, plus every framework it pulls in), and the loop below dropped
+ * everything past the 384th image -- the injected libhakiosmetal.dylib and the dlopened
+ * libhakiosair.dylib among them -- so their frames printed as bare addresses. */
+#define RW_CRASH_IMAGES 8192
 #define RW_CRASH_SIGS 4
 struct rw_crash_image {
 	uintptr_t start, end;
@@ -587,6 +591,10 @@ static int rw_crash_installed;
 static volatile sig_atomic_t rw_crash_busy;
 static char rw_crash_prog[64];
 static int rw_crash_pid;
+/* (gl1413) proc_regionfilename(): maps an address back to the file it was mapped from,
+ * even when the image is not in the table above (loaded after this snapshot) or is an
+ * anonymous mapping. Looked up with dlsym so no new link dependency. */
+static int (*rw_crash_regionfilename)(int, uint64_t, void *, uint32_t);
 
 static void
 rw_crash_put(char *b, size_t *n, size_t cap, const char *s)
@@ -620,6 +628,8 @@ rw_crash_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
 {
 	int i;
 
+	int matched = 0;
+
 	rw_crash_put(b, n, cap, label);
 	rw_crash_hex(b, n, cap, (uint64_t)a);
 	for (i = 0; i < rw_crash_image_count; i++) {
@@ -629,7 +639,28 @@ rw_crash_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
 			rw_crash_put(b, n, cap, "@");
 			rw_crash_put(b, n, cap, rw_crash_images[i].name != NULL ?
 						      rw_crash_images[i].name : "?");
+			matched = 1;
 			break;
+		}
+	}
+	/* (gl1413) Not in the table: ask the kernel which file the page belongs to (or
+	 * say it is anonymous).  proc_regionfilename is the libproc wrapper around
+	 * proc_pidinfo; it only fills the caller's buffer, no allocation. */
+	if (!matched) {
+		rw_crash_put(b, n, cap, " ?");
+		if (rw_crash_regionfilename != NULL) {
+			char path[256];
+			int r = rw_crash_regionfilename(rw_crash_pid, (uint64_t)a,
+							path, (uint32_t)sizeof(path));
+			if (r > 0) {
+				path[sizeof(path) - 1] = '\0';
+				rw_crash_put(b, n, cap, "@");
+				rw_crash_put(b, n, cap, path);
+			} else {
+				rw_crash_put(b, n, cap, "anon");
+			}
+		} else {
+			rw_crash_put(b, n, cap, "norproc");
 		}
 	}
 }
@@ -722,6 +753,7 @@ static void
 rw_crash_install(void)
 {
 	uint32_t count, i;
+	size_t n;
 
 	if (rw_crash_installed)
 		return;
@@ -734,6 +766,7 @@ rw_crash_install(void)
 		rw_crash_fd = 2;
 
 	rw_crash_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
+	*(void **)&rw_crash_regionfilename = dlsym(RTLD_DEFAULT, "proc_regionfilename");
 	count = _dyld_image_count();
 	for (i = 0; i < count && rw_crash_image_count < RW_CRASH_IMAGES; i++) {
 		const struct mach_header_64 *h =
@@ -770,6 +803,49 @@ rw_crash_install(void)
 		rw_crash_images[rw_crash_image_count].end = (uintptr_t)h + (uintptr_t)text_size;
 		rw_crash_images[rw_crash_image_count].name = _dyld_get_image_name((uint32_t)i);
 		rw_crash_image_count++;
+	}
+	/* (gl1413) For the WebKit GPU process, list the image table once here: total dyld
+	 * images vs recorded, and every mapped image below the shared-cache region (main
+	 * executable, injected dylibs, dlopened libraries such as libhakiosmetal /
+	 * libhakiosair) with its address range and path. Tells us at a glance which module
+	 * a bare crash address belongs to and whether any image was still truncated. */
+	if (strstr(rw_crash_prog, "WebKit") != NULL) {
+		char line[640];
+
+		n = 0;
+		rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
+		rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
+		rw_crash_put(line, &n, sizeof(line), " ");
+		rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
+		rw_crash_put(line, &n, sizeof(line), "]: crash table dyld=");
+		rw_crash_hex(line, &n, sizeof(line), (uint64_t)count);
+		rw_crash_put(line, &n, sizeof(line), " recorded=");
+		rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_image_count);
+		rw_crash_put(line, &n, sizeof(line), " rproc=");
+		rw_crash_put(line, &n, sizeof(line), rw_crash_regionfilename != NULL ? "yes" : "no");
+		rw_crash_put(line, &n, sizeof(line), "\n");
+		rw_crash_line(line, n);
+		for (i = 0; i < (uint32_t)rw_crash_image_count; i++) {
+			const char *nm = rw_crash_images[i].name;
+			uintptr_t s = rw_crash_images[i].start;
+
+			if (s >= 0x180000000ull &&
+			    (nm == NULL || (!strstr(nm, "hakios") && !strstr(nm, "OSMesa"))))
+				continue;
+			n = 0;
+			rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
+			rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
+			rw_crash_put(line, &n, sizeof(line), " ");
+			rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
+			rw_crash_put(line, &n, sizeof(line), "]: crash img ");
+			rw_crash_hex(line, &n, sizeof(line), (uint64_t)s);
+			rw_crash_put(line, &n, sizeof(line), "-");
+			rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_images[i].end);
+			rw_crash_put(line, &n, sizeof(line), " ");
+			rw_crash_put(line, &n, sizeof(line), nm != NULL ? nm : "?");
+			rw_crash_put(line, &n, sizeof(line), "\n");
+			rw_crash_line(line, n);
+		}
 	}
 	{
 		static char altstack[64 * 1024] __attribute__((aligned(16)));
