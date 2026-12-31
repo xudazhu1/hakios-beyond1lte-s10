@@ -37,9 +37,10 @@ static OSStatus (*VTRegisterVideoEncoderWithInfo_)(uint32_t codec, CFDictionaryR
     OSStatus (*create)(uint32_t, CFAllocatorRef, void **));
 static OSStatus (*CMDerivedObjectCreate_)(CFAllocatorRef allocator, const void *vtable, CFTypeID classID, void **out);
 static void *(*CMBaseObjectGetDerivedStorage_)(void *object);
-static const CFStringRef *kVTVideoEncoderList_EncoderID_;
-static const CFStringRef *kVTVideoEncoderList_EncoderName_;
-static const CFStringRef *kVTVideoEncoderList_IsHardwareAccelerated_;
+static const CFStringRef *kVTVideoEncoder_EncoderNameKey_;
+static const CFStringRef *kVTVideoEncoder_CodecNameKey_;
+static const CFStringRef *kVTVideoEncoder_IsHardwareAccelerated_;
+static const CFStringRef *kVTVideoEncoder_Rating_;
 
 #define ERR_COULD_NOT_FIND (-12908)     /* kVTCouldNotFindVideoEncoderErr */
 #define ERR_FAILED         (-12902)     /* kVTParameterErr / generic encode error */
@@ -467,10 +468,106 @@ static OSStatus
 copy_supported(void *encoder, CFDictionaryRef *out)
 {
 	(void)encoder;
-	if (out != NULL) {
-		*out = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-		    &kCFTypeDictionaryValueCallBacks);
+	if (out == NULL) {
+		return noErr;
 	}
+	/* diag_start_xudaz */
+	static int cs_cnt;
+	if (__atomic_add_fetch(&cs_cnt, 1, __ATOMIC_RELAXED) <= 4) {
+		elog("copy_supported called #%d", cs_cnt);
+	}
+	/* diag_end_xudaz */
+
+	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (dict == NULL) {
+		return kVTAllocationFailedErr;
+	}
+
+	const void *rw_keys[1] = { kVTPropertyReadWriteStatusKey };
+	const void *rw_vals[1] = { kVTPropertyReadWriteStatus_ReadWrite };
+	CFDictionaryRef rw_desc = CFDictionaryCreate(kCFAllocatorDefault, rw_keys, rw_vals, 1,
+	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+	/* ProfileLevel supported value list */
+	const void *profiles[] = {
+		kVTProfileLevel_H264_Baseline_AutoLevel,
+		kVTProfileLevel_H264_Baseline_3_0,
+		kVTProfileLevel_H264_Baseline_3_1,
+		kVTProfileLevel_H264_Baseline_3_2,
+		kVTProfileLevel_H264_Baseline_4_0,
+		kVTProfileLevel_H264_Baseline_4_1,
+		kVTProfileLevel_H264_Baseline_4_2,
+		kVTProfileLevel_H264_Baseline_5_0,
+		kVTProfileLevel_H264_Baseline_5_1,
+		kVTProfileLevel_H264_Baseline_5_2,
+		kVTProfileLevel_H264_Main_AutoLevel,
+		kVTProfileLevel_H264_Main_3_0,
+		kVTProfileLevel_H264_Main_3_1,
+		kVTProfileLevel_H264_Main_3_2,
+		kVTProfileLevel_H264_Main_4_0,
+		kVTProfileLevel_H264_Main_4_1,
+		kVTProfileLevel_H264_Main_4_2,
+		kVTProfileLevel_H264_Main_5_0,
+		kVTProfileLevel_H264_Main_5_1,
+		kVTProfileLevel_H264_Main_5_2,
+		kVTProfileLevel_H264_High_AutoLevel,
+		kVTProfileLevel_H264_High_3_0,
+		kVTProfileLevel_H264_High_3_1,
+		kVTProfileLevel_H264_High_3_2,
+		kVTProfileLevel_H264_High_4_0,
+		kVTProfileLevel_H264_High_4_1,
+		kVTProfileLevel_H264_High_4_2,
+		kVTProfileLevel_H264_High_5_0,
+		kVTProfileLevel_H264_High_5_1,
+		kVTProfileLevel_H264_High_5_2,
+	};
+	CFArrayRef prof_arr = CFArrayCreate(kCFAllocatorDefault, profiles,
+	    (CFIndex)(sizeof(profiles) / sizeof(profiles[0])), &kCFTypeArrayCallBacks);
+	if (prof_arr != NULL) {
+		const void *pk[2] = { kVTPropertyReadWriteStatusKey, kVTPropertySupportedValueListKey };
+		const void *pv[2] = { kVTPropertyReadWriteStatus_ReadWrite, prof_arr };
+		CFDictionaryRef pdesc = CFDictionaryCreate(kCFAllocatorDefault, pk, pv, 2,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (pdesc != NULL) {
+			CFDictionarySetValue(dict, kVTCompressionPropertyKey_ProfileLevel, pdesc);
+			CFRelease(pdesc);
+		}
+		CFRelease(prof_arr);
+	}
+
+	const CFStringRef std_keys[] = {
+		kVTCompressionPropertyKey_AverageBitRate,
+		kVTCompressionPropertyKey_DataRateLimits,
+		kVTCompressionPropertyKey_ExpectedFrameRate,
+		kVTCompressionPropertyKey_MaxKeyFrameInterval,
+		kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+		kVTCompressionPropertyKey_AllowFrameReordering,
+		kVTCompressionPropertyKey_RealTime,
+		kVTCompressionPropertyKey_H264EntropyMode,
+		kVTCompressionPropertyKey_Quality,
+		kVTCompressionPropertyKey_AllowTemporalCompression,
+		kVTCompressionPropertyKey_MaxFrameDelayCount,
+		kVTCompressionPropertyKey_MoreFramesBeforeStart,
+		kVTCompressionPropertyKey_MoreFramesAfterEnd,
+		kVTCompressionPropertyKey_ColorPrimaries,
+		kVTCompressionPropertyKey_TransferFunction,
+		kVTCompressionPropertyKey_YCbCrMatrix,
+		kVTCompressionPropertyKey_PixelTransferProperties,
+		kVTCompressionPropertyKey_CleanAperture,
+		kVTCompressionPropertyKey_PixelAspectRatio,
+		kVTCompressionPropertyKey_BaseLayerFrameRate,
+		kVTCompressionPropertyKey_BaseLayerBitRateFraction,
+		CFSTR("UsingHardwareAcceleratedVideoEncoder"),
+	};
+	if (rw_desc != NULL) {
+		for (size_t i = 0; i < sizeof(std_keys) / sizeof(std_keys[0]); i++) {
+			CFDictionarySetValue(dict, std_keys[i], rw_desc);
+		}
+		CFRelease(rw_desc);
+	}
+
+	*out = dict;
 	return noErr;
 }
 
@@ -483,6 +580,12 @@ set_property(void *object, CFStringRef key, CFTypeRef value)
 	if (key == NULL || value == NULL || !CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) {
 		return noErr;
 	}
+	/* diag_start_xudaz */
+	static int sp_cnt;
+	if (__atomic_add_fetch(&sp_cnt, 1, __ATOMIC_RELAXED) <= 16) {
+		elog("set_property #%d key=%s", sp_cnt, kbuf);
+	}
+	/* diag_end_xudaz */
 	if (strcmp(kbuf, "AverageBitRate") == 0 && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		int64_t v = 0;
 		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &v) && v > 0) {
@@ -516,10 +619,27 @@ set_property(void *object, CFStringRef key, CFTypeRef value)
 static OSStatus
 copy_property(void *object, CFStringRef key, CFAllocatorRef allocator, void *valueOut)
 {
-	(void)object;
-	(void)key;
+	struct mfc_encoder *e = CMBaseObjectGetDerivedStorage_(object);
+	char kbuf[64];
 	(void)allocator;
-	(void)valueOut;
+
+	if (key == NULL || valueOut == NULL || !CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) {
+		return kVTPropertyNotSupportedErr;
+	}
+	if (strcmp(kbuf, "UsingHardwareAcceleratedVideoEncoder") == 0) {
+		*(CFTypeRef *)valueOut = CFRetain(kCFBooleanTrue);
+		return noErr;
+	}
+	if (strcmp(kbuf, "AllowFrameReordering") == 0) {
+		*(CFTypeRef *)valueOut = CFRetain(kCFBooleanFalse);
+		return noErr;
+	}
+	if (strcmp(kbuf, "ProfileLevel") == 0) {
+		CFStringRef p = e->profile == 0 ? kVTProfileLevel_H264_Baseline_AutoLevel :
+		    (e->profile == 1 ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
+		*(CFTypeRef *)valueOut = CFRetain(p);
+		return noErr;
+	}
 	return kVTPropertyNotSupportedErr;
 }
 
@@ -589,6 +709,9 @@ create_instance(uint32_t codec, CFAllocatorRef allocator, void **out)
 	void *object = NULL;
 	OSStatus st;
 
+	/* diag_start_xudaz */
+	elog("create_instance codec=0x%08x", (unsigned)codec);
+	/* diag_end_xudaz */
 	if (codec != 'avc1') {
 		return ERR_COULD_NOT_FIND;
 	}
@@ -601,6 +724,9 @@ create_instance(uint32_t codec, CFAllocatorRef allocator, void **out)
 	}
 	st = CMDerivedObjectCreate_(allocator, &vtable, VTVideoEncoderGetClassID_(), &object);
 	if (st != noErr) {
+		/* diag_start_xudaz */
+		elog("CMDerivedObjectCreate failed st=%d", (int)st);
+		/* diag_end_xudaz */
 		close(fd);
 		return st;
 	}
@@ -626,23 +752,36 @@ hakios_mfc_encoder_register(void)
 	if (!LOOK(vt, VTVideoEncoderGetClassID) || !LOOK(vt, VTVideoEncoderGetCMBaseObject) ||
 	    !LOOK(vt, VTEncoderSessionSetPixelBufferAttributes) || !LOOK(vt, VTEncoderSessionEmitEncodedFrame) ||
 	    !LOOK(vt, VTRegisterVideoEncoderWithInfo) || !LOOK(cm, CMDerivedObjectCreate) ||
-	    !LOOK(cm, CMBaseObjectGetDerivedStorage) || !LOOK(vt, kVTVideoEncoderList_EncoderID) ||
-	    !LOOK(vt, kVTVideoEncoderList_EncoderName) || !LOOK(vt, kVTVideoEncoderList_IsHardwareAccelerated)) {
+	    !LOOK(cm, CMBaseObjectGetDerivedStorage) || !LOOK(vt, kVTVideoEncoder_EncoderNameKey) ||
+	    !LOOK(vt, kVTVideoEncoder_CodecNameKey) || !LOOK(vt, kVTVideoEncoder_IsHardwareAccelerated) ||
+	    !LOOK(vt, kVTVideoEncoder_Rating)) {
+		/* diag_start_xudaz */
+		elog("missing VT symbols");
+		/* diag_end_xudaz */
 		return;
 	}
 #undef LOOK
-	const void *keys[3] = {
-		*kVTVideoEncoderList_EncoderID_,
-		*kVTVideoEncoderList_EncoderName_,
-		*kVTVideoEncoderList_IsHardwareAccelerated_,
+	int32_t rating_val = 100;
+	CFNumberRef rating_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating_val);
+	const void *keys[5] = {
+		CFSTR("CMClassImplementationID"),
+		*kVTVideoEncoder_EncoderNameKey_,
+		*kVTVideoEncoder_CodecNameKey_,
+		*kVTVideoEncoder_IsHardwareAccelerated_,
+		*kVTVideoEncoder_Rating_,
 	};
-	const void *vals[3] = {
+	const void *vals[5] = {
 		CFSTR("com.apple.videotoolbox.videoencoder.avc.hakios.mfc"),
 		CFSTR("H.264 (Exynos MFC)"),
+		CFSTR("H.264"),
 		kCFBooleanTrue,
+		rating_num,
 	};
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, vals, 3, &kCFTypeDictionaryKeyCallBacks,
+	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, vals, 5, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
+	if (rating_num != NULL) {
+		CFRelease(rating_num);
+	}
 	if (info == NULL) {
 		return;
 	}
