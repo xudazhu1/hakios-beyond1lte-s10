@@ -1303,6 +1303,177 @@ diag_sink_conduit_create(const void *alloc, const void *ctx, const void *opts, v
 	return r;
 }
 
+/* gl1429: the sessionStart async block (MediaToolbox 0x19547bfb4) calls the
+ * source / processor / sink objects through their CMBaseObject interface vtable
+ * ([get_if(obj)+0x10] = vtable, slots +0x8 / +0x18 / +0x40). Patch those slots
+ * once the session exists so each start call and its returned status show up. */
+static uint64_t (*real_src_vt8)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_src_vt18)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_proc_vt8)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_proc_vt18)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_sink_vt8)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_sink_vt40)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static void
+vd_log_vt_ret(const char *name, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t r)
+{
+	vd_diag_log("%s obj=%p a1=%p a2=%p -> %d (%#x)", name, (void *)a0, (void *)a1, (void *)a2,
+	    (int32_t)(uint32_t)r, (uint32_t)r);
+}
+
+static uint64_t
+diag_src_vt8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_src_vt8 != NULL ? real_src_vt8(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("source.vt8", a0, a1, a2, r);
+	return r;
+}
+
+static uint64_t
+diag_src_vt18(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_src_vt18 != NULL ? real_src_vt18(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("source.vt18", a0, a1, a2, r);
+	return r;
+}
+
+static uint64_t
+diag_proc_vt8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_proc_vt8 != NULL ? real_proc_vt8(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("processor.vt8", a0, a1, a2, r);
+	return r;
+}
+
+static uint64_t
+diag_proc_vt18(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_proc_vt18 != NULL ? real_proc_vt18(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("processor.vt18", a0, a1, a2, r);
+	return r;
+}
+
+static uint64_t
+diag_sink_vt8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_sink_vt8 != NULL ? real_sink_vt8(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("sink.vt8", a0, a1, a2, r);
+	return r;
+}
+
+static uint64_t
+diag_sink_vt40(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_sink_vt40 != NULL ? real_sink_vt40(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_log_vt_ret("sink.vt40", a0, a1, a2, r);
+	return r;
+}
+
+static void *
+vd_patch_method(const char *name, uintptr_t va, const void *repl)
+{
+	static uintptr_t done_va[32];
+	static void *done_tr[32];
+	static int done_count;
+	int i;
+
+	for (i = 0; i < done_count; i++) {
+		if (done_va[i] == va) {
+			vd_diag_log("vtable %s @ %p already patched (tramp=%p)", name, (void *)va, done_tr[i]);
+			return done_tr[i];
+		}
+	}
+	void *tr = vd_patch_head(va, repl, name);
+
+	if (tr != NULL && done_count < 32) {
+		done_va[done_count] = va;
+		done_tr[done_count] = tr;
+		done_count++;
+	}
+	return tr;
+}
+
+static void
+vd_hook_slot(const char *objname, uintptr_t obj, uintptr_t slot, const char *slotname, const void *repl,
+    void **real_out)
+{
+	typedef uint64_t (*get_if_fn)(uint64_t);
+	get_if_fn get_if = (get_if_fn)(0x19b6fe0a4UL + slide);
+	uint64_t iface, vt, method;
+	void *tr;
+
+	if (obj == 0) {
+		vd_diag_log("%s slot+%#lx: obj NULL", objname, (unsigned long)slot);
+		return;
+	}
+	iface = get_if(obj);
+	vd_diag_log("%s obj=%p iface=%p", objname, (void *)obj, (void *)iface);
+	if (iface == 0) {
+		return;
+	}
+	vt = *(volatile uint64_t *)(iface + 0x10);
+	vd_diag_log("%s vt=%p", objname, (void *)vt);
+	if (vt == 0) {
+		return;
+	}
+	method = *(volatile uint64_t *)(vt + slot);
+	vd_diag_log("%s slot+%#lx method=%p", objname, (unsigned long)slot, (void *)method);
+	if (method < 0x100000000ULL || (method & 3) != 0) {
+		vd_diag_log("%s slot+%#lx method %p not usable, skip", objname, (unsigned long)slot, (void *)method);
+		return;
+	}
+	tr = vd_patch_method(slotname, (uintptr_t)method, repl);
+	if (tr != NULL) {
+		*real_out = tr;
+	}
+}
+
+static void
+vd_hook_session_vtables(uintptr_t session)
+{
+	typedef uint64_t (*get_int_fn)(uint64_t);
+	get_int_fn get_int = (get_int_fn)(0x19b6fe08cUL + slide);
+	uint64_t internal, source, processor, sink;
+
+	if (session == 0) {
+		return;
+	}
+	internal = get_int(session);
+	if (internal == 0) {
+		vd_diag_log("session %p internal NULL", (void *)session);
+		return;
+	}
+	source = *(volatile uint64_t *)(internal + 0x28);
+	processor = *(volatile uint64_t *)(internal + 0x30);
+	sink = *(volatile uint64_t *)(internal + 0x38);
+	vd_diag_log("session=%p internal=%p source=%p processor=%p sink=%p", (void *)session, (void *)internal,
+	    (void *)source, (void *)processor, (void *)sink);
+	if (source != 0) {
+		vd_hook_slot("source", (uintptr_t)source, 0x8, "source.vt8", (const void *)diag_src_vt8,
+		    (void **)&real_src_vt8);
+		vd_hook_slot("source", (uintptr_t)source, 0x18, "source.vt18", (const void *)diag_src_vt18,
+		    (void **)&real_src_vt18);
+	}
+	if (processor != 0) {
+		vd_hook_slot("processor", (uintptr_t)processor, 0x8, "processor.vt8", (const void *)diag_proc_vt8,
+		    (void **)&real_proc_vt8);
+		vd_hook_slot("processor", (uintptr_t)processor, 0x18, "processor.vt18",
+		    (const void *)diag_proc_vt18, (void **)&real_proc_vt18);
+	}
+	if (sink != 0) {
+		vd_hook_slot("sink", (uintptr_t)sink, 0x8, "sink.vt8", (const void *)diag_sink_vt8,
+		    (void **)&real_sink_vt8);
+		vd_hook_slot("sink", (uintptr_t)sink, 0x40, "sink.vt40", (const void *)diag_sink_vt40,
+		    (void **)&real_sink_vt40);
+	}
+}
+
 static uint32_t
 diag_session_create_components(const void *alloc, const void *source, const void *processor,
     const void *sink, const void *opts, void **out)
@@ -1315,6 +1486,9 @@ diag_session_create_components(const void *alloc, const void *source, const void
 	r = real_create_comp != NULL ? real_create_comp(alloc, source, processor, sink, opts, out) : 0xdeadbeefu;
 	vd_diag_log("SessionCreateWithComponents return %d (%#x) out=%p session=%p", (int32_t)r, r, (void *)out,
 	    out != NULL ? *out : NULL);
+	if (r == 0 && out != NULL && *out != NULL) {
+		vd_hook_session_vtables((uintptr_t)*out);
+	}
 	return r;
 }
 
@@ -1371,8 +1545,8 @@ vd_diag_patch(void)
 	vd_diag_patch_functions(server_start);
 	handler = server_start + (handler_va - server_start_va);
 	cfg = server_start + (cfg_va - server_start_va);
-	vd_diag_log("server_start=%p handler=%p cfg=%p low=%#lx", (void *)server_start, (void *)handler,
-	    (void *)cfg, (unsigned long)(server_start & 0xffful));
+	vd_diag_log("slide=%#lx server_start=%p handler=%p cfg=%p low=%#lx", (unsigned long)slide,
+	    (void *)server_start, (void *)handler, (void *)cfg, (unsigned long)(server_start & 0xffful));
 	for (i = 0; i < 5; i++) {
 		words[i] = *(volatile uint64_t *)(cfg + (uintptr_t)i * 8);
 		vd_diag_log("cfg[%d]=%#llx", i, (unsigned long long)words[i]);
