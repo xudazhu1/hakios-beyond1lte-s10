@@ -80,7 +80,7 @@
  * `device` one the GPU cannot fetch from is refused by name, because the shader may write
  * it and a copy would lose the writes.
  *
- * What is NOT here, and is not pretended: heaps, blit encoders, events, multisample
+ * What is NOT here, and is not pretended: heaps, blit encoders, multisample
  * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
  *
  * Every line this file writes carries the PROCESS it was written by
@@ -2320,6 +2320,161 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	       __builtin_offsetof(struct MTLTargetDeviceArch, name) == 0x10,
 	       "Metal reads the name at +0x10 (0x181a3ca3c) and the version at +0x8");
 
+/* (gl1420) MTLEvent and MTLSharedEvent: a 64-bit value that command buffers signal when
+ * they complete and wait for before they run, and that the processor may read, set and
+ * listen to (a shared event). WebKit's ANGLE Metal backend tracks its swapchain frames
+ * with an MTLSharedEvent (signal on completion, wait before reusing a frame); with the
+ * event methods empty the signal never arrived and every frame after the third waited
+ * out the 5 s timeout of -waitUntilSignaledValue:timeoutMS:. One class serves both:
+ * an MTLEvent is a shared event no one shares. A handle for another process is not
+ * served (the value lives in this process alone). */
+@interface HakiosMetalEvent : NSObject <MTLSharedEvent> {
+	id<MTLDevice> _device;
+	NSString *_label;
+	uint64_t _value;                     /* under _lock */
+	NSCondition *_lock;
+	NSMutableArray *_listeners;          /* { value, listener, block }, under _lock */
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (void)hakiosSignal:(uint64_t)value;
+- (BOOL)hakiosReached:(uint64_t)value;
+- (void)hakiosWaitFor:(uint64_t)value;
+@end
+
+@implementation HakiosMetalEvent
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+	self = [super init];
+	if (self != nil) {
+		_device = [device retain];
+		_lock = [[NSCondition alloc] init];
+		_listeners = [[NSMutableArray alloc] init];
+	}
+	return self;
+}
+- (void)dealloc
+{
+	[_listeners release];
+	[_lock release];
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label
+{
+	[label retain];
+	[_label release];
+	_label = label;
+}
+- (uint64_t)signaledValue
+{
+	uint64_t v;
+
+	[_lock lock];
+	v = _value;
+	[_lock unlock];
+	return v;
+}
+- (void)setSignaledValue:(uint64_t)value { [self hakiosSignal:value]; }
+
+/* the value set (a completing command buffer's signal, or the processor's), the waiters
+ * woken, and every listener whose value it reaches called on its own dispatch queue, once */
+- (void)hakiosSignal:(uint64_t)value
+{
+	@autoreleasepool {
+		NSMutableArray *due = [NSMutableArray array];
+		NSArray *snapshot;
+
+		[_lock lock];
+		_value = value;
+		snapshot = [[_listeners copy] autorelease];
+		for (NSArray *l in snapshot) {
+			if ([[l objectAtIndex:0] unsignedLongLongValue] <= value) {
+				[due addObject:l];
+				[_listeners removeObject:l];
+			}
+		}
+		[_lock broadcast];
+		[_lock unlock];
+		for (NSArray *l in due) {
+			MTLSharedEventListener *listener = [l objectAtIndex:1];
+			MTLSharedEventNotificationBlock block = [l objectAtIndex:2];
+			dispatch_queue_t q = [listener respondsToSelector:@selector(dispatchQueue)] ? [listener dispatchQueue] : nil;
+
+			[self retain];
+			dispatch_async(q != nil ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				@autoreleasepool {
+					block((id<MTLSharedEvent>)self, value);
+					[self release];
+				}
+			});
+		}
+	}
+}
+- (BOOL)hakiosReached:(uint64_t)value
+{
+	return [self signaledValue] >= value;
+}
+- (void)hakiosWaitFor:(uint64_t)value
+{
+	[_lock lock];
+	while (_value < value) {
+		[_lock wait];
+	}
+	[_lock unlock];
+}
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+	@autoreleasepool {
+		BOOL now;
+
+		if (block == nil) {
+			return;
+		}
+		[_lock lock];
+		now = _value >= value;
+		if (!now) {
+			[_listeners addObject:@[ @(value), listener != nil ? (id)listener : (id)[NSNull null], [[block copy] autorelease] ]];
+		}
+		[_lock unlock];
+		if (now) {
+			dispatch_queue_t q = [listener respondsToSelector:@selector(dispatchQueue)] ? [listener dispatchQueue] : nil;
+			const uint64_t v = [self signaledValue];
+			MTLSharedEventNotificationBlock copied = [[block copy] autorelease];
+
+			[self retain];
+			dispatch_async(q != nil ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				@autoreleasepool {
+					copied((id<MTLSharedEvent>)self, v);
+					[self release];
+				}
+			});
+		}
+	}
+}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
+{
+	@autoreleasepool {
+		NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
+		BOOL reached;
+
+		[_lock lock];
+		while (_value < value && [_lock waitUntilDate:until]) {
+		}
+		reached = _value >= value;
+		[_lock unlock];
+		return reached;
+	}
+}
+- (id)newSharedEventHandle
+{
+	RW_ONCE("newSharedEventHandle: a handle for another process is not served (the value lives in this process alone); returning nil\n");
+	return nil;
+}
+@end
+
 @interface HakiosMetalDevice : _MTLDevice {
 	io_service_t _acceleratorService;   /* the IOAcceleratorES service Metal handed us */
 	io_connect_t _gpu;                  /* this port's own gpu client, or IO_OBJECT_NULL */
@@ -2460,6 +2615,7 @@ struct gem_close { uint32_t handle, pad; };
 - (id)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosDeliverScheduledOnly;
 - (void)hakiosDeliverCompletedOnly;
+- (void)hakiosSignalEvents;
 - (void)hakiosFinishWithOK:(BOOL)ok why:(const char *)why;
 - (void)hakiosFenceDoneWithOK:(BOOL)ok why:(const char *)why;
 @end
@@ -6200,6 +6356,16 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
  * API's own failure value, so a caller finds out by the rule Metal already has, rather than
  * by a selector that does not exist. */
 - (id)newFence                                      { return nil; }
+/* (gl1420) MTLEvent / MTLSharedEvent: WebKit's ANGLE Metal backend tracks its swapchain
+ * frames with a shared event (signal on completion, wait before a frame is reused). */
+- (id)newEvent
+{
+	return [[HakiosMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
+}
+- (id)newSharedEvent
+{
+	return [[HakiosMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
+}
 /*
  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
@@ -8508,6 +8674,9 @@ enum {
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_presented;                /* addPresentedHandler:, delivered after the fence */
 	NSMutableArray *_presentedDrawables;       /* presentDrawable:, presented after the fence */
+	/* (gl1420) MTLEvent: { HakiosMetalEvent, value } pairs; signals applied at completion,
+	 * waits met before the work runs. */
+	NSMutableArray *_signals, *_waits;
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 	/* (hakios, async) the bytes setVertexBytes/setFragmentBytes/setBytes bind live here for
 	 * this command buffer alone, and go back to the device's arena pool once its fence is paid. */
@@ -8612,6 +8781,8 @@ enum {
 	[_completed release];
 	[_presented release];
 	[_presentedDrawables release];
+	[_signals release];
+	[_waits release];
 	[_queue release];
 	[super dealloc];
 }
@@ -8661,8 +8832,28 @@ enum {
 }
 - (id)resourceStateCommandEncoder { return nil; }
 - (id)accelerationStructureCommandEncoder { return nil; }
-- (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
-- (void)encodeWaitForEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value
+{
+	if (![event isKindOfClass:[HakiosMetalEvent class]]) {
+		RW_ONCE("refused: a signal of a %s, not an event of this device; ignored\n",
+		        event != nil ? class_getName(object_getClass(event)) : "nil");
+		return;
+	}
+	if (_signals == nil)
+		_signals = [[NSMutableArray alloc] init];
+	[_signals addObject:@[ event, @(value) ]];
+}
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value
+{
+	if (![event isKindOfClass:[HakiosMetalEvent class]]) {
+		RW_ONCE("refused: a wait for a %s, not an event of this device; ignored\n",
+		        event != nil ? class_getName(object_getClass(event)) : "nil");
+		return;
+	}
+	if (_waits == nil)
+		_waits = [[NSMutableArray alloc] init];
+	[_waits addObject:@[ event, @(value) ]];
+}
 
 - (id)computeCommandEncoderWithDispatchType:(NSUInteger)type
 {
@@ -8709,6 +8900,12 @@ enum {
 } while (0)
 
 	_status = RW_CB_COMMITTED;
+	/* (gl1420) MTLEvent: a wait holds this buffer back until the event reaches the value.
+	 * WebKit's ANGLE waits for an earlier frame's signal, which a synchronous commit has
+	 * already applied; a deferred (async) frame's completion thread signals independently. */
+	for (NSArray *w in _waits) {
+		[(HakiosMetalEvent *) [w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+	}
 	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (gl1316) a new commit: each of its Metal buffers is cleaned out to memory once, the first
 	 * time a draw of this commit reads it, instead of at every one of the fifty-odd panfrost job
@@ -10352,6 +10549,23 @@ done:
  * QuartzCore crashed in nextDrawable. Apple's driver presents from the command buffer's
  * completion thread for the same order. The array owns the only retain taken for a
  * presentDrawable:, and is released once after the presents. */
+/* (gl1420) Apply the values this buffer signals once its GPU work is done. The array is
+ * taken and cleared here, so the delivery paths that can run after each other
+ * (waitUntilCompleted, the async completion thread) signal a value exactly once. */
+- (void)hakiosSignalEvents
+{
+	NSArray *signals;
+
+	@synchronized (self) {
+		signals = _signals;
+		_signals = nil;
+	}
+	for (NSArray *sg in signals) {
+		[(HakiosMetalEvent *) [sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
+	}
+	[signals release];
+}
+
 - (void)hakiosPresentDrawables:(NSMutableArray *)drawables
 {
 	BOOL failed = _status == RW_CB_ERROR;
@@ -10421,6 +10635,7 @@ done:
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
 	[scheduled release];
+	[self hakiosSignalEvents];
 	for (id handler in completed) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
@@ -10486,6 +10701,7 @@ done:
 		[self waitUntilCompleted];
 	}
 	[self hakiosPresentDrawables:drawables];
+	[self hakiosSignalEvents];
 	for (id handler in completed) {
 		[self hakiosDeliver:(void (^)(id))handler];
 	}
