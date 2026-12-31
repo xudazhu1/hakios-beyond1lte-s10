@@ -1438,6 +1438,10 @@ static struct {
 					       struct rwa_render_info *, char *, size_t);
 	void (*render_destroy)(struct rwa_render *);
 	int (*render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+	/* (gl1419) clear-only render pass (load actions clear, no draw) */
+	int (*render_clear)(struct rwa_device *, struct rwa_texture *const *, unsigned,
+			    const float *, struct rwa_texture *, const float *,
+			    const unsigned *, char *, size_t);
 	/* (gl1305 diagnostic) library-side breakdown of rwa_render_draw; optional */
 	void (*draw_prof_take)(uint64_t *);
 	void (*device_flush)(struct rwa_device *);
@@ -1538,6 +1542,7 @@ mesa_available(void)
 	*(void **)&mesa.render_create_fc = dlsym(mesa.handle, "rwa_render_create_fc");
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
+	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
 	*(void **)&mesa.draw_prof_take = dlsym(mesa.handle, "rwa_draw_prof_take");
 	g_draw_prof_take = mesa.draw_prof_take;
 	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
@@ -2587,6 +2592,8 @@ struct gem_close { uint32_t handle, pad; };
 	/* (gl1263) an MSAA resolve recorded at endEncoding, run at commit in order AFTER the
 	 * pass's draws (it used to run immediately at encode time, before any draw had run) */
 	BOOL isResolve;
+	/* (gl1419) a clear-only pass (load actions clear, no draw), recorded at endEncoding */
+	BOOL isClearOnly;
 	unsigned blitOp;
 	id blitA, blitB;
 	NSUInteger blitSrcSlice, blitSrcLevel, blitDstSlice, blitDstLevel;
@@ -8816,6 +8823,12 @@ enum {
 	for (HakiosMetalWork *work in run) {
 		uint64_t gl_p_w0 = perf_now_ns();
 
+		if (work->isClearOnly) {
+			rw_trace("commit: clear-only work");
+			if (![self runClearWork:work])
+				goto done;
+			continue;
+		}
 		if (work->isResolve) {
 			[self runResolveWork:work];
 			PERF_RUN_WORK(PERF_WORK_RESOLVE,
@@ -9249,6 +9262,55 @@ done:
 	    gl_p_wk_ns, gl_p_wk_n, gl_p_slow_ns, gl_p_slow_kind, gl_p_slow_info);
 	rw_boot_signal_wallpaper_once();
 #undef PERF_RUN_WORK
+}
+
+/* (gl1419) Run one recorded clear-only render pass at commit. */
+- (BOOL)runClearWork:(HakiosMetalWork *)work
+{
+	char why[256] = { 0 };
+	struct rwa_texture *colors[8];
+	unsigned colorCount = work->colorCount < 8 ? work->colorCount : 8;
+	float clearColor[4];
+	float clearDepth = work->clearDepth;
+	unsigned clearStencil = work->clearStencil;
+	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
+	struct rwa_device *mdev = dev != nil ? [dev mesaDevice] : NULL;
+	int rc;
+
+	if (mesa.render_clear == NULL) {
+		RW_ONCE("this compiler library has no rwa_render_clear, so a clear-only "
+			"pass cannot be cleared\n");
+		return YES;
+	}
+	if (mdev == NULL) {
+		snprintf(why, sizeof(why), "a clear with no compiler device");
+		[self failWith:why];
+		return NO;
+	}
+	for (unsigned i = 0; i < colorCount; i++) {
+		id ct = work->color[i];
+
+		colors[i] = ct != nil ? [ct mesaTexture] : NULL;
+	}
+	for (unsigned j = 0; j < 4; j++)
+		clearColor[j] = work->clearColor[j];
+	rc = mesa.render_clear(mdev, colors, colorCount,
+			       work->clears ? clearColor : NULL,
+			       work->depth != nil ? [work->depth mesaTexture] : NULL,
+			       work->clearsDepth ? &clearDepth : NULL,
+			       work->clearsStencil ? &clearStencil : NULL,
+			       why, sizeof(why));
+	if (rc != 0) {
+		[self failWith:why[0] != '\0' ? why : "the clear-only pass was refused"];
+		return NO;
+	}
+	for (unsigned ci = 0; ci < colorCount; ci++) {
+		id ct = work->color[ci];
+
+		if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
+			[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
+	}
+	return YES;
 }
 
 /* (gl1263) run one recorded MSAA resolve at commit, in order AFTER the draws of its pass. */
@@ -11958,6 +12020,39 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
  */
 - (void)endEncoding
 {
+	/* (gl1419) A pass whose load actions clear and which records no draw never
+	 * reached rwa_render_draw, which is the only place a clear used to be carried:
+	 * a clear-only Metal pass (WebGL gl.clear with no draw in the same pass) left
+	 * the attachments holding whatever they had. Record the clear as its own work
+	 * so commit runs it in pass order, before any resolve of this pass. */
+	if ((_clears && !_spentColor) || (_clearsDepth && !_spentDepth) ||
+	    (_clearsStencil && !_spentStencil)) {
+		HakiosMetalWork *cw = [[HakiosMetalWork alloc] init];
+
+		cw->isClearOnly = YES;
+		cw->colorCount = _colorCount;
+		for (unsigned i = 0; i < _colorCount && i < 8; i++)
+			cw->color[i] = _color[i];
+		if (_clears && !_spentColor) {
+			cw->clears = YES;
+			for (unsigned j = 0; j < 4; j++)
+				cw->clearColor[j] = _clearColor[j];
+			_spentColor = YES;
+		}
+		cw->depth = _depth;
+		if (_clearsDepth && !_spentDepth) {
+			cw->clearsDepth = YES;
+			cw->clearDepth = _clearDepth;
+			_spentDepth = YES;
+		}
+		if (_clearsStencil && !_spentStencil) {
+			cw->clearsStencil = YES;
+			cw->clearStencil = _clearStencil;
+			_spentStencil = YES;
+		}
+		[_commandBuffer recordWork:cw];
+		[cw release];
+	}
 	/* (gl1263) THE RESOLVES ARE RECORDED, NOT RUN HERE. A draw is only recorded into
 	 * the command buffer's _work during encoding and runs at -commit, so calling
 	 * rwa_texture_resolve here (as this did until gl1262) resolved the multisample

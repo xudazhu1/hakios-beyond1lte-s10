@@ -1447,6 +1447,21 @@ struct rwa_draw {
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 		    char *why, size_t why_size);
 
+/* (gl1419) Clear a set of attachments with no draw. A Metal render pass whose
+ * load actions clear and which records no draw (a WebGL gl.clear not followed by
+ * a draw in the same pass) used to be dropped, because only rwa_render_draw
+ * carried a clear. colors[0..color_count) are the colour attachments;
+ * clear_color is four floats or NULL for load; depth is the depth/stencil
+ * attachment if any; clear_depth / clear_stencil are NULL when that aspect is
+ * not cleared. The framebuffer stays bound and recorded, so the next
+ * rwa_render_draw sees the same attachments. Returns 0 or -1 with a reason. */
+int rwa_render_clear(struct rwa_device *device,
+		     struct rwa_texture *const *colors, unsigned color_count,
+		     const float *clear_color,
+		     struct rwa_texture *depth,
+		     const float *clear_depth, const unsigned *clear_stencil,
+		     char *why, size_t why_size);
+
 #ifdef __cplusplus
 }
 #endif

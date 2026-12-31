@@ -9940,6 +9940,112 @@ unbind:
    return rc;
 }
 
+/* (gl1419) Clear a set of attachments with no draw. A Metal render pass whose
+ * load actions clear and which records no draw (a WebGL gl.clear that is not
+ * followed by a draw in the same pass) used to be dropped: the clear was only
+ * carried by rwa_render_draw, so the target kept whatever it held. This runs
+ * the same Gallium clear the draw path uses, against the pass's attachments.
+ * The framebuffer is left bound and recorded in device->bound, so the next
+ * rwa_render_draw sees the same attachments. */
+int
+rwa_render_clear(struct rwa_device *device,
+                 struct rwa_texture *const *colors, unsigned color_count,
+                 const float *clear_color,
+                 struct rwa_texture *depth,
+                 const float *clear_depth, const unsigned *clear_stencil,
+                 char *why, size_t why_size)
+{
+   if (device == NULL) {
+      say(why, why_size, "a clear with no device");
+      return -1;
+   }
+   RWA_LOCK(device);
+   struct pipe_context *pipe = device->pipe;
+   struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+   struct pipe_surface *zsurf = NULL;
+   unsigned w = 0, h = 0, samples = 0;
+
+   if (color_count > PIPE_MAX_COLOR_BUFS) {
+      say(why, why_size, "a clear of %u colour attachments and this driver holds %u",
+          color_count, PIPE_MAX_COLOR_BUFS);
+      return -1;
+   }
+   for (unsigned i = 0; i < color_count; i++) {
+      struct rwa_texture *t = colors != NULL ? colors[i] : NULL;
+
+      if (t == NULL) {
+         say(why, why_size, "colour attachment %u is not a texture", i);
+         return -1;
+      }
+      if (t->surface == NULL)
+         t->surface = pipe->create_surface(pipe, t->res,
+            &(struct pipe_surface){ .format = t->res->format });
+      if (t->surface == NULL) {
+         say(why, why_size, "%s would not make a render surface of colour attachment %u",
+             rwa_device_name(device), i);
+         return -1;
+      }
+      surf[i] = t->surface;
+      if (i == 0) {
+         w = t->shape.width;
+         h = t->shape.height ? t->shape.height : 1;
+         samples = t->shape.sample_count ? t->shape.sample_count : 1;
+      }
+   }
+   if (depth != NULL) {
+      if (depth->surface == NULL)
+         depth->surface = pipe->create_surface(pipe, depth->res,
+            &(struct pipe_surface){ .format = depth->res->format });
+      if (depth->surface == NULL) {
+         say(why, why_size, "%s would not make a render surface of the depth attachment",
+             rwa_device_name(device));
+         return -1;
+      }
+      zsurf = depth->surface;
+      if (color_count == 0) {
+         w = depth->shape.width;
+         h = depth->shape.height ? depth->shape.height : 1;
+         samples = depth->shape.sample_count ? depth->shape.sample_count : 1;
+      }
+   }
+   if (w == 0 || h == 0) {
+      say(why, why_size, "a clear with no attachment to clear");
+      return -1;
+   }
+
+   struct pipe_framebuffer_state fb = { .width = w, .height = h,
+                                        .nr_cbufs = color_count,
+                                        .samples = samples };
+   for (unsigned i = 0; i < color_count; i++)
+      fb.cbufs[i] = surf[i];
+   fb.zsbuf = zsurf;
+   pipe->set_framebuffer_state(pipe, &fb);
+   memcpy(device->bound.colour, surf, sizeof(surf[0]) * color_count);
+   device->bound.colour_count = color_count;
+   device->bound.depth = zsurf;
+   device->bound.width = w;
+   device->bound.height = h;
+   device->bound.fb_valid = true;
+
+   union pipe_color_union clear = { .f = { 0 } };
+   unsigned mask = 0;
+
+   for (unsigned c = 0; c < 4; c++)
+      clear.f[c] = clear_color ? clear_color[c] : 0.0f;
+   if (clear_color != NULL && color_count > 0)
+      mask |= PIPE_CLEAR_COLOR;
+   if (clear_depth != NULL && zsurf != NULL && format_has_depth(zsurf->format))
+      mask |= PIPE_CLEAR_DEPTH;
+   if (clear_stencil != NULL && zsurf != NULL && format_has_stencil(zsurf->format))
+      mask |= PIPE_CLEAR_STENCIL;
+   if (mask == 0)
+      return 0;
+   pipe->clear(pipe, mask, NULL, &clear,
+               clear_depth ? (double)*clear_depth : 0.0,
+               clear_stencil ? *clear_stencil & 0xff : 0);
+   return 0;
+}
+
 /* (gl1244) Full-screen quad vertices with rotated normalized UVs (pos vec4 + uv vec4):
  * Viewport uses Metal's flipped-Y convention (NDC y=+1 -> row 0, y=-1 -> row W-1).
  *   rot==1 (90 CW):  sx = dy, sy = (H-1) - dx
