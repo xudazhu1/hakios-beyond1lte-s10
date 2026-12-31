@@ -558,9 +558,11 @@ m2m_refuse(uint32_t n, const char * why, uint64_t value)
 {
 	uint32_t r = OSIncrementAtomic((volatile SInt32 *)&m2m_refusals) + 1;
 
+	/* diag_start_xudaz */
 	if (r <= 20 || (r % 1000) == 0) {
-		IOLog(M2M_LOG "transfer %u refused: %s (%#llx); %u refused so far\n", n, why, value, r);
+		printf(M2M_LOG "transfer %u refused: %s (%#llx); %u refused so far\n", n, why, value, r);
 	}
+	/* diag_end_xudaz */
 	return kIOReturnUnsupported;
 }
 
@@ -579,11 +581,11 @@ AppleM2ScalerCSCDriver::start(IOService * provider)
 	uint32_t on = 1;
 
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "start: this=%p provider=%p\n", this, provider);
+	printf(M2M_LOG "start: this=%p provider=%p\n", this, provider);
 	/* diag_end_xudaz */
 	(void)PE_parse_boot_argn("m2m", &on, sizeof(on));
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "start: m2m on=%u\n", on);
+	printf(M2M_LOG "start: m2m on=%u\n", on);
 	/* diag_end_xudaz */
 	if (on == 0) {
 		static bool said;
@@ -599,7 +601,7 @@ AppleM2ScalerCSCDriver::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "HakiosM2MScalerUserClient");
 	registerService();
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "start: registered, user client class set\n");
+	printf(M2M_LOG "start: registered, user client class set\n");
 	/* diag_end_xudaz */
 	IOLog(M2M_LOG "AppleM2ScalerCSCDriver registered (MiniIOSurface, CPU BGRA -> 420f)\n");
 	return true;
@@ -628,7 +630,7 @@ bool
 HakiosM2MScalerUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
 {
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "client init: type=%u task=%p\n", type, (void *) owningTask);
+	printf(M2M_LOG "client init: type=%u task=%p\n", type, (void *) owningTask);
 	/* diag_end_xudaz */
 	if (type != 0 || !IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
 		return false;
@@ -646,7 +648,7 @@ IOReturn
 HakiosM2MScalerUserClient::clientClose(void)
 {
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "client %u close (pid %d)\n", fID, proc_selfpid());
+	printf(M2M_LOG "client %u close (pid %d)\n", fID, proc_selfpid());
 	/* diag_end_xudaz */
 	if (!isInactive()) {
 		terminate();
@@ -672,10 +674,13 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 	IOReturn ret = kIOReturnSuccess;
 	uint32_t src_id, dst_id;
 	uint64_t cb, bits;
-
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "transform %u enter: in=%p size=%zu desc=%p\n", n, args->structureInput,
-	    args->structureInputSize, args->structureInputDescriptor);
+	bool verbose = (n <= 12) || ((n % 120) == 1);
+
+	if (verbose) {
+		printf(M2M_LOG "transform %u enter: in=%p size=%zu desc=%p\n", n, args->structureInput,
+		    args->structureInputSize, args->structureInputDescriptor);
+	}
 	/* diag_end_xudaz */
 	if (t == NULL && args->structureInputDescriptor != NULL) {
 		map = args->structureInputDescriptor->map(kIOMapReadOnly);
@@ -707,10 +712,14 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		goto out;
 	}
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "transform %u: src %u fmt=%#x %ux%u pc=%u bpr=%u; dst %u fmt=%#x %ux%u pc=%u bpr=%u\n",
-	    n, src_id, src->info.pixelFormat, src->info.width, src->info.height, src->info.planeCount,
-	    src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow, dst_id,
-	    dst->info.pixelFormat, dst->info.width, dst->info.height, dst->info.planeCount, dst->info.bytesPerRow);
+	if (verbose) {
+		printf(M2M_LOG "transform %u: src %u fmt=%#x %ux%u pc=%u bpr=%u; dst %u fmt=%#x %ux%u pc=%u p0bpr=%u p1bpr=%u\n",
+		    n, src_id, src->info.pixelFormat, src->info.width, src->info.height, src->info.planeCount,
+		    src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow, dst_id,
+		    dst->info.pixelFormat, dst->info.width, dst->info.height, dst->info.planeCount,
+		    dst->info.planeCount > 0 ? dst->planes[0].bytesPerRow : 0,
+		    dst->info.planeCount > 1 ? dst->planes[1].bytesPerRow : 0);
+	}
 	/* diag_end_xudaz */
 	if (src->info.pixelFormat != M2M_FMT_BGRA || dst->info.pixelFormat != M2M_FMT_420F ||
 	    src->info.planeCount > 1 || dst->info.planeCount != 2 ||
@@ -740,8 +749,10 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			goto out;
 		}
 		/* diag_start_xudaz */
-		IOLog(M2M_LOG "transform %u: convert spix=%p sbpr=%u dy=%p dybpr=%u duv=%p duvbpr=%u dw=%u dh=%u\n",
-		    n, spix, sbpr, dy, dybpr, duv, duvbpr, dw, dh);
+		if (verbose) {
+			printf(M2M_LOG "transform %u: convert spix=%p sbpr=%u dy=%p dybpr=%u duv=%p duvbpr=%u dw=%u dh=%u\n",
+			    n, spix, sbpr, dy, dybpr, duv, duvbpr, dw, dh);
+		}
 		/* diag_end_xudaz */
 		t0 = mach_absolute_time();
 		if (!m2m_bgra_to_420f(spix, src->info.width, src->info.height, sbpr, dy, dybpr, duv, duvbpr, dw, dh)) {
@@ -750,17 +761,21 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		}
 		MiniIOSurfaceWritten(dst);
 		/* diag_start_xudaz */
-		IOLog(M2M_LOG "transform %u: converted, flushing dst\n", n);
+		if (verbose) {
+			printf(M2M_LOG "transform %u: converted, flushing dst\n", n);
+		}
 		/* diag_end_xudaz */
 		if (dst->memory != NULL) {
 			(void) dst->memory->performOperation(kIOMemoryIncoherentIOStore, 0, dst->memory->getLength());
 		}
 		t1 = mach_absolute_time();
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
-		if (mine <= 4 || mine == 30 || mine == 300 || (mine % 600) == 0 || n == 30) {
-			IOLog(M2M_LOG "transfer %u (client %u, pid %d): surface %u BGRA %ux%u -> surface %u 420f %ux%u: done in %llu us\n",
+		/* diag_start_xudaz */
+		if (mine <= 12 || (mine % 120) == 1 || n == 30) {
+			printf(M2M_LOG "transfer %u (client %u, pid %d): surface %u BGRA %ux%u -> surface %u 420f %ux%u: done in %llu us\n",
 			    n, fID, proc_selfpid(), src_id, src->info.width, src->info.height, dst_id, dw, dh, ns / 1000);
 		}
+		/* diag_end_xudaz */
 	}
 out:
 	/* MiniIOSurfaceCopy() is paired with MiniIOSurfaceDrop(), not an OSObject release: the surface table owns the
@@ -777,9 +792,16 @@ HakiosM2MScalerUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 {
 	(void) dispatch; (void) target; (void) reference;
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "client %u externalMethod sel=%u in=%p inSize=%zu desc=%p outCnt=%lu\n", fID,
-	    selector, args->structureInput, args->structureInputSize, args->structureInputDescriptor,
-	    (unsigned long) args->scalarOutputCount);
+	{
+		static uint32_t emn;
+
+		emn++;
+		if (emn <= 12 || (emn % 120) == 1) {
+			printf(M2M_LOG "client %u externalMethod sel=%u in=%p inSize=%zu desc=%p outCnt=%lu\n", fID,
+			    selector, args->structureInput, args->structureInputSize, args->structureInputDescriptor,
+			    (unsigned long) args->scalarOutputCount);
+		}
+	}
 	/* diag_end_xudaz */
 	switch (selector) {
 	case kM2MSelTransform:
@@ -811,35 +833,35 @@ hakios_m2m_publish(IOService * provider)
 	AppleM2ScalerCSCDriver * svc;
 
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "publish: provider=%p\n", provider);
+	printf(M2M_LOG "publish: provider=%p\n", provider);
 	/* diag_end_xudaz */
 	if (provider == NULL) {
 		return;
 	}
 	svc = OSTypeAlloc(AppleM2ScalerCSCDriver);
 	/* diag_start_xudaz */
-	IOLog(M2M_LOG "publish: svc=%p\n", svc);
+	printf(M2M_LOG "publish: svc=%p\n", svc);
 	/* diag_end_xudaz */
 	if (svc == NULL) {
 		return;
 	}
 	if (!svc->init()) {
 		/* diag_start_xudaz */
-		IOLog(M2M_LOG "publish: init failed\n");
+		printf(M2M_LOG "publish: init failed\n");
 		/* diag_end_xudaz */
 		svc->release();
 		return;
 	}
 	if (!svc->attach(provider)) {
 		/* diag_start_xudaz */
-		IOLog(M2M_LOG "publish: attach failed\n");
+		printf(M2M_LOG "publish: attach failed\n");
 		/* diag_end_xudaz */
 		svc->release();
 		return;
 	}
 	if (!svc->start(provider)) {
 		/* diag_start_xudaz */
-		IOLog(M2M_LOG "publish: start failed\n");
+		printf(M2M_LOG "publish: start failed\n");
 		/* diag_end_xudaz */
 		svc->detach(provider);
 		svc->release();
