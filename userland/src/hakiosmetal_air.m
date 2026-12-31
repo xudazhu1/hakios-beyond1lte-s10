@@ -144,6 +144,14 @@ struct rwa_texture_shape {
 	unsigned pixel_format, type, width, height, depth;
 	unsigned array_length, mip_levels, sample_count, usage;
 };
+/* (gl1421) mirror of air_metal.h's rwa_texture_view_info: what a view addresses on the root */
+struct rwa_texture_view_info {
+	unsigned type;
+	unsigned width, height;
+	unsigned level;
+	unsigned slice;
+	unsigned pixel_format;
+};
 struct rwa_sampler_state {
 	unsigned address[3];
 	unsigned min_filter, mag_filter, mip_filter, compare_function, max_anisotropy;
@@ -338,6 +346,12 @@ struct rwa_draw {
 	 * CounterClockwise); appended, as air_metal.h has them. */
 	unsigned cull_mode;
 	int front_ccw;
+	/* (gl1421) subresource views of the attachments/sampled textures, appended as
+	 * air_metal.h has them; a zeroed entry means the root texture's own shape. */
+	const struct rwa_texture_view_info *color_views;
+	const struct rwa_texture_view_info *depth_view;
+	const struct rwa_texture_view_info *fragment_texture_views;
+	const struct rwa_texture_view_info *vertex_texture_views;
 };
 
 /*
@@ -1442,6 +1456,12 @@ static struct {
 	int (*render_clear)(struct rwa_device *, struct rwa_texture *const *, unsigned,
 			    const float *, struct rwa_texture *, const float *,
 			    const unsigned *, char *, size_t);
+	/* (gl1421) the same with subresource views for cube faces / mip levels */
+	int (*render_clear_views)(struct rwa_device *, struct rwa_texture *const *,
+				  const struct rwa_texture_view_info *, unsigned,
+				  const float *, struct rwa_texture *,
+				  const struct rwa_texture_view_info *, const float *,
+				  const unsigned *, char *, size_t);
 	/* (gl1305 diagnostic) library-side breakdown of rwa_render_draw; optional */
 	void (*draw_prof_take)(uint64_t *);
 	void (*device_flush)(struct rwa_device *);
@@ -1543,6 +1563,7 @@ mesa_available(void)
 	*(void **)&mesa.render_destroy = dlsym(mesa.handle, "rwa_render_destroy");
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
+	*(void **)&mesa.render_clear_views = dlsym(mesa.handle, "rwa_render_clear_views");
 	*(void **)&mesa.draw_prof_take = dlsym(mesa.handle, "rwa_draw_prof_take");
 	g_draw_prof_take = mesa.draw_prof_take;
 	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
@@ -2833,6 +2854,7 @@ struct gem_close { uint32_t handle, pad; };
 - (void)hakiosRefreshYUVIfNeeded;
 - (unsigned)hakiosSurfaceID;
 - (void)hakiosSetSurfaceID:(unsigned)surface;
+- (void)hakiosViewInfo:(struct rwa_texture_view_info *)v;
 /* (hakios, metal 143) -iosurface and -iosurfacePlane answer the surface this texture was asked for.
  * They used to answer nil, and that is a key CoreAnimation puts in a dictionary: a texture it has
  * (because this driver now copies an un-fetchable read-only surface) whose -iosurface is nil made
@@ -5139,8 +5161,30 @@ rw_pipeline_cache_on(void)
 	return on != 0;
 }
 
+/* (gl1421) FNV-1a over the AIR (and its length): the identity of the shader code.
+ * ANGLE names every generated function main0 and leaves the pipeline label nil, so
+ * function names and render state alone made different shaders with different texture
+ * bindings/types collide in rw_pipeline_cache and reuse each other's pipeline. */
+static uint64_t
+rw_air_hash(NSData *air)
+{
+	const uint8_t *p = air != nil ? (const uint8_t *)[air bytes] : NULL;
+	NSUInteger n = air != nil ? [air length] : 0;
+	uint64_t h = 1469598103934665603ull;
+
+	if (p == NULL)
+		return 0;
+	for (NSUInteger i = 0; i < n; i++) {
+		h ^= (uint64_t) p[i];
+		h *= 1099511628211ull;
+	}
+	return h ^ ((uint64_t) n * 1099511628211ull);
+}
+
 static NSString *
-rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
+rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
+                NSData *vertex_air, NSData *fragment_air,
+                const char *ventry, const char *fentry)
 {
 	NSMutableString *k = [NSMutableString stringWithCapacity:512];
 
@@ -5185,6 +5229,10 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 			}
 		}
 	}
+	[k appendFormat:@"|vh=%016llx|fh=%016llx|ve=%s|fe=%s",
+	 (unsigned long long) rw_air_hash(vertex_air),
+	 (unsigned long long) rw_air_hash(fragment_air),
+	 ventry != NULL ? ventry : "-", fentry != NULL ? fentry : "-"];
 	return k;
 }
 
@@ -5228,24 +5276,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 		return [self fail:error with:@"a function in this descriptor does not answer "
 					     @"bitcodeData, so its AIR cannot be read"];
 	}
-	/* (525) built already? the same key means the same pipeline */
-	NSString *pipe_key = rw_pipeline_cache_on() ?
-	    rw_pipeline_key(self, descriptor, vertex, fragment) : nil;
-
-	if (pipe_key != nil) {
-		pthread_mutex_lock(&rw_pipeline_lock);
-		for (NSUInteger i = 0; i < [rw_pipeline_cache count]; i++) {
-			NSArray *e = [rw_pipeline_cache objectAtIndex:i];
-
-			if ([e objectAtIndex:0] == pipe_key || [[e objectAtIndex:0] isEqual:pipe_key]) {
-				id pipe = [[e objectAtIndex:1] retain];
-
-				pthread_mutex_unlock(&rw_pipeline_lock);
-				return pipe;
-			}
-		}
-		pthread_mutex_unlock(&rw_pipeline_lock);
-	}
 	NSData *fragment_air = ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode);
 	NSData *vertex_air = vertex != nil ?
 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
@@ -5272,6 +5302,25 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment)
 
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
+	}
+	/* (gl1421) built already? the same key AND the same AIR means the same pipeline. */
+	NSString *pipe_key = rw_pipeline_cache_on() ?
+	    rw_pipeline_key(self, descriptor, vertex, fragment, vertex_air, fragment_air,
+			    variant_vert_entry, variant_frag_entry) : nil;
+
+	if (pipe_key != nil) {
+		pthread_mutex_lock(&rw_pipeline_lock);
+		for (NSUInteger i = 0; i < [rw_pipeline_cache count]; i++) {
+			NSArray *e = [rw_pipeline_cache objectAtIndex:i];
+
+			if ([e objectAtIndex:0] == pipe_key || [[e objectAtIndex:0] isEqual:pipe_key]) {
+				id pipe = [[e objectAtIndex:1] retain];
+
+				pthread_mutex_unlock(&rw_pipeline_lock);
+				return pipe;
+			}
+		}
+		pthread_mutex_unlock(&rw_pipeline_lock);
 	}
 
 	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
@@ -7607,6 +7656,20 @@ static unsigned long rw_texture_view_logs;
 
 - (struct rwa_texture *)mesaTexture { return _texture; }
 
+/* (gl1421) the subresource this object addresses: the root's shape or the view's shape,
+ * plus the absolute mip level and layer/cube face the view was created at. */
+- (void)hakiosViewInfo:(struct rwa_texture_view_info *)v
+{
+	if (v == NULL)
+		return;
+	v->type = (unsigned)_shape.type;
+	v->width = (unsigned)_shape.width;
+	v->height = (unsigned)_shape.height;
+	v->level = (unsigned)_viewLevel;
+	v->slice = (unsigned)_viewSlice;
+	v->pixel_format = (unsigned)_shape.pixel_format;
+}
+
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }
 - (NSUInteger)height               { return _shape.height; }
@@ -9472,9 +9535,11 @@ done:
 	unsigned clearStencil = work->clearStencil;
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	struct rwa_device *mdev = dev != nil ? [dev mesaDevice] : NULL;
+	struct rwa_texture_view_info color_views[8];
+	struct rwa_texture_view_info depth_view;
 	int rc;
 
-	if (mesa.render_clear == NULL) {
+	if (mesa.render_clear == NULL && mesa.render_clear_views == NULL) {
 		RW_ONCE("this compiler library has no rwa_render_clear, so a clear-only "
 			"pass cannot be cleared\n");
 		return YES;
@@ -9489,14 +9554,33 @@ done:
 
 		colors[i] = ct != nil ? [ct mesaTexture] : NULL;
 	}
+	memset(&depth_view, 0, sizeof(depth_view));
+	for (unsigned i = 0; i < colorCount && i < 8; i++) {
+		id ct = work->color[i];
+
+		memset(&color_views[i], 0, sizeof(color_views[i]));
+		if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
+			[(HakiosMetalTexture *) ct hakiosViewInfo:&color_views[i]];
+	}
+	if (work->depth != nil && [work->depth isKindOfClass:[HakiosMetalTexture class]])
+		[(HakiosMetalTexture *) work->depth hakiosViewInfo:&depth_view];
 	for (unsigned j = 0; j < 4; j++)
 		clearColor[j] = work->clearColor[j];
-	rc = mesa.render_clear(mdev, colors, colorCount,
-			       work->clears ? clearColor : NULL,
-			       work->depth != nil ? [work->depth mesaTexture] : NULL,
-			       work->clearsDepth ? &clearDepth : NULL,
-			       work->clearsStencil ? &clearStencil : NULL,
-			       why, sizeof(why));
+	if (mesa.render_clear_views != NULL)
+		rc = mesa.render_clear_views(mdev, colors, color_views, colorCount,
+					     work->clears ? clearColor : NULL,
+					     work->depth != nil ? [work->depth mesaTexture] : NULL,
+					     &depth_view,
+					     work->clearsDepth ? &clearDepth : NULL,
+					     work->clearsStencil ? &clearStencil : NULL,
+					     why, sizeof(why));
+	else
+		rc = mesa.render_clear(mdev, colors, colorCount,
+				       work->clears ? clearColor : NULL,
+				       work->depth != nil ? [work->depth mesaTexture] : NULL,
+				       work->clearsDepth ? &clearDepth : NULL,
+				       work->clearsStencil ? &clearStencil : NULL,
+				       why, sizeof(why));
 	if (rc != 0) {
 		[self failWith:why[0] != '\0' ? why : "the clear-only pass was refused"];
 		return NO;
@@ -9626,6 +9710,11 @@ done:
 	struct rwa_sampler *vertex_samplers[RW_MAX_BUFFERS];
 	struct rwa_buffer_bind vertex_table[RW_MAX_BUFFERS];
 	struct rwa_buffer_bind fragment_table[RW_MAX_BUFFERS];
+	/* (gl1421) view subresources: cube face / array slice / mip level each binding names */
+	struct rwa_texture_view_info color_views[8];
+	struct rwa_texture_view_info depth_view;
+	struct rwa_texture_view_info fragment_texture_views[RW_MAX_BUFFERS];
+	struct rwa_texture_view_info vertex_texture_views[RW_MAX_BUFFERS];
 
 	if (mesa.render_draw == NULL) {
 		snprintf(why, size, "this compiler library can compute but not yet draw");
@@ -9728,6 +9817,30 @@ done:
 		id vs = work->vertexSamplers[i];
 		vertex_samplers[i] = vs != nil ? [vs mesaSampler] : NULL;
 	}
+	memset(&depth_view, 0, sizeof(depth_view));
+	for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+		id ct = work->color[i];
+
+		memset(&color_views[i], 0, sizeof(color_views[i]));
+		if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
+			[(HakiosMetalTexture *) ct hakiosViewInfo:&color_views[i]];
+	}
+	if (work->depth != nil && [work->depth isKindOfClass:[HakiosMetalTexture class]])
+		[(HakiosMetalTexture *) work->depth hakiosViewInfo:&depth_view];
+	for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
+		id ft = work->textures[i];
+
+		memset(&fragment_texture_views[i], 0, sizeof(fragment_texture_views[i]));
+		if (ft != nil && [ft isKindOfClass:[HakiosMetalTexture class]])
+			[(HakiosMetalTexture *) ft hakiosViewInfo:&fragment_texture_views[i]];
+	}
+	for (unsigned i = 0; i < work->vertexTextureCount && i < RW_MAX_BUFFERS; i++) {
+		id vt = work->vertexTextures[i];
+
+		memset(&vertex_texture_views[i], 0, sizeof(vertex_texture_views[i]));
+		if (vt != nil && [vt isKindOfClass:[HakiosMetalTexture class]])
+			[(HakiosMetalTexture *) vt hakiosViewInfo:&vertex_texture_views[i]];
+	}
 	struct rwa_draw draw = {
 		.color = color,
 		.color_count = work->colorCount,
@@ -9790,6 +9903,10 @@ done:
 		.blend_color = work->blendColor,
 		.cull_mode = work->cullMode,
 		.front_ccw = work->frontFacing ? 1 : 0,
+		.color_views = color_views,
+		.depth_view = &depth_view,
+		.fragment_texture_views = fragment_texture_views,
+		.vertex_texture_views = vertex_texture_views,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {

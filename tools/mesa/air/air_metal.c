@@ -685,6 +685,14 @@ rwa_frame_begin(struct rwa_device *device)
  * programmer recognises, so a refusal names MTLPixelFormatRGBA32Float and not
  * R32G32B32A32_FLOAT.
  */
+/* (gl1421) One cached render surface of a texture view: the pipe_surface for a (mip level,
+ * layer/cube face) of the root resource. A root 2D texture keeps its single surface in
+ * rwa_texture.surface as before; views of a cube/array/mip chain get entries here. */
+struct rwa_view_surface {
+   struct pipe_surface *surface;
+   unsigned level, slice;
+};
+
 struct rwa_texture {
    struct rwa_device *device;
    struct pipe_resource *res;
@@ -698,6 +706,9 @@ struct rwa_texture {
    unsigned layers;                 /* array slices, or the six faces of a cube */
    unsigned linear_stride;          /* imported IOSurface bytes_per_row, 0 if internal */
    unsigned linear_offset;          /* imported IOSurface byte offset */
+   /* (gl1421) render surfaces of subresource views, keyed by (level, slice) */
+   struct rwa_view_surface *view_surfaces;
+   unsigned view_surface_count, view_surface_cap;
 
    /* what MTLTextureUsage allowed, which is checked at every dispatch: a kernel that
     * writes a texture the application declared read-only is an application's mistake,
@@ -2317,6 +2328,82 @@ rwa_texture_surface_target(struct rwa_device *device, int surface_id, unsigned o
    return t;
 }
 
+/* (gl1421) Is a view descriptor present? width is the sentinel: every real view has one,
+ * and a zeroed struct means "no view: use the root texture's shape" (MTLTextureType1D is
+ * 0, so type cannot be the sentinel). */
+static bool
+rwa_view_present(const struct rwa_texture_view_info *v)
+{
+   return v != NULL && v->width != 0;
+}
+
+static bool
+rwa_view_check(const struct rwa_texture *t, const struct rwa_texture_view_info *v,
+               const char *what, char *why, size_t why_size)
+{
+   if (!rwa_view_present(v))
+      return true;
+   if (v->level > t->res->last_level ||
+       v->slice >= (t->layers ? t->layers : 1)) {
+      say(why, why_size, "%s: view at level %u slice %u is outside the texture's %u mip "
+          "level%s and %u slice%s", what, v->level, v->slice, t->res->last_level + 1,
+          t->res->last_level ? "s" : "", t->layers ? t->layers : 1,
+          (t->layers ? t->layers : 1) == 1 ? "" : "s");
+      return false;
+   }
+   return true;
+}
+
+/* (gl1421) The pipe_surface a draw or clear into t renders through: the root's single
+ * surface for a plain 2D texture, or a surface at the view's mip level and layer/cube face
+ * for a view of a cube, array or mip chain. Kept on the texture so panfrost sees the same
+ * framebuffer key across draws. */
+static struct pipe_surface *
+rwa_texture_surface(struct rwa_device *device, struct rwa_texture *t,
+                    const struct rwa_texture_view_info *v, char *why, size_t why_size)
+{
+   struct pipe_context *pipe = device->pipe;
+   unsigned level = rwa_view_present(v) ? v->level : 0;
+   unsigned slice = rwa_view_present(v) ? v->slice : 0;
+
+   if (t->shape.type == RWA_TYPE_2D && level == 0 && slice == 0) {
+      if (t->surface == NULL) {
+         struct pipe_surface tmpl = { 0 };
+         tmpl.format = t->res->format;
+         t->surface = pipe->create_surface(pipe, t->res, &tmpl);
+      }
+      return t->surface;
+   }
+   if (!rwa_view_check(t, v, "render target", why, why_size))
+      return NULL;
+   for (unsigned i = 0; i < t->view_surface_count; i++)
+      if (t->view_surfaces[i].level == level && t->view_surfaces[i].slice == slice)
+         return t->view_surfaces[i].surface;
+   struct pipe_surface tmpl = { 0 };
+   tmpl.format = t->res->format;
+   tmpl.u.tex.level = level;
+   tmpl.u.tex.first_layer = slice;
+   tmpl.u.tex.last_layer = slice;
+   struct pipe_surface *surface = pipe->create_surface(pipe, t->res, &tmpl);
+   if (surface == NULL)
+      return NULL;
+   if (t->view_surface_count == t->view_surface_cap) {
+      unsigned ncap = t->view_surface_cap ? t->view_surface_cap * 2 : 8;
+      struct rwa_view_surface *ns = realloc(t->view_surfaces, ncap * sizeof(*ns));
+      if (ns == NULL) {
+         pipe_surface_reference(&surface, NULL);
+         return NULL;
+      }
+      t->view_surfaces = ns;
+      t->view_surface_cap = ncap;
+   }
+   t->view_surfaces[t->view_surface_count].surface = surface;
+   t->view_surfaces[t->view_surface_count].level = level;
+   t->view_surfaces[t->view_surface_count].slice = slice;
+   t->view_surface_count++;
+   return surface;
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -2339,27 +2426,44 @@ rwa_texture_destroy(struct rwa_texture *texture)
       }
    }
    {
+      struct rwa_device *device = texture->device;
+      bool bound = false;
 
       if (texture->surface) {
-         struct rwa_device *device = texture->device;
-         bool bound = device->bound.fb_valid && device->bound.depth == texture->surface;
-
+         bound = device->bound.fb_valid && device->bound.depth == texture->surface;
          for (unsigned i = 0; i < device->bound.colour_count && !bound; i++)
             if (device->bound.colour[i] == texture->surface)
                bound = true;
-         if (bound) {
-            /* the framebuffer is given back before its surface is freed: a context left holding a surface
-             * whose texture is gone is the use-after-free this comment exists to prevent. */
-            device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
-            device->bound.fb_valid = false;
-            device->bound.colour_count = 0;
-            device->bound.depth = NULL;
-         }
-         /* (gl1196) Drop this texture's reference, not the object: pending panfrost batches
-          * hold pipe_surface references of their own in batch->key, and freeing the surface
-          * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
-         pipe_surface_reference(&texture->surface, NULL);
       }
+      for (unsigned k = 0; k < texture->view_surface_count && !bound; k++) {
+         struct pipe_surface *s = texture->view_surfaces[k].surface;
+         if (!s)
+            continue;
+         bound = device->bound.fb_valid && device->bound.depth == s;
+         for (unsigned i = 0; i < device->bound.colour_count && !bound; i++)
+            if (device->bound.colour[i] == s)
+               bound = true;
+      }
+      if (bound) {
+         /* the framebuffer is given back before its surface is freed: a context left holding a surface
+          * whose texture is gone is the use-after-free this comment exists to prevent. */
+         device->pipe->set_framebuffer_state(device->pipe, &(struct pipe_framebuffer_state){ 0 });
+         device->bound.fb_valid = false;
+         device->bound.colour_count = 0;
+         device->bound.depth = NULL;
+      }
+      /* (gl1196) Drop this texture's reference, not the object: pending panfrost batches
+       * hold pipe_surface references of their own in batch->key, and freeing the surface
+       * here left their cbufs dangling (SIGSEGV in panfrost_set_image_view_planes). */
+      if (texture->surface)
+         pipe_surface_reference(&texture->surface, NULL);
+      for (unsigned k = 0; k < texture->view_surface_count; k++)
+         if (texture->view_surfaces[k].surface)
+            pipe_surface_reference(&texture->view_surfaces[k].surface, NULL);
+      free(texture->view_surfaces);
+      texture->view_surfaces = NULL;
+      texture->view_surface_count = 0;
+      texture->view_surface_cap = 0;
    }
    {
 
@@ -4570,7 +4674,8 @@ slot_element(const struct rwa_slot *s, nir_alu_type *type, const char **word,
  * failure that reads like a result.
  */
 static bool
-texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *name,
+texture_fits(const struct rwa_texture *t, const struct rwa_texture_view_info *view,
+             const struct rwa_slot *s, const char *name,
              unsigned index, char *why, size_t why_size)
 {
    if (!s->shape_known)
@@ -4618,10 +4723,11 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
           shader_texture_name(s->dim, s->is_array));
       return false;
    }
-   if (declared != t->shape.type) {
+   unsigned have_type = rwa_view_present(view) ? view->type : t->shape.type;
+   if (declared != have_type) {
       say(why, why_size, "%s declares texture %u as a %s and the texture bound there is a "
                          "%s", name, index, shader_texture_name(s->dim, s->is_array),
-          texture_type_name(t->shape.type));
+          texture_type_name(have_type));
       return false;
    }
 
@@ -4729,6 +4835,7 @@ static int
 check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
                const struct rwa_bindings *bindings,
                const struct rwa_buffer_bind *table, unsigned table_count,
+               const struct rwa_texture_view_info *texture_views,
                const char *name, char *why, size_t why_size)
 {
    for (unsigned i = 0; i < info->num_resources; i++) {
@@ -4842,7 +4949,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
                                "MTLTextureUsageShaderRead", name, r->index);
             return -1;
          }
-         if (!texture_fits(t, &slots[r->index], name, r->index, why, why_size))
+         const struct rwa_texture_view_info *view =
+            (!member && texture_views != NULL && r->index < bindings->texture_count)
+               ? &texture_views[r->index] : NULL;
+         if (!texture_fits(t, view, &slots[r->index], name, r->index, why, why_size))
             return -1;
          break;
       }
@@ -5566,7 +5676,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
    /* Everything the kernel declares has to be bound, of the right kind and big enough.
     * The same check, in the same words, guards a draw's stages -- check_bindings.
     */
-   if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
+   if (check_bindings(&compute->info, compute->slots, bindings, table, table_count, NULL,
                       name, why, why_size) != 0)
       return -1;
 
@@ -8590,13 +8700,14 @@ rwa_render_destroy(struct rwa_render *render)
  * mismatch would silently become whatever the first attachment happened to be.
  */
 static bool
-attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
-                      char *why, size_t why_size)
+attachment_shape_fits(const struct rwa_texture *t, const struct rwa_texture_view_info *view,
+                      unsigned samples, const char *what, char *why, size_t why_size)
 {
+   unsigned have_type = rwa_view_present(view) ? view->type : t->shape.type;
    unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
-   if (t->shape.type != want_type) {
+   if (have_type != want_type) {
       say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
-          what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
+          what, texture_type_name(have_type), samples, samples == 1 ? "" : "s",
           texture_type_name(want_type));
       return false;
    }
@@ -8887,16 +8998,24 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned w = 0, h = 0;
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
+      const struct rwa_texture_view_info *v =
+         draw->color_views != NULL ? &draw->color_views[i] : NULL;
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
          return -1;
       }
-      /* (gl1327) Avoid per-draw snprintf("colour attachment %u") on the hot path. */
-      if (t->shape.type != 2 || t->layers != 1 ||
+      if (!rwa_view_check(t, v, "colour attachment", why, why_size))
+         return -1;
+      /* (gl1327) Avoid per-draw snprintf("colour attachment %u") on the hot path.
+       * (gl1421) A cube face / array layer / mip view is a single 2D target what the
+       * root resource is a cube/array/mip chain; its type and size come from the view. */
+      unsigned have_type = rwa_view_present(v) ? v->type : t->shape.type;
+      unsigned have_layers = rwa_view_present(v) ? 1 : t->layers;
+      if (have_type != 2 || have_layers != 1 ||
           (t->shape.sample_count ? t->shape.sample_count : 1) != samples) {
          char what[48];
          snprintf(what, sizeof(what), "colour attachment %u", i);
-         if (!attachment_shape_fits(t, samples, what, why, why_size))
+         if (!attachment_shape_fits(t, v, samples, what, why, why_size))
             return -1;
       }
       if (!(t->res->bind & PIPE_BIND_RENDER_TARGET)) {
@@ -8904,12 +9023,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                             "MTLTextureUsageRenderTarget", i, t->format_name);
          return -1;
       }
-      if (t->shape.pixel_format != render->shape.color_format[i]) {
+      unsigned color_format = (rwa_view_present(v) && v->pixel_format)
+                                 ? v->pixel_format : t->shape.pixel_format;
+      if (color_format != render->shape.color_format[i]) {
          /* (gl1260) VectorKit's ImageCopy pipeline is made for BGRA8Unorm_sRGB (81)
           * and draws into a BGRA8Unorm (80) attachment. The two are the same base
           * format; the sRGB/linear difference is the write conversion, not a reason
           * to refuse the draw. */
-         const struct rwa_pixel_format *tf = pixel_format(t->shape.pixel_format);
+         const struct rwa_pixel_format *tf = pixel_format(color_format);
          const struct rwa_pixel_format *pf =
             pixel_format(render->shape.color_format[i]);
          bool srgb_pair = tf != NULL && pf != NULL &&
@@ -8918,13 +9039,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
          if (!srgb_pair) {
             say(why, why_size, "colour attachment %u is pixel format %u and the pipeline's "
-                               "attachment %u is %u", i, t->shape.pixel_format, i,
+                               "attachment %u is %u", i, color_format, i,
                 render->shape.color_format[i]);
             return -1;
          }
       }
-      unsigned tw = t->shape.width;
-      unsigned th = t->shape.height ? t->shape.height : 1;
+      unsigned tw = rwa_view_present(v) ? v->width : t->shape.width;
+      unsigned th = rwa_view_present(v) ? (v->height ? v->height : 1)
+                                        : (t->shape.height ? t->shape.height : 1);
       if (i == 0) {
          w = tw;
          h = th;
@@ -8942,16 +9064,21 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    if (draw->depth) {
       struct rwa_texture *t = draw->depth;
-      if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
+      const struct rwa_texture_view_info *v = draw->depth_view;
+      if (!rwa_view_check(t, v, "depth attachment", why, why_size))
+         return -1;
+      if (!attachment_shape_fits(t, v, samples, "the depth attachment", why, why_size))
          return -1;
       if (!format_is_depth_stencil(t->res->format)) {
          say(why, why_size, "the depth attachment is %s, which is a colour format",
              t->format_name);
          return -1;
       }
-      if (t->shape.pixel_format != zs_format) {
+      unsigned depth_format = (rwa_view_present(v) && v->pixel_format)
+                                 ? v->pixel_format : t->shape.pixel_format;
+      if (depth_format != zs_format) {
          say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
-                            "%u", t->shape.pixel_format, zs_format);
+                            "%u", depth_format, zs_format);
          return -1;
       }
       if (!(t->res->bind & PIPE_BIND_DEPTH_STENCIL)) {
@@ -8960,8 +9087,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                             "could be drawn into", t->format_name);
          return -1;
       }
-      unsigned tw = t->shape.width;
-      unsigned th = t->shape.height ? t->shape.height : 1;
+      unsigned tw = rwa_view_present(v) ? v->width : t->shape.width;
+      unsigned th = rwa_view_present(v) ? (v->height ? v->height : 1)
+                                        : (t->shape.height ? t->shape.height : 1);
       if (draw->color_count == 0) {
          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
          h = th;
@@ -8975,15 +9103,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 
    /* Everything each stage declares has to be bound, the same check a dispatch makes. */
    if (check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
-                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
-                      why_size) != 0)
+                      draw->fragment_buffer_table, draw->fragment_buffer_table_count,
+                      draw->fragment_texture_views, fname, why, why_size) != 0)
       return -1;
    const char *vname = NULL;
    if (!render->generated_vertex) {
       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
       if (check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
-                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
-                         why_size) != 0)
+                         draw->vertex_buffer_table, draw->vertex_buffer_table_count,
+                         draw->vertex_texture_views, vname, why, why_size) != 0)
          return -1;
    }
    RP_MARK(RP_VALID);
@@ -9005,38 +9133,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                         .samples = samples };
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *target = draw->color[i];
+      const struct rwa_texture_view_info *v =
+         draw->color_views != NULL ? &draw->color_views[i] : NULL;
 
-      if (target->surface == NULL)
-         target->surface = pipe->create_surface(pipe, target->res,
-            &(struct pipe_surface){ .format = target->res->format });
-      surf[i] = target->surface;
+      surf[i] = rwa_texture_surface(device, target, v, why, why_size);
       if (!surf[i]) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
-         for (unsigned j = 0; j < i; j++) {
-            struct rwa_texture *t = draw->color[j];
-
-            if (t != NULL)
-               pipe_surface_reference(&t->surface, NULL);
-         }
          return -1;
       }
       fb.cbufs[i] = surf[i];
    }
    if (draw->depth) {
-      if (draw->depth->surface == NULL)
-         draw->depth->surface = pipe->create_surface(pipe, draw->depth->res,
-            &(struct pipe_surface){ .format = draw->depth->res->format });
-      zsurf = draw->depth->surface;
+      zsurf = rwa_texture_surface(device, draw->depth, draw->depth_view, why, why_size);
       if (!zsurf) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
-         for (unsigned j = 0; j < draw->color_count; j++) {
-            struct rwa_texture *t = draw->color[j];
-
-            if (t != NULL)
-               pipe_surface_reference(&t->surface, NULL);
-         }
          return -1;
       }
       fb.zsbuf = zsurf;
@@ -9948,12 +10060,15 @@ unbind:
  * The framebuffer is left bound and recorded in device->bound, so the next
  * rwa_render_draw sees the same attachments. */
 int
-rwa_render_clear(struct rwa_device *device,
-                 struct rwa_texture *const *colors, unsigned color_count,
-                 const float *clear_color,
-                 struct rwa_texture *depth,
-                 const float *clear_depth, const unsigned *clear_stencil,
-                 char *why, size_t why_size)
+rwa_render_clear_views(struct rwa_device *device,
+                       struct rwa_texture *const *colors,
+                       const struct rwa_texture_view_info *color_views,
+                       unsigned color_count,
+                       const float *clear_color,
+                       struct rwa_texture *depth,
+                       const struct rwa_texture_view_info *depth_view,
+                       const float *clear_depth, const unsigned *clear_stencil,
+                       char *why, size_t why_size)
 {
    if (device == NULL) {
       say(why, why_size, "a clear with no device");
@@ -9972,39 +10087,41 @@ rwa_render_clear(struct rwa_device *device,
    }
    for (unsigned i = 0; i < color_count; i++) {
       struct rwa_texture *t = colors != NULL ? colors[i] : NULL;
+      const struct rwa_texture_view_info *v =
+         color_views != NULL ? &color_views[i] : NULL;
 
       if (t == NULL) {
          say(why, why_size, "colour attachment %u is not a texture", i);
          return -1;
       }
-      if (t->surface == NULL)
-         t->surface = pipe->create_surface(pipe, t->res,
-            &(struct pipe_surface){ .format = t->res->format });
-      if (t->surface == NULL) {
+      if (!rwa_view_check(t, v, "colour attachment", why, why_size))
+         return -1;
+      surf[i] = rwa_texture_surface(device, t, v, why, why_size);
+      if (surf[i] == NULL) {
          say(why, why_size, "%s would not make a render surface of colour attachment %u",
              rwa_device_name(device), i);
          return -1;
       }
-      surf[i] = t->surface;
       if (i == 0) {
-         w = t->shape.width;
-         h = t->shape.height ? t->shape.height : 1;
+         w = rwa_view_present(v) ? v->width : t->shape.width;
+         h = rwa_view_present(v) ? (v->height ? v->height : 1)
+                                 : (t->shape.height ? t->shape.height : 1);
          samples = t->shape.sample_count ? t->shape.sample_count : 1;
       }
    }
    if (depth != NULL) {
-      if (depth->surface == NULL)
-         depth->surface = pipe->create_surface(pipe, depth->res,
-            &(struct pipe_surface){ .format = depth->res->format });
-      if (depth->surface == NULL) {
+      if (!rwa_view_check(depth, depth_view, "depth attachment", why, why_size))
+         return -1;
+      zsurf = rwa_texture_surface(device, depth, depth_view, why, why_size);
+      if (zsurf == NULL) {
          say(why, why_size, "%s would not make a render surface of the depth attachment",
              rwa_device_name(device));
          return -1;
       }
-      zsurf = depth->surface;
       if (color_count == 0) {
-         w = depth->shape.width;
-         h = depth->shape.height ? depth->shape.height : 1;
+         w = rwa_view_present(depth_view) ? depth_view->width : depth->shape.width;
+         h = rwa_view_present(depth_view) ? (depth_view->height ? depth_view->height : 1)
+                                          : (depth->shape.height ? depth->shape.height : 1);
          samples = depth->shape.sample_count ? depth->shape.sample_count : 1;
       }
    }
@@ -10044,6 +10161,18 @@ rwa_render_clear(struct rwa_device *device,
                clear_depth ? (double)*clear_depth : 0.0,
                clear_stencil ? *clear_stencil & 0xff : 0);
    return 0;
+}
+
+int
+rwa_render_clear(struct rwa_device *device,
+                 struct rwa_texture *const *colors, unsigned color_count,
+                 const float *clear_color,
+                 struct rwa_texture *depth,
+                 const float *clear_depth, const unsigned *clear_stencil,
+                 char *why, size_t why_size)
+{
+   return rwa_render_clear_views(device, colors, NULL, color_count, clear_color,
+                                 depth, NULL, clear_depth, clear_stencil, why, why_size);
 }
 
 /* (gl1244) Full-screen quad vertices with rotated normalized UVs (pos vec4 + uv vec4):

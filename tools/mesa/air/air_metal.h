@@ -1325,6 +1325,25 @@ struct rwa_vertex_stream {
 	size_t offset;               /* bytes, Metal's own `offset:` argument */
 };
 
+/*
+ * (gl1421) What a texture VIEW addresses, when a draw's attachment or sampled texture is
+ * an MTLTexture view rather than its root resource. ANGLE renders to a cube face or a mip
+ * level through a 2D view of the cube/mip resource, and samples cube maps through views;
+ * without this, the root's shape/type and level/slice were all the library saw.
+ *
+ * Appended to rwa_draw's pointers at its end, so every earlier field keeps its offset.
+ * width is the sentinel: a zeroed struct means "no view, use the root texture's shape"
+ * (1D textures have type 0, so type cannot be the sentinel). pixel_format 0 means the
+ * root's pixel format.
+ */
+struct rwa_texture_view_info {
+	unsigned type;          /* MTLTextureType the view was created with */
+	unsigned width, height; /* view size (mip level size for a mip view) */
+	unsigned level;         /* mip level in the root resource */
+	unsigned slice;         /* layer / cube face in the root resource */
+	unsigned pixel_format;  /* MTLPixelFormat of the view, or 0 for the root's */
+};
+
 struct rwa_draw {
 	struct rwa_texture *const *color;
 	unsigned color_count;
@@ -1442,6 +1461,14 @@ struct rwa_draw {
 	 * MTLWindingClockwise. Appended, as every field is. */
 	unsigned cull_mode;
 	int front_ccw;
+
+	/* (gl1421) subresource views of the attachments and sampled textures; each array has
+	 * the matching count entries or is NULL, and a zeroed entry means the root texture.
+	 * Appended, as every field here is, so older drivers keep their offsets. */
+	const struct rwa_texture_view_info *color_views;
+	const struct rwa_texture_view_info *depth_view;
+	const struct rwa_texture_view_info *fragment_texture_views;
+	const struct rwa_texture_view_info *vertex_texture_views;
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
@@ -1461,6 +1488,19 @@ int rwa_render_clear(struct rwa_device *device,
 		     struct rwa_texture *depth,
 		     const float *clear_depth, const unsigned *clear_stencil,
 		     char *why, size_t why_size);
+
+/* (gl1421) The same clear with subresource views: each colour/depth attachment is at
+ * its view's level and slice (a cube face or mip level of the root resource). The older
+ * entry point above is this with no views. */
+int rwa_render_clear_views(struct rwa_device *device,
+			   struct rwa_texture *const *colors,
+			   const struct rwa_texture_view_info *color_views,
+			   unsigned color_count,
+			   const float *clear_color,
+			   struct rwa_texture *depth,
+			   const struct rwa_texture_view_info *depth_view,
+			   const float *clear_depth, const unsigned *clear_stencil,
+			   char *why, size_t why_size);
 
 #ifdef __cplusplus
 }
