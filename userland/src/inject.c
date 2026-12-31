@@ -1480,6 +1480,9 @@ static void *(*real_bk145_wrap_surface)(void *, void *, uint32_t, uint32_t);
 static unsigned long c145_render, c145_render_ok, c145_render_fail;
 static unsigned long c145_scale, c145_scale_ok, c145_scale_fail;
 static unsigned long c145_wrap, c145_wrap_null;
+/* gl1436: id getter 0x18dbb8664 used by scale_iosurface's equality test, and eq/ne counters */
+static uint64_t (*bk145_id_of)(void *);
+static unsigned long c145_ideq, c145_idne;
 
 static void *
 bk145_read_vptr(const void *p)
@@ -1532,7 +1535,28 @@ my_bk145_scale_iso(void *self, void *iso, uint32_t flags, uint32_t a3, void *a4,
 	if (r & 1) {
 		__atomic_add_fetch(&c145_scale_ok, 1, __ATOMIC_RELAXED);
 	} else {
-		__atomic_add_fetch(&c145_scale_fail, 1, __ATOMIC_RELAXED);
+		unsigned long fn = __atomic_add_fetch(&c145_scale_fail, 1, __ATOMIC_RELAXED);
+		void *osurf = NULL;
+		uint64_t iid = 0, sid = 0;
+
+		if ((uintptr_t)self >= 0x100000000UL && ((uintptr_t)self & 7) == 0) {
+			osurf = *(void **)((char *)self + 0x40);
+		}
+		if (bk145_id_of != NULL) {
+			iid = iso != NULL ? bk145_id_of(iso) : 0;
+			sid = osurf != NULL ? bk145_id_of(osurf) : 0;
+		}
+		if (iid == sid) {
+			__atomic_add_fetch(&c145_ideq, 1, __ATOMIC_RELAXED);
+		} else {
+			__atomic_add_fetch(&c145_idne, 1, __ATOMIC_RELAXED);
+		}
+		if (fn <= 16 || (fn % 120) == 1) {
+			say("hakios bk: gl1436 scale_id #%lu iso=%p iid=%#llx surf=%p sid=%#llx %s w18=%d w1c=%d\n",
+			    fn, iso, (unsigned long long)iid, osurf, (unsigned long long)sid,
+			    iid == sid ? "EQ" : "NE", (int)*(int *)((char *)self + 0x18),
+			    (int)*(int *)((char *)self + 0x1c));
+		}
 	}
 	if (n <= 12 || (n % 120) == 1) {
 		say("hakios bk: gl1435 scale_iso #%lu self=%p(sv=%p) iso=%p(iso_sv=%p) flags=%#x a3=%#x a4=%p a5=%p s0=%g -> %d caller rel=%#lx\n",
@@ -1591,6 +1615,108 @@ gl1435_backboard_diag_install(void)
 	    bk144_patch_head("gl1435_wrap_surface", 0x18834c7d0UL, (void *)my_bk145_wrap_surface);
 
 	if (pthread_create(&thread, NULL, bk145_count_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+/* diag_end_xudaz */
+
+/* diag_start_xudaz */
+/*
+ * gl1436: gl1435 showed render_copy and scale_iosurface return 0 every frame. Static analysis
+ * leaves four exits inside scale_iosurface: the size limit check (display vtable +0x80 =
+ * 0x188371510), the surface-id equality test at 0x1883224ec (gl1436 scale_id line), the
+ * aspect/scale range check (display vtable +0x88 = 0x1883a2f50), and the OGL return value at
+ * 0x188322880. Hook the two check functions (both have safe non-PC-relative heads) and count
+ * their results; the fallback id comparison is already done on each scale failure above.
+ */
+static int (*real_bk146_size_check)(void *, uint64_t, uint64_t, uint64_t, uint64_t);
+static int (*real_bk146_scale_check)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t,
+    uint32_t);
+static unsigned long c146_chk, c146_chk_ok, c146_chk_fail;
+static unsigned long c146_scl, c146_scl_ok, c146_scl_fail;
+
+static int
+my_bk146_size_check(void *self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+	unsigned long n = __atomic_add_fetch(&c146_chk, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r;
+
+	if (real_bk146_size_check == NULL) {
+		return 0;
+	}
+	r = real_bk146_size_check(self, a1, a2, a3, a4);
+	if (r & 1) {
+		__atomic_add_fetch(&c146_chk_ok, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&c146_chk_fail, 1, __ATOMIC_RELAXED);
+	}
+	if (n <= 10 || (n % 120) == 1) {
+		say("hakios bk: gl1436 size_check #%lu self=%p a1=%llu a2=%llu a3=%llu a4=%llu -> %d limits=%d/%d/%d/%d caller rel=%#lx\n",
+		    n, self, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3, (unsigned long long)a4, r,
+		    (int)*(const int *)(uintptr_t)(0x1dcf3c6b8UL + slide),
+		    (int)*(const int *)(uintptr_t)(0x1dcf3c6bcUL + slide),
+		    (int)*(const int *)(uintptr_t)(0x1dcf3c6c8UL + slide),
+		    (int)*(const int *)(uintptr_t)(0x1dcf3c6ccUL + slide),
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_bk146_scale_check(void *self, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint32_t a5,
+    uint32_t a6)
+{
+	unsigned long n = __atomic_add_fetch(&c146_scl, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r;
+
+	if (real_bk146_scale_check == NULL) {
+		return 0;
+	}
+	r = real_bk146_scale_check(self, a1, a2, a3, a4, a5, a6);
+	if (r & 1) {
+		__atomic_add_fetch(&c146_scl_ok, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&c146_scl_fail, 1, __ATOMIC_RELAXED);
+	}
+	if (n <= 10 || (n % 120) == 1) {
+		say("hakios bk: gl1436 scale_check #%lu self=%p a1=%llu a2=%llu a3=%llu a4=%llu a5=%u a6=%u -> %d caller rel=%#lx\n",
+		    n, self, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3, (unsigned long long)a4, a5, a6, r,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void *
+bk146_count_thread(void *unused)
+{
+	int i;
+
+	for (i = 0; i < 60; i++) {
+		sleep(2);
+		say("hakios bk: gl1436 cntD chk=%lu chk_ok=%lu chk_fail=%lu scl=%lu scl_ok=%lu scl_fail=%lu ideq=%lu idne=%lu\n",
+		    c146_chk, c146_chk_ok, c146_chk_fail, c146_scl, c146_scl_ok, c146_scl_fail,
+		    c145_ideq, c145_idne);
+	}
+	return NULL;
+}
+
+static void
+gl1436_backboard_diag_install(void)
+{
+	pthread_t thread;
+
+	bk145_id_of = (uint64_t (*)(void *))(uintptr_t)(0x18dbb8664UL + slide);
+	real_bk146_size_check = (int (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t))
+	    bk144_patch_head("gl1436_size_check", 0x188371510UL, (void *)my_bk146_size_check);
+	real_bk146_scale_check =
+	    (int (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))
+	    bk144_patch_head("gl1436_scale_check", 0x1883a2f50UL, (void *)my_bk146_scale_check);
+
+	if (pthread_create(&thread, NULL, bk146_count_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
 }
@@ -3586,6 +3712,7 @@ hakios_init(void)
 		gl1433_backboard_diag_install();
 		gl1434_backboard_diag_install();
 		gl1435_backboard_diag_install();
+		gl1436_backboard_diag_install();
 		/* diag_end_xudaz */
 		harmony_fixes();
 		als_fixes();
