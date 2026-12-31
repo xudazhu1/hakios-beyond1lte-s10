@@ -1763,6 +1763,116 @@ gl1436_backboard_diag_install(void)
 }
 /* diag_end_xudaz */
 
+/* diag_start_xudaz */
+/*
+ * gl1441: gl1440 showed IOSurfaceAcceleratorCreate now succeeds (display+0xe8 non-zero, no
+ * IOServiceMatchingfailed) but scale_iosurface still returns 0 every frame with no kernel
+ * AppleM2ScalerCSCDriver calls. Hook IOSurfaceAccelerator.framework's transfer wrapper
+ * (0x1d2e299cc), its prepareTransformBuffersAndOptions (0x1d2e29d28) and submit (0x1d2e2a878)
+ * to see which step fails and with what return value / surface ids.
+ */
+static int (*real_bk147_xfer)(void *, void *, void *, void *, void *, void *, void *, void *);
+static int (*real_bk147_prepare)(void *, void *, void *, uint32_t, void *);
+static int (*real_bk147_submit)(void *, void *, void *);
+static unsigned long c147_xfer, c147_prep, c147_sub;
+
+static int
+my_bk147_xfer(void *acc, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
+{
+	unsigned long n = __atomic_add_fetch(&c147_xfer, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r;
+
+	if (real_bk147_xfer == NULL) {
+		return (int)0xe00002c2;
+	}
+	r = real_bk147_xfer(acc, a1, a2, a3, a4, a5, a6, a7);
+	if (n <= 12 || (n % 120) == 1) {
+		say("hakios bk: gl1441 xfer #%lu acc=%p a1=%p a2=%p a3=%p a4=%p a5=%p a6=%p a7=%p -> %#x caller rel=%#lx\n",
+		    n, acc, a1, a2, a3, a4, a5, a6, a7, (unsigned)r,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_bk147_prepare(void *src, void *dst, void *opts, uint32_t w3, void *req)
+{
+	unsigned long n = __atomic_add_fetch(&c147_prep, 1, __ATOMIC_RELAXED);
+	int log = n <= 12 || (n % 120) == 1;
+	uint32_t sid = 0, did = 0, rsid = 0, rdid = 0;
+	uint64_t ropt = 0;
+	int r;
+
+	if (real_bk147_prepare == NULL) {
+		return (int)0xe00002c2;
+	}
+	if (log) {
+		uint32_t (*getid)(void *) = (uint32_t (*)(void *))(uintptr_t)(0x1a392f658UL + slide);
+		if (src != NULL) {
+			sid = getid(src);
+		}
+		if (dst != NULL) {
+			did = getid(dst);
+		}
+	}
+	r = real_bk147_prepare(src, dst, opts, w3, req);
+	if (log) {
+		if (r == 0 && req != NULL && ((uintptr_t)req & 3) == 0) {
+			rsid = *(const uint32_t *)req;
+			rdid = *(const uint32_t *)((const char *)req + 4);
+			ropt = *(const uint64_t *)((const char *)req + 0x20);
+		}
+		say("hakios bk: gl1441 prepare #%lu src=%p(id=%u) dst=%p(id=%u) opts=%p w3=%u req=%p -> %#x reqids=%u/%u opt=%#llx\n",
+		    n, src, sid, dst, did, opts, w3, req, (unsigned)r, rsid, rdid,
+		    (unsigned long long)ropt);
+	}
+	return r;
+}
+
+static int
+my_bk147_submit(void *acc, void *req, void *a2)
+{
+	unsigned long n = __atomic_add_fetch(&c147_sub, 1, __ATOMIC_RELAXED);
+	int log = n <= 12 || (n % 120) == 1;
+	uint32_t rsid = 0, rdid = 0, conn = 0, mode = 0;
+	uint64_t ropt = 0;
+	int r;
+
+	if (real_bk147_submit == NULL) {
+		return (int)0xe00002c2;
+	}
+	if (log) {
+		if (req != NULL && ((uintptr_t)req & 3) == 0) {
+			rsid = *(const uint32_t *)req;
+			rdid = *(const uint32_t *)((const char *)req + 4);
+			ropt = *(const uint64_t *)((const char *)req + 0x20);
+		}
+		if ((uintptr_t)acc >= 0x100000000UL && ((uintptr_t)acc & 7) == 0) {
+			conn = *(const uint32_t *)((const char *)acc + 0x24);
+			mode = *(const uint32_t *)((const char *)acc + 0x2c);
+		}
+	}
+	r = real_bk147_submit(acc, req, a2);
+	if (log) {
+		say("hakios bk: gl1441 submit #%lu acc=%p conn=%u mode=%u req=%p ids=%u/%u opt=%#llx -> %#x\n",
+		    n, acc, conn, mode, req, rsid, rdid, (unsigned long long)ropt, (unsigned)r);
+	}
+	return r;
+}
+
+static void
+gl1441_backboard_diag_install(void)
+{
+	real_bk147_xfer = (int (*)(void *, void *, void *, void *, void *, void *, void *, void *))
+	    bk144_patch_head("gl1441_xfer", 0x1d2e299ccUL, (void *)my_bk147_xfer);
+	real_bk147_prepare = (int (*)(void *, void *, void *, uint32_t, void *))
+	    bk144_patch_head("gl1441_prepare", 0x1d2e29d28UL, (void *)my_bk147_prepare);
+	real_bk147_submit = (int (*)(void *, void *, void *))
+	    bk144_patch_head("gl1441_submit", 0x1d2e2a878UL, (void *)my_bk147_submit);
+}
+/* diag_end_xudaz */
+
 /* ---- backboardd: no ambient light sensor ------------------------------------------------------------ */
 
 /*
@@ -3754,6 +3864,7 @@ hakios_init(void)
 		gl1434_backboard_diag_install();
 		gl1435_backboard_diag_install();
 		gl1436_backboard_diag_install();
+		gl1441_backboard_diag_install();
 		/* diag_end_xudaz */
 		harmony_fixes();
 		als_fixes();
