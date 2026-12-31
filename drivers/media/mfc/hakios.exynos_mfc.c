@@ -192,6 +192,54 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define D_RET_TAG_TOP           0xF674
 #define D_USED_LOWER            0xF724
 
+/* Encoder registers (Samsung Exynos 9820 MFC v12/v14, mfc_regs.h) */
+#define E_CROPPED_WIDTH         0xF778
+#define E_CROPPED_HEIGHT        0xF77C
+#define E_FRAME_CROP_OFFSET     0xF780
+#define E_ENC_OPTIONS           0xF784
+#define E_PICTURE_PROFILE       0xF788
+#define E_RC_CONFIG             0xF798
+#define E_RC_QP_BOUND           0xF79C
+#define E_RC_QP_BOUND_PB        0xF7A0
+#define E_RC_MODE               0xF7A4
+#define E_PADDING_CTRL          0xF7AC
+#define E_NUM_DPB               0xF890
+#define E_MIN_SCRATCH           0xF894
+#define E_LUMA_DPB0             0xF8C0
+#define E_CHROMA_DPB0           0xF904
+#define E_ME_BUFFER0            0xF948
+#define E_SCRATCH_ADDR          0xF98C
+#define E_SCRATCH_SIZE          0xF990
+#define E_TMV_BUFFER0           0xF994
+#define E_TMV_BUFFER1           0xF998
+#define E_SOURCE_FIRST_ADDR     0xF9E0
+#define E_SOURCE_SECOND_ADDR    0xF9E4
+#define E_SOURCE_FIRST_STRIDE   0xF9EC
+#define E_SOURCE_SECOND_STRIDE  0xF9F0
+#define E_STREAM_BUFFER_ADDR    0xF9F8
+#define E_STREAM_BUFFER_SIZE    0xF9FC
+#define E_ROI_BUFFER_ADDR       0xFA00
+#define E_PARAM_CHANGE          0xFA04
+#define E_IR_SIZE               0xFA08
+#define E_GOP_CONFIG            0xFA0C
+#define E_MSLICE_MODE           0xFA10
+#define E_MSLICE_SIZE_MB        0xFA14
+#define E_MSLICE_SIZE_BITS      0xFA18
+#define E_FRAME_INSERTION       0xFA1C
+#define E_RC_FRAME_RATE         0xFA20
+#define E_RC_BIT_RATE           0xFA24
+#define E_PICTURE_TAG           0xFA30
+#define E_METADATA_BUFFER_ADDR  0xFA40
+#define E_METADATA_BUFFER_SIZE  0xFA44
+#define E_STREAM_BUFFER_OFFSET  0xFA58
+#define E_GOP_CONFIG2           0xFA5C
+#define E_STREAM_SIZE           0xFA80
+#define E_SLICE_TYPE            0xFA84
+#define E_RET_PICTURE_TAG       0xFA8C
+#define E_H264_OPTIONS          0xFB54
+#define E_H264_LF_ALPHA_OFFSET  0xFB5C
+#define E_H264_LF_BETA_OFFSET   0xFB60
+
 /*
  * Command protocol. The host writes a command to HOST2RISC_CMD and sets HOST2RISC_INT to 1. The RISC sets RISC2HOST_INT when it
  * is done, leaves its answer in RISC2HOST_CMD and any error in ERROR_CODE.
@@ -230,6 +278,7 @@ extern void hakios_exynos_bus_busy(void);  /* drivers/soc/exynos/hakios.exynos_a
 #define CODEC_H264              0
 #define CODEC_HEVC              17
 #define CODEC_VP9               18
+#define CODEC_H264_ENC          20
 
 #define FW_CODE                 (1u << 20)
 #define DEV_CTX                 0x8000u
@@ -524,6 +573,9 @@ static struct {
 	bool buffers;
 	uint32_t pending_offset;
 	uint32_t mem_mark;
+	bool enc_mode;
+	uint32_t enc_w, enc_h, enc_stride, enc_rows;
+	uint8_t *enc_src_y, *enc_src_uv;
 } I;
 
 static void
@@ -538,7 +590,7 @@ give_stream(uint32_t bytes, uint32_t offset)
 static int
 inst_open(uint32_t codec)
 {
-	uint32_t size = (codec == CODEC_H264 || codec == CODEC_HEVC) ? INST_CTX : OTHER_CTX;
+	uint32_t size = (codec == CODEC_H264 || codec == CODEC_HEVC || codec == CODEC_H264_ENC) ? INST_CTX : OTHER_CTX;
 	uint8_t *ctx;
 	int error;
 
@@ -562,6 +614,9 @@ inst_open(uint32_t codec)
 	I.codec = codec;
 	I.open = 1;
 	I.buffers = false;
+	I.enc_mode = (codec == CODEC_H264_ENC);
+	I.enc_src_y = NULL;
+	I.enc_src_uv = NULL;
 	I.used = 0;
 	I.pending = 0;
 	return 0;
@@ -1095,6 +1150,310 @@ frame_out(const struct mfc_result *r, struct hakios_mfc_decode *d)
 	return error;
 }
 
+/*
+ * Hardware H.264 encoder (Exynos 9820 MFC, CODEC_H264_ENC = 20).
+ * Sequence: OPEN_INSTANCE -> SEQ_HEADER (returns Annex B SPS+PPS) -> INIT_BUFFERS -> NAL_START per frame.
+ */
+static int
+enc_open(struct hakios_mfc_enc_open *o)
+{
+	uint32_t w = o->width, h = o->height;
+	uint32_t fps = o->fps != 0 ? o->fps : 30;
+	uint32_t bitrate = o->bitrate != 0 ? o->bitrate : 8000000;
+	uint32_t gop = o->gop != 0 ? o->gop : 60;
+	uint32_t profile = o->profile <= 2 ? o->profile : 2; /* 0=Baseline, 1=Main, 2=High */
+	uint32_t level = o->level != 0 ? o->level : 51;
+	uint32_t src_stride, src_rows, y_bytes, uv_bytes;
+	uint32_t mb_w, mb_h, dpb_cnt, scratch_sz, luma_dpb_sz, chroma_dpb_sz, me_sz;
+	uint32_t hdr_bytes, h264_opt, rc_cfg, rc_fps;
+	uint8_t *scratch, *buf;
+	int error;
+
+	if (o->codec != HAKIOS_MFC_H264 || w < 64 || h < 64 || w > 4096 || h > 4096) {
+		return EINVAL;
+	}
+	if (fps > 240) {
+		fps = 240;
+	}
+	if (gop > 600) {
+		gop = 600;
+	}
+	inst_close();
+	if (dead) {
+		return EIO;
+	}
+	if ((error = inst_open(CODEC_H264_ENC)) != 0) {
+		return error;
+	}
+
+	src_stride = ROUND_UP(w, 16);
+	src_rows = ROUND_UP(h, 16);
+	y_bytes = ROUND_UP(src_stride * src_rows, 256);
+	uv_bytes = ROUND_UP(src_stride * (src_rows / 2), 256);
+	I.enc_src_y = mfc_alloc(y_bytes);
+	I.enc_src_uv = mfc_alloc(uv_bytes);
+	if (I.enc_src_y == NULL || I.enc_src_uv == NULL) {
+		inst_close();
+		return ENOMEM;
+	}
+	I.enc_w = w;
+	I.enc_h = h;
+	I.enc_stride = src_stride;
+	I.enc_rows = src_rows;
+
+	/* Initialize encoder parameter registers (mfc_enc_param.c) */
+	W(E_FRAME_INSERTION, 0);
+	W(E_ROI_BUFFER_ADDR, 0);
+	W(E_PARAM_CHANGE, 0);
+	W(E_PICTURE_TAG, 0);
+	W(E_METADATA_BUFFER_ADDR, 0);
+	W(E_METADATA_BUFFER_SIZE, 0);
+
+	W(E_CROPPED_WIDTH, w);
+	W(E_CROPPED_HEIGHT, h);
+	W(E_FRAME_CROP_OFFSET, 0);
+	W(E_MSLICE_MODE, 0);
+	W(E_MSLICE_SIZE_MB, 0);
+	W(E_MSLICE_SIZE_BITS, 0);
+	W(E_IR_SIZE, 0);
+	W(E_ENC_OPTIONS, 0);            /* seq_hdr_mode=0 (separate SPS+PPS in SEQ_HEADER), frame_skip=0 */
+	W(PIXEL_FORMAT, 0);             /* NV12 */
+	W(E_PADDING_CTRL, 0);
+
+	/* GOP: i_frm_ctrl_mode=1 (bit 19), num_b_frame=0 (bits 17:16) for zero reorder latency & 2x speed */
+	W(E_GOP_CONFIG, (gop & 0xFFFFu) | (1u << 19));
+	W(E_GOP_CONFIG2, (gop >> 16) & 0x3FFFu);
+
+	/* Profile & level */
+	W(E_PICTURE_PROFILE, ((level & 0xFFu) << 8) | (profile & 0x3Fu));
+
+	/* H.264 options: CABAC for Main/High, deblocking enabled, 1 ref frame, 8x8 transform for High */
+	h264_opt = 0;
+	if (profile >= 1) {
+		h264_opt |= 1u;                 /* entropy_mode = CABAC */
+	}
+	if (profile == 2) {
+		h264_opt |= (1u << 12) | (1u << 13); /* inter/intra 8x8 transform */
+	}
+	if (profile == 0) {
+		h264_opt |= (1u << 26);         /* constraint_set0_flag */
+	}
+	W(E_H264_OPTIONS, h264_opt);
+	W(E_H264_LF_ALPHA_OFFSET, 0);
+	W(E_H264_LF_BETA_OFFSET, 0);
+
+	/* Frame-level rate control: initial QP=26, rc_frame=1 (bit 9) */
+	rc_cfg = (26u & 0xFFu) | (1u << 9);
+	W(E_RC_CONFIG, rc_cfg);
+	W(E_RC_QP_BOUND, (51u << 8) | 10u);
+	W(E_RC_QP_BOUND_PB, (51u << 8) | 10u);
+	W(E_RC_MODE, 0);
+	rc_fps = (1000u << 16) | ((1000u / fps) & 0xFFFFu);
+	W(E_RC_FRAME_RATE, rc_fps);
+	W(E_RC_BIT_RATE, bitrate);
+
+	W(E_SOURCE_FIRST_STRIDE, src_stride);
+	W(E_SOURCE_SECOND_STRIDE, src_stride);
+	W(E_STREAM_BUFFER_ADDR, PA(I.cpb));
+	W(E_STREAM_BUFFER_SIZE, CPB_SIZE);
+	W(E_STREAM_BUFFER_OFFSET, 0);
+
+	W(INSTANCE_ID, I.inst);
+	if ((error = expect(H2R_SEQ_HEADER, R2H_SEQ_DONE, "ENC_SEQ_HEADER")) != 0) {
+		/* diag_start_xudaz */
+		extern void loader_log_line(const char *line);
+		char msg[128];
+		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: SEQ_HEADER fail err=%d last_err=%#x %ux%u",
+		    error, last_error, w, h);
+		loader_log_line(msg);
+		/* diag_end_xudaz */
+		inst_close();
+		return error;
+	}
+
+	hdr_bytes = R(E_STREAM_SIZE);
+	dpb_cnt = R(E_NUM_DPB);
+	scratch_sz = ROUND_UP(R(E_MIN_SCRATCH), 256);
+	if (hdr_bytes == 0 || hdr_bytes > CPB_SIZE || dpb_cnt == 0 || dpb_cnt > 16 || scratch_sz > (32u << 20)) {
+		/* diag_start_xudaz */
+		extern void loader_log_line(const char *line);
+		char msg[128];
+		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: bad SEQ_DONE hdr=%u dpb=%u scratch=%u",
+		    hdr_bytes, dpb_cnt, scratch_sz);
+		loader_log_line(msg);
+		/* diag_end_xudaz */
+		inst_close();
+		return EIO;
+	}
+	if (o->header != 0) {
+		if (hdr_bytes > o->header_room) {
+			inst_close();
+			return ERANGE;
+		}
+		if ((error = copyout(I.cpb, (user_addr_t)o->header, hdr_bytes)) != 0) {
+			inst_close();
+			return error;
+		}
+	}
+	o->header_bytes = hdr_bytes;
+
+	/* Allocate encoder scratch + reconstructed DPBs + ME buffers (mfc_buf.c / mfc_macros.h) */
+	mb_w = (w + 15u) / 16u;
+	mb_h = (h + 15u) / 16u;
+	luma_dpb_sz = ROUND_UP(((w + 63u) / 64u) * 64u * ((h + 31u) / 32u) * 32u + 64u, 64);
+	chroma_dpb_sz = ROUND_UP(((w + 63u) / 64u) * 64u * ((((h + 31u) / 32u) * 32u) / 2u) + 64u, 64);
+	me_sz = ROUND_UP((((mb_w + 3u) * (mb_h + 3u) * 8u) + ((((mb_w * mb_h) + 63u) / 64u) * 32u) +
+	    (((mb_h * 64u) + 2304u) * (mb_w + 7u) / 8u)), 256);
+
+	scratch = mfc_alloc(scratch_sz + dpb_cnt * (luma_dpb_sz + chroma_dpb_sz + me_sz));
+	if (scratch == NULL) {
+		inst_close();
+		return ENOMEM;
+	}
+	buf = scratch;
+	W(E_SCRATCH_ADDR, PA(buf));
+	W(E_SCRATCH_SIZE, scratch_sz);
+	buf += scratch_sz;
+	for (uint32_t i = 0; i < dpb_cnt; i++) {
+		W(E_LUMA_DPB0 + 4 * i, PA(buf));
+		buf += luma_dpb_sz;
+	}
+	for (uint32_t i = 0; i < dpb_cnt; i++) {
+		W(E_CHROMA_DPB0 + 4 * i, PA(buf));
+		buf += chroma_dpb_sz;
+	}
+	for (uint32_t i = 0; i < dpb_cnt; i++) {
+		W(E_ME_BUFFER0 + 4 * i, PA(buf));
+		buf += me_sz;
+	}
+	W(E_TMV_BUFFER0, 0);
+	W(E_TMV_BUFFER1, 0);
+	__builtin_arm_dsb(15);
+
+	W(INSTANCE_ID, I.inst);
+	if ((error = expect(H2R_INIT_BUFFERS, R2H_INIT_BUFFERS, "ENC_INIT_BUFFERS")) != 0) {
+		/* diag_start_xudaz */
+		extern void loader_log_line(const char *line);
+		char msg[128];
+		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: INIT_BUFFERS fail err=%d last_err=%#x",
+		    error, last_error);
+		loader_log_line(msg);
+		/* diag_end_xudaz */
+		inst_close();
+		return error;
+	}
+
+	I.buffers = true;
+	/* diag_start_xudaz */
+	{
+		extern void loader_log_line(const char *line);
+		char msg[128];
+		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open OK: %ux%u fps=%u br=%u gop=%u hdr=%u dpb=%u",
+		    w, h, fps, bitrate, gop, hdr_bytes, dpb_cnt);
+		loader_log_line(msg);
+	}
+	/* diag_end_xudaz */
+	return 0;
+}
+
+static int
+enc_frame(struct hakios_mfc_enc_frame *f)
+{
+	uint32_t w = I.enc_w, h = I.enc_h, s = I.enc_stride;
+	uint32_t answer, stream_bytes, slice_type;
+	int error = 0;
+
+	if (!I.open || !I.buffers || !I.enc_mode) {
+		return ENXIO;
+	}
+	if (f->y == 0 || f->uv == 0 || f->stream == 0 || f->y_stride < w || f->uv_stride < w) {
+		return EINVAL;
+	}
+
+	/* Copy NV12 planes from user space into MFC WC buffer; pad right edge when width % 16 != 0 */
+	for (uint32_t i = 0; i < h && error == 0; i++) {
+		uint8_t *dst = I.enc_src_y + i * s;
+		error = copyin((user_addr_t)f->y + i * f->y_stride, dst, w);
+		if (error == 0 && s > w) {
+			memset(dst + w, dst[w - 1], s - w);
+		}
+	}
+	for (uint32_t i = h; i < I.enc_rows && error == 0; i++) {
+		memcpy(I.enc_src_y + i * s, I.enc_src_y + (h - 1) * s, s);
+	}
+	uint32_t ch = h / 2, crows = I.enc_rows / 2;
+	uint32_t cw = (w + 1u) & ~1u;
+	if (cw > s) {
+		cw = s;
+	}
+	for (uint32_t i = 0; i < ch && error == 0; i++) {
+		uint8_t *dst = I.enc_src_uv + i * s;
+		error = copyin((user_addr_t)f->uv + i * f->uv_stride, dst, cw);
+		if (error == 0 && s > cw) {
+			for (uint32_t j = cw; j + 1 < s; j += 2) {
+				dst[j] = dst[cw - 2];
+				dst[j + 1] = dst[cw - 1];
+			}
+		}
+	}
+	for (uint32_t i = ch; i < crows && error == 0; i++) {
+		memcpy(I.enc_src_uv + i * s, I.enc_src_uv + (ch - 1) * s, s);
+	}
+	if (error != 0) {
+		return error;
+	}
+	__builtin_arm_dsb(15);
+
+	W(E_SOURCE_FIRST_ADDR, PA(I.enc_src_y));
+	W(E_SOURCE_SECOND_ADDR, PA(I.enc_src_uv));
+	W(E_SOURCE_FIRST_STRIDE, s);
+	W(E_SOURCE_SECOND_STRIDE, s);
+	W(E_STREAM_BUFFER_ADDR, PA(I.cpb));
+	W(E_STREAM_BUFFER_SIZE, CPB_SIZE);
+	W(E_STREAM_BUFFER_OFFSET, 0);
+	W(E_PICTURE_TAG, f->tag);
+	W(E_FRAME_INSERTION, (f->flags & HAKIOS_MFC_ENC_FORCE_IDR) ? 1u : 0u);
+	W(E_PARAM_CHANGE, 0);
+	W(INSTANCE_ID, I.inst);
+	command(H2R_NAL_START);
+
+	answer = wait_answer(2000);
+	if (answer == 0) {
+		dead = 1;
+		return EIO;
+	}
+	if (answer != R2H_FRAME_DONE) {
+		/* diag_start_xudaz */
+		static int enc_err_cnt;
+		if (++enc_err_cnt <= 8) {
+			extern void loader_log_line(const char *line);
+			char msg[128];
+			snprintf(msg, sizeof(msg), "gl1461 mfc_enc_frame: answer=%u err=%#x tag=%u",
+			    answer, last_error, f->tag);
+			loader_log_line(msg);
+		}
+		/* diag_end_xudaz */
+		return (answer == R2H_ERR) ? EBADMSG : EIO;
+	}
+
+	stream_bytes = R(E_STREAM_SIZE);
+	slice_type = R(E_SLICE_TYPE) & 0xFu;
+	f->ret_tag = R(E_RET_PICTURE_TAG);
+	f->slice_type = slice_type;
+	f->stream_bytes = stream_bytes;
+
+	if (stream_bytes > CPB_SIZE) {
+		return EIO;
+	}
+	if (stream_bytes > f->stream_room) {
+		return ERANGE;
+	}
+	if (stream_bytes > 0) {
+		error = copyout(I.cpb, (user_addr_t)f->stream, stream_bytes);
+	}
+	return error;
+}
+
 static int
 mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_t p __unused)
 {
@@ -1220,6 +1579,18 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 		}
 		break;
 	}
+	case HAKIOS_MFC_ENC_OPEN: {
+		struct hakios_mfc_enc_open *o = (struct hakios_mfc_enc_open *)(void *)data;
+		hakios_exynos_bus_busy();
+		error = enc_open(o);
+		break;
+	}
+	case HAKIOS_MFC_ENC_ENCODE: {
+		struct hakios_mfc_enc_frame *f = (struct hakios_mfc_enc_frame *)(void *)data;
+		hakios_exynos_bus_busy();
+		error = enc_frame(f);
+		break;
+	}
 	default:
 		error = ENOTTY;
 		break;
@@ -1229,10 +1600,10 @@ mfc_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 }
 
 /*
- * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-mfc is opened only by root and by mediaserverd,
- * where VideoToolbox decodes for everybody (libhakios.media.dylib)
+ * hakios_dev_strict=1 (drivers/core/hakios.platform.c): /dev/hakios-mfc is opened only by root,
+ * mediaserverd (VideoToolbox decode/encode) and replayd (screen recording hardware H.264 encode).
  */
-static const char *const mfc_open_programs[] = { "/usr/sbin/mediaserverd", NULL };
+static const char *const mfc_open_programs[] = { "/usr/sbin/mediaserverd", "/usr/libexec/replayd", NULL };
 
 static int
 mfc_open_strict(dev_t dev, int flags, int type, proc_t p)
