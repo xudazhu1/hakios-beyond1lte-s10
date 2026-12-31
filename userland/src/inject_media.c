@@ -1213,13 +1213,75 @@ vd_dump_vfb_all(const char *tag)
 		uint64_t obj = *(volatile uint64_t *)(arr + (uint64_t)i * 8);
 		char t[64];
 
-		snprintf(t, sizeof(t), "gl1431 %s[%d]", tag, i);
+		snprintf(t, sizeof(t), "%s[%d]", tag, i);
 		if (obj != 0) {
 			vd_dump_vfb_obj(t, obj);
 		} else {
 			vd_diag_log("%s: NULL", t);
 		}
 	}
+}
+
+/* gl1432: record every inline hook installed so the report can show, inside the
+ * capture window, whether the target entry really got the ldr x16/br x16 patch. */
+typedef struct {
+	const char *name;
+	uintptr_t va;
+	void *tramp;
+	void *wrapper;
+} vd_hook_rec;
+
+static vd_hook_rec vd_hooks[32];
+static int vd_hook_count;
+
+static void
+vd_record_hook(const char *name, uintptr_t va, void *tramp, void *wrapper)
+{
+	if (vd_hook_count < (int)(sizeof(vd_hooks) / sizeof(vd_hooks[0]))) {
+		vd_hooks[vd_hook_count].name = name;
+		vd_hooks[vd_hook_count].va = va;
+		vd_hooks[vd_hook_count].tramp = tramp;
+		vd_hooks[vd_hook_count].wrapper = wrapper;
+		vd_hook_count++;
+	}
+}
+
+static void
+vd_hook_report(const char *tag)
+{
+	int i;
+
+	vd_diag_log("gl1432 hook report (%s): count=%d slide=%#lx", tag, vd_hook_count,
+	    (unsigned long)slide);
+	for (i = 0; i < vd_hook_count; i++) {
+		uint32_t w0 = *(volatile uint32_t *)vd_hooks[i].va;
+		uint32_t w1 = *(volatile uint32_t *)(vd_hooks[i].va + 4);
+
+		vd_diag_log("gl1432 hook[%d] %s va=%p %s w0=%#x w1=%#x tramp=%p wrapper=%p", i,
+		    vd_hooks[i].name, (void *)vd_hooks[i].va,
+		    (w0 == 0x58000050u && w1 == 0xd61f0200u) ? "PATCHED" : "NOT-PATCHED", w0, w1,
+		    vd_hooks[i].tramp, vd_hooks[i].wrapper);
+	}
+}
+
+static void
+vd_dump_global_state(const char *tag)
+{
+	volatile uint8_t *g = (volatile uint8_t *)(0x1dd424800UL + slide);
+	int w850 = (int)*(volatile int32_t *)(g + 0x50);
+	int w858 = (int)*(volatile int32_t *)(g + 0x58);
+	int64_t q830 = *(volatile int64_t *)(g + 0x30);
+	int64_t q840 = *(volatile int64_t *)(g + 0x40);
+	int64_t q848 = *(volatile int64_t *)(g + 0x48);
+	int64_t q860 = *(volatile int64_t *)(g + 0x60);
+	int64_t q868 = *(volatile int64_t *)(g + 0x68);
+	int64_t q870 = *(volatile int64_t *)(g + 0x70);
+	int64_t q878 = *(volatile int64_t *)(g + 0x78);
+
+	vd_diag_log("gl1432 state (%s): 850=%d 858=%d 830=%lld 840=%lld 848=%lld 860=%lld 868=%lld 870=%lld 878=%lld max=%llu array=%p count=%llu",
+	    tag, w850, w858, (long long)q830, (long long)q840, (long long)q848,
+	    (long long)q860, (long long)q868, (long long)q870, (long long)q878,
+	    (unsigned long long)vd_vfb_max(), (void *)vd_vfb_array(), (unsigned long long)vd_vfb_count());
 }
 
 static int
@@ -1713,6 +1775,102 @@ diag_vfblocal_suspend(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	return r;
 }
 
+/* gl1432: client/server side of the virtual framebuffer transport. */
+static uint64_t (*real_vfb_getframebufs)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfb_getframebufs_calls;
+
+static uint64_t
+diag_vfb_getframebufs(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfb_getframebufs_calls, 1, __ATOMIC_RELAXED);
+	uint64_t r;
+
+	if (n <= 8) {
+		vd_diag_log("gl1432 vfb_getframebufs #%d enter a0=%#llx a1=%#llx a2=%#llx a3=%#llx", n,
+		    (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3);
+	}
+	r = real_vfb_getframebufs != NULL ? real_vfb_getframebufs(a0, a1, a2, a3) : 0xdeadbeefULL;
+	if (n <= 8) {
+		vd_diag_log("gl1432 vfb_getframebufs #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
+		    (unsigned long long)r);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfblocal_create)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfblocal_create_calls;
+
+static uint64_t
+diag_vfblocal_create(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfblocal_create_calls, 1, __ATOMIC_RELAXED);
+	uint64_t r;
+	uint64_t out = 0;
+
+	vd_diag_log("gl1432 vfblocal_create #%d enter idx=%llu outptr=%p", n,
+	    (unsigned long long)a0, (void *)a1);
+	r = real_vfblocal_create != NULL ? real_vfblocal_create(a0, a1, a2, a3) : 0xdeadbeefULL;
+	if (a1 != 0) {
+		out = *(volatile uint64_t *)a1;
+	}
+	vd_diag_log("gl1432 vfblocal_create #%d -> %lld (%#x) out=%p", n, (long long)(int32_t)r,
+	    (uint32_t)r, (void *)out);
+	if (n <= 8 && out != 0) {
+		vd_dump_vfb_obj("gl1432 vfblocal_create after", (uint64_t)out);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfbremote_client)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfbremote_client_calls;
+
+static uint64_t
+diag_vfbremote_client(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfbremote_client_calls, 1, __ATOMIC_RELAXED);
+	uint64_t r;
+
+	vd_diag_log("gl1432 vfbremote_client #%d enter a0=%#llx a1=%#llx a2=%#llx a3=%#llx", n,
+	    (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+	    (unsigned long long)a3);
+	r = real_vfbremote_client != NULL ? real_vfbremote_client(a0, a1, a2, a3) : 0xdeadbeefULL;
+	vd_diag_log("gl1432 vfbremote_client #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
+	    (unsigned long long)r);
+	return r;
+}
+
+static uint64_t (*real_vfbremote_handler)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfbremote_handler_calls;
+
+static uint64_t
+diag_vfbremote_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	typedef int (*getop_fn)(uint64_t, uint32_t *);
+	getop_fn getop = (getop_fn)(0x19b702034UL + slide);
+	int n = __atomic_add_fetch(&vfbremote_handler_calls, 1, __ATOMIC_RELAXED);
+	uint32_t op = 0;
+	int op_ret = -1;
+	uint64_t r;
+
+	if (n <= 16) {
+		if (a1 != 0) {
+			op_ret = getop(a1, &op);
+		}
+		vd_diag_log("gl1432 vfbremote_handler #%d a0=%#llx a1=%#llx a2=%#llx a3=%#llx op_ret=%d op=%#x [%c%c%c%c]",
+		    n, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3, op_ret, op,
+		    (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff),
+		    (char)((op >> 8) & 0xff), (char)(op & 0xff));
+	}
+	r = real_vfbremote_handler != NULL ? real_vfbremote_handler(a0, a1, a2, a3) : 0xdeadbeefULL;
+	if (n <= 16) {
+		vd_diag_log("gl1432 vfbremote_handler #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
+		    (unsigned long long)r);
+	}
+	return r;
+}
+
 static void *
 vd_patch_method(const char *name, uintptr_t va, const void *repl)
 {
@@ -1827,6 +1985,8 @@ diag_session_create_components(const void *alloc, const void *source, const void
 	if (r == 0 && out != NULL && *out != NULL) {
 		vd_hook_session_vtables((uintptr_t)*out);
 		vd_dump_vfb_all("after_session_create");
+		vd_hook_report("session");
+		vd_dump_global_state("session");
 	}
 	return r;
 }
@@ -1854,6 +2014,7 @@ vd_diag_patch_functions(uintptr_t server_start)
 		if (tr == NULL) {
 			continue;
 		}
+		vd_record_hook(list[i].name, va, tr, list[i].repl);
 		if (i == 0) {
 			real_create_conf = (vd_create_conf_fn)tr;
 		} else if (i == 1) {
@@ -1865,11 +2026,13 @@ vd_diag_patch_functions(uintptr_t server_start)
 		}
 	}
 	{
-		void *tr = vd_patch_head(server_start + (0x1954577ccUL - server_start_va),
-		    (const void *)diag_vfb_max_block, "vfblocal_getFramebufMaxCount");
+		uintptr_t va = server_start + (0x1954577ccUL - server_start_va);
+		void *tr = vd_patch_head(va, (const void *)diag_vfb_max_block,
+		    "vfblocal_getFramebufMaxCount");
 
 		if (tr != NULL) {
 			real_vfb_max_block = (uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))tr;
+			vd_record_hook("vfblocal_getFramebufMaxCount", va, tr, (const void *)diag_vfb_max_block);
 		}
 	}
 	{
@@ -1893,6 +2056,14 @@ vd_diag_patch_functions(uintptr_t server_start)
 			    (void **)&real_vfblocal_resume },
 			{ "vfblocal_suspend", 0x1954584dcUL, (void *)diag_vfblocal_suspend,
 			    (void **)&real_vfblocal_suspend },
+			{ "vfb_getframebufs", 0x1954554b0UL, (void *)diag_vfb_getframebufs,
+			    (void **)&real_vfb_getframebufs },
+			{ "vfblocal_create", 0x1954567d4UL, (void *)diag_vfblocal_create,
+			    (void **)&real_vfblocal_create },
+			{ "vfbremote_client", 0x1951d8a10UL, (void *)diag_vfbremote_client,
+			    (void **)&real_vfbremote_client },
+			{ "vfbremote_handler", 0x1951d8becUL, (void *)diag_vfbremote_handler,
+			    (void **)&real_vfbremote_handler },
 		};
 		size_t k;
 
@@ -1902,6 +2073,7 @@ vd_diag_patch_functions(uintptr_t server_start)
 
 			if (tr != NULL) {
 				*more[k].realtramp = tr;
+				vd_record_hook(more[k].name, va, tr, more[k].repl);
 			}
 		}
 	}
@@ -1924,6 +2096,8 @@ vd_diag_patch(void)
 	}
 	vd_diag_patch_functions(server_start);
 	vd_pref_fix();
+	vd_hook_report("constructor");
+	vd_dump_global_state("constructor");
 	vd_dump_vfb_all("constructor");
 	handler = server_start + (handler_va - server_start_va);
 	cfg = server_start + (cfg_va - server_start_va);
