@@ -43,6 +43,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <objc/message.h>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
@@ -1101,7 +1102,7 @@ vd_diag_console(void)
 static void
 vd_diag_log(const char *format, ...)
 {
-	char line[900];
+	char line[2048];
 	va_list ap;
 	int n, m;
 
@@ -1141,7 +1142,7 @@ diag_vd_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 			char *desc = copy_desc((void *)a1);
 
 			if (desc != NULL) {
-				vd_diag_log("handler #%d msg=%.700s", n, desc);
+				vd_diag_log("handler #%d msg=%.1800s", n, desc);
 				free(desc);
 			}
 		}
@@ -1154,6 +1155,202 @@ diag_vd_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 		    (unsigned long long)ret);
 	}
 	return ret;
+}
+
+extern void sys_icache_invalidate(void *start, size_t len);
+
+static bool
+vd_is_pcrel(uint32_t w)
+{
+	if ((w & 0x9f000000u) == 0x10000000u || (w & 0x9f000000u) == 0x90000000u) {
+		return true;
+	}
+	if ((w & 0x3b000000u) == 0x18000000u) {
+		return true;
+	}
+	if ((w & 0x7c000000u) == 0x14000000u) {
+		return true;
+	}
+	if ((w & 0xff000010u) == 0x54000000u) {
+		return true;
+	}
+	if ((w & 0x7e000000u) == 0x34000000u || (w & 0x7e000000u) == 0x36000000u) {
+		return true;
+	}
+	return false;
+}
+
+static void *
+vd_patch_head(uintptr_t va, const void *replacement, const char *name)
+{
+	uint32_t insns[4];
+	uint8_t *tramp;
+	uintptr_t start_page, end_page, len;
+	int i;
+
+	memcpy(insns, (const void *)va, sizeof(insns));
+	for (i = 0; i < 4; i++) {
+		if (vd_is_pcrel(insns[i])) {
+			vd_diag_log("hook %s: PC-relative insn #%d %#x, skip", name, i, insns[i]);
+			return NULL;
+		}
+	}
+	tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (tramp == MAP_FAILED) {
+		vd_diag_log("hook %s: mmap failed", name);
+		return NULL;
+	}
+	memcpy(tramp, insns, 16);
+	*(uint32_t *)(tramp + 16) = 0x58000050u;
+	*(uint32_t *)(tramp + 20) = 0xd61f0200u;
+	*(uint64_t *)(tramp + 24) = (uint64_t)(va + 16);
+	if (mprotect(tramp, 4096, PROT_READ | PROT_EXEC) != 0) {
+		vd_diag_log("hook %s: mprotect RX failed, skip", name);
+		munmap(tramp, 4096);
+		return NULL;
+	}
+	start_page = va & ~(uintptr_t)(vm_page_size - 1);
+	end_page = (va + 16 + vm_page_size - 1) & ~(uintptr_t)(vm_page_size - 1);
+	len = end_page - start_page;
+	if (vm_protect(mach_task_self(), (vm_address_t)start_page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		vd_diag_log("hook %s: vm_protect RW failed, skip", name);
+		munmap(tramp, 4096);
+		return NULL;
+	}
+	*(uint32_t *)(va + 0) = 0x58000050u;
+	*(uint32_t *)(va + 4) = 0xd61f0200u;
+	*(uint64_t *)(va + 8) = (uint64_t)(uintptr_t)replacement;
+	(void)vm_protect(mach_task_self(), (vm_address_t)start_page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)va, 16);
+	sys_icache_invalidate(tramp, 32);
+	vd_diag_log("hook %s @ %p -> %p tramp=%p head=%#x,%#x,%#x,%#x", name, (void *)va, replacement,
+	    (void *)tramp, insns[0], insns[1], insns[2], insns[3]);
+	return tramp;
+}
+
+static void
+vd_diag_cf(const char *tag, CFTypeRef obj)
+{
+	CFStringRef desc;
+	char buf[1024];
+
+	if (obj == NULL) {
+		vd_diag_log("%s: (null)", tag);
+		return;
+	}
+	desc = CFCopyDescription(obj);
+	if (desc == NULL) {
+		vd_diag_log("%s: %p (no description)", tag, (const void *)obj);
+		return;
+	}
+	if (CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+		vd_diag_log("%s: %.900s", tag, buf);
+	} else {
+		vd_diag_log("%s: %p (description failed)", tag, (const void *)obj);
+	}
+	CFRelease(desc);
+}
+
+typedef uint32_t (*vd_create_conf_fn)(const void *, const void *, void **);
+typedef uint32_t (*vd_proc_create_fn)(const void *, const void *, void **);
+typedef uint32_t (*vd_sink_create_fn)(const void *, const void *, const void *, void **);
+typedef uint32_t (*vd_create_comp_fn)(const void *, const void *, const void *, const void *, const void *,
+    void **);
+
+static vd_create_conf_fn real_create_conf;
+static vd_proc_create_fn real_proc_create;
+static vd_sink_create_fn real_sink_create;
+static vd_create_comp_fn real_create_comp;
+
+static uint32_t
+diag_create_conf(const void *alloc, const void *opts, void **out)
+{
+	uint32_t r;
+
+	vd_diag_log("CreateWithConfiguration enter alloc=%p opts=%p out=%p", alloc, opts, (void *)out);
+	vd_diag_cf("CreateWithConfiguration opts", (CFTypeRef)opts);
+	r = real_create_conf != NULL ? real_create_conf(alloc, opts, out) : 0xdeadbeefu;
+	vd_diag_log("CreateWithConfiguration return %d (%#x) out=%p session=%p", (int32_t)r, r, (void *)out,
+	    out != NULL ? *out : NULL);
+	return r;
+}
+
+static uint32_t
+diag_processor_create(const void *alloc, const void *opts, void **out)
+{
+	uint32_t r;
+
+	vd_diag_log("ProcessorCreate enter alloc=%p opts=%p out=%p", alloc, opts, (void *)out);
+	vd_diag_cf("ProcessorCreate opts", (CFTypeRef)opts);
+	r = real_proc_create != NULL ? real_proc_create(alloc, opts, out) : 0xdeadbeefu;
+	vd_diag_log("ProcessorCreate return %d (%#x) out=%p processor=%p", (int32_t)r, r, (void *)out,
+	    out != NULL ? *out : NULL);
+	return r;
+}
+
+static uint32_t
+diag_sink_conduit_create(const void *alloc, const void *ctx, const void *opts, void **out)
+{
+	uint32_t r;
+
+	vd_diag_log("SinkConduitCreate enter alloc=%p ctx=%p opts=%p out=%p", alloc, ctx, opts, (void *)out);
+	vd_diag_cf("SinkConduitCreate opts", (CFTypeRef)opts);
+	r = real_sink_create != NULL ? real_sink_create(alloc, ctx, opts, out) : 0xdeadbeefu;
+	vd_diag_log("SinkConduitCreate return %d (%#x) out=%p sink=%p", (int32_t)r, r, (void *)out,
+	    out != NULL ? *out : NULL);
+	return r;
+}
+
+static uint32_t
+diag_session_create_components(const void *alloc, const void *source, const void *processor,
+    const void *sink, const void *opts, void **out)
+{
+	uint32_t r;
+
+	vd_diag_log("SessionCreateWithComponents enter alloc=%p source=%p processor=%p sink=%p opts=%p out=%p",
+	    alloc, source, processor, sink, opts, (void *)out);
+	vd_diag_cf("SessionCreateWithComponents opts", (CFTypeRef)opts);
+	r = real_create_comp != NULL ? real_create_comp(alloc, source, processor, sink, opts, out) : 0xdeadbeefu;
+	vd_diag_log("SessionCreateWithComponents return %d (%#x) out=%p session=%p", (int32_t)r, r, (void *)out,
+	    out != NULL ? *out : NULL);
+	return r;
+}
+
+static void
+vd_diag_patch_functions(uintptr_t server_start)
+{
+	static const uintptr_t server_start_va = 0x19553c6c4UL;
+	struct {
+		const char *name;
+		uintptr_t va;
+		void *repl;
+	} list[] = {
+		{ "FigVirtualDisplaySessionCreateWithConfiguration", 0x19547a7fcUL, (void *)diag_create_conf },
+		{ "FigVirtualDisplayProcessorCreate", 0x19534ec24UL, (void *)diag_processor_create },
+		{ "FigVirtualDisplaySinkConduitCreate", 0x195454978UL, (void *)diag_sink_conduit_create },
+		{ "FigVirtualDisplaySessionCreateWithComponents", 0x19547a3a0UL, (void *)diag_session_create_components },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+		uintptr_t va = server_start + (list[i].va - server_start_va);
+		void *tr = vd_patch_head(va, list[i].repl, list[i].name);
+
+		if (tr == NULL) {
+			continue;
+		}
+		if (i == 0) {
+			real_create_conf = (vd_create_conf_fn)tr;
+		} else if (i == 1) {
+			real_proc_create = (vd_proc_create_fn)tr;
+		} else if (i == 2) {
+			real_sink_create = (vd_sink_create_fn)tr;
+		} else if (i == 3) {
+			real_create_comp = (vd_create_comp_fn)tr;
+		}
+	}
 }
 
 static void
@@ -1171,6 +1368,7 @@ vd_diag_patch(void)
 		vd_diag_log("FigVirtualDisplaySessionServerStart not found (MediaToolbox not loaded?)");
 		return;
 	}
+	vd_diag_patch_functions(server_start);
 	handler = server_start + (handler_va - server_start_va);
 	cfg = server_start + (cfg_va - server_start_va);
 	vd_diag_log("server_start=%p handler=%p cfg=%p low=%#lx", (void *)server_start, (void *)handler,
