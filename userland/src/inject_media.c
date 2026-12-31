@@ -807,6 +807,7 @@ keep_metal_from_the_capture_stack(void)
  * may be after this process starts; a thread waits a minute for it and goes.
  */
 extern void hakios_mfc_decoder_register(void);
+extern void hakios_mfc_encoder_register(void);
 
 static void *
 wait_for_mfc(void *unused)
@@ -815,6 +816,7 @@ wait_for_mfc(void *unused)
 	for (int i = 0; i < 60; i++) {
 		if (access("/dev/hakios-mfc", F_OK) == 0) {
 			hakios_mfc_decoder_register();
+			hakios_mfc_encoder_register();
 			break;
 		}
 		sleep(1);

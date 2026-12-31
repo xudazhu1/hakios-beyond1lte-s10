@@ -319,6 +319,14 @@ encode_frame(void *encoder, void *frameRefCon, CVPixelBufferRef imageBuffer, CMT
 	if (imageBuffer == NULL) {
 		return noErr;
 	}
+	if (!e->opened) {
+		uint32_t bw = (uint32_t)CVPixelBufferGetWidth(imageBuffer);
+		uint32_t bh = (uint32_t)CVPixelBufferGetHeight(imageBuffer);
+		if (bw >= 64 && bh >= 64 && (bw < e->width || bh < e->height)) {
+			e->width = bw;
+			e->height = bh;
+		}
+	}
 	st = ensure_mfc_open(e);
 	if (st != noErr) {
 		VTEncoderSessionEmitEncodedFrame_(e->session, frameRefCon, st, 0, NULL);

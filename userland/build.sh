@@ -555,8 +555,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bluetoothd.dylib \
 			-o obj/libhakios.bluetoothd.dylib src/inject_bluetoothd.c
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
-			-framework CoreVideo -framework IOSurface -lobjc \
-			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_say.c src/camera_isp.c src/mfc_decoder.c
+			-framework CoreVideo -framework VideoToolbox -framework IOSurface -lobjc \
+			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_say.c src/camera_isp.c src/mfc_decoder.c src/mfc_encoder.c
 		# replayd + assetsd: hardware H.264 encoder (Exynos MFC) + Photos permission compatibility
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework VideoToolbox -lobjc \
