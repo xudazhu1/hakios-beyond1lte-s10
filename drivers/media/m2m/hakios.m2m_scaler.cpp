@@ -722,10 +722,9 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		    n, src_id, dst_id, cb, bits, tsize);
 	}
 	/* diag_end_xudaz */
-	if (cb != 0) {
-		ret = m2m_refuse(n, "a completion callback (asynchronous)", cb);
-		goto out;
-	}
+	/* The synchronous path of iOS 16.5's IOSurfaceAccelerator also fills the completion structure at 0x08
+	 * with a non-zero pointer (seen from CA's mirror scale); the transfer is completed synchronously here
+	 * and the callback is not used. */
 	if ((bits & 0x1fULL) != 0) {
 		ret = m2m_refuse(n, "a Transform (flip/rotate)", bits & 0x1fULL);
 		goto out;
