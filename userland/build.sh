@@ -231,6 +231,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.sb.dylib SpringBoard MobilePhone InCallService
 /redwood/lib/libhakios.call.dylib callservicesd
 /redwood/lib/libhakios.media.dylib mediaserverd
+/redwood/lib/libhakios.replay.dylib replayd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
 /redwood/lib/libhakios.locationd.dylib locationd
@@ -556,6 +557,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_say.c src/camera_isp.c src/mfc_decoder.c
+		# gl1424 temporary diagnostic inside replayd (screen recording failure): VideoToolbox calls + capture callbacks
+		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.replay.dylib -framework CoreFoundation -framework CoreMedia \
+			-framework CoreVideo -framework VideoToolbox -framework CoreGraphics -lobjc \
+			-o obj/libhakios.replay.dylib src/inject_replay.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
 		# the plug-in Metal loads when the kernel names it (boot-arg metal=1): a device, its buffers and the libraries it reads
@@ -901,6 +906,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhi.dylib ] && cp obj/libhi.dylib root/lib/
 	[ -f obj/libhc.dylib ] && cp obj/libhc.dylib root/lib/
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
+	[ -f obj/libhakios.replay.dylib ] && cp obj/libhakios.replay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	[ -f obj/libhakios.locationd.dylib ] && cp obj/libhakios.locationd.dylib root/lib/
