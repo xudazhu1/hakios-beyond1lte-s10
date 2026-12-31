@@ -1229,18 +1229,34 @@ static long
 gl1450_pl_access_scope_audit(id self, SEL cmd, long scope, audit_token_t token, id clientAuth)
 {
 	static int calls;
-	long mapped = (scope == 1) ? 2 : scope;
+	char abuf[160];
 	long r = old_pl_access_scope_audit != NULL ?
 	    ((long (*)(id, SEL, long, audit_token_t, id))(uintptr_t)old_pl_access_scope_audit)(
-	        self, cmd, mapped, token, clientAuth) : 0;
+	        self, cmd, scope, token, clientAuth) : 0;
+	long mapped = scope;
 	int n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
 
-	if (scope == 1 || n <= 16) {
-		char abuf[160];
+	abuf[0] = '\0';
+	if (scope == 1 && r != 0 && old_pl_access_scope_audit != NULL) {
+		const char *auth_s = id_to_utf8(clientAuth, abuf, sizeof(abuf));
 
-		dlog("gl1450[%s] PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) pid=%u auth=%s -> %ld",
+		/*
+		 * gl1452: Only fall back AddOnly (1) -> ReadWrite (2) for replayd, which holds
+		 * kTCCServicePhotos without kTCCServicePhotosAdd. Apps like MobileSafari hold
+		 * kTCCServicePhotosAdd without kTCCServicePhotos and must keep scope=1 intact.
+		 */
+		if (auth_s != NULL && strstr(auth_s, "replayd") != NULL) {
+			mapped = 2;
+			r = ((long (*)(id, SEL, long, audit_token_t, id))(uintptr_t)old_pl_access_scope_audit)(
+			    self, cmd, mapped, token, clientAuth);
+		}
+	}
+	if (scope == 1 || n <= 16) {
+		const char *auth_s = abuf[0] != '\0' ? abuf : id_to_utf8(clientAuth, abuf, sizeof(abuf));
+
+		dlog("gl1452[%s] PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) pid=%u auth=%s -> %ld",
 		    is_assetsd_proc ? "assetsd" : "replayd", scope, mapped,
-		    (unsigned)token.val[5], id_to_utf8(clientAuth, abuf, sizeof(abuf)), r);
+		    (unsigned)token.val[5], auth_s, r);
 	}
 	return r;
 }
