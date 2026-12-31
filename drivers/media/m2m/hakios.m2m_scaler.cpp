@@ -578,7 +578,7 @@ m2m_refuse(uint32_t n, const char * why, uint64_t value)
 	uint32_t r = OSIncrementAtomic((volatile SInt32 *)&m2m_refusals) + 1;
 
 	/* diag_start_xudaz */
-	if (r <= 20 || (r % 1000) == 0) {
+	if (r <= 20 || (n % 120) <= 1 || (r % 1000) == 0) {
 		m2m_log(M2M_LOG "transfer %u refused: %s (%#llx); %u refused so far\n", n, why, value, r);
 	}
 	/* diag_end_xudaz */
@@ -716,6 +716,12 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 	dst_id = m2m_get32(t, 0x04);
 	cb = m2m_get64(t, 0x08);
 	bits = m2m_get64(t, 0x20);
+	/* diag_start_xudaz */
+	if (verbose) {
+		m2m_log(M2M_LOG "transform %u args: src=%u dst=%u cb=%#llx bits=%#llx tsize=%zu\n",
+		    n, src_id, dst_id, cb, bits, tsize);
+	}
+	/* diag_end_xudaz */
 	if (cb != 0) {
 		ret = m2m_refuse(n, "a completion callback (asynchronous)", cb);
 		goto out;
