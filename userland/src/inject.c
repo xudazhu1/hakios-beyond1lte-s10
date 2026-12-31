@@ -49,6 +49,7 @@
 #include "hakios_boot_gate.h"
 #include <signal.h>
 #include <sys/ucontext.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "hakios.gl.h"
@@ -918,13 +919,546 @@ gl1433_backboard_diag_install(void)
 {
 	pthread_t thread;
 
-	bk_hook_setter_id("CAWindowServerDisplay", "setCurrentMode:");
-	bk_hook_setter_id("CAWindowServerDisplay", "setClonedFromDisplay:");
-	bk_hook_setter_bool("CAWindowServerDisplay", "setBlanked:");
-	bk_hook_setter_bool("CAWindowServerDisplay", "setHidden:");
-	bk_hook_setter_bool("CAWindowServerDisplay", "setDisplayActive:");
-	bk_hook_setter_bool("CAWindowServerDisplay", "setEnabled:");
 	if (pthread_create(&thread, NULL, bk_diag_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+/* diag_end_xudaz */
+
+/* diag_start_xudaz */
+/*
+ * gl1434: temporary backboardd diagnostics for the recording frame path. Hook the IOMobileFramebuffer
+ * virtual display entry points and the QuartzCore IOMFBFlipBook / CAWindowServerDisplay methods to
+ * see whether anything ever calls SwapEnd/submit (ssub), from where, and with what result.
+ */
+extern void sys_icache_invalidate(void *start, size_t len);
+
+static int
+bk144_is_pcrel(uint32_t w)
+{
+	if ((w & 0x9f000000u) == 0x10000000u || (w & 0x9f000000u) == 0x90000000u) {
+		return 1;
+	}
+	if ((w & 0x3b000000u) == 0x18000000u) {
+		return 1;
+	}
+	if ((w & 0x7c000000u) == 0x14000000u) {
+		return 1;
+	}
+	if ((w & 0xff000010u) == 0x54000000u) {
+		return 1;
+	}
+	if ((w & 0x7e000000u) == 0x34000000u || (w & 0x7e000000u) == 0x36000000u) {
+		return 1;
+	}
+	return 0;
+}
+
+static void *
+bk144_patch_head(const char *name, uintptr_t va_static, void *replacement)
+{
+	uint32_t insns[4];
+	uint8_t *tramp;
+	uintptr_t va = va_static + slide;
+	uintptr_t start_page, end_page, len;
+	int i;
+
+	memcpy(insns, (const void *)va, sizeof(insns));
+	for (i = 0; i < 4; i++) {
+		if (bk144_is_pcrel(insns[i])) {
+			say("hakios bk: gl1434 hook %s: PC-relative head #%d %#x, skip\n", name, i, insns[i]);
+			return NULL;
+		}
+	}
+	tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (tramp == MAP_FAILED) {
+		say("hakios bk: gl1434 hook %s: mmap failed\n", name);
+		return NULL;
+	}
+	memcpy(tramp, insns, 16);
+	*(uint32_t *)(tramp + 16) = 0x58000050u;
+	*(uint32_t *)(tramp + 20) = 0xd61f0200u;
+	*(uint64_t *)(tramp + 24) = (uint64_t)(va + 16);
+	if (mprotect(tramp, 4096, PROT_READ | PROT_EXEC) != 0) {
+		say("hakios bk: gl1434 hook %s: mprotect tramp failed, skip\n", name);
+		munmap(tramp, 4096);
+		return NULL;
+	}
+	start_page = va & ~(uintptr_t)(vm_page_size - 1);
+	end_page = (va + 16 + vm_page_size - 1) & ~(uintptr_t)(vm_page_size - 1);
+	len = end_page - start_page;
+	if (vm_protect(mach_task_self(), (vm_address_t)start_page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		say("hakios bk: gl1434 hook %s: vm_protect RW failed, skip\n", name);
+		munmap(tramp, 4096);
+		return NULL;
+	}
+	*(uint32_t *)(va + 0) = 0x58000050u;
+	*(uint32_t *)(va + 4) = 0xd61f0200u;
+	*(uint64_t *)(va + 8) = (uint64_t)(uintptr_t)replacement;
+	(void)vm_protect(mach_task_self(), (vm_address_t)start_page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)va, 16);
+	sys_icache_invalidate(tramp, 32);
+	say("hakios bk: gl1434 hook %s @ %p (%#lx) -> %p tramp=%p head=%#x,%#x,%#x,%#x\n", name,
+	    (void *)va, (unsigned long)va_static, replacement, (void *)tramp, insns[0], insns[1], insns[2],
+	    insns[3]);
+	return tramp;
+}
+
+static int
+bk144_log_now(unsigned long n, unsigned long first, unsigned long every)
+{
+	return n <= first || (n % every) == 1;
+}
+
+/* ---- IOMobileFramebuffer.framework entry points (backboardd process) ---- */
+
+static int (*real_iomfb_set_virtual_mode)(void *, uint32_t, uint32_t);
+static int (*real_iomfb_ready_for_swap)(void *, void *, uint64_t);
+static int (*real_iomfb_get_wireless)(void *, uint64_t, void *, uint64_t, double, double);
+static int (*real_iomfb_swap_begin_v)(void *, uint64_t);
+static int (*real_iomfb_swap_end_v)(void *, uint64_t);
+static int (*real_iomfb_enable_vsync)(void *, uint32_t, void *, void *);
+static unsigned long c_set_vm, c_ready, c_wireless, c_swap_b, c_swap_e, c_vsync_en;
+
+static int
+my_iomfb_set_virtual_mode(void *fb, uint32_t a1, uint32_t a2)
+{
+	unsigned long n = __atomic_add_fetch(&c_set_vm, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_set_virtual_mode(fb, a1, a2);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 setVirtualMode #%lu fb=%p a1=%u a2=%u -> %d caller=%p rel=%#lx\n", n,
+		    fb, a1, a2, r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_iomfb_ready_for_swap(void *fb, void *a1, uint64_t a2)
+{
+	unsigned long n = __atomic_add_fetch(&c_ready, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_ready_for_swap(fb, a1, a2);
+
+	if (bk144_log_now(n, 6, 120)) {
+		say("hakios bk: gl1434 ReadyForSwap #%lu fb=%p a1=%p a2=%#llx -> %d caller=%p rel=%#lx\n", n,
+		    fb, a1, (unsigned long long)a2, r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_iomfb_get_wireless(void *fb, uint64_t a1, void *a2, uint64_t a3, double d0, double d1)
+{
+	unsigned long n = __atomic_add_fetch(&c_wireless, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_get_wireless(fb, a1, a2, a3, d0, d1);
+
+	if (bk144_log_now(n, 6, 120)) {
+		say("hakios bk: gl1434 GetWirelessSurface #%lu fb=%p a1=%#llx a2=%p a3=%#llx d0=%g d1=%g -> %d caller=%p rel=%#lx\n",
+		    n, fb, (unsigned long long)a1, a2, (unsigned long long)a3, d0, d1, r, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_iomfb_swap_begin_v(void *fb, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_swap_b, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_swap_begin_v(fb, a1);
+
+	if (bk144_log_now(n, 6, 120)) {
+		say("hakios bk: gl1434 SwapBegin(v) #%lu fb=%p a1=%#llx -> %d caller=%p rel=%#lx\n", n, fb,
+		    (unsigned long long)a1, r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_iomfb_swap_end_v(void *fb, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_swap_e, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_swap_end_v(fb, a1);
+
+	if (bk144_log_now(n, 6, 120)) {
+		say("hakios bk: gl1434 SwapEnd(v) #%lu fb=%p a1=%#llx -> %d caller=%p rel=%#lx\n", n, fb,
+		    (unsigned long long)a1, r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_iomfb_enable_vsync(void *fb, uint32_t type, void *cb, void *ctx)
+{
+	unsigned long n = __atomic_add_fetch(&c_vsync_en, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r = real_iomfb_enable_vsync(fb, type, cb, ctx);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 EnableVSync #%lu fb=%p type=%u cb=%p ctx=%p -> %d caller=%p rel=%#lx\n", n,
+		    fb, type, cb, ctx, r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+/* ---- QuartzCore CA::WindowServer IOMFBFlipBook methods ---- */
+
+static uint64_t (*real_fb_enter)(void *, uint64_t);
+static uint64_t (*real_fb_exit)(void *, uint64_t);
+static uint64_t (*real_fb_suspend)(void *, uint64_t);
+static uint64_t (*real_fb_resume)(void *, uint64_t);
+static unsigned long c_fb_enter, c_fb_exit, c_fb_susp, c_fb_res;
+
+static uint64_t
+my_fb_enter(void *self, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_fb_enter, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	uint64_t r = real_fb_enter(self, a1);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 FlipBook::_enter #%lu self=%p a1=%#llx -> %#llx caller=%p\n", n, self,
+		    (unsigned long long)a1, (unsigned long long)r, caller);
+	}
+	return r;
+}
+
+static uint64_t
+my_fb_exit(void *self, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_fb_exit, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	uint64_t r = real_fb_exit(self, a1);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 FlipBook::_exit #%lu self=%p a1=%#llx -> %#llx caller=%p\n", n, self,
+		    (unsigned long long)a1, (unsigned long long)r, caller);
+	}
+	return r;
+}
+
+static uint64_t
+my_fb_suspend(void *self, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_fb_susp, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	uint64_t r = real_fb_suspend(self, a1);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 FlipBook::_suspend #%lu self=%p a1=%#llx -> %#llx caller=%p\n", n, self,
+		    (unsigned long long)a1, (unsigned long long)r, caller);
+	}
+	return r;
+}
+
+static uint64_t
+my_fb_resume(void *self, uint64_t a1)
+{
+	unsigned long n = __atomic_add_fetch(&c_fb_res, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	uint64_t r = real_fb_resume(self, a1);
+
+	if (bk144_log_now(n, 8, 60)) {
+		say("hakios bk: gl1434 FlipBook::_resume #%lu self=%p a1=%#llx -> %#llx caller=%p\n", n, self,
+		    (unsigned long long)a1, (unsigned long long)r, caller);
+	}
+	return r;
+}
+
+/* ---- QuartzCore CAWindowServerDisplay ObjC methods ---- */
+
+static IMP orig_present_surface, orig_can_update, orig_add_clone, orig_add_clone_opt, orig_remove_clone;
+static IMP orig_is_blanked, orig_set_blanked, orig_is_mirroring, orig_set_mirroring, orig_set_enabled;
+static unsigned long c_present, c_can_update, c_add_clone, c_add_clone_opt, c_remove_clone;
+static unsigned long c_is_blanked, c_set_blanked, c_is_mirroring, c_set_mirroring, c_set_enabled;
+
+static IMP
+bk144_hook_method(const char *cls_name, const char *sel_name, uintptr_t expect_static, IMP repl)
+{
+	Class cls = objc_getClass(cls_name);
+	Method m;
+	IMP old;
+
+	if (cls == NULL) {
+		say("hakios bk: gl1434 method %s: class not found\n", cls_name);
+		return NULL;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName(sel_name));
+	if (m == NULL) {
+		say("hakios bk: gl1434 method %s %s: not found\n", cls_name, sel_name);
+		return NULL;
+	}
+	old = method_getImplementation(m);
+	if (expect_static != 0 && (uintptr_t)old - slide != expect_static) {
+		say("hakios bk: gl1434 method %s %s: old=%p (%#lx), expected %#lx, skip\n", cls_name,
+		    sel_name, (void *)old, (unsigned long)((uintptr_t)old - slide), (unsigned long)expect_static);
+		return NULL;
+	}
+	method_setImplementation(m, repl);
+	say("hakios bk: gl1434 method %s %s: old=%p (%#lx) hooked\n", cls_name, sel_name, (void *)old,
+	    (unsigned long)((uintptr_t)old - slide));
+	return old;
+}
+
+static void
+my_present_surface(id self, SEL cmd, void *surface, id options)
+{
+	unsigned long n = __atomic_add_fetch(&c_present, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 120)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -presentSurface:withOptions: #%lu self=%p(%s) surface=%p options=%p caller=%p rel=%#lx\n",
+		    n, (void *)self, bk_obj_desc(self, buf, sizeof(buf)), surface, (void *)options, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_present_surface != NULL) {
+		((void (*)(id, SEL, void *, id))(uintptr_t)orig_present_surface)(self, cmd, surface, options);
+	}
+}
+
+static BOOL
+my_can_update(id self, SEL cmd, BOOL flag)
+{
+	unsigned long n = __atomic_add_fetch(&c_can_update, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	BOOL r = NO;
+
+	if (orig_can_update != NULL) {
+		r = ((BOOL (*)(id, SEL, BOOL))(uintptr_t)orig_can_update)(self, cmd, flag);
+	}
+	if (bk144_log_now(n, 10, 120)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -canUpdate: #%lu self=%p(%s) flag=%d -> %d caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, buf, sizeof(buf)), (int)flag, (int)r, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void
+my_add_clone(id self, SEL cmd, id arg)
+{
+	unsigned long n = __atomic_add_fetch(&c_add_clone, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char b1[160], b2[160];
+
+		say("hakios bk: gl1434 -addClone: #%lu self=%p(%s) arg=%p(%s) caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, b1, sizeof(b1)), (void *)arg, bk_obj_desc(arg, b2, sizeof(b2)),
+		    caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_add_clone != NULL) {
+		((void (*)(id, SEL, id))(uintptr_t)orig_add_clone)(self, cmd, arg);
+	}
+}
+
+static void
+my_add_clone_opt(id self, SEL cmd, id arg, id options)
+{
+	unsigned long n = __atomic_add_fetch(&c_add_clone_opt, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char b1[160], b2[160];
+
+		say("hakios bk: gl1434 -addClone:options: #%lu self=%p(%s) arg=%p(%s) options=%p caller=%p rel=%#lx\n",
+		    n, (void *)self, bk_obj_desc(self, b1, sizeof(b1)), (void *)arg, bk_obj_desc(arg, b2, sizeof(b2)),
+		    (void *)options, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_add_clone_opt != NULL) {
+		((void (*)(id, SEL, id, id))(uintptr_t)orig_add_clone_opt)(self, cmd, arg, options);
+	}
+}
+
+static void
+my_remove_clone(id self, SEL cmd, id arg)
+{
+	unsigned long n = __atomic_add_fetch(&c_remove_clone, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char b1[160], b2[160];
+
+		say("hakios bk: gl1434 -removeClone: #%lu self=%p(%s) arg=%p(%s) caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, b1, sizeof(b1)), (void *)arg, bk_obj_desc(arg, b2, sizeof(b2)),
+		    caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_remove_clone != NULL) {
+		((void (*)(id, SEL, id))(uintptr_t)orig_remove_clone)(self, cmd, arg);
+	}
+}
+
+static BOOL
+my_is_blanked(id self, SEL cmd)
+{
+	unsigned long n = __atomic_add_fetch(&c_is_blanked, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	BOOL r = NO;
+
+	if (orig_is_blanked != NULL) {
+		r = ((BOOL (*)(id, SEL))(uintptr_t)orig_is_blanked)(self, cmd);
+	}
+	if (bk144_log_now(n, 10, 120)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -isBlanked #%lu self=%p(%s) -> %d caller=%p rel=%#lx\n", n, (void *)self,
+		    bk_obj_desc(self, buf, sizeof(buf)), (int)r, caller, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void
+my_set_blanked(id self, SEL cmd, BOOL flag)
+{
+	unsigned long n = __atomic_add_fetch(&c_set_blanked, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -setBlanked: #%lu self=%p(%s) flag=%d caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, buf, sizeof(buf)), (int)flag, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_set_blanked != NULL) {
+		((void (*)(id, SEL, BOOL))(uintptr_t)orig_set_blanked)(self, cmd, flag);
+	}
+}
+
+static BOOL
+my_is_mirroring(id self, SEL cmd)
+{
+	unsigned long n = __atomic_add_fetch(&c_is_mirroring, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	BOOL r = NO;
+
+	if (orig_is_mirroring != NULL) {
+		r = ((BOOL (*)(id, SEL))(uintptr_t)orig_is_mirroring)(self, cmd);
+	}
+	if (bk144_log_now(n, 10, 120)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -isMirroringEnabled #%lu self=%p(%s) -> %d caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, buf, sizeof(buf)), (int)r, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void
+my_set_mirroring(id self, SEL cmd, BOOL flag)
+{
+	unsigned long n = __atomic_add_fetch(&c_set_mirroring, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -setMirroringEnabled: #%lu self=%p(%s) flag=%d caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, buf, sizeof(buf)), (int)flag, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_set_mirroring != NULL) {
+		((void (*)(id, SEL, BOOL))(uintptr_t)orig_set_mirroring)(self, cmd, flag);
+	}
+}
+
+static void
+my_set_enabled(id self, SEL cmd, BOOL flag)
+{
+	unsigned long n = __atomic_add_fetch(&c_set_enabled, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+
+	if (bk144_log_now(n, 10, 60)) {
+		char buf[160];
+
+		say("hakios bk: gl1434 -setEnabled: #%lu self=%p(%s) flag=%d caller=%p rel=%#lx\n", n,
+		    (void *)self, bk_obj_desc(self, buf, sizeof(buf)), (int)flag, caller,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	if (orig_set_enabled != NULL) {
+		((void (*)(id, SEL, BOOL))(uintptr_t)orig_set_enabled)(self, cmd, flag);
+	}
+}
+
+static void *
+bk144_count_thread(void *unused)
+{
+	int i;
+
+	for (i = 0; i < 60; i++) {
+		sleep(2);
+		say("hakios bk: gl1434 cntA setVM=%lu ready=%lu wire=%lu swB=%lu swE=%lu vsy=%lu fbe=%lu fbx=%lu fbs=%lu fbr=%lu\n",
+		    c_set_vm, c_ready, c_wireless, c_swap_b, c_swap_e, c_vsync_en, c_fb_enter, c_fb_exit,
+		    c_fb_susp, c_fb_res);
+		say("hakios bk: gl1434 cntB prs=%lu cu=%lu ac=%lu aco=%lu rc=%lu ib=%lu sb=%lu im=%lu sm=%lu se=%lu\n",
+		    c_present, c_can_update, c_add_clone, c_add_clone_opt, c_remove_clone, c_is_blanked,
+		    c_set_blanked, c_is_mirroring, c_set_mirroring, c_set_enabled);
+	}
+	return NULL;
+}
+
+static void
+gl1434_backboard_diag_install(void)
+{
+	pthread_t thread;
+
+	/* IOMobileFramebuffer.framework virtual display entry points */
+	real_iomfb_set_virtual_mode = (int (*)(void *, uint32_t, uint32_t))bk144_patch_head(
+	    "iomfb_setVirtualMode", 0x1af1c8d28UL, (void *)my_iomfb_set_virtual_mode);
+	real_iomfb_ready_for_swap = (int (*)(void *, void *, uint64_t))bk144_patch_head(
+	    "iomfb_ReadyForSwap", 0x1af1c7a38UL, (void *)my_iomfb_ready_for_swap);
+	real_iomfb_get_wireless = (int (*)(void *, uint64_t, void *, uint64_t, double, double))bk144_patch_head(
+	    "iomfb_GetWirelessSurfaceWithOptions", 0x1af1c7b68UL, (void *)my_iomfb_get_wireless);
+	real_iomfb_swap_begin_v = (int (*)(void *, uint64_t))bk144_patch_head(
+	    "iomfb_VirtualSwapBegin", 0x1af1c8fd8UL, (void *)my_iomfb_swap_begin_v);
+	real_iomfb_swap_end_v = (int (*)(void *, uint64_t))bk144_patch_head(
+	    "iomfb_VirtualSwapEnd", 0x1af1c9058UL, (void *)my_iomfb_swap_end_v);
+	real_iomfb_enable_vsync = (int (*)(void *, uint32_t, void *, void *))bk144_patch_head(
+	    "iomfb_EnableVSyncNotifications", 0x1af1c945cUL, (void *)my_iomfb_enable_vsync);
+
+	/* QuartzCore CA::WindowServer IOMFBFlipBook methods */
+	real_fb_enter = (uint64_t (*)(void *, uint64_t))bk144_patch_head(
+	    "FlipBook::_enter", 0x188434ad0UL, (void *)my_fb_enter);
+	real_fb_exit = (uint64_t (*)(void *, uint64_t))bk144_patch_head(
+	    "FlipBook::_exit", 0x188434cd4UL, (void *)my_fb_exit);
+	real_fb_suspend = (uint64_t (*)(void *, uint64_t))bk144_patch_head(
+	    "FlipBook::_suspend", 0x188434e3cUL, (void *)my_fb_suspend);
+	real_fb_resume = (uint64_t (*)(void *, uint64_t))bk144_patch_head(
+	    "FlipBook::_resume", 0x188434f44UL, (void *)my_fb_resume);
+
+	/* QuartzCore CAWindowServerDisplay methods (ObjC IMP replacement) */
+	orig_present_surface = bk144_hook_method("CAWindowServerDisplay", "presentSurface:withOptions:",
+	    0x1884dfcc8UL, (IMP)my_present_surface);
+	orig_can_update = bk144_hook_method("CAWindowServerDisplay", "canUpdate:", 0x1884df9bcUL,
+	    (IMP)my_can_update);
+	orig_add_clone = bk144_hook_method("CAWindowServerDisplay", "addClone:", 0x1884dc934UL,
+	    (IMP)my_add_clone);
+	orig_add_clone_opt = bk144_hook_method("CAWindowServerDisplay", "addClone:options:", 0x1884dc378UL,
+	    (IMP)my_add_clone_opt);
+	orig_remove_clone = bk144_hook_method("CAWindowServerDisplay", "removeClone:", 0x1884dc93cUL,
+	    (IMP)my_remove_clone);
+	orig_is_blanked = bk144_hook_method("CAWindowServerDisplay", "isBlanked", 0x1884dcd14UL,
+	    (IMP)my_is_blanked);
+	orig_set_blanked = bk144_hook_method("CAWindowServerDisplay", "setBlanked:", 0x18838b298UL,
+	    (IMP)my_set_blanked);
+	orig_is_mirroring = bk144_hook_method("CAWindowServerDisplay", "isMirroringEnabled", 0x1884e1374UL,
+	    (IMP)my_is_mirroring);
+	orig_set_mirroring = bk144_hook_method("CAWindowServerDisplay", "setMirroringEnabled:", 0x1884e1380UL,
+	    (IMP)my_set_mirroring);
+	orig_set_enabled = bk144_hook_method("CAWindowServerDisplay", "setEnabled:", 0UL, (IMP)my_set_enabled);
+
+	if (pthread_create(&thread, NULL, bk144_count_thread, NULL) == 0) {
 		pthread_detach(thread);
 	}
 }
@@ -2918,6 +3452,7 @@ hakios_init(void)
 		window_server_fixes();
 		/* diag_start_xudaz */
 		gl1433_backboard_diag_install();
+		gl1434_backboard_diag_install();
 		/* diag_end_xudaz */
 		harmony_fixes();
 		als_fixes();

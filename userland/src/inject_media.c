@@ -1592,6 +1592,58 @@ diag_proc_vt18(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	return r;
 }
 
+static uint64_t (*real_proc_vt48)(uint64_t, uint64_t, uint64_t, uint64_t);
+static uint64_t (*real_proc_vt50)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    double, double, double, double, double, double, double, double);
+static uint64_t (*real_proc_vt58)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    double, double, double, double, double, double, double, double);
+static unsigned long c_proc48, c_proc50, c_proc58;
+
+static uint64_t
+diag_proc_vt48(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_proc_vt48 != NULL ? real_proc_vt48(a0, a1, a2, a3) : 0xdeadbeefULL;
+	unsigned long n = __atomic_add_fetch(&c_proc48, 1, __ATOMIC_RELAXED);
+
+	if (n <= 8 || (n % 60) == 1) {
+		vd_diag_log("gl1434 processor.vt48 #%lu proc=%p a1=%#llx a2=%#llx -> %lld", n, (void *)a0,
+		    (unsigned long long)a1, (unsigned long long)a2, (long long)(int64_t)r);
+	}
+	return r;
+}
+
+static uint64_t
+diag_proc_vt50(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+    uint64_t a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7)
+{
+	uint64_t r = real_proc_vt50 != NULL ? real_proc_vt50(a0, a1, a2, a3, a4, a5, a6, a7, d0, d1, d2, d3,
+	    d4, d5, d6, d7) : 0xdeadbeefULL;
+	unsigned long n = __atomic_add_fetch(&c_proc50, 1, __ATOMIC_RELAXED);
+
+	if (n <= 12 || (n % 60) == 1) {
+		vd_diag_log("gl1434 processor.vt50 #%lu proc=%p a1=%p a2=%p a3=%p a4=%#llx d0=%g d1=%g -> %lld", n,
+		    (void *)a0, (void *)a1, (void *)a2, (void *)a3, (unsigned long long)a4, d0, d1,
+		    (long long)(int64_t)r);
+	}
+	return r;
+}
+
+static uint64_t
+diag_proc_vt58(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+    uint64_t a7, double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7)
+{
+	uint64_t r = real_proc_vt58 != NULL ? real_proc_vt58(a0, a1, a2, a3, a4, a5, a6, a7, d0, d1, d2, d3,
+	    d4, d5, d6, d7) : 0xdeadbeefULL;
+	unsigned long n = __atomic_add_fetch(&c_proc58, 1, __ATOMIC_RELAXED);
+
+	if (n <= 6 || (n % 300) == 1) {
+		vd_diag_log("gl1434 processor.vt58 #%lu proc=%p a1=%#llx a2=%#llx a3=%p d0=%g d1=%g -> %lld", n,
+		    (void *)a0, (unsigned long long)a1, (unsigned long long)a2, (void *)a3, d0, d1,
+		    (long long)(int64_t)r);
+	}
+	return r;
+}
+
 static uint64_t
 diag_sink_vt8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
@@ -1637,41 +1689,60 @@ diag_vfbserv_start(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 }
 
 static uint64_t (*real_vfb_xpc_handler)(uint64_t, uint64_t, uint64_t, uint64_t);
-static int vfb_xpc_calls;
+static unsigned long vfb_xpc_total, vfb_xpc_sacq, vfb_xpc_srel, vfb_xpc_other;
 
 static uint64_t
 diag_vfb_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
 	typedef int (*getop_fn)(uint64_t, uint32_t *);
 	getop_fn getop = (getop_fn)(0x19b702034UL + slide);
-	int n = __atomic_add_fetch(&vfb_xpc_calls, 1, __ATOMIC_RELAXED);
+	unsigned long n = __atomic_add_fetch(&vfb_xpc_total, 1, __ATOMIC_RELAXED);
 	uint32_t op = 0;
 	int op_ret = -1;
 	uint64_t r;
+	int is_sacq = 0, is_srel = 0, print_it = 0;
+	unsigned long c = 0;
 
-	if (n <= 768) {
-		if (a1 != 0) {
-			op_ret = getop(a1, &op);
-		}
-		vd_diag_log("gl1433 vfb_xpc #%d op_ret=%d op=%#x [%c%c%c%c] a0=%p a1=%p a2=%p",
-		    n, op_ret, op, (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff),
-		    (char)((op >> 8) & 0xff), (char)(op & 0xff), (void *)a0, (void *)a1, (void *)a2);
+	if (a1 != 0) {
+		op_ret = getop(a1, &op);
 	}
-	if (n <= 96 && a1 != 0) {
-		typedef char *(*copy_desc_fn)(void *);
-		copy_desc_fn copy_desc = (copy_desc_fn)dlsym(RTLD_DEFAULT, "xpc_copy_description");
-		if (copy_desc != NULL) {
-			char *desc = copy_desc((void *)a1);
-			if (desc != NULL) {
-				vd_diag_log("gl1433 vfb_xpc #%d msg=%.1400s", n, desc);
-				free(desc);
+	if (op == 0x73616371u) { /* sacq */
+		is_sacq = 1;
+		c = __atomic_add_fetch(&vfb_xpc_sacq, 1, __ATOMIC_RELAXED);
+		print_it = c <= 2 || (c % 120) == 1;
+	} else if (op == 0x7372656cu) { /* srel */
+		is_srel = 1;
+		c = __atomic_add_fetch(&vfb_xpc_srel, 1, __ATOMIC_RELAXED);
+		print_it = c <= 2 || (c % 120) == 1;
+	} else {
+		c = __atomic_add_fetch(&vfb_xpc_other, 1, __ATOMIC_RELAXED);
+		print_it = 1;
+		vd_diag_log("gl1434 vfb_xpc #%lu other#%lu op_ret=%d op=%#x [%c%c%c%c] a0=%p a1=%p a2=%p", n, c,
+		    op_ret, op, (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff), (char)((op >> 8) & 0xff),
+		    (char)(op & 0xff), (void *)a0, (void *)a1, (void *)a2);
+		if (c <= 128 && a1 != 0) {
+			typedef char *(*copy_desc_fn)(void *);
+			copy_desc_fn copy_desc = (copy_desc_fn)dlsym(RTLD_DEFAULT, "xpc_copy_description");
+			if (copy_desc != NULL) {
+				char *desc = copy_desc((void *)a1);
+				if (desc != NULL) {
+					vd_diag_log("gl1434 vfb_xpc #%lu msg=%.1400s", n, desc);
+					free(desc);
+				}
 			}
 		}
 	}
 	r = real_vfb_xpc_handler != NULL ? real_vfb_xpc_handler(a0, a1, a2, a3) : 0xdeadbeefULL;
-	if (n <= 768) {
-		vd_diag_log("gl1433 vfb_xpc #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
-		    (unsigned long long)r);
+	if (is_sacq || is_srel) {
+		if (print_it) {
+			vd_diag_log("gl1434 vfb_xpc #%lu %s#%lu [%s] -> %lld (%#llx) a1=%p", n,
+			    is_sacq ? "sacq" : "srel", c, is_sacq ? "sacq" : "srel",
+			    (long long)(int64_t)r, (unsigned long long)r, (void *)a1);
+		}
+	} else {
+		vd_diag_log("gl1434 vfb_xpc #%lu other#%lu [%c%c%c%c] -> %lld (%#llx)", n, c,
+		    (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff), (char)((op >> 8) & 0xff),
+		    (char)(op & 0xff), (long long)(int64_t)r, (unsigned long long)r);
 	}
 	return r;
 }
@@ -1970,6 +2041,12 @@ vd_hook_session_vtables(uintptr_t session)
 		    (void **)&real_proc_vt8);
 		vd_hook_slot("processor", (uintptr_t)processor, 0x18, "processor.vt18",
 		    (const void *)diag_proc_vt18, (void **)&real_proc_vt18);
+		vd_hook_slot("processor", (uintptr_t)processor, 0x48, "processor.vt48",
+		    (const void *)diag_proc_vt48, (void **)&real_proc_vt48);
+		vd_hook_slot("processor", (uintptr_t)processor, 0x50, "processor.vt50",
+		    (const void *)diag_proc_vt50, (void **)&real_proc_vt50);
+		vd_hook_slot("processor", (uintptr_t)processor, 0x58, "processor.vt58",
+		    (const void *)diag_proc_vt58, (void **)&real_proc_vt58);
 	}
 	if (sink != 0) {
 		vd_hook_slot("sink", (uintptr_t)sink, 0x8, "sink.vt8", (const void *)diag_sink_vt8,
