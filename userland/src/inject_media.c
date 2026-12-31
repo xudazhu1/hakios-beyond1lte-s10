@@ -1124,6 +1124,75 @@ vd_diag_log(const char *format, ...)
 	(void)write(vd_diag_console(), line, (size_t)n);
 }
 
+static uint64_t
+vd_vfb_max(void)
+{
+	return *(volatile uint64_t *)(0x1dd40a3d8UL + slide);
+}
+
+static uint64_t
+vd_vfb_array(void)
+{
+	return *(volatile uint64_t *)(0x1dd424838UL + slide);
+}
+
+static uint64_t
+vd_vfb_count(void)
+{
+	return *(volatile uint64_t *)(0x1dd424840UL + slide);
+}
+
+static int
+vd_pref_read(void)
+{
+	typedef int (*pref_get_fn)(CFStringRef, CFStringRef, int);
+	pref_get_fn get = (pref_get_fn)(0x19b700f9cUL + slide);
+
+	return get(CFSTR("wirelessdisplay_max_count"), CFSTR("com.apple.coremedia"), 3);
+}
+
+static void
+vd_pref_fix(void)
+{
+	int before = vd_pref_read();
+	CFNumberRef value;
+	Boolean sync;
+	int five = 5;
+	int after;
+
+	vd_diag_log("gl1430 pref before: getter=%d vfb max=%llu array=%p count=%llu", before,
+	    (unsigned long long)vd_vfb_max(), (void *)vd_vfb_array(), (unsigned long long)vd_vfb_count());
+	if (before > 0) {
+		return;
+	}
+	value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &five);
+	if (value == NULL) {
+		vd_diag_log("gl1430 pref write: CFNumberCreate failed");
+		return;
+	}
+	CFPreferencesSetValue(CFSTR("wirelessdisplay_max_count"), value, CFSTR("com.apple.coremedia"),
+	    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	sync = CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
+	CFRelease(value);
+	after = vd_pref_read();
+	vd_diag_log("gl1430 pref write: sync=%d getter after=%d", (int)sync, after);
+}
+
+static uint64_t (*real_vfb_max_block)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static uint64_t
+diag_vfb_max_block(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	volatile uint64_t *p = (volatile uint64_t *)(0x1dd40a3d8UL + slide);
+	uint64_t r = real_vfb_max_block != NULL ? real_vfb_max_block(a0, a1, a2, a3) : 0xdeadbeefULL;
+	uint64_t old = *p;
+
+	*p = 4;
+	vd_diag_log("gl1430 vfb maxcount block: ret=%llu old_max=%llu forced=4",
+	    (unsigned long long)r, (unsigned long long)old);
+	return r;
+}
+
 static uint64_t (*real_vd_xpc_handler)(uint64_t, uint64_t, uint64_t, uint64_t);
 static int vd_xpc_handler_calls;
 
@@ -1134,6 +1203,28 @@ diag_vd_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	copy_desc_fn copy_desc = (copy_desc_fn)dlsym(RTLD_DEFAULT, "xpc_copy_description");
 	int n = __atomic_add_fetch(&vd_xpc_handler_calls, 1, __ATOMIC_RELAXED);
 	uint64_t ret = 0;
+
+	/* diag gl1430: make sure the local vfb array was built with a non-zero count before
+	 * the first virtual display session request is handled. */
+	{
+		static int vfb_rebuilt;
+
+		if (!vfb_rebuilt && vd_vfb_count() == 0) {
+			int pref = vd_pref_read();
+
+			vfb_rebuilt = 1;
+			vd_diag_log("gl1430 vfb before rebuild: max=%llu array=%p count=%llu pref=%d",
+			    (unsigned long long)vd_vfb_max(), (void *)vd_vfb_array(),
+			    (unsigned long long)vd_vfb_count(), pref);
+			if (vd_vfb_max() == 0) {
+				*(volatile uint64_t *)(0x1dd40a3d8UL + slide) = 4;
+			}
+			((void (*)(void))(0x195456738UL + slide))();
+			vd_diag_log("gl1430 vfb after rebuild: max=%llu array=%p count=%llu",
+			    (unsigned long long)vd_vfb_max(), (void *)vd_vfb_array(),
+			    (unsigned long long)vd_vfb_count());
+		}
+	}
 
 	if (n <= 16) {
 		vd_diag_log("handler #%d a0=%#llx a1=%#llx a2=%#llx a3=%#llx", n, (unsigned long long)a0,
@@ -1525,6 +1616,14 @@ vd_diag_patch_functions(uintptr_t server_start)
 			real_create_comp = (vd_create_comp_fn)tr;
 		}
 	}
+	{
+		void *tr = vd_patch_head(server_start + (0x1954577ccUL - server_start_va),
+		    (const void *)diag_vfb_max_block, "vfblocal_getFramebufMaxCount");
+
+		if (tr != NULL) {
+			real_vfb_max_block = (uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))tr;
+		}
+	}
 }
 
 static void
@@ -1543,6 +1642,7 @@ vd_diag_patch(void)
 		return;
 	}
 	vd_diag_patch_functions(server_start);
+	vd_pref_fix();
 	handler = server_start + (handler_va - server_start_va);
 	cfg = server_start + (cfg_va - server_start_va);
 	vd_diag_log("slide=%#lx server_start=%p handler=%p cfg=%p low=%#lx", (unsigned long)slide,
