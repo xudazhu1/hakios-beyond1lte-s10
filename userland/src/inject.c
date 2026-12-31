@@ -1484,6 +1484,23 @@ static unsigned long c145_wrap, c145_wrap_null;
 static uint64_t (*bk145_id_of)(void *);
 static unsigned long c145_ideq, c145_idne;
 
+static void
+bk145_fourcc(uint32_t f, char out[5])
+{
+	int i;
+
+	out[0] = (char)((f >> 24) & 0xff);
+	out[1] = (char)((f >> 16) & 0xff);
+	out[2] = (char)((f >> 8) & 0xff);
+	out[3] = (char)(f & 0xff);
+	out[4] = 0;
+	for (i = 0; i < 4; i++) {
+		if (out[i] < 32 || out[i] > 126) {
+			out[i] = '?';
+		}
+	}
+}
+
 static void *
 bk145_read_vptr(const void *p)
 {
@@ -1537,25 +1554,49 @@ my_bk145_scale_iso(void *self, void *iso, uint32_t flags, uint32_t a3, void *a4,
 	} else {
 		unsigned long fn = __atomic_add_fetch(&c145_scale_fail, 1, __ATOMIC_RELAXED);
 		void *osurf = NULL;
+		void *disp = NULL;
+		void *acc = NULL;
 		uint64_t iid = 0, sid = 0;
+		uint32_t ifmt = 0, sfmt = 0, iw = 0, ih = 0, sw = 0, sh = 0;
+		char ifcc[5], sfcc[5];
+		typedef uint32_t (*bk145_u32fn)(void *);
+		bk145_u32fn fmt_of = (bk145_u32fn)(uintptr_t)(0x18dbb8640UL + slide);
+		bk145_u32fn w_of = (bk145_u32fn)(uintptr_t)(0x18dbb867cUL + slide);
+		bk145_u32fn h_of = (bk145_u32fn)(uintptr_t)(0x18dbb861cUL + slide);
 
 		if ((uintptr_t)self >= 0x100000000UL && ((uintptr_t)self & 7) == 0) {
 			osurf = *(void **)((char *)self + 0x40);
+			disp = *(void **)((char *)self + 8);
+			if ((uintptr_t)disp >= 0x100000000UL && ((uintptr_t)disp & 7) == 0) {
+				acc = *(void **)((char *)disp + 0xe8);
+			}
 		}
 		if (bk145_id_of != NULL) {
 			iid = iso != NULL ? bk145_id_of(iso) : 0;
 			sid = osurf != NULL ? bk145_id_of(osurf) : 0;
 		}
+		if (iso != NULL) {
+			ifmt = fmt_of(iso);
+			iw = w_of(iso);
+			ih = h_of(iso);
+		}
+		if (osurf != NULL) {
+			sfmt = fmt_of(osurf);
+			sw = w_of(osurf);
+			sh = h_of(osurf);
+		}
+		bk145_fourcc(ifmt, ifcc);
+		bk145_fourcc(sfmt, sfcc);
 		if (iid == sid) {
 			__atomic_add_fetch(&c145_ideq, 1, __ATOMIC_RELAXED);
 		} else {
 			__atomic_add_fetch(&c145_idne, 1, __ATOMIC_RELAXED);
 		}
 		if (fn <= 16 || (fn % 120) == 1) {
-			say("hakios bk: gl1436 scale_id #%lu iso=%p iid=%#llx surf=%p sid=%#llx %s w18=%d w1c=%d\n",
-			    fn, iso, (unsigned long long)iid, osurf, (unsigned long long)sid,
-			    iid == sid ? "EQ" : "NE", (int)*(int *)((char *)self + 0x18),
-			    (int)*(int *)((char *)self + 0x1c));
+			say("hakios bk: gl1436 scale_id #%lu iso=%p iid=%#llx fmt=%08x\"%s\" wh=%ux%u disp=%p acc=%p surf=%p sid=%#llx fmt=%08x\"%s\" wh=%ux%u %s w18=%d w1c=%d\n",
+			    fn, iso, (unsigned long long)iid, ifmt, ifcc, iw, ih, disp, acc, osurf,
+			    (unsigned long long)sid, sfmt, sfcc, sw, sh, iid == sid ? "EQ" : "NE",
+			    (int)*(int *)((char *)self + 0x18), (int)*(int *)((char *)self + 0x1c));
 		}
 	}
 	if (n <= 12 || (n % 120) == 1) {
