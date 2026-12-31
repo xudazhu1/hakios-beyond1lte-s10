@@ -543,12 +543,15 @@ install_avf_hooks(void)
 	pthread_mutex_unlock(&avf_hooks_lock);
 }
 
+static void install_photos_hooks(void);
+
 static void
 avf_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
 	(void)mh;
 	(void)vmaddr_slide;
 	install_avf_hooks();
+	install_photos_hooks();
 }
 
 static OSStatus
@@ -1098,6 +1101,265 @@ hook_method(const char *class_name, const char *selector, IMP replacement, IMP *
 	dlog("hook: -[%s %s] types=%s old=%p", class_name, selector, types != NULL ? types : "?", (void *)(uintptr_t)old);
 }
 
+/*
+ * gl1449: Fix replayd Save-to-Photos failure (kTCCServicePhotosAdd -> kTCCErrorDomain Code=2 ->
+ * PHPhotosErrorDomain Code=-1 / RPRecordingErrorDomain -5831) + detailed error logging for
+ * AVAssetExportSession & RPPhotosUtility.
+ *
+ * Root cause: /usr/libexec/replayd has com.apple.private.tcc.allow = [kTCCServicePhotos] and
+ * com.apple.photos.bourgeoisie = true, but NOT kTCCServicePhotosAdd. When PhotoKit queries
+ * AddOnly (scope/level 1), tccd cannot construct a bundle identity for the non-bundle daemon
+ * and returns kTCCErrorDomain Code=2. Remapping AddOnly (1) -> ReadWrite (2) routes through
+ * kTCCServicePhotos which replayd is already entitled for.
+ */
+static pthread_mutex_t photos_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool ph_hooks_installed;
+static bool pl_hooks_installed;
+static bool avexp_hooks_installed;
+
+static IMP old_ph_auth_status_level;
+static IMP old_ph_req_auth_level;
+static IMP old_pl_access_scope;
+static IMP old_pl_check_scope;
+static IMP old_pl_check_scope_handler;
+static IMP old_avexp_status;
+static IMP old_rp_export_photos;
+static IMP old_rp_show_alert_failed;
+
+static void
+log_error_deep(const char *where, id error)
+{
+	char buf_ui[320];
+
+	log_error(where, error);
+	if (error == nil) {
+		return;
+	}
+	id ui = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("userInfo"));
+
+	if (ui != nil) {
+		dlog("%s: userInfo=%s", where, id_to_utf8(ui, buf_ui, sizeof(buf_ui)));
+		id under = ((id (*)(id, SEL, id))objc_msgSend)(ui, sel_registerName("objectForKey:"),
+		    (id)CFSTR("NSUnderlyingError"));
+
+		if (under != nil) {
+			log_error("  underlying", under);
+		}
+	}
+}
+
+static void
+log_url_file_probe(const char *where, id url)
+{
+	char pathbuf[256];
+	unsigned char hdr[16];
+	ssize_t nr;
+	off_t fsz;
+	int fd;
+
+	if (url == nil) {
+		dlog("%s: url=nil", where);
+		return;
+	}
+	id pstr = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
+	const char *p = id_to_utf8(pstr, pathbuf, sizeof(pathbuf));
+
+	fd = open(p, O_RDONLY);
+	if (fd < 0) {
+		dlog("%s: path=%s open failed", where, p);
+		return;
+	}
+	fsz = lseek(fd, 0, SEEK_END);
+	(void)lseek(fd, 0, SEEK_SET);
+	memset(hdr, 0, sizeof(hdr));
+	nr = read(fd, hdr, sizeof(hdr));
+	close(fd);
+	dlog("%s: path=%s size=%lld read=%zd hdr=%02x%02x%02x%02x '%c%c%c%c' '%c%c%c%c'",
+	    where, p, (long long)fsz, nr,
+	    hdr[0], hdr[1], hdr[2], hdr[3],
+	    (hdr[4] >= 32 && hdr[4] < 127) ? hdr[4] : '.',
+	    (hdr[5] >= 32 && hdr[5] < 127) ? hdr[5] : '.',
+	    (hdr[6] >= 32 && hdr[6] < 127) ? hdr[6] : '.',
+	    (hdr[7] >= 32 && hdr[7] < 127) ? hdr[7] : '.',
+	    (hdr[8] >= 32 && hdr[8] < 127) ? hdr[8] : '.',
+	    (hdr[9] >= 32 && hdr[9] < 127) ? hdr[9] : '.',
+	    (hdr[10] >= 32 && hdr[10] < 127) ? hdr[10] : '.',
+	    (hdr[11] >= 32 && hdr[11] < 127) ? hdr[11] : '.');
+}
+
+static long
+gl1449_ph_auth_status_level(id self, SEL cmd, long level)
+{
+	long mapped = (level == 1) ? 2 : level;
+	long r = old_ph_auth_status_level != NULL ?
+	    ((long (*)(id, SEL, long))(uintptr_t)old_ph_auth_status_level)(self, cmd, mapped) : 3;
+
+	dlog("gl1449 PHPhotoLibrary authorizationStatusForAccessLevel:%ld (mapped %ld) -> %ld",
+	    level, mapped, r);
+	return r;
+}
+
+static void
+gl1449_ph_req_auth_level(id self, SEL cmd, long level, id handler)
+{
+	long mapped = (level == 1) ? 2 : level;
+
+	dlog("gl1449 PHPhotoLibrary requestAuthorizationForAccessLevel:%ld -> mapped %ld",
+	    level, mapped);
+	if (old_ph_req_auth_level != NULL) {
+		((void (*)(id, SEL, long, id))(uintptr_t)old_ph_req_auth_level)(self, cmd, mapped, handler);
+	}
+}
+
+static long
+gl1449_pl_access_scope(id self, SEL cmd, long scope)
+{
+	long mapped = (scope == 1) ? 2 : scope;
+	long r = old_pl_access_scope != NULL ?
+	    ((long (*)(id, SEL, long))(uintptr_t)old_pl_access_scope)(self, cmd, mapped) : 0;
+
+	dlog("gl1449 PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
+	    scope, mapped, r);
+	return r;
+}
+
+static long
+gl1449_pl_check_scope(id self, SEL cmd, long scope)
+{
+	long mapped = (scope == 1) ? 2 : scope;
+	long r = old_pl_check_scope != NULL ?
+	    ((long (*)(id, SEL, long))(uintptr_t)old_pl_check_scope)(self, cmd, mapped) : 0;
+
+	dlog("gl1449 PLPrivacy checkPhotosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
+	    scope, mapped, r);
+	return r;
+}
+
+static void
+gl1449_pl_check_scope_handler(id self, SEL cmd, long scope, id handler)
+{
+	long mapped = (scope == 1) ? 2 : scope;
+
+	dlog("gl1449 PLPrivacy checkPhotosAccessAllowedWithScope:%ld -> mapped %ld",
+	    scope, mapped);
+	if (old_pl_check_scope_handler != NULL) {
+		((void (*)(id, SEL, long, id))(uintptr_t)old_pl_check_scope_handler)(self, cmd, mapped, handler);
+	}
+}
+
+static long
+gl1449_avexp_status(id self, SEL cmd)
+{
+	static int fail_logs;
+	long st = old_avexp_status != NULL ?
+	    ((long (*)(id, SEL))(uintptr_t)old_avexp_status)(self, cmd) : 0;
+
+	if (st == 4 && __atomic_add_fetch(&fail_logs, 1, __ATOMIC_RELAXED) <= 8) {
+		char pbuf[96];
+		id preset = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("presetName"));
+		id err = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("error"));
+
+		dlog("gl1449 AVAssetExportSession FAILED preset=%s",
+		    id_to_utf8(preset, pbuf, sizeof(pbuf)));
+		log_error_deep("gl1449 AVAssetExportSession", err);
+	}
+	return st;
+}
+
+static void
+gl1449_rp_export_photos(id self, SEL cmd, id url, id handler)
+{
+	log_url_file_probe("gl1449 RPPhotosUtility exportVideoToPhotosLibrary", url);
+	if (old_rp_export_photos != NULL) {
+		((void (*)(id, SEL, id, id))(uintptr_t)old_rp_export_photos)(self, cmd, url, handler);
+	}
+}
+
+static void
+gl1449_rp_show_alert_failed(id self, SEL cmd, id error)
+{
+	log_error_deep("gl1449 RPPhotosUtility showAlertFailedSaveToPhotosWithError", error);
+	if (old_rp_show_alert_failed != NULL) {
+		((void (*)(id, SEL, id))(uintptr_t)old_rp_show_alert_failed)(self, cmd, error);
+	}
+}
+
+static void
+install_photos_hooks(void)
+{
+	Class cls;
+	Method m;
+	const char *types;
+
+	if (__atomic_load_n(&ph_hooks_installed, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&pl_hooks_installed, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&avexp_hooks_installed, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	pthread_mutex_lock(&photos_hooks_lock);
+	if (!__atomic_load_n(&ph_hooks_installed, __ATOMIC_RELAXED)) {
+		cls = objc_getClass("PHPhotoLibrary");
+		if (cls != NULL) {
+			m = class_getClassMethod(cls, sel_registerName("authorizationStatusForAccessLevel:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_ph_auth_status_level = method_setImplementation(m, (IMP)gl1449_ph_auth_status_level);
+				dlog("hook: +[PHPhotoLibrary authorizationStatusForAccessLevel:] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_ph_auth_status_level);
+			}
+			m = class_getClassMethod(cls, sel_registerName("requestAuthorizationForAccessLevel:handler:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_ph_req_auth_level = method_setImplementation(m, (IMP)gl1449_ph_req_auth_level);
+				dlog("hook: +[PHPhotoLibrary requestAuthorizationForAccessLevel:handler:] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_ph_req_auth_level);
+			}
+			__atomic_store_n(&ph_hooks_installed, true, __ATOMIC_RELEASE);
+		}
+	}
+	if (!__atomic_load_n(&pl_hooks_installed, __ATOMIC_RELAXED)) {
+		cls = objc_getClass("PLPrivacy");
+		if (cls != NULL) {
+			m = class_getInstanceMethod(cls, sel_registerName("photosAccessAllowedWithScope:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_pl_access_scope = method_setImplementation(m, (IMP)gl1449_pl_access_scope);
+				dlog("hook: -[PLPrivacy photosAccessAllowedWithScope:] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_pl_access_scope);
+			}
+			m = class_getInstanceMethod(cls, sel_registerName("checkPhotosAccessAllowedWithScope:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_pl_check_scope = method_setImplementation(m, (IMP)gl1449_pl_check_scope);
+				dlog("hook: -[PLPrivacy checkPhotosAccessAllowedWithScope:] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_pl_check_scope);
+			}
+			m = class_getInstanceMethod(cls, sel_registerName("checkPhotosAccessAllowedWithScope:handler:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_pl_check_scope_handler = method_setImplementation(m, (IMP)gl1449_pl_check_scope_handler);
+				dlog("hook: -[PLPrivacy checkPhotosAccessAllowedWithScope:handler:] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_pl_check_scope_handler);
+			}
+			__atomic_store_n(&pl_hooks_installed, true, __ATOMIC_RELEASE);
+		}
+	}
+	if (!__atomic_load_n(&avexp_hooks_installed, __ATOMIC_RELAXED)) {
+		cls = objc_getClass("AVAssetExportSession");
+		if (cls != NULL) {
+			m = class_getInstanceMethod(cls, sel_registerName("status"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				old_avexp_status = method_setImplementation(m, (IMP)gl1449_avexp_status);
+				dlog("hook: -[AVAssetExportSession status] types=%s old=%p",
+				    types != NULL ? types : "?", (void *)(uintptr_t)old_avexp_status);
+			}
+			__atomic_store_n(&avexp_hooks_installed, true, __ATOMIC_RELEASE);
+		}
+	}
+	pthread_mutex_unlock(&photos_hooks_lock);
+}
+
 static void
 install_objc_hooks(void)
 {
@@ -1124,6 +1386,26 @@ install_objc_hooks(void)
 	    &old_clear_screen);
 	hook_method("RPClipSession", "createEncodingSessionWithWidth:withHeight:", (IMP)diag_create_encoding,
 	    &old_create_encoding);
+	{
+		Class rp_cls = objc_getClass("RPPhotosUtility");
+
+		if (rp_cls != NULL) {
+			Method m = class_getClassMethod(rp_cls,
+			    sel_registerName("exportVideoToPhotosLibrary:completionHandler:"));
+
+			if (m != NULL) {
+				old_rp_export_photos = method_setImplementation(m, (IMP)gl1449_rp_export_photos);
+				dlog("hook: +[RPPhotosUtility exportVideoToPhotosLibrary:completionHandler:] old=%p",
+				    (void *)(uintptr_t)old_rp_export_photos);
+			}
+			m = class_getClassMethod(rp_cls, sel_registerName("showAlertFailedSaveToPhotosWithError:"));
+			if (m != NULL) {
+				old_rp_show_alert_failed = method_setImplementation(m, (IMP)gl1449_rp_show_alert_failed);
+				dlog("hook: +[RPPhotosUtility showAlertFailedSaveToPhotosWithError:] old=%p",
+				    (void *)(uintptr_t)old_rp_show_alert_failed);
+			}
+		}
+	}
 }
 
 __attribute__((constructor)) static void
@@ -1146,6 +1428,7 @@ hakios_replay_diag_init(void)
 	register_hevc_encoder();
 	dump_encoders();
 	install_avf_hooks();
+	install_photos_hooks();
 	_dyld_register_func_for_add_image(avf_image_added);
 }
 /* diag_end_xudaz */
