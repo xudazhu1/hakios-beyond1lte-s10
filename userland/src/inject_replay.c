@@ -1120,11 +1120,13 @@ static bool avexp_hooks_installed;
 static IMP old_ph_auth_status_level;
 static IMP old_ph_req_auth_level;
 static IMP old_pl_access_scope;
+static IMP old_pl_access_scope_audit;
 static IMP old_pl_check_scope;
 static IMP old_pl_check_scope_handler;
 static IMP old_avexp_status;
 static IMP old_rp_export_photos;
 static IMP old_rp_show_alert_failed;
+static bool is_assetsd_proc;
 
 static void
 log_error_deep(const char *where, id error)
@@ -1218,8 +1220,28 @@ gl1449_pl_access_scope(id self, SEL cmd, long scope)
 	long r = old_pl_access_scope != NULL ?
 	    ((long (*)(id, SEL, long))(uintptr_t)old_pl_access_scope)(self, cmd, mapped) : 0;
 
-	dlog("gl1449 PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
-	    scope, mapped, r);
+	dlog("gl1450[%s] PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
+	    is_assetsd_proc ? "assetsd" : "replayd", scope, mapped, r);
+	return r;
+}
+
+static long
+gl1450_pl_access_scope_audit(id self, SEL cmd, long scope, audit_token_t token, id clientAuth)
+{
+	static int calls;
+	long mapped = (scope == 1) ? 2 : scope;
+	long r = old_pl_access_scope_audit != NULL ?
+	    ((long (*)(id, SEL, long, audit_token_t, id))(uintptr_t)old_pl_access_scope_audit)(
+	        self, cmd, mapped, token, clientAuth) : 0;
+	int n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+
+	if (scope == 1 || n <= 16) {
+		char abuf[160];
+
+		dlog("gl1450[%s] PLPrivacy photosAccessAllowedWithScope:%ld (mapped %ld) pid=%u auth=%s -> %ld",
+		    is_assetsd_proc ? "assetsd" : "replayd", scope, mapped,
+		    (unsigned)token.val[5], id_to_utf8(clientAuth, abuf, sizeof(abuf)), r);
+	}
 	return r;
 }
 
@@ -1230,8 +1252,8 @@ gl1449_pl_check_scope(id self, SEL cmd, long scope)
 	long r = old_pl_check_scope != NULL ?
 	    ((long (*)(id, SEL, long))(uintptr_t)old_pl_check_scope)(self, cmd, mapped) : 0;
 
-	dlog("gl1449 PLPrivacy checkPhotosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
-	    scope, mapped, r);
+	dlog("gl1450[%s] PLPrivacy checkPhotosAccessAllowedWithScope:%ld (mapped %ld) -> %ld",
+	    is_assetsd_proc ? "assetsd" : "replayd", scope, mapped, r);
 	return r;
 }
 
@@ -1240,8 +1262,8 @@ gl1449_pl_check_scope_handler(id self, SEL cmd, long scope, id handler)
 {
 	long mapped = (scope == 1) ? 2 : scope;
 
-	dlog("gl1449 PLPrivacy checkPhotosAccessAllowedWithScope:%ld -> mapped %ld",
-	    scope, mapped);
+	dlog("gl1450[%s] PLPrivacy checkPhotosAccessAllowedWithScope:%ld -> mapped %ld",
+	    is_assetsd_proc ? "assetsd" : "replayd", scope, mapped);
 	if (old_pl_check_scope_handler != NULL) {
 		((void (*)(id, SEL, long, id))(uintptr_t)old_pl_check_scope_handler)(self, cmd, mapped, handler);
 	}
@@ -1327,6 +1349,21 @@ install_photos_hooks(void)
 				dlog("hook: -[PLPrivacy photosAccessAllowedWithScope:] types=%s old=%p",
 				    types != NULL ? types : "?", (void *)(uintptr_t)old_pl_access_scope);
 			}
+			m = class_getInstanceMethod(cls,
+			    sel_registerName("photosAccessAllowedWithScope:auditToken:clientAuthorization:"));
+			if (m != NULL) {
+				types = method_getTypeEncoding(m);
+				if (types != NULL && strstr(types, "[8I]") != NULL) {
+					old_pl_access_scope_audit = method_setImplementation(m,
+					    (IMP)gl1450_pl_access_scope_audit);
+					dlog("hook[%s]: -[PLPrivacy photosAccessAllowedWithScope:auditToken:clientAuthorization:] types=%s old=%p",
+					    is_assetsd_proc ? "assetsd" : "replayd", types,
+					    (void *)(uintptr_t)old_pl_access_scope_audit);
+				} else {
+					dlog("hook[%s]: -[PLPrivacy photosAccessAllowedWithScope:auditToken:clientAuthorization:] skipped unexpected types=%s",
+					    is_assetsd_proc ? "assetsd" : "replayd", types != NULL ? types : "?");
+				}
+			}
 			m = class_getInstanceMethod(cls, sel_registerName("checkPhotosAccessAllowedWithScope:"));
 			if (m != NULL) {
 				types = method_getTypeEncoding(m);
@@ -1408,6 +1445,14 @@ install_objc_hooks(void)
 	}
 }
 
+static void
+assetsd_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh;
+	(void)vmaddr_slide;
+	install_photos_hooks();
+}
+
 __attribute__((constructor)) static void
 hakios_replay_diag_init(void)
 {
@@ -1417,6 +1462,14 @@ hakios_replay_diag_init(void)
 	dlog("env OS_ACTIVITY_DT_MODE=%s OS_ACTIVITY_MODE=%s", getenv("OS_ACTIVITY_DT_MODE") != NULL ?
 	    getenv("OS_ACTIVITY_DT_MODE") : "(unset)", getenv("OS_ACTIVITY_MODE") != NULL ?
 	    getenv("OS_ACTIVITY_MODE") : "(unset)");
+	if (name != NULL && strcmp(name, "assetsd") == 0) {
+		is_assetsd_proc = true;
+		__atomic_store_n(&ph_hooks_installed, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&avexp_hooks_installed, true, __ATOMIC_RELEASE);
+		install_photos_hooks();
+		_dyld_register_func_for_add_image(assetsd_image_added);
+		return;
+	}
 	{
 		os_log_t probe = os_log_create("hakios.diag", "oslog");
 
