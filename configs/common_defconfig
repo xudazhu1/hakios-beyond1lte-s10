@@ -107,7 +107,7 @@ CONFIG_HAKIOS_S6SY761=y
 # CONFIG_HAKIOS_EXYNOS_MFC is not set
 
 # the memory-to-memory scaler and colour-space converter iOS 27's IOSurfaceAccelerator opens (AppleM2ScalerCSCDriver): ... [hakios.m2m_scaler.cpp]
-# CONFIG_HAKIOS_M2M_SCALER is not set
+CONFIG_HAKIOS_M2M_SCALER=y
 
 # QMI messages over the IPC router: how the Wi-Fi firmware's service and the modem's are spoken to [hakios.qmi.c]
 CONFIG_HAKIOS_QMI=y
