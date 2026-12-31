@@ -20,6 +20,11 @@
 #include <VideoToolbox/VTVideoEncoderList.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -27,6 +32,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+static void install_fig_hooks(void);
 
 static int
 replay_console(void)
@@ -305,6 +313,7 @@ diag_start_session(id self, SEL cmd, int pid, CGSize windowSize, BOOL systemReco
 	dlog("RPScreenCaptureManagerIOS startSession pid=%d window=%.0fx%.0f systemRecording=%d ctx=%p out=%p didStart=%p",
 	    pid, (double)windowSize.width, (double)windowSize.height, (int)systemRecording, (void *)contextIDs,
 	    (void *)outputHandler, (void *)didStartHandler);
+	install_fig_hooks();
 	if (old_start_session != NULL) {
 		((void (*)(id, SEL, int, CGSize, BOOL, id, id, id))(uintptr_t)old_start_session)(self, cmd, pid,
 		    windowSize, systemRecording, contextIDs, outputHandler, didStartHandler);
@@ -344,6 +353,219 @@ diag_create_encoding(id self, SEL cmd, int width, int height)
 	}
 }
 
+static IMP old_set_clone_mirroring;
+static void
+diag_set_clone_mirroring(id self, SEL cmd, long mode, id contextIDs)
+{
+	char buf[256];
+
+	dlog("RPScreenCaptureManagerIOS setCloneMirroringMode mode=%ld ctx=%s", mode,
+	    id_to_utf8(contextIDs, buf, sizeof(buf)));
+	if (old_set_clone_mirroring != NULL) {
+		((void (*)(id, SEL, long, id))(uintptr_t)old_set_clone_mirroring)(self, cmd, mode, contextIDs);
+	}
+}
+
+static void (*real_bks_set_clone_mirroring_mode)(int);
+static void (*real_bks_set_replay_clone_contexts)(id);
+static int bks_rebind_total;
+
+static void
+diag_bks_set_clone_mirroring_mode(int mode)
+{
+	static int calls;
+
+	if (__atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) <= 16) {
+		dlog("BKSDisplayServicesSetCloneMirroringMode(%d) real=%p", mode,
+		    (void *)(uintptr_t)real_bks_set_clone_mirroring_mode);
+	}
+	if (real_bks_set_clone_mirroring_mode != NULL) {
+		real_bks_set_clone_mirroring_mode(mode);
+	}
+}
+
+static void
+diag_bks_set_replay_clone_contexts(id contexts)
+{
+	char buf[256];
+	static int calls;
+
+	if (__atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) <= 16) {
+		dlog("BKSDisplayServicesSetReplayCloneContexts(%s) real=%p", id_to_utf8(contexts, buf, sizeof(buf)),
+		    (void *)(uintptr_t)real_bks_set_replay_clone_contexts);
+	}
+	if (real_bks_set_replay_clone_contexts != NULL) {
+		real_bks_set_replay_clone_contexts(contexts);
+	}
+}
+
+static const struct {
+	const char *name;
+	const void *replacement;
+} replay_rebind_targets[] = {
+	{ "_BKSDisplayServicesSetCloneMirroringMode", (const void *)diag_bks_set_clone_mirroring_mode },
+	{ "_BKSDisplayServicesSetReplayCloneContexts", (const void *)diag_bks_set_replay_clone_contexts },
+};
+
+static int
+replay_rebind_image(const struct mach_header_64 *header, intptr_t slide)
+{
+	const struct load_command *command = (const struct load_command *)(header + 1);
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	int rebound = 0;
+
+	if (header->magic != MH_MAGIC_64) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < header->ncmds; i++, command = (const void *)((const char *)command + command->cmdsize)) {
+		if (command->cmd == LC_SEGMENT_64 &&
+		    strcmp(((const struct segment_command_64 *)command)->segname, SEG_LINKEDIT) == 0) {
+			linkedit = (const void *)command;
+		} else if (command->cmd == LC_SYMTAB) {
+			symtab = (const void *)command;
+		} else if (command->cmd == LC_DYSYMTAB) {
+			dysymtab = (const void *)command;
+		}
+	}
+	if (linkedit == NULL || symtab == NULL || dysymtab == NULL || dysymtab->nindirectsyms == 0) {
+		return 0;
+	}
+	uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+	const struct nlist_64 *symbols = (const void *)(base + symtab->symoff);
+	const char *strings = (const char *)(base + symtab->stroff);
+	const uint32_t *indirect = (const uint32_t *)(base + dysymtab->indirectsymoff);
+
+	command = (const struct load_command *)(header + 1);
+	for (uint32_t i = 0; i < header->ncmds; i++, command = (const void *)((const char *)command + command->cmdsize)) {
+		const struct segment_command_64 *segment = (const void *)command;
+		const struct section_64 *section = (const void *)(segment + 1);
+
+		if (command->cmd != LC_SEGMENT_64 || (strcmp(segment->segname, SEG_DATA) != 0 &&
+		    strcmp(segment->segname, "__DATA_CONST") != 0)) {
+			continue;
+		}
+		for (uint32_t s = 0; s < segment->nsects; s++, section++) {
+			uint32_t type = section->flags & SECTION_TYPE;
+			void **pointers = (void **)((uintptr_t)slide + section->addr);
+
+			if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) {
+				continue;
+			}
+			for (uint64_t k = 0; k < section->size / sizeof(void *); k++) {
+				uint32_t index = indirect[section->reserved1 + k];
+				const void *replacement = NULL;
+				vm_address_t page;
+
+				if ((index & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) != 0 || index >= symtab->nsyms) {
+					continue;
+				}
+				for (size_t t = 0; t < sizeof(replay_rebind_targets) / sizeof(replay_rebind_targets[0]); t++) {
+					if (strcmp(strings + symbols[index].n_un.n_strx, replay_rebind_targets[t].name) == 0) {
+						replacement = replay_rebind_targets[t].replacement;
+						break;
+					}
+				}
+				if (replacement == NULL || pointers[k] == replacement) {
+					continue;
+				}
+				page = (vm_address_t)&pointers[k] & ~(vm_address_t)(vm_page_size - 1);
+				if (vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE |
+				    VM_PROT_COPY) != KERN_SUCCESS) {
+					continue;
+				}
+				pointers[k] = (void *)replacement;
+				rebound++;
+				if (strcmp(segment->segname, "__DATA_CONST") == 0) {
+					(void)vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ);
+				}
+			}
+		}
+	}
+	return rebound;
+}
+
+static void
+replay_image_added(const struct mach_header *header, intptr_t slide)
+{
+	size_t length = 0;
+	uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&length);
+
+	if (header == NULL || (cache != 0 && (uintptr_t)header >= cache && (uintptr_t)header < cache + length)) {
+		return;
+	}
+	if (header->magic == MH_MAGIC_64) {
+		int n = replay_rebind_image((const struct mach_header_64 *)header, slide);
+
+		if (n > 0) {
+			Dl_info info;
+
+			bks_rebind_total += n;
+			dlog("BKS rebind %d slot(s) in %s", n,
+			    dladdr(header, &info) && info.dli_fname != NULL ? info.dli_fname : "?");
+		}
+	}
+}
+
+static void
+install_bks_hooks(void)
+{
+	static bool done;
+
+	if (__atomic_exchange_n(&done, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	real_bks_set_clone_mirroring_mode = (void (*)(int))dlsym(RTLD_DEFAULT,
+	    "BKSDisplayServicesSetCloneMirroringMode");
+	real_bks_set_replay_clone_contexts = (void (*)(id))dlsym(RTLD_DEFAULT,
+	    "BKSDisplayServicesSetReplayCloneContexts");
+	dlog("BKS real funcs: SetCloneMirroringMode=%p SetReplayCloneContexts=%p",
+	    (void *)(uintptr_t)real_bks_set_clone_mirroring_mode,
+	    (void *)(uintptr_t)real_bks_set_replay_clone_contexts);
+	_dyld_register_func_for_add_image(replay_image_added);
+	dlog("BKS rebound total=%d", bks_rebind_total);
+}
+
+static IMP old_fig_start_capture;
+static void
+diag_fig_start_capture(id self, SEL cmd)
+{
+	dlog("FigScreenCaptureController startCapture self=%p", (void *)self);
+	if (old_fig_start_capture != NULL) {
+		((void (*)(id, SEL))(uintptr_t)old_fig_start_capture)(self, cmd);
+	}
+}
+
+static void
+install_fig_hooks(void)
+{
+	static bool done;
+	Class cls;
+	Method method;
+	const char *types;
+
+	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	cls = objc_getClass("FigScreenCaptureController");
+	if (cls == NULL) {
+		return;
+	}
+	method = class_getInstanceMethod(cls, sel_registerName("startCapture"));
+	if (method == NULL) {
+		dlog("hook: -[FigScreenCaptureController startCapture] not found");
+		__atomic_store_n(&done, true, __ATOMIC_RELEASE);
+		return;
+	}
+	types = method_getTypeEncoding(method);
+	dlog("hook: -[FigScreenCaptureController startCapture] types=%s", types != NULL ? types : "?");
+	if (types != NULL && strcmp(types, "v@:") == 0) {
+		old_fig_start_capture = method_setImplementation(method, (IMP)diag_fig_start_capture);
+		__atomic_store_n(&done, true, __ATOMIC_RELEASE);
+	}
+}
+
 static void
 hook_method(const char *class_name, const char *selector, IMP replacement, IMP *original)
 {
@@ -380,6 +602,8 @@ install_objc_hooks(void)
 	    &old_capture_fail_error);
 	hook_method("RPScreenCaptureManagerIOS", "startSessionWithPID:windowSize:systemRecording:contextIDs:outputHandler:didStartHandler:",
 	    (IMP)diag_start_session, &old_start_session);
+	hook_method("RPScreenCaptureManagerIOS", "setCloneMirroringMode:contextIDs:", (IMP)diag_set_clone_mirroring,
+	    &old_set_clone_mirroring);
 	hook_method("RPScreenCaptureManagerIOS", "screenCaptureController:didReceiveSampleBuffer:transformFlags:",
 	    (IMP)diag_received_sample, &old_received_sample);
 	hook_method("RPScreenCaptureManagerIOS", "screenCaptureController:didFailWithStatus:", (IMP)diag_did_fail_status,
@@ -401,5 +625,7 @@ hakios_replay_diag_init(void)
 
 	dlog("loaded into %s pid=%d uid=%d", name != NULL ? name : "?", (int)getpid(), (int)getuid());
 	install_objc_hooks();
+	install_bks_hooks();
+	install_fig_hooks();
 }
 /* diag_end_xudaz */
