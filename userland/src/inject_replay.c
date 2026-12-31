@@ -259,12 +259,44 @@ diag_capture_fail_error(id self, SEL cmd, id error)
 	}
 }
 
+static void
+dump_call_stack(const char *where, int max_frames)
+{
+	Class thread_class = objc_getClass("NSThread");
+	id syms;
+	CFArrayRef array;
+	CFIndex count, i;
+
+	if (thread_class == NULL) {
+		dlog("%s: NSThread class not found", where);
+		return;
+	}
+	syms = ((id (*)(id, SEL))objc_msgSend)((id)thread_class, sel_registerName("callStackSymbols"));
+	if (syms == nil) {
+		dlog("%s: callStackSymbols nil", where);
+		return;
+	}
+	array = (CFArrayRef)syms;
+	count = CFArrayGetCount(array);
+	dlog("%s: callStackSymbols count=%ld", where, (long)count);
+	for (i = 0; i < count && i < max_frames; i++) {
+		CFStringRef s = (CFStringRef)CFArrayGetValueAtIndex(array, i);
+		char buf[400];
+
+		if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID() &&
+		    CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+			dlog("%s: stack[%ld] %s", where, (long)i, buf);
+		}
+	}
+}
+
 static IMP old_did_fail_status;
 static void
 diag_did_fail_status(id self, SEL cmd, id controller, long status)
 {
-	dlog("RPScreenCaptureManagerIOS screenCaptureController:didFailWithStatus:%ld controller=%p", status,
-	    (void *)controller);
+	dlog("RPScreenCaptureManagerIOS screenCaptureController:didFailWithStatus:%ld controller=%p class=%s", status,
+	    (void *)controller, controller != nil ? object_getClassName(controller) : "(nil)");
+	dump_call_stack("didFailWithStatus", 12);
 	if (old_did_fail_status != NULL) {
 		((void (*)(id, SEL, id, long))(uintptr_t)old_did_fail_status)(self, cmd, controller, status);
 	}
@@ -527,42 +559,117 @@ install_bks_hooks(void)
 	dlog("BKS rebound total=%d", bks_rebind_total);
 }
 
+static bool
+void_noarg_types(const char *types)
+{
+	const char *p;
+
+	if (types == NULL || types[0] != 'v') {
+		return false;
+	}
+	p = types + 1;
+	while (*p >= '0' && *p <= '9') {
+		p++;
+	}
+	if (*p != '@') {
+		return false;
+	}
+	p++;
+	while (*p >= '0' && *p <= '9') {
+		p++;
+	}
+	if (*p != ':') {
+		return false;
+	}
+	p++;
+	while (*p >= '0' && *p <= '9') {
+		p++;
+	}
+	return *p == '\0';
+}
+
 static IMP old_fig_start_capture;
+static bool fig_start_capture_hooked;
+static IMP old_fig_create;
+static bool fig_create_hooked;
+
 static void
 diag_fig_start_capture(id self, SEL cmd)
 {
-	dlog("FigScreenCaptureController startCapture self=%p", (void *)self);
+	dlog("FigScreenCaptureController startCapture self=%p class=%s", (void *)self,
+	    self != nil ? object_getClassName(self) : "(nil)");
 	if (old_fig_start_capture != NULL) {
 		((void (*)(id, SEL))(uintptr_t)old_fig_start_capture)(self, cmd);
 	}
 }
 
+static id
+diag_fig_create(id self, SEL cmd, CGSize size, const CMTime *minInterval)
+{
+	static int calls;
+	id obj = nil;
+
+	if (old_fig_create != NULL) {
+		obj = ((id (*)(id, SEL, CGSize, const CMTime *))(uintptr_t)old_fig_create)(self, cmd, size, minInterval);
+	}
+	if (__atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) <= 8) {
+		dlog("FigScreenCaptureController create size=%.0fx%.0f interval=%lld/%d -> obj=%p class=%s",
+		    (double)size.width, (double)size.height,
+		    minInterval != NULL ? (long long)minInterval->value : 0,
+		    minInterval != NULL ? (int)minInterval->timescale : 0, (void *)obj,
+		    obj != nil ? object_getClassName(obj) : "(nil)");
+	}
+	return obj;
+}
+
 static void
 install_fig_hooks(void)
 {
-	static bool done;
-	Class cls;
+	Class cls = objc_getClass("FigScreenCaptureController");
 	Method method;
 	const char *types;
 
-	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
-		return;
-	}
-	cls = objc_getClass("FigScreenCaptureController");
 	if (cls == NULL) {
 		return;
 	}
-	method = class_getInstanceMethod(cls, sel_registerName("startCapture"));
-	if (method == NULL) {
-		dlog("hook: -[FigScreenCaptureController startCapture] not found");
-		__atomic_store_n(&done, true, __ATOMIC_RELEASE);
-		return;
+	if (!__atomic_load_n(&fig_start_capture_hooked, __ATOMIC_ACQUIRE)) {
+		method = class_getInstanceMethod(cls, sel_registerName("startCapture"));
+		if (method == NULL) {
+			dlog("hook: -[FigScreenCaptureController startCapture] not found");
+			__atomic_store_n(&fig_start_capture_hooked, true, __ATOMIC_RELEASE);
+		} else {
+			types = method_getTypeEncoding(method);
+			dlog("hook: -[FigScreenCaptureController startCapture] types=%s", types != NULL ? types : "?");
+			if (void_noarg_types(types)) {
+				old_fig_start_capture = method_setImplementation(method, (IMP)diag_fig_start_capture);
+				__atomic_store_n(&fig_start_capture_hooked, true, __ATOMIC_RELEASE);
+				dlog("hook: -[FigScreenCaptureController startCapture] hooked old=%p",
+				    (void *)(uintptr_t)old_fig_start_capture);
+			} else {
+				__atomic_store_n(&fig_start_capture_hooked, true, __ATOMIC_RELEASE);
+			}
+		}
 	}
-	types = method_getTypeEncoding(method);
-	dlog("hook: -[FigScreenCaptureController startCapture] types=%s", types != NULL ? types : "?");
-	if (types != NULL && strcmp(types, "v@:") == 0) {
-		old_fig_start_capture = method_setImplementation(method, (IMP)diag_fig_start_capture);
-		__atomic_store_n(&done, true, __ATOMIC_RELEASE);
+	if (!__atomic_load_n(&fig_create_hooked, __ATOMIC_ACQUIRE)) {
+		method = class_getClassMethod(cls,
+		    sel_registerName("screenCaptureControllerWithSize:minIntervalBetweenFrames:"));
+		if (method == NULL) {
+			dlog("hook: +[FigScreenCaptureController screenCaptureControllerWithSize:minIntervalBetweenFrames:] not found");
+			__atomic_store_n(&fig_create_hooked, true, __ATOMIC_RELEASE);
+		} else {
+			types = method_getTypeEncoding(method);
+			dlog("hook: +[FigScreenCaptureController screenCaptureControllerWithSize:minIntervalBetweenFrames:] types=%s",
+			    types != NULL ? types : "?");
+			if (types != NULL && types[0] == '@' && strstr(types, "CGSize=dd") != NULL &&
+			    strstr(types, "qiIq") != NULL) {
+				old_fig_create = method_setImplementation(method, (IMP)diag_fig_create);
+				__atomic_store_n(&fig_create_hooked, true, __ATOMIC_RELEASE);
+				dlog("hook: +[FigScreenCaptureController screenCaptureControllerWithSize:minIntervalBetweenFrames:] hooked old=%p",
+				    (void *)(uintptr_t)old_fig_create);
+			} else {
+				__atomic_store_n(&fig_create_hooked, true, __ATOMIC_RELEASE);
+			}
+		}
 	}
 }
 
@@ -624,6 +731,9 @@ hakios_replay_diag_init(void)
 	const char *name = getprogname();
 
 	dlog("loaded into %s pid=%d uid=%d", name != NULL ? name : "?", (int)getpid(), (int)getuid());
+	dlog("env OS_ACTIVITY_DT_MODE=%s OS_ACTIVITY_MODE=%s", getenv("OS_ACTIVITY_DT_MODE") != NULL ?
+	    getenv("OS_ACTIVITY_DT_MODE") : "(unset)", getenv("OS_ACTIVITY_MODE") != NULL ?
+	    getenv("OS_ACTIVITY_MODE") : "(unset)");
 	install_objc_hooks();
 	install_bks_hooks();
 	install_fig_hooks();
