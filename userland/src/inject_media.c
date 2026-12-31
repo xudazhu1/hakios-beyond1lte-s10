@@ -1142,6 +1142,86 @@ vd_vfb_count(void)
 	return *(volatile uint64_t *)(0x1dd424840UL + slide);
 }
 
+typedef uint64_t (*vd_get_int_fn)(uint64_t);
+
+static uint64_t
+vd_get_internal(uint64_t obj)
+{
+	vd_get_int_fn get_int = (vd_get_int_fn)(0x19b6fe08cUL + slide);
+
+	return obj != 0 ? get_int(obj) : 0;
+}
+
+/* gl1431: dump the FigVirtualFramebufferServer local vfb object fields
+ * (state/processor/callbacks/fps/timer/submitted frames). */
+static void
+vd_dump_vfb_internal(const char *tag, uint64_t vi)
+{
+	if (vi == 0) {
+		vd_diag_log("gl1431 %s: vfb internal NULL", tag);
+		return;
+	}
+	vd_diag_log("gl1431 %s: vfb_i=%p state=%d idx=%d proc=%p cb30=%p ctx38=%p name=%p pid=%d submitted=%u cb60=%p ctx68=%p fps=%d interval_ns=%llu queue=%p timer=%p",
+	    tag, (void *)vi,
+	    (int)*(volatile int32_t *)(vi + 0x00),
+	    (int)*(volatile int32_t *)(vi + 0x04),
+	    (void *)*(volatile uint64_t *)(vi + 0x08),
+	    (void *)*(volatile uint64_t *)(vi + 0x30),
+	    (void *)*(volatile uint64_t *)(vi + 0x38),
+	    (void *)*(volatile uint64_t *)(vi + 0x50),
+	    (int)*(volatile int32_t *)(vi + 0x58),
+	    (unsigned)*(volatile uint32_t *)(vi + 0x5c),
+	    (void *)*(volatile uint64_t *)(vi + 0x60),
+	    (void *)*(volatile uint64_t *)(vi + 0x68),
+	    (int)*(volatile int32_t *)(vi + 0x90),
+	    (unsigned long long)*(volatile uint64_t *)(vi + 0x88),
+	    (void *)*(volatile uint64_t *)(vi + 0x98),
+	    (void *)*(volatile uint64_t *)(vi + 0xa0));
+}
+
+static void
+vd_dump_vfb_obj(const char *tag, uint64_t obj)
+{
+	vd_dump_vfb_internal(tag, vd_get_internal(obj));
+}
+
+static void
+vd_dump_src_vfb(const char *tag, uint64_t source)
+{
+	uint64_t si = vd_get_internal(source);
+	uint64_t vfb = si != 0 ? *(volatile uint64_t *)si : 0;
+
+	vd_diag_log("gl1431 %s: source=%p src_i=%p bound_vfb=%p", tag, (void *)source, (void *)si,
+	    (void *)vfb);
+	if (vfb != 0) {
+		vd_dump_vfb_obj(tag, vfb);
+	}
+}
+
+static void
+vd_dump_vfb_all(const char *tag)
+{
+	uint64_t count = vd_vfb_count(), arr = vd_vfb_array(), max = vd_vfb_max();
+	int i;
+
+	vd_diag_log("gl1431 %s: vfb max=%llu array=%p count=%llu once830=%lld once868=%lld once848=%lld",
+	    tag, (unsigned long long)max, (void *)arr, (unsigned long long)count,
+	    (long long)*(volatile int64_t *)(0x1dd424830UL + slide),
+	    (long long)*(volatile int64_t *)(0x1dd424868UL + slide),
+	    (long long)*(volatile int64_t *)(0x1dd424848UL + slide));
+	for (i = 0; i < (int)count && i < 8 && arr != 0; i++) {
+		uint64_t obj = *(volatile uint64_t *)(arr + (uint64_t)i * 8);
+		char t[64];
+
+		snprintf(t, sizeof(t), "gl1431 %s[%d]", tag, i);
+		if (obj != 0) {
+			vd_dump_vfb_obj(t, obj);
+		} else {
+			vd_diag_log("%s: NULL", t);
+		}
+	}
+}
+
 static int
 vd_pref_read(void)
 {
@@ -1418,6 +1498,7 @@ diag_src_vt8(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	uint64_t r = real_src_vt8 != NULL ? real_src_vt8(a0, a1, a2, a3) : 0xdeadbeefULL;
 
 	vd_log_vt_ret("source.vt8", a0, a1, a2, r);
+	vd_dump_src_vfb("source.vt8 after", a0);
 	return r;
 }
 
@@ -1427,6 +1508,7 @@ diag_src_vt18(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	uint64_t r = real_src_vt18 != NULL ? real_src_vt18(a0, a1, a2, a3) : 0xdeadbeefULL;
 
 	vd_log_vt_ret("source.vt18", a0, a1, a2, r);
+	vd_dump_src_vfb("source.vt18 after", a0);
 	return r;
 }
 
@@ -1463,6 +1545,171 @@ diag_sink_vt40(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	uint64_t r = real_sink_vt40 != NULL ? real_sink_vt40(a0, a1, a2, a3) : 0xdeadbeefULL;
 
 	vd_log_vt_ret("sink.vt40", a0, a1, a2, r);
+	return r;
+}
+
+/* gl1431: trace the virtual framebuffer server chain (XPC server/client, frame callback,
+ * vsync timer, resume/suspend) to find why no frame reaches the FVD processor. */
+static uint64_t (*real_vfbserv_start)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static uint64_t
+diag_vfbserv_start(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_vfbserv_start != NULL ? real_vfbserv_start(a0, a1, a2, a3) : 0xdeadbeefULL;
+	uint64_t captured = 0, stptr = 0;
+	int st = -999999;
+
+	if (a0 != 0) {
+		captured = *(volatile uint64_t *)(a0 + 0x20);
+		if (captured != 0) {
+			stptr = *(volatile uint64_t *)(captured + 8);
+			if (stptr != 0) {
+				st = (int)*(volatile int32_t *)(stptr + 0x18);
+			}
+		}
+	}
+	vd_diag_log("gl1431 vfbserv_start block=%p ret=%#llx captured=%p stptr=%p status=%d once868=%lld",
+	    (void *)a0, (unsigned long long)r, (void *)captured, (void *)stptr, st,
+	    (long long)*(volatile int64_t *)(0x1dd424868UL + slide));
+	return r;
+}
+
+static uint64_t (*real_vfb_xpc_handler)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfb_xpc_calls;
+
+static uint64_t
+diag_vfb_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	typedef int (*getop_fn)(uint64_t, uint32_t *);
+	getop_fn getop = (getop_fn)(0x19b702034UL + slide);
+	int n = __atomic_add_fetch(&vfb_xpc_calls, 1, __ATOMIC_RELAXED);
+	uint32_t op = 0;
+	int op_ret = -1;
+	uint64_t r;
+
+	if (n <= 24) {
+		if (a1 != 0) {
+			op_ret = getop(a1, &op);
+		}
+		vd_diag_log("gl1431 vfb_xpc #%d a0=%#llx a1=%#llx a2=%#llx a3=%#llx op_ret=%d op=%#x [%c%c%c%c]",
+		    n, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3, op_ret, op,
+		    (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff),
+		    (char)((op >> 8) & 0xff), (char)(op & 0xff));
+	}
+	r = real_vfb_xpc_handler != NULL ? real_vfb_xpc_handler(a0, a1, a2, a3) : 0xdeadbeefULL;
+	if (n <= 24) {
+		vd_diag_log("gl1431 vfb_xpc #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
+		    (unsigned long long)r);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfb_set_frame)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static uint64_t
+diag_vfb_set_frame(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t cb = 0, vi = 0, ctx = 0, r;
+
+	if (a0 != 0) {
+		cb = *(volatile uint64_t *)(a0 + 0x20);
+		vi = *(volatile uint64_t *)(a0 + 0x28);
+		ctx = *(volatile uint64_t *)(a0 + 0x30);
+	}
+	vd_diag_log("gl1431 vfb_set_frame enter block=%p cb=%p vfb_i=%p ctx68=%p",
+	    (void *)a0, (void *)cb, (void *)vi, (void *)ctx);
+	r = real_vfb_set_frame != NULL ? real_vfb_set_frame(a0, a1, a2, a3) : 0xdeadbeefULL;
+	if (vi != 0) {
+		vd_dump_vfb_internal("gl1431 vfb_set_frame after", vi);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfb_set_state)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+static uint64_t
+diag_vfb_set_state(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	uint64_t r = real_vfb_set_state != NULL ? real_vfb_set_state(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	vd_diag_log("gl1431 vfb_set_state vfb=%p cb=%p ctx=%p -> %lld", (void *)a0, (void *)a1,
+	    (void *)a2, (long long)(int64_t)r);
+	if (a0 != 0) {
+		vd_dump_vfb_obj("gl1431 vfb_set_state after", a0);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfb_vsync)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfb_vsync_calls;
+
+static uint64_t
+diag_vfb_vsync(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfb_vsync_calls, 1, __ATOMIC_RELAXED);
+	uint64_t vo = 0, vi = 0;
+
+	if (a0 != 0) {
+		vo = *(volatile uint64_t *)(a0 + 0x20);
+		vi = vd_get_internal(vo);
+	}
+	if (n <= 5 || (n % 600) == 0) {
+		vd_diag_log("gl1431 vfb_vsync #%d ctx=%p vfb=%p i=%p state=%d idx=%d proc=%p cb60=%p ctx68=%p submitted=%u",
+		    n, (void *)a0, (void *)vo, (void *)vi,
+		    vi != 0 ? (int)*(volatile int32_t *)(vi + 0x00) : -1,
+		    vi != 0 ? (int)*(volatile int32_t *)(vi + 0x04) : -1,
+		    vi != 0 ? (void *)*(volatile uint64_t *)(vi + 0x08) : NULL,
+		    vi != 0 ? (void *)*(volatile uint64_t *)(vi + 0x60) : NULL,
+		    vi != 0 ? (void *)*(volatile uint64_t *)(vi + 0x68) : NULL,
+		    vi != 0 ? (unsigned)*(volatile uint32_t *)(vi + 0x5c) : 0);
+	}
+	return real_vfb_vsync != NULL ? real_vfb_vsync(a0, a1, a2, a3) : 0xdeadbeefULL;
+}
+
+static uint64_t (*real_vfblocal_resume)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfblocal_resume_calls;
+
+static uint64_t
+diag_vfblocal_resume(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfblocal_resume_calls, 1, __ATOMIC_RELAXED);
+
+	if (n <= 8) {
+		vd_diag_log("gl1431 vfblocal_resume #%d enter vfb=%p a1=%#llx", n, (void *)a0,
+		    (unsigned long long)a1);
+		if (a0 != 0) {
+			vd_dump_vfb_obj("gl1431 resume before", a0);
+		}
+	}
+	uint64_t r = real_vfblocal_resume != NULL ? real_vfblocal_resume(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	if (n <= 8 && a0 != 0) {
+		vd_dump_vfb_obj("gl1431 resume after", a0);
+	}
+	return r;
+}
+
+static uint64_t (*real_vfblocal_suspend)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vfblocal_suspend_calls;
+
+static uint64_t
+diag_vfblocal_suspend(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	int n = __atomic_add_fetch(&vfblocal_suspend_calls, 1, __ATOMIC_RELAXED);
+
+	if (n <= 8) {
+		vd_diag_log("gl1431 vfblocal_suspend #%d enter vfb=%p a1=%#llx", n, (void *)a0,
+		    (unsigned long long)a1);
+		if (a0 != 0) {
+			vd_dump_vfb_obj("gl1431 suspend before", a0);
+		}
+	}
+	uint64_t r = real_vfblocal_suspend != NULL ? real_vfblocal_suspend(a0, a1, a2, a3) : 0xdeadbeefULL;
+
+	if (n <= 8 && a0 != 0) {
+		vd_dump_vfb_obj("gl1431 suspend after", a0);
+	}
 	return r;
 }
 
@@ -1579,6 +1826,7 @@ diag_session_create_components(const void *alloc, const void *source, const void
 	    out != NULL ? *out : NULL);
 	if (r == 0 && out != NULL && *out != NULL) {
 		vd_hook_session_vtables((uintptr_t)*out);
+		vd_dump_vfb_all("after_session_create");
 	}
 	return r;
 }
@@ -1624,6 +1872,39 @@ vd_diag_patch_functions(uintptr_t server_start)
 			real_vfb_max_block = (uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))tr;
 		}
 	}
+	{
+		struct {
+			const char *name;
+			uintptr_t va;
+			void *repl;
+			void **realtramp;
+		} more[] = {
+			{ "vfbserv_start_block", 0x1954557d0UL, (void *)diag_vfbserv_start,
+			    (void **)&real_vfbserv_start },
+			{ "vfb_xpc_handler", 0x1954559b4UL, (void *)diag_vfb_xpc_handler,
+			    (void **)&real_vfb_xpc_handler },
+			{ "vfb_set_frame_cb", 0x195457468UL, (void *)diag_vfb_set_frame,
+			    (void **)&real_vfb_set_frame },
+			{ "vfb_set_state_cb", 0x19545754cUL, (void *)diag_vfb_set_state,
+			    (void **)&real_vfb_set_state },
+			{ "vfb_vsync", 0x195456a08UL, (void *)diag_vfb_vsync,
+			    (void **)&real_vfb_vsync },
+			{ "vfblocal_resume", 0x195458608UL, (void *)diag_vfblocal_resume,
+			    (void **)&real_vfblocal_resume },
+			{ "vfblocal_suspend", 0x1954584dcUL, (void *)diag_vfblocal_suspend,
+			    (void **)&real_vfblocal_suspend },
+		};
+		size_t k;
+
+		for (k = 0; k < sizeof(more) / sizeof(more[0]); k++) {
+			uintptr_t va = server_start + (more[k].va - server_start_va);
+			void *tr = vd_patch_head(va, more[k].repl, more[k].name);
+
+			if (tr != NULL) {
+				*more[k].realtramp = tr;
+			}
+		}
+	}
 }
 
 static void
@@ -1643,6 +1924,7 @@ vd_diag_patch(void)
 	}
 	vd_diag_patch_functions(server_start);
 	vd_pref_fix();
+	vd_dump_vfb_all("constructor");
 	handler = server_start + (handler_va - server_start_va);
 	cfg = server_start + (cfg_va - server_start_va);
 	vd_diag_log("slide=%#lx server_start=%p handler=%p cfg=%p low=%#lx", (unsigned long)slide,
