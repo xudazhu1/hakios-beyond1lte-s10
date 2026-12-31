@@ -39,8 +39,10 @@
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
+#include <stdlib.h>
 #include <objc/message.h>
 #include <objc/objc-sync.h>
 #include <objc/runtime.h>
@@ -1075,6 +1077,130 @@ front_camera_focus_hooks(void)
 	hook_one("NSDictionary", true, "initWithContentsOfURL:error:", (IMP)dict_url_error_init, &original_dict_url_error_init);
 }
 
+/* diag_start_xudaz */
+/*
+ * gl1427 temporary diagnostic: find out what mediaserverd's virtual display session XPC server
+ * (com.apple.coremedia.virtualdisplaysession) does when replayd asks for a screen capture
+ * session and gets -12070. FigVirtualDisplaySessionServerStart (MediaToolbox 0x19553c6c4)
+ * registers the handler 0x19553c714 from the 0x28-byte config structure at 0x1d6a2e7f8. Swap
+ * that pointer for a wrapper that logs each XPC message description and the handler's return.
+ */
+static int
+vd_diag_console(void)
+{
+	static int fd = -2;
+
+	if (fd == -2) {
+		int opened = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+		fd = opened >= 0 ? opened : 2;
+	}
+	return fd;
+}
+
+static void
+vd_diag_log(const char *format, ...)
+{
+	char line[900];
+	va_list ap;
+	int n, m;
+
+	n = snprintf(line, sizeof(line), "hakios-vddiag: ");
+	if (n < 0 || n >= (int)sizeof(line) - 2) {
+		return;
+	}
+	va_start(ap, format);
+	m = vsnprintf(line + n, sizeof(line) - (size_t)n - 1, format, ap);
+	va_end(ap);
+	if (m < 0) {
+		m = 0;
+	}
+	n += m;
+	if (n > (int)sizeof(line) - 2) {
+		n = (int)sizeof(line) - 2;
+	}
+	line[n++] = '\n';
+	(void)write(vd_diag_console(), line, (size_t)n);
+}
+
+static uint64_t (*real_vd_xpc_handler)(uint64_t, uint64_t, uint64_t, uint64_t);
+static int vd_xpc_handler_calls;
+
+static uint64_t
+diag_vd_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	typedef char *(*copy_desc_fn)(void *);
+	copy_desc_fn copy_desc = (copy_desc_fn)dlsym(RTLD_DEFAULT, "xpc_copy_description");
+	int n = __atomic_add_fetch(&vd_xpc_handler_calls, 1, __ATOMIC_RELAXED);
+	uint64_t ret = 0;
+
+	if (n <= 16) {
+		vd_diag_log("handler #%d a0=%#llx a1=%#llx a2=%#llx a3=%#llx", n, (unsigned long long)a0,
+		    (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3);
+		if (copy_desc != NULL && a1 != 0) {
+			char *desc = copy_desc((void *)a1);
+
+			if (desc != NULL) {
+				vd_diag_log("handler #%d msg=%.700s", n, desc);
+				free(desc);
+			}
+		}
+	}
+	if (real_vd_xpc_handler != NULL) {
+		ret = real_vd_xpc_handler(a0, a1, a2, a3);
+	}
+	if (n <= 16) {
+		vd_diag_log("handler #%d -> %lld (%#llx)", n, (long long)(int64_t)ret,
+		    (unsigned long long)ret);
+	}
+	return ret;
+}
+
+static void
+vd_diag_patch(void)
+{
+	static const uintptr_t server_start_va = 0x19553c6c4UL;
+	static const uintptr_t handler_va = 0x19553c714UL;
+	static const uintptr_t cfg_va = 0x1d6a2e7f8UL;
+	uintptr_t server_start = (uintptr_t)dlsym(RTLD_DEFAULT, "FigVirtualDisplaySessionServerStart");
+	uintptr_t handler, cfg, page, len;
+	uint64_t words[5];
+	int i, match = -1;
+
+	if (server_start == 0) {
+		vd_diag_log("FigVirtualDisplaySessionServerStart not found (MediaToolbox not loaded?)");
+		return;
+	}
+	handler = server_start + (handler_va - server_start_va);
+	cfg = server_start + (cfg_va - server_start_va);
+	vd_diag_log("server_start=%p handler=%p cfg=%p low=%#lx", (void *)server_start, (void *)handler,
+	    (void *)cfg, (unsigned long)(server_start & 0xffful));
+	for (i = 0; i < 5; i++) {
+		words[i] = *(volatile uint64_t *)(cfg + (uintptr_t)i * 8);
+		vd_diag_log("cfg[%d]=%#llx", i, (unsigned long long)words[i]);
+		if (match < 0 && (words[i] == (uint64_t)handler ||
+		    (words[i] & 0x7FFFFFFFFFFFul) == ((uint64_t)handler & 0x7FFFFFFFFFFFul))) {
+			match = i;
+		}
+	}
+	if (match < 0) {
+		vd_diag_log("handler not found in cfg, no patch");
+		return;
+	}
+	page = cfg & ~(uintptr_t)(vm_page_size - 1);
+	len = ((cfg + 0x28) - page + vm_page_size - 1) & ~(uintptr_t)(vm_page_size - 1);
+	if (vm_protect(mach_task_self(), (vm_address_t)page, len, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		vd_diag_log("vm_protect(%p) failed, no patch", (void *)page);
+		return;
+	}
+	real_vd_xpc_handler = (uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))handler;
+	*(volatile uint64_t *)(cfg + (uintptr_t)match * 8) = (uint64_t)(uintptr_t)diag_vd_xpc_handler;
+	vd_diag_log("patched cfg[%d] %#llx -> %p", match, (unsigned long long)words[match],
+	    (void *)diag_vd_xpc_handler);
+}
+/* diag_end_xudaz */
+
 __attribute__((constructor))
 static void
 hakios_media_init(void)
@@ -1111,5 +1237,8 @@ hakios_media_init(void)
 
 		pthread_create(&waiter, NULL, wait_for_mfc, NULL);
 	}
+	/* diag_start_xudaz */
+	vd_diag_patch();
+	/* diag_end_xudaz */
 	_dyld_register_func_for_add_image(image_added);         /* also called for every image already there */
 }

@@ -20,6 +20,7 @@
 #include <VideoToolbox/VTVideoEncoderList.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -734,6 +735,11 @@ hakios_replay_diag_init(void)
 	dlog("env OS_ACTIVITY_DT_MODE=%s OS_ACTIVITY_MODE=%s", getenv("OS_ACTIVITY_DT_MODE") != NULL ?
 	    getenv("OS_ACTIVITY_DT_MODE") : "(unset)", getenv("OS_ACTIVITY_MODE") != NULL ?
 	    getenv("OS_ACTIVITY_MODE") : "(unset)");
+	{
+		os_log_t probe = os_log_create("hakios.diag", "oslog");
+
+		os_log(probe, "hakios-oslog-probe from %s pid=%d", name != NULL ? name : "?", (int)getpid());
+	}
 	install_objc_hooks();
 	install_bks_hooks();
 	install_fig_hooks();
