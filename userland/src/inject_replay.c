@@ -32,9 +32,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <unistd.h>
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
+extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *mh, intptr_t vmaddr_slide));
 static void install_fig_hooks(void);
 
 static int
@@ -149,6 +151,404 @@ dump_encoders(void)
 		    cf_string_utf8(scodec, codecname, sizeof(codecname)), (int)hw);
 	}
 	CFRelease(list);
+}
+
+/*
+ * gl1446: ReplayKit on iOS 16.5 asks AVAssetWriter for an 'avc1' encoder, but this system has no
+ * usable H.264 encoder (H264SW is decode-only, H264H9 needs Apple AVE hardware). The only encoder
+ * that works here is VCPHEVC's software HEVC codec. Encoder registration is per process, so
+ * register it in replayd too (mediaserverd already does this for HEIC photos), and retarget
+ * AVAssetWriterInput's video settings from avc1 to hvc1.
+ */
+static void
+register_hevc_encoder(void)
+{
+	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
+	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
+	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ?
+	    (int (*)(uint32_t, CFDictionaryRef, void *))dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
+	CFStringRef *id_key = vt != NULL ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
+	CFStringRef *name_key = vt != NULL ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
+	CFStringRef *hardware_key = vt != NULL ?
+	    (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
+	CFDictionaryRef info;
+	const void *keys[3], *values[3];
+	int status;
+
+	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
+		dlog("register HEVC encoder: missing piece codec=%p create=%p register=%p keys=%p/%p/%p", codec, create,
+		    (void *)(uintptr_t)register_encoder, (void *)id_key, (void *)name_key, (void *)hardware_key);
+		return;
+	}
+	keys[0] = *id_key;
+	keys[1] = *name_key;
+	keys[2] = *hardware_key;
+	values[0] = CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp");
+	values[1] = CFSTR("HEVC (VCPHEVC, software)");
+	values[2] = kCFBooleanFalse;
+	info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	if (info == NULL) {
+		return;
+	}
+	status = register_encoder('hvc1', info, create);
+	CFRelease(info);
+	dlog("VTRegisterVideoEncoderWithInfo hvc1 (VCPHEVC software) -> %d", status);
+}
+
+static const char *
+cf_to_c(CFTypeRef v, char *buf, size_t room)
+{
+	if (v == NULL) {
+		return "(null)";
+	}
+	if (CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString((CFStringRef)v, buf, room, kCFStringEncodingUTF8)) {
+		return buf;
+	}
+	if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+		long long n = 0;
+
+		CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &n);
+		snprintf(buf, room, "%lld", n);
+		return buf;
+	}
+	return "(other)";
+}
+
+static CFTypeRef
+dict_get_any(CFDictionaryRef d, CFStringRef full, CFStringRef short_name)
+{
+	CFTypeRef v;
+
+	if (d == NULL) {
+		return NULL;
+	}
+	v = CFDictionaryGetValue(d, full);
+	if (v == NULL) {
+		v = CFDictionaryGetValue(d, short_name);
+	}
+	return v;
+}
+
+static void
+log_video_settings(const char *where, CFDictionaryRef d)
+{
+	char b[7][48];
+	CFDictionaryRef cp = NULL;
+	CFTypeRef v, prof = NULL;
+
+	if (d == NULL || CFGetTypeID(d) != CFDictionaryGetTypeID()) {
+		dlog("%s: settings=%p not-dictionary", where, (void *)d);
+		return;
+	}
+	v = CFDictionaryGetValue(d, CFSTR("AVVideoCompressionPropertiesKey"));
+	if (v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+		cp = (CFDictionaryRef)v;
+	}
+	prof = dict_get_any(d, CFSTR("AVVideoProfileLevelKey"), CFSTR("ProfileLevel"));
+	if (prof == NULL && cp != NULL) {
+		prof = dict_get_any(cp, CFSTR("AVVideoProfileLevelKey"), CFSTR("ProfileLevel"));
+	}
+	dlog("%s: codec=%s w=%s h=%s profile=%s bitrate=%s fps=%s keyint=%s", where,
+	    cf_to_c(CFDictionaryGetValue(d, CFSTR("AVVideoCodecKey")), b[0], sizeof(b[0])),
+	    cf_to_c(CFDictionaryGetValue(d, CFSTR("AVVideoWidthKey")), b[1], sizeof(b[1])),
+	    cf_to_c(CFDictionaryGetValue(d, CFSTR("AVVideoHeightKey")), b[2], sizeof(b[2])),
+	    cf_to_c(prof, b[3], sizeof(b[3])),
+	    cf_to_c(cp != NULL ? dict_get_any(cp, CFSTR("AVVideoAverageBitRateKey"), CFSTR("AverageBitRate")) : NULL,
+		b[4], sizeof(b[4])),
+	    cf_to_c(cp != NULL ? dict_get_any(cp, CFSTR("AVVideoExpectedSourceFrameRateKey"),
+		CFSTR("ExpectedFrameRate")) : NULL, b[5], sizeof(b[5])),
+	    cf_to_c(cp != NULL ? dict_get_any(cp, CFSTR("AVVideoMaxKeyFrameIntervalKey"),
+		CFSTR("MaxKeyFrameInterval")) : NULL, b[6], sizeof(b[6])));
+}
+
+static void
+log_dict_keys(const char *where, CFDictionaryRef d)
+{
+	char buf[400];
+	size_t used = 0;
+	CFIndex n, i;
+	const void **keys;
+
+	if (d == NULL || CFGetTypeID(d) != CFDictionaryGetTypeID()) {
+		return;
+	}
+	n = CFDictionaryGetCount(d);
+	keys = malloc((size_t)(n > 0 ? n : 1) * sizeof(*keys));
+	if (keys == NULL) {
+		return;
+	}
+	CFDictionaryGetKeysAndValues(d, keys, NULL);
+	buf[0] = '\0';
+	for (i = 0; i < n && i < 14 && used + 4 < sizeof(buf); i++) {
+		char kb[40];
+		int w;
+
+		if (CFGetTypeID(keys[i]) != CFStringGetTypeID() ||
+		    !CFStringGetCString((CFStringRef)keys[i], kb, sizeof(kb), kCFStringEncodingUTF8)) {
+			continue;
+		}
+		w = snprintf(buf + used, sizeof(buf) - used, "%s%s", used > 0 ? " " : "", kb);
+		if (w > 0) {
+			used += (size_t)w;
+		}
+	}
+	dlog("%s keys(%ld): %s", where, (long)n, buf);
+	free(keys);
+}
+
+/* The video settings passed to AVAssetWriterInput on iOS 16.5 place H.264 compression
+ * properties in more than one place (including a top-level ProfileLevel); replace every
+ * ProfileLevel in the tree and drop H.264-only keys when switching to hvc1. */
+static void
+hevc_fix_tree(CFMutableDictionaryRef dict, int depth)
+{
+	CFIndex n = CFDictionaryGetCount(dict);
+	CFIndex i;
+	const void **keys, **vals;
+
+	keys = malloc((size_t)(n > 0 ? n : 1) * sizeof(*keys));
+	vals = malloc((size_t)(n > 0 ? n : 1) * sizeof(*vals));
+	if (keys == NULL || vals == NULL) {
+		free(keys);
+		free(vals);
+		return;
+	}
+	CFDictionaryGetKeysAndValues(dict, keys, vals);
+	for (i = 0; i < n; i++) {
+		char kb[64];
+		CFTypeRef v = vals[i];
+
+		kb[0] = '\0';
+		if (CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+			(void)CFStringGetCString((CFStringRef)keys[i], kb, sizeof(kb), kCFStringEncodingUTF8);
+		}
+		if (strcmp(kb, "AVVideoProfileLevelKey") == 0 || strcmp(kb, "ProfileLevel") == 0) {
+			CFDictionarySetValue(dict, keys[i], CFSTR("HEVC_Main_AutoLevel"));
+			continue;
+		}
+		if (strcmp(kb, "AVVideoH264EntropyMode") == 0 || strcmp(kb, "AVVideoH264EntropyModeKey") == 0 ||
+		    strcmp(kb, "H264EntropyMode") == 0 || strcmp(kb, "AVVideoEncoderSpecificationKey") == 0 ||
+		    strcmp(kb, "EncoderSpecification") == 0) {
+			CFDictionaryRemoveValue(dict, keys[i]);
+			continue;
+		}
+		if (depth < 3 && v != NULL && CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+			CFMutableDictionaryRef sub = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0,
+			    (CFDictionaryRef)v);
+
+			if (sub != NULL) {
+				hevc_fix_tree(sub, depth + 1);
+				CFDictionarySetValue(dict, keys[i], sub);
+				CFRelease(sub);
+			}
+		}
+	}
+	free(keys);
+	free(vals);
+}
+
+/* A new settings dictionary (owned by the caller) with hvc1, or NULL if the codec is not avc1. */
+static CFDictionaryRef
+hevc_settings_from_avc(CFDictionaryRef in)
+{
+	CFTypeRef codec;
+	CFMutableDictionaryRef out;
+
+	if (in == NULL || CFGetTypeID(in) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	codec = CFDictionaryGetValue(in, CFSTR("AVVideoCodecKey"));
+	if (codec == NULL || CFGetTypeID(codec) != CFStringGetTypeID() || !CFEqual(codec, CFSTR("avc1"))) {
+		return NULL;
+	}
+	out = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, in);
+	if (out == NULL) {
+		return NULL;
+	}
+	CFDictionarySetValue(out, CFSTR("AVVideoCodecKey"), CFSTR("hvc1"));
+	hevc_fix_tree(out, 0);
+	return out;
+}
+
+static IMP old_avawi_init, old_avawi_init_hint, old_avawi_init_attr, old_avawi_class, old_avawi_class_attr;
+
+static void
+avawi_log_change(const char *where, CFDictionaryRef before, CFDictionaryRef after)
+{
+	static int logged;
+
+	if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 8) {
+		log_video_settings(where, before);
+		log_dict_keys(where, before);
+		if (before != NULL && CFGetTypeID(before) == CFDictionaryGetTypeID()) {
+			CFTypeRef cp = CFDictionaryGetValue(before, CFSTR("AVVideoCompressionPropertiesKey"));
+
+			if (cp != NULL && CFGetTypeID(cp) == CFDictionaryGetTypeID()) {
+				log_dict_keys("avc1 compression", (CFDictionaryRef)cp);
+			}
+		}
+		log_video_settings("hvc1", after);
+	}
+}
+
+static id
+diag_avawi_init(id self, SEL cmd, id mediaType, id outputSettings)
+{
+	CFDictionaryRef fixed = hevc_settings_from_avc((CFDictionaryRef)outputSettings);
+	id out;
+
+	if (fixed != NULL) {
+		avawi_log_change("AVAssetWriterInput init avc1", (CFDictionaryRef)outputSettings, fixed);
+	}
+	out = old_avawi_init != NULL ? ((id (*)(id, SEL, id, id))(uintptr_t)old_avawi_init)(self, cmd, mediaType,
+	    fixed != NULL ? (id)fixed : outputSettings) : nil;
+	if (fixed != NULL) {
+		CFRelease(fixed);
+	}
+	return out;
+}
+
+/* The initializer ReplayKit actually reaches: -initWithMediaType:outputSettings:sourceFormatHint: */
+static id
+diag_avawi_init_hint(id self, SEL cmd, id mediaType, id outputSettings, const void *sourceFormatHint)
+{
+	CFDictionaryRef fixed = hevc_settings_from_avc((CFDictionaryRef)outputSettings);
+	id out;
+
+	if (fixed != NULL) {
+		avawi_log_change("AVAssetWriterInput init+hint avc1", (CFDictionaryRef)outputSettings, fixed);
+	}
+	out = old_avawi_init_hint != NULL ?
+	    ((id (*)(id, SEL, id, id, const void *))(uintptr_t)old_avawi_init_hint)(self, cmd, mediaType,
+	    fixed != NULL ? (id)fixed : outputSettings, sourceFormatHint) : nil;
+	if (fixed != NULL) {
+		CFRelease(fixed);
+	}
+	return out;
+}
+
+static id
+diag_avawi_init_attr(id self, SEL cmd, id mediaType, id outputSettings, id attributes)
+{
+	CFDictionaryRef fixed = hevc_settings_from_avc((CFDictionaryRef)outputSettings);
+	id out;
+
+	if (fixed != NULL) {
+		avawi_log_change("AVAssetWriterInput init+attr avc1", (CFDictionaryRef)outputSettings, fixed);
+	}
+	out = old_avawi_init_attr != NULL ? ((id (*)(id, SEL, id, id, id))(uintptr_t)old_avawi_init_attr)(self, cmd,
+	    mediaType, fixed != NULL ? (id)fixed : outputSettings, attributes) : nil;
+	if (fixed != NULL) {
+		CFRelease(fixed);
+	}
+	return out;
+}
+
+static id
+diag_avawi_class(id self, SEL cmd, id mediaType, id outputSettings)
+{
+	CFDictionaryRef fixed = hevc_settings_from_avc((CFDictionaryRef)outputSettings);
+	id out;
+
+	if (fixed != NULL) {
+		avawi_log_change("AVAssetWriterInput +with avc1", (CFDictionaryRef)outputSettings, fixed);
+	}
+	out = old_avawi_class != NULL ? ((id (*)(id, SEL, id, id))(uintptr_t)old_avawi_class)(self, cmd, mediaType,
+	    fixed != NULL ? (id)fixed : outputSettings) : nil;
+	if (fixed != NULL) {
+		CFRelease(fixed);
+	}
+	return out;
+}
+
+static id
+diag_avawi_class_attr(id self, SEL cmd, id mediaType, id outputSettings, id attributes)
+{
+	CFDictionaryRef fixed = hevc_settings_from_avc((CFDictionaryRef)outputSettings);
+	id out;
+
+	if (fixed != NULL) {
+		avawi_log_change("AVAssetWriterInput +with+attr avc1", (CFDictionaryRef)outputSettings, fixed);
+	}
+	out = old_avawi_class_attr != NULL ? ((id (*)(id, SEL, id, id, id))(uintptr_t)old_avawi_class_attr)(self, cmd,
+	    mediaType, fixed != NULL ? (id)fixed : outputSettings, attributes) : nil;
+	if (fixed != NULL) {
+		CFRelease(fixed);
+	}
+	return out;
+}
+
+static bool avf_hooks_installed;
+static pthread_mutex_t avf_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+install_avf_hooks(void)
+{
+	Class cls;
+	Method m;
+	const char *types;
+
+	if (__atomic_load_n(&avf_hooks_installed, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	pthread_mutex_lock(&avf_hooks_lock);
+	if (__atomic_load_n(&avf_hooks_installed, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&avf_hooks_lock);
+		return;
+	}
+	cls = objc_getClass("AVAssetWriterInput");
+	if (cls == NULL) {
+		pthread_mutex_unlock(&avf_hooks_lock);
+		return;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName("initWithMediaType:outputSettings:"));
+	if (m != NULL) {
+		types = method_getTypeEncoding(m);
+		old_avawi_init = method_setImplementation(m, (IMP)diag_avawi_init);
+		dlog("hook: -[AVAssetWriterInput initWithMediaType:outputSettings:] types=%s old=%p",
+		    types != NULL ? types : "?", (void *)(uintptr_t)old_avawi_init);
+	}
+	m = class_getInstanceMethod(cls, sel_registerName("initWithMediaType:outputSettings:sourceFormatHint:"));
+	if (m != NULL) {
+		types = method_getTypeEncoding(m);
+		old_avawi_init_hint = method_setImplementation(m, (IMP)diag_avawi_init_hint);
+		dlog("hook: -[AVAssetWriterInput initWithMediaType:outputSettings:sourceFormatHint:] types=%s old=%p",
+		    types != NULL ? types : "?", (void *)(uintptr_t)old_avawi_init_hint);
+	}
+	m = class_getInstanceMethod(cls, sel_registerName("initWithMediaType:outputSettings:sourcePixelBufferAttributes:"));
+	if (m != NULL) {
+		types = method_getTypeEncoding(m);
+		old_avawi_init_attr = method_setImplementation(m, (IMP)diag_avawi_init_attr);
+		dlog("hook: -[AVAssetWriterInput initWithMediaType:outputSettings:sourcePixelBufferAttributes:] types=%s old=%p",
+		    types != NULL ? types : "?", (void *)(uintptr_t)old_avawi_init_attr);
+	}
+	m = class_getClassMethod(cls, sel_registerName("assetWriterInputWithMediaType:outputSettings:"));
+	if (m != NULL) {
+		types = method_getTypeEncoding(m);
+		old_avawi_class = method_setImplementation(m, (IMP)diag_avawi_class);
+		dlog("hook: +[AVAssetWriterInput assetWriterInputWithMediaType:outputSettings:] types=%s old=%p",
+		    types != NULL ? types : "?", (void *)(uintptr_t)old_avawi_class);
+	}
+	m = class_getClassMethod(cls,
+	    sel_registerName("assetWriterInputWithMediaType:outputSettings:sourcePixelBufferAttributes:"));
+	if (m != NULL) {
+		types = method_getTypeEncoding(m);
+		old_avawi_class_attr = method_setImplementation(m, (IMP)diag_avawi_class_attr);
+		dlog("hook: +[AVAssetWriterInput assetWriterInputWithMediaType:outputSettings:sourcePixelBufferAttributes:] types=%s old=%p",
+		    types != NULL ? types : "?", (void *)(uintptr_t)old_avawi_class_attr);
+	}
+	__atomic_store_n(&avf_hooks_installed, true, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&avf_hooks_lock);
+}
+
+static void
+avf_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh;
+	(void)vmaddr_slide;
+	install_avf_hooks();
 }
 
 static OSStatus
@@ -743,5 +1143,9 @@ hakios_replay_diag_init(void)
 	install_objc_hooks();
 	install_bks_hooks();
 	install_fig_hooks();
+	register_hevc_encoder();
+	dump_encoders();
+	install_avf_hooks();
+	_dyld_register_func_for_add_image(avf_image_added);
 }
 /* diag_end_xudaz */
