@@ -572,807 +572,6 @@ rw_print(const char *fmt, ...)
 	}
 }
 
-/* diag_start_xudaz */
-/*
- * (gl1411 diagnostic) SIGSEGV/SIGBUS/SIGILL fault report to the serial console.
- *
- * The GPU process crash loops on the WebGL stress pages die of SIGSEGV with no line on
- * the console: libhakiosair's own fault handler (air_metal.c) prints PC/LR and its trace
- * ring to fd 2, which is not the console in a UI process, and it is installed by the
- * library's constructor when the compiler library is dlopened. This one is installed
- * after that dlopen, writes fault address, PC, LR, SP, FP, the shared-cache slide, the
- * image+offset each address belongs to and the frame-pointer return chain to
- * /dev/console, then puts the old action back and raises the signal again. Diagnostic
- * only: removed once the crash is fixed.
- */
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-/* (gl1413) 384 was too small: the GPU process loads more than that (the shared cache
- * alone has ~2700 images, plus every framework it pulls in), and the loop below dropped
- * everything past the 384th image -- the injected libhakiosmetal.dylib and the dlopened
- * libhakiosair.dylib among them -- so their frames printed as bare addresses. */
-#define RW_CRASH_IMAGES 8192
-#define RW_CRASH_SIGS 4
-struct rw_crash_image {
-	uintptr_t start, end;
-	const char *name;
-};
-static struct rw_crash_image rw_crash_images[RW_CRASH_IMAGES];
-static int rw_crash_image_count;
-static int64_t rw_crash_slide;
-static int rw_crash_sigs[RW_CRASH_SIGS] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
-static struct sigaction rw_crash_old[RW_CRASH_SIGS];
-static int rw_crash_fd = -1;
-static int rw_crash_installed;
-static volatile sig_atomic_t rw_crash_busy;
-static char rw_crash_prog[64];
-static int rw_crash_pid;
-/* (gl1413) proc_regionfilename(): maps an address back to the file it was mapped from,
- * even when the image is not in the table above (loaded after this snapshot) or is an
- * anonymous mapping. Looked up with dlsym so no new link dependency. */
-static int (*rw_crash_regionfilename)(int, uint64_t, void *, uint32_t);
-
-static void
-rw_crash_put(char *b, size_t *n, size_t cap, const char *s)
-{
-	while (*s && *n + 1 < cap)
-		b[(*n)++] = *s++;
-}
-
-static void
-rw_crash_hex(char *b, size_t *n, size_t cap, uint64_t v)
-{
-	static const char d[] = "0123456789abcdef";
-	char t[16];
-	int k = 0;
-
-	rw_crash_put(b, n, cap, "0x");
-	if (v == 0) {
-		rw_crash_put(b, n, cap, "0");
-		return;
-	}
-	while (v != 0 && k < 16) {
-		t[k++] = d[v & 15];
-		v >>= 4;
-	}
-	while (k > 0 && *n + 1 < cap)
-		b[(*n)++] = t[--k];
-}
-
-static void
-rw_crash_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
-{
-	int i;
-
-	int matched = 0;
-
-	rw_crash_put(b, n, cap, label);
-	rw_crash_hex(b, n, cap, (uint64_t)a);
-	for (i = 0; i < rw_crash_image_count; i++) {
-		if (a >= rw_crash_images[i].start && a < rw_crash_images[i].end) {
-			rw_crash_put(b, n, cap, "=");
-			rw_crash_hex(b, n, cap, (uint64_t)(a - rw_crash_images[i].start));
-			rw_crash_put(b, n, cap, "@");
-			rw_crash_put(b, n, cap, rw_crash_images[i].name != NULL ?
-						      rw_crash_images[i].name : "?");
-			matched = 1;
-			break;
-		}
-	}
-	/* (gl1413) Not in the table: ask the kernel which file the page belongs to (or
-	 * say it is anonymous).  proc_regionfilename is the libproc wrapper around
-	 * proc_pidinfo; it only fills the caller's buffer, no allocation. */
-	if (!matched) {
-		rw_crash_put(b, n, cap, " ?");
-		if (rw_crash_regionfilename != NULL) {
-			char path[256];
-			int r = rw_crash_regionfilename(rw_crash_pid, (uint64_t)a,
-							path, (uint32_t)sizeof(path));
-			if (r > 0) {
-				path[sizeof(path) - 1] = '\0';
-				rw_crash_put(b, n, cap, "@");
-				rw_crash_put(b, n, cap, path);
-			} else {
-				rw_crash_put(b, n, cap, "anon");
-			}
-		} else {
-			rw_crash_put(b, n, cap, "norproc");
-		}
-	}
-}
-
-static void
-rw_crash_line(char *line, size_t n)
-{
-	if (rw_crash_fd >= 0 && n > 0)
-		(void) write(rw_crash_fd, line, n);
-}
-
-static void
-rw_crash_handler(int sig, siginfo_t *info, void *uctx)
-{
-	char line[1024];
-	size_t n = 0;
-	ucontext_t *uc = (ucontext_t *)uctx;
-	uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
-	uintptr_t fault = info != NULL ? (uintptr_t)info->si_addr : 0;
-	int slot, i;
-
-	if (__atomic_exchange_n(&rw_crash_busy, 1, __ATOMIC_ACQ_REL)) {
-		/* A fault inside the reporter: let the original disposition take it. */
-		signal(sig, SIG_DFL);
-		raise(sig);
-		_exit(128 + sig);
-	}
-	if (uc != NULL && uc->uc_mcontext != NULL) {
-		pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
-		lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
-		fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
-		sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
-	}
-	rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
-	rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
-	rw_crash_put(line, &n, sizeof(line), " ");
-	rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
-	rw_crash_put(line, &n, sizeof(line), "]: crash ");
-	rw_crash_put(line, &n, sizeof(line),
-		     sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" :
-		     sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "signal");
-	rw_crash_put(line, &n, sizeof(line), " fault=");
-	rw_crash_hex(line, &n, sizeof(line), fault);
-	rw_crash_addr(line, &n, sizeof(line), " pc", pc);
-	rw_crash_addr(line, &n, sizeof(line), " lr", lr);
-	rw_crash_put(line, &n, sizeof(line), " sp=");
-	rw_crash_hex(line, &n, sizeof(line), sp);
-	rw_crash_put(line, &n, sizeof(line), " fp=");
-	rw_crash_hex(line, &n, sizeof(line), fp);
-	rw_crash_put(line, &n, sizeof(line), " slide=");
-	rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_slide);
-	rw_crash_put(line, &n, sizeof(line), "\n");
-	rw_crash_line(line, n);
-
-	for (i = 0; i < 24 && fp >= 0x1000 && (fp & 7) == 0; i++) {
-		uintptr_t next, ret;
-
-		if (fp < sp || fp - sp > 4u * 1024u * 1024u)
-			break;
-		next = *(const uintptr_t *)fp;
-		ret = *(const uintptr_t *)(fp + 8);
-		if (ret == 0)
-			break;
-		n = 0;
-		rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
-		rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
-		rw_crash_put(line, &n, sizeof(line), " ");
-		rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
-		rw_crash_put(line, &n, sizeof(line), "]: crash frame ");
-		rw_crash_hex(line, &n, sizeof(line), (uint64_t)i);
-		rw_crash_addr(line, &n, sizeof(line), " ret", ret);
-		rw_crash_put(line, &n, sizeof(line), "\n");
-		rw_crash_line(line, n);
-		if (next <= fp)
-			break;
-		fp = next;
-	}
-
-	for (slot = 0; slot < RW_CRASH_SIGS; slot++)
-		if (rw_crash_sigs[slot] == sig)
-			break;
-	if (slot < RW_CRASH_SIGS)
-		sigaction(sig, &rw_crash_old[slot], NULL);
-	else
-		signal(sig, SIG_DFL);
-	raise(sig);
-}
-
-static void
-rw_crash_install(void)
-{
-	uint32_t count, i;
-	size_t n;
-
-	if (rw_crash_installed)
-		return;
-	rw_crash_installed = 1;
-	snprintf(rw_crash_prog, sizeof(rw_crash_prog), "%s", getprogname() != NULL ?
-								   getprogname() : "?");
-	rw_crash_pid = getpid();
-	rw_crash_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
-	if (rw_crash_fd < 0)
-		rw_crash_fd = 2;
-
-	rw_crash_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
-	*(void **)&rw_crash_regionfilename = dlsym(RTLD_DEFAULT, "proc_regionfilename");
-	count = _dyld_image_count();
-	for (i = 0; i < count && rw_crash_image_count < RW_CRASH_IMAGES; i++) {
-		const struct mach_header_64 *h =
-			(const struct mach_header_64 *)_dyld_get_image_header((uint32_t)i);
-		const struct load_command *lc;
-		uint64_t text_size = 0;
-		uint32_t c, ncmds;
-
-		if (h == NULL || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64)
-			continue;
-		ncmds = h->ncmds;
-		lc = (const struct load_command *)(h + 1);
-		for (c = 0; c < ncmds; c++) {
-			if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
-				const struct segment_command_64 *s =
-					(const struct segment_command_64 *)lc;
-				/* (gl1412) Only __TEXT.  __PAGEZERO spans 4GB and a shared-cache
-				 * image's __DATA/__LINKEDIT live far from its header, so taking the
-				 * min/max of every segment made a main executable's range swallow all
-				 * dylibs loaded after it: gl1411 reported every frame as
-				 * com.apple.WebKit.GPU. */
-				if (strncmp(s->segname, "__TEXT", 16) == 0 && s->vmsize != 0) {
-					text_size = s->vmsize;
-					break;
-				}
-			}
-			if (lc->cmdsize == 0)
-				break;
-			lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
-		}
-		if (text_size == 0)
-			continue;
-		rw_crash_images[rw_crash_image_count].start = (uintptr_t)h;
-		rw_crash_images[rw_crash_image_count].end = (uintptr_t)h + (uintptr_t)text_size;
-		rw_crash_images[rw_crash_image_count].name = _dyld_get_image_name((uint32_t)i);
-		rw_crash_image_count++;
-	}
-	/* (gl1413) For the WebKit GPU process, list the image table once here: total dyld
-	 * images vs recorded, and every mapped image below the shared-cache region (main
-	 * executable, injected dylibs, dlopened libraries such as libhakiosmetal /
-	 * libhakiosair) with its address range and path. Tells us at a glance which module
-	 * a bare crash address belongs to and whether any image was still truncated. */
-	if (strstr(rw_crash_prog, "WebKit") != NULL) {
-		char line[640];
-
-		n = 0;
-		rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
-		rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
-		rw_crash_put(line, &n, sizeof(line), " ");
-		rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
-		rw_crash_put(line, &n, sizeof(line), "]: crash table dyld=");
-		rw_crash_hex(line, &n, sizeof(line), (uint64_t)count);
-		rw_crash_put(line, &n, sizeof(line), " recorded=");
-		rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_image_count);
-		rw_crash_put(line, &n, sizeof(line), " rproc=");
-		rw_crash_put(line, &n, sizeof(line), rw_crash_regionfilename != NULL ? "yes" : "no");
-		rw_crash_put(line, &n, sizeof(line), "\n");
-		rw_crash_line(line, n);
-		for (i = 0; i < (uint32_t)rw_crash_image_count; i++) {
-			const char *nm = rw_crash_images[i].name;
-			uintptr_t s = rw_crash_images[i].start;
-
-			if (s >= 0x180000000ull &&
-			    (nm == NULL || (!strstr(nm, "hakios") && !strstr(nm, "OSMesa"))))
-				continue;
-			n = 0;
-			rw_crash_put(line, &n, sizeof(line), "hakiosmetal[");
-			rw_crash_put(line, &n, sizeof(line), rw_crash_prog);
-			rw_crash_put(line, &n, sizeof(line), " ");
-			rw_crash_hex(line, &n, sizeof(line), (uint64_t)(unsigned)rw_crash_pid);
-			rw_crash_put(line, &n, sizeof(line), "]: crash img ");
-			rw_crash_hex(line, &n, sizeof(line), (uint64_t)s);
-			rw_crash_put(line, &n, sizeof(line), "-");
-			rw_crash_hex(line, &n, sizeof(line), (uint64_t)rw_crash_images[i].end);
-			rw_crash_put(line, &n, sizeof(line), " ");
-			rw_crash_put(line, &n, sizeof(line), nm != NULL ? nm : "?");
-			rw_crash_put(line, &n, sizeof(line), "\n");
-			rw_crash_line(line, n);
-		}
-	}
-	{
-		static char altstack[64 * 1024] __attribute__((aligned(16)));
-		stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
-
-		(void) sigaltstack(&ss, NULL);
-	}
-	for (i = 0; i < RW_CRASH_SIGS; i++) {
-		struct sigaction sa;
-
-		memset(&sa, 0, sizeof(sa));
-		sa.sa_sigaction = rw_crash_handler;
-		sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-		sigemptyset(&sa.sa_mask);
-		sigaction(rw_crash_sigs[i], &sa, &rw_crash_old[i]);
-	}
-}
-#endif
-/* diag_end_xudaz */
-
-/*
- * (gl1297 diagnostic) Per-process frame pacing and resource timings, in every process that
- * renders. Once a second (window measured from the first operation after the last report)
- * three lines go to the console:
- *   perf:        commit rate, frame-gap percentiles and late counts, commit/stage costs,
- *                draw count and draw-encoding cost
- *   perf worst:  the slowest commit of that second, split by stage
- *   perf res:    texture/surface creation and upload, render pipeline and buffer creation
- * The timing is clock_gettime(CLOCK_MONOTONIC); one mutex guards the counters for a few
- * arithmetic operations and is always dropped before rw_print (a console write must not
- * block the render thread of another process' queue). Diagnostic only: removed when the
- * measurements have served their purpose.
- */
-enum perf_stage {
-	PERF_ST_RUN = 0, PERF_ST_SYNC, PERF_ST_WAIT, PERF_ST_SUBMIT, PERF_ST_FINISH, PERF_ST_N
-};
-enum perf_res {
-	PERF_RES_TEXNEW = 0, PERF_RES_SURFNEW, PERF_RES_TEXWRITE, PERF_RES_PIPE, PERF_RES_BUF,
-	PERF_RES_ENCODE, PERF_RES_N
-};
-enum perf_work {
-	PERF_WORK_DRAW = 0, PERF_WORK_BLIT, PERF_WORK_RESOLVE, PERF_WORK_COMP, PERF_WORK_N
-};
-#define PERF_GAPS 512
-
-struct perf_diag {
-	uint64_t window_start_ns, window_end_ns;
-	uint64_t last_commit_ns;
-	uint32_t n_commit, gap_n;
-	uint32_t gap_us[PERF_GAPS];
-	uint64_t gap_max_us;
-	uint32_t late17, late20, late25, late33, late50;
-	uint64_t commit_sum_us, commit_max_us;
-	uint64_t stage_sum_us[PERF_ST_N], stage_max_us[PERF_ST_N];
-	uint64_t draws_sum;
-	uint32_t draws_max;
-	uint64_t worst_commit_us, worst_stage_us[PERF_ST_N];
-	uint32_t worst_draws;
-	uint32_t res_n[PERF_RES_N];
-	uint64_t res_sum_us[PERF_RES_N], res_max_us[PERF_RES_N], res_bytes[PERF_RES_N];
-	/* (gl1299 diagnostic) what the run stage (the recorded works, run at commit) spent its time on */
-	uint32_t work_n[PERF_WORK_N];
-	uint64_t work_sum_ns[PERF_WORK_N], work_max_ns[PERF_WORK_N];
-	uint64_t slow_work_ns;
-	uint32_t slow_work_kind;
-	char slow_work_info[96];
-	/* (gl1300 diagnostic) texture-to-texture copies: how many took the GPU path vs the CPU read/write path */
-	uint32_t blit_gpu_n, blit_cpu_n;
-	uint64_t blit_gpu_bytes, blit_cpu_bytes;
-	/* (gl1301 diagnostic) GPU copies the library refused; the last reason (same text once as RW_ONCE) */
-	uint32_t blit_refuse_n;
-	char blit_refuse_info[96];
-	/* (gl1305 diagnostic) draw cost breakdown: the plug-in's prep/post around rwa_render_draw
-	 * (the library's own segment sums are taken through mesa.draw_prof_take when printing) */
-	uint64_t draw_prep_ns, draw_post_ns;
-	uint32_t draw_prof_draws;
-};
-
-static struct perf_diag perf;
-/* (gl1305 diagnostic) rwa_draw_prof_take, set when the library is loaded (declared before the mesa table) */
-static void (*g_draw_prof_take)(uint64_t *);
-static pthread_mutex_t perf_lock = PTHREAD_MUTEX_INITIALIZER;
-static char perf_bundle[128] = "-";
-static pthread_once_t perf_bundle_once = PTHREAD_ONCE_INIT;
-
-static inline int
-perf_enabled(void)
-{
-	static int on = -1;
-
-	if (on < 0) {
-		const char *v = getenv("RWA_PERF");
-		on = (v != NULL && *v == '1') ? 1 : 0;
-	}
-	return on;
-}
-
-static inline uint64_t
-perf_now_ns(void)
-{
-	if (!perf_enabled())
-		return 0;
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
-}
-
-static void
-perf_bundle_init_once(void)
-{
-	NSString *b = [[NSBundle mainBundle] bundleIdentifier];
-
-	if (b != nil && [b isKindOfClass:[NSString class]]) {
-		const char *s = [b UTF8String];
-
-		if (s != NULL && s[0] != '\0')
-			snprintf(perf_bundle, sizeof(perf_bundle), "%s", s);
-	}
-}
-
-static void
-perf_init_bundle(void)
-{
-	pthread_once(&perf_bundle_once, perf_bundle_init_once);
-}
-
-static int
-perf_u32_cmp(const void *a, const void *b)
-{
-	uint32_t x = *(const uint32_t *) a, y = *(const uint32_t *) b;
-
-	return x < y ? -1 : x > y ? 1 : 0;
-}
-
-static void
-perf_reset_locked(uint64_t now)
-{
-	uint64_t last = perf.last_commit_ns;
-
-	bzero(&perf, sizeof(perf));
-	perf.last_commit_ns = last;
-	perf.window_start_ns = now;
-	perf.window_end_ns = now;
-}
-
-static const char *const perf_work_names[PERF_WORK_N] = { "draw", "blit", "resolve", "comp" };
-
-static void
-perf_maybe_print(uint64_t now)
-{
-	if (!perf_enabled())
-		return;
-	char l1[1200], l2[1024], l3[768], l4[768];
-	uint64_t dp[9] = { 0 };
-	int do_print = 0, do_worst = 0, do_draw = 0;
-	uint32_t p50 = 0, p95 = 0, gmax = 0;
-	double rate = 0.0;
-
-	l1[0] = l2[0] = l3[0] = l4[0] = '\0';
-	pthread_mutex_lock(&perf_lock);
-	if (perf.window_start_ns == 0) {
-		perf.window_start_ns = now;
-		perf.window_end_ns = now;
-		pthread_mutex_unlock(&perf_lock);
-		return;
-	}
-	if (now - perf.window_start_ns < 1000000000ull) {
-		perf.window_end_ns = now;
-		pthread_mutex_unlock(&perf_lock);
-		return;
-	}
-	{
-		uint64_t dt = now - perf.window_start_ns;
-		int any_res = 0, r;
-
-		if (g_draw_prof_take != NULL)
-			g_draw_prof_take(dp);
-		for (r = 0; r < PERF_RES_N; r++)
-			if (perf.res_n[r] != 0)
-				any_res = 1;
-		if (perf.n_commit != 0 || any_res) {
-			if (perf.gap_n != 0) {
-				uint32_t k;
-
-				qsort(perf.gap_us, perf.gap_n, sizeof(perf.gap_us[0]), perf_u32_cmp);
-				k = (perf.gap_n - 1) * 50 / 100;
-				p50 = perf.gap_us[k];
-				k = (perf.gap_n - 1) * 95 / 100;
-				p95 = perf.gap_us[k];
-				gmax = perf.gap_us[perf.gap_n - 1];
-				if (perf.gap_max_us > gmax)
-					gmax = (uint32_t) (perf.gap_max_us > 0xffffffffull ? 0xffffffffull :
-					                   perf.gap_max_us);
-			}
-			if (dt != 0)
-				rate = (double) perf.n_commit * 1000000000.0 / (double) dt;
-			if (perf.n_commit != 0) {
-				uint32_t n = perf.n_commit;
-
-				snprintf(l1, sizeof(l1),
-				    "perf: bundle=%s commits=%u (%.1f/s) gap p50=%.1f p95=%.1f max=%.1f ms; "
-				    "late >17.5=%u >20=%u >25=%u >33=%u >50=%u; commit avg/max=%.2f/%.2f ms; "
-				    "stages avg/max ms: run=%.2f/%.2f sync=%.2f/%.2f wait=%.2f/%.2f "
-				    "submit=%.2f/%.2f finish=%.2f/%.2f; draws avg/max=%llu/%u; "
-				    "encode avg/frame=%.2f ms (%u calls avg/max=%.2f/%.2f ms)\n",
-				    perf_bundle, n, rate, p50 / 1000.0, p95 / 1000.0, gmax / 1000.0,
-				    perf.late17, perf.late20, perf.late25, perf.late33, perf.late50,
-				    (double) perf.commit_sum_us / n / 1000.0,
-				    (double) perf.commit_max_us / 1000.0,
-				    (double) perf.stage_sum_us[PERF_ST_RUN] / n / 1000.0,
-				    (double) perf.stage_max_us[PERF_ST_RUN] / 1000.0,
-				    (double) perf.stage_sum_us[PERF_ST_SYNC] / n / 1000.0,
-				    (double) perf.stage_max_us[PERF_ST_SYNC] / 1000.0,
-				    (double) perf.stage_sum_us[PERF_ST_WAIT] / n / 1000.0,
-				    (double) perf.stage_max_us[PERF_ST_WAIT] / 1000.0,
-				    (double) perf.stage_sum_us[PERF_ST_SUBMIT] / n / 1000.0,
-				    (double) perf.stage_max_us[PERF_ST_SUBMIT] / 1000.0,
-				    (double) perf.stage_sum_us[PERF_ST_FINISH] / n / 1000.0,
-				    (double) perf.stage_max_us[PERF_ST_FINISH] / 1000.0,
-				    (unsigned long long) (perf.draws_sum / n), perf.draws_max,
-				    (double) perf.res_sum_us[PERF_RES_ENCODE] / n / 1000.0,
-				    perf.res_n[PERF_RES_ENCODE],
-				    perf.res_n[PERF_RES_ENCODE] ?
-				        (double) perf.res_sum_us[PERF_RES_ENCODE] / perf.res_n[PERF_RES_ENCODE] / 1000.0 : 0.0,
-				    (double) perf.res_max_us[PERF_RES_ENCODE] / 1000.0);
-				snprintf(l2, sizeof(l2),
-				    "perf worst: commit=%.2f ms (run=%.2f sync=%.2f wait=%.2f submit=%.2f "
-				    "finish=%.2f) draws=%u; run avg ms: draw=%.2f blit=%.2f resolve=%.2f "
-				    "comp=%.2f (n=%u/%u/%u/%u); slow work %s %.2f ms %s\n",
-				    (double) perf.worst_commit_us / 1000.0,
-				    (double) perf.worst_stage_us[PERF_ST_RUN] / 1000.0,
-				    (double) perf.worst_stage_us[PERF_ST_SYNC] / 1000.0,
-				    (double) perf.worst_stage_us[PERF_ST_WAIT] / 1000.0,
-				    (double) perf.worst_stage_us[PERF_ST_SUBMIT] / 1000.0,
-				    (double) perf.worst_stage_us[PERF_ST_FINISH] / 1000.0,
-				    perf.worst_draws,
-				    n ? (double) perf.work_sum_ns[PERF_WORK_DRAW] / n / 1000000.0 : 0.0,
-				    n ? (double) perf.work_sum_ns[PERF_WORK_BLIT] / n / 1000000.0 : 0.0,
-				    n ? (double) perf.work_sum_ns[PERF_WORK_RESOLVE] / n / 1000000.0 : 0.0,
-				    n ? (double) perf.work_sum_ns[PERF_WORK_COMP] / n / 1000000.0 : 0.0,
-				    perf.work_n[PERF_WORK_DRAW], perf.work_n[PERF_WORK_BLIT],
-				    perf.work_n[PERF_WORK_RESOLVE], perf.work_n[PERF_WORK_COMP],
-				    perf.slow_work_kind < PERF_WORK_N ? perf_work_names[perf.slow_work_kind] : "?",
-				    (double) perf.slow_work_ns / 1000000.0,
-				    perf.slow_work_info[0] != '\0' ? perf.slow_work_info : "-");
-				do_worst = 1;
-			} else {
-				snprintf(l1, sizeof(l1),
-				    "perf: bundle=%s commits=0 (0.0/s); resource-only window\n", perf_bundle);
-			}
-			snprintf(l3, sizeof(l3),
-			    "perf res: texNew n=%u t=%.1f max=%.1f ms; surfNew n=%u t=%.1f max=%.1f ms; "
-			    "texWrite n=%u %llu KB t=%.1f max=%.1f ms; pipeNew n=%u t=%.1f max=%.1f ms; "
-			    "bufNew n=%u t=%.1f max=%.1f ms; blitCopy gpu n=%u %llu KB cpu n=%u %llu KB "
-			    "refuse n=%u %s\n",
-			    perf.res_n[PERF_RES_TEXNEW],
-			    (double) perf.res_sum_us[PERF_RES_TEXNEW] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_TEXNEW] / 1000.0,
-			    perf.res_n[PERF_RES_SURFNEW],
-			    (double) perf.res_sum_us[PERF_RES_SURFNEW] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_SURFNEW] / 1000.0,
-			    perf.res_n[PERF_RES_TEXWRITE],
-			    (unsigned long long) (perf.res_bytes[PERF_RES_TEXWRITE] / 1024),
-			    (double) perf.res_sum_us[PERF_RES_TEXWRITE] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_TEXWRITE] / 1000.0,
-			    perf.res_n[PERF_RES_PIPE],
-			    (double) perf.res_sum_us[PERF_RES_PIPE] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_PIPE] / 1000.0,
-			    perf.res_n[PERF_RES_BUF],
-			    (double) perf.res_sum_us[PERF_RES_BUF] / 1000.0,
-			    (double) perf.res_max_us[PERF_RES_BUF] / 1000.0,
-			    perf.blit_gpu_n,
-			    (unsigned long long) (perf.blit_gpu_bytes / 1024),
-			    perf.blit_cpu_n,
-			    (unsigned long long) (perf.blit_cpu_bytes / 1024),
-			    perf.blit_refuse_n,
-			    perf.blit_refuse_info[0] != '\0' ? perf.blit_refuse_info : "-");
-			if (perf.n_commit != 0 && (dp[8] != 0 || perf.draw_prep_ns != 0)) {
-				double nc = (double) perf.n_commit;
-
-				/* (gl1305 diagnostic) per frame (commit) cost, ms, like run draw above:
-				 * prep/post are the plug-in's around rwa_render_draw; the rest are its
-				 * lock wait, validation, framebuffer, state+vertex buffers, stage
-				 * bindings, clear, draw_vbo and tail. Their sum is the library call. */
-				snprintf(l4, sizeof(l4),
-				    "perf draw: draws=%u prep=%.2f post=%.2f lock=%.2f valid=%.2f "
-				    "fb=%.2f state=%.2f bind=%.2f clear=%.2f vbo=%.2f tail=%.2f "
-				    "ms/frame (prep n=%u)\n",
-				    dp[8],
-				    (double) perf.draw_prep_ns / 1e6 / nc,
-				    (double) perf.draw_post_ns / 1e6 / nc,
-				    (double) dp[0] / 1e6 / nc, (double) dp[1] / 1e6 / nc,
-				    (double) dp[2] / 1e6 / nc, (double) dp[3] / 1e6 / nc,
-				    (double) dp[4] / 1e6 / nc, (double) dp[5] / 1e6 / nc,
-				    (double) dp[6] / 1e6 / nc, (double) dp[7] / 1e6 / nc,
-				    perf.draw_prof_draws);
-				do_draw = 1;
-			}
-			do_print = 1;
-		}
-	}
-	perf_reset_locked(now);
-	pthread_mutex_unlock(&perf_lock);
-	if (do_print) {
-		rw_print("%s", l1);
-		if (do_worst)
-			rw_print("%s", l2);
-		rw_print("%s", l3);
-		if (do_draw)
-			rw_print("%s", l4);
-	}
-}
-
-static uint64_t
-perf_commit_begin(uint64_t now)
-{
-	if (!perf_enabled())
-		return 0;
-	uint64_t prev;
-
-	perf_init_bundle();
-	pthread_mutex_lock(&perf_lock);
-	if (perf.window_start_ns == 0) {
-		perf.window_start_ns = now;
-		perf.window_end_ns = now;
-	} else if (perf.window_end_ns != 0 && now > perf.window_end_ns &&
-	           now - perf.window_end_ns > 1500000000ull) {
-		perf_reset_locked(now);
-	}
-	perf.window_end_ns = now;
-	prev = perf.last_commit_ns;
-	perf.last_commit_ns = now;
-	pthread_mutex_unlock(&perf_lock);
-	return prev;
-}
-
-static void
-perf_commit_end(uint64_t t0_ns, uint64_t prev_commit_ns, unsigned works,
-                const uint64_t stage_ns[PERF_ST_N],
-                const uint64_t wk_ns[PERF_WORK_N], const uint32_t wk_n[PERF_WORK_N],
-                uint64_t slow_ns, unsigned slow_kind, const char *slow_info)
-{
-	if (!perf_enabled())
-		return;
-	uint64_t t1_ns = perf_now_ns();
-	uint64_t commit_us = t1_ns > t0_ns ? (t1_ns - t0_ns) / 1000 : 0;
-	uint64_t stage_us[PERF_ST_N];
-	int i;
-
-	for (i = 0; i < PERF_ST_N; i++)
-		stage_us[i] = stage_ns[i] / 1000;
-	pthread_mutex_lock(&perf_lock);
-	if (perf.window_start_ns == 0)
-		perf.window_start_ns = t0_ns;
-	if (prev_commit_ns != 0 && t0_ns > prev_commit_ns) {
-		uint64_t gap_us = (t0_ns - prev_commit_ns) / 1000;
-
-		if (gap_us <= 250000) {
-			if (perf.gap_n < PERF_GAPS)
-				perf.gap_us[perf.gap_n++] = (uint32_t) gap_us;
-			if (gap_us > perf.gap_max_us)
-				perf.gap_max_us = gap_us;
-			if (gap_us > 17500)
-				perf.late17++;
-			if (gap_us > 20000)
-				perf.late20++;
-			if (gap_us > 25000)
-				perf.late25++;
-			if (gap_us > 33333)
-				perf.late33++;
-			if (gap_us > 50000)
-				perf.late50++;
-		}
-	}
-	perf.n_commit++;
-	perf.commit_sum_us += commit_us;
-	if (commit_us > perf.commit_max_us)
-		perf.commit_max_us = commit_us;
-	for (i = 0; i < PERF_ST_N; i++) {
-		perf.stage_sum_us[i] += stage_us[i];
-		if (stage_us[i] > perf.stage_max_us[i])
-			perf.stage_max_us[i] = stage_us[i];
-	}
-	perf.draws_sum += works;
-	if (works > perf.draws_max)
-		perf.draws_max = works;
-	if (commit_us > perf.worst_commit_us) {
-		perf.worst_commit_us = commit_us;
-		perf.worst_draws = works;
-		for (i = 0; i < PERF_ST_N; i++)
-			perf.worst_stage_us[i] = stage_us[i];
-	}
-	for (i = 0; i < PERF_WORK_N; i++) {
-		perf.work_n[i] += wk_n[i];
-		perf.work_sum_ns[i] += wk_ns[i];
-		if (wk_ns[i] > perf.work_max_ns[i])
-			perf.work_max_ns[i] = wk_ns[i];
-	}
-	if (slow_ns > perf.slow_work_ns) {
-		perf.slow_work_ns = slow_ns;
-		perf.slow_work_kind = slow_kind;
-		snprintf(perf.slow_work_info, sizeof(perf.slow_work_info), "%s",
-		    slow_info != NULL ? slow_info : "-");
-	}
-	pthread_mutex_unlock(&perf_lock);
-	perf_maybe_print(t1_ns);
-}
-
-struct perf_scope {
-	enum perf_res kind;
-	uint64_t start_ns;
-	uint64_t bytes;
-};
-
-static void
-perf_record_blit_copy(int gpu, uint64_t bytes)
-{
-	if (!perf_enabled())
-		return;
-	uint64_t now = perf_now_ns();
-
-	pthread_mutex_lock(&perf_lock);
-	if (perf.window_start_ns == 0)
-		perf.window_start_ns = now;
-	perf.window_end_ns = now;
-	if (gpu) {
-		perf.blit_gpu_n++;
-		perf.blit_gpu_bytes += bytes;
-	} else {
-		perf.blit_cpu_n++;
-		perf.blit_cpu_bytes += bytes;
-	}
-	pthread_mutex_unlock(&perf_lock);
-}
-
-static void
-perf_record_blit_refuse(const char *why)
-{
-	if (!perf_enabled())
-		return;
-	pthread_mutex_lock(&perf_lock);
-	perf.blit_refuse_n++;
-	snprintf(perf.blit_refuse_info, sizeof(perf.blit_refuse_info), "%s",
-	    why != NULL && why[0] != '\0' ? why : "-");
-	pthread_mutex_unlock(&perf_lock);
-}
-
-static void
-perf_record_res(enum perf_res kind, uint64_t start_ns, uint64_t end_ns, uint64_t bytes)
-{
-	if (!perf_enabled())
-		return;
-	uint64_t us = end_ns > start_ns ? (end_ns - start_ns) / 1000 : 0;
-
-	pthread_mutex_lock(&perf_lock);
-	if (perf.window_start_ns == 0) {
-		perf.window_start_ns = start_ns;
-		perf.window_end_ns = end_ns;
-	} else if (perf.window_end_ns != 0 && end_ns > perf.window_end_ns &&
-	           end_ns - perf.window_end_ns > 1500000000ull) {
-		perf_reset_locked(end_ns);
-	}
-	if (end_ns > perf.window_end_ns)
-		perf.window_end_ns = end_ns;
-	perf.res_n[kind]++;
-	perf.res_sum_us[kind] += us;
-	if (us > perf.res_max_us[kind])
-		perf.res_max_us[kind] = us;
-	perf.res_bytes[kind] += bytes;
-	pthread_mutex_unlock(&perf_lock);
-}
-
-static void
-perf_scope_done(struct perf_scope *s)
-{
-	perf_record_res(s->kind, s->start_ns, perf_now_ns(), s->bytes);
-}
-
-/* (hakios, metal 135) RWA_TRACE: the plug-in's half of the numbered trace the library writes. A
- * crash loop with no backtrace is located by the last numbered line, so both sides count in one
- * sequence and every step around the calls into the library says so. The line goes into the
- * library's ring (rwa_trace_mark), which its SIGSEGV handler writes out; nothing is printed as it
- * happens, because the console's own ring drops new bytes when the host falls behind. */
-static void (*rw_trace_mark_fn)(const char *, ...);
-
-static void
-rw_trace(const char *fmt, ...)
-{
-	va_list ap;
-	char buf[512];
-
-	if (rw_trace_mark_fn == NULL || !RWA_ENV("RWA_TRACE"))
-		return;
-	va_start(ap, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-	rw_trace_mark_fn("%s", buf);
-}
-
-/* (hakios, metal 137) the bring-up readbacks: off unless the boot line says probe=1. They copy a whole
- * display surface back once or twice a second, inside a draw's own call. */
-static int
-rw_probe_on(void)
-{
-	static int on = -1;
-
-	if (on < 0)
-		on = RWA_ENV("RWA_PROBE");
-	return on;
-}
-
 static struct {
 	void *handle;
 	struct rwa_device *(*device_open)(char *, size_t);
@@ -1462,8 +661,6 @@ static struct {
 				  const float *, struct rwa_texture *,
 				  const struct rwa_texture_view_info *, const float *,
 				  const unsigned *, char *, size_t);
-	/* (gl1305 diagnostic) library-side breakdown of rwa_render_draw; optional */
-	void (*draw_prof_take)(uint64_t *);
 	void (*device_flush)(struct rwa_device *);
 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
 							  const struct rwa_depth_stencil_state *,
@@ -1475,8 +672,6 @@ static struct {
 	/* (gl1316) the commit boundary of the cached-BO epoch protocol (air_metal.h rwa_frame_begin);
 	 * optional: a library without it keeps the old clean-at-every-submission behaviour. */
 	void (*frame_begin)(struct rwa_device *);
-	/* (gl1270, temporary diagnostics) library-side timings for the air perf line */
-	void (*perf_read)(unsigned long long *);
 	/* (gl1256) AIR function constant lookup by name */
 	int (*function_constant_index)(const void *, size_t, const char *, unsigned *);
 } mesa;
@@ -1509,12 +704,6 @@ mesa_available(void)
 		rw_print("no compiler library: %s\n", dlerror());
 		return false;
 	}
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-	/* diag_start_xudaz */
-	/* (gl1411 diagnostic) after the library's constructor has put its own fault handler in */
-	rw_crash_install();
-	/* diag_end_xudaz */
-#endif
 	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
 	*(void **)&mesa.device_close = dlsym(mesa.handle, "rwa_device_close");
 	*(void **)&mesa.device_name = dlsym(mesa.handle, "rwa_device_name");
@@ -1538,7 +727,6 @@ mesa_available(void)
 	*(void **)&mesa.texture_generate_mipmaps = dlsym(mesa.handle, "rwa_texture_generate_mipmaps");
 	*(void **)&mesa.texture_blit_rotated = dlsym(mesa.handle, "rwa_texture_blit_rotated");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
-	rw_trace_mark_fn = (void (*)(const char *, ...)) dlsym(mesa.handle, "rwa_trace_mark");
 	*(void **)&mesa.texture_destroy = dlsym(mesa.handle, "rwa_texture_destroy");
 	*(void **)&mesa.sampler_create = dlsym(mesa.handle, "rwa_sampler_create");
 	*(void **)&mesa.sampler_destroy = dlsym(mesa.handle, "rwa_sampler_destroy");
@@ -1564,8 +752,6 @@ mesa_available(void)
 	*(void **)&mesa.render_draw = dlsym(mesa.handle, "rwa_render_draw");
 	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
 	*(void **)&mesa.render_clear_views = dlsym(mesa.handle, "rwa_render_clear_views");
-	*(void **)&mesa.draw_prof_take = dlsym(mesa.handle, "rwa_draw_prof_take");
-	g_draw_prof_take = mesa.draw_prof_take;
 	*(void **)&mesa.device_flush = dlsym(mesa.handle, "rwa_device_flush");
 	/* Depth likewise: a library that can draw and not test depth is a real state of
 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
@@ -3679,67 +2865,10 @@ static void rw_warm_start(struct rwa_device *mdev);
 	if (getenv("HMC") == NULL)
 		setenv("HMC", "1", 1);
 
-	/* (gl1272, temporary diagnostics) let Mesa's temporary BO/flush timers print for the two
-	 * programs whose frame rate is being brought to 60 (see panfrost-zzz-gl1272.patch). */
-	{
-		const char *prog = getprogname();
 
-		if (prog != NULL && (strcmp(prog, "MobileSlideShow") == 0 || strcmp(prog, "Maps") == 0))
-			setenv("PAN_PERF", "1", 1);
-	}
-
-	/* (hakios, metal drill) the compiler library's solid-magenta fragment stage, asked for on the boot line */
-	if (scion_boot_arg_set("mtl_solid"))
-		setenv("RWA_SOLID", "1", 1);
-	/*
-	 * (hakios, metal 259) Only the vibrancy material's fragment, replaced by one opaque
-	 * colour. metal 258 replaced every CoreAnimation fragment and the whole display was
-	 * that colour, which named nothing. This one leaves every other draw alone.
-	 */
-	if (scion_boot_arg_set("mtl_solidbvcm"))
-		setenv("RWA_SOLIDBVCM", "1", 1);
-	/*
-	 * (hakios, metal 260) The vertex colour with alpha forced to one: the corners metal 259
-	 * took away are alpha, and this asks whether the rim is the same alpha or the RGB.
-	 */
-	if (scion_boot_arg_set("mtl_opaque"))
-		setenv("RWA_OPAQUE", "1", 1);
-	/* (hakios, metal 264) the Bvcm draw's own vertex colours, as the buffer holds them */
-	if (scion_boot_arg_set("mtl_vertc"))
-		setenv("RWA_VERTC", "1", 1);
-	/* (hakios, metal 271) only the textured vibrancy draw's pixels */
-	if (scion_boot_arg_set("mtl_hidetimgbvcm"))
-		setenv("RWA_HIDETIMGBVCM", "1", 1);
-	/* (hakios, metal 272) the vibrancy edge's fwidth, fixed instead of a derivative */
-	if (scion_boot_arg_set("mtl_fwidth"))
-		setenv("RWA_FWIDTHFIX", "1", 1);
-	/* (hakios, metal 274) Icir pipelines keep their own module */
-	if (scion_boot_arg_set("mtl_novariant_icir"))
-		setenv("RWA_NOVARIANT_ICIR", "1", 1);
-	/* (hakios, metal 275) only the vibrancy family keeps its variant */
-	if (scion_boot_arg_set("mtl_onlybvcm"))
-		setenv("RWA_ONLYBVCM", "1", 1);
 	/* (hakios, metal 276) every fixed_* function keeps its own module, as metal 256 did */
 	if (scion_boot_arg_set("mtl_novariants"))
 		setenv("RWA_CAVARIANTS", "1", 1);
-	/* (hakios, metal drill) and the experiment that hides the wallpaper layer: what was it covering? */
-	if (scion_boot_arg_set("mtl_hidebig"))
-		setenv("RWA_HIDE_BIG", "1", 1);
-	/* (hakios, metal drill) and the one that keeps only the UI layers, for a photograph of them */
-	if (scion_boot_arg_set("mtl_ui"))
-		setenv("RWA_UI_ONLY", "1", 1);
-	/* (hakios, metal drill) and the one that draws nothing at all */
-	if (scion_boot_arg_set("mtl_none"))
-		setenv("RWA_HIDE_ALL", "1", 1);
-	/* (hakios, metal drill) and the green frame: is a frame drawn here the frame shown? */
-	if (scion_boot_arg_set("mtl_green"))
-		setenv("RWA_GREEN", "1", 1);
-	/* (hakios, metal drill) and the one that runs the UI layers last */
-	if (scion_boot_arg_set("mtl_uilast"))
-		setenv("RWA_UI_LAST", "1", 1);
-	/* (hakios, metal drill) and the one that draws the icons alone, on green */
-	if (scion_boot_arg_set("mtl_icon"))
-		setenv("RWA_ICON_ONLY", "1", 1);
 	/* (gl1270) Skip CoreAnimation's EDR luma-boost full-screen pass by default: the old
 	 * HakiOS UI frame-rate optimisation (the pass read the whole attachment through
 	 * framebuffer fetch and wrote it back; the old plug-in drew inplace_copy in its
@@ -3748,93 +2877,6 @@ static void rw_warm_start(struct rwa_device *mdev);
 	 * mtl_noboost=1 keeps forcing it off. */
 	if (scion_boot_arg_set("mtl_noboost") || !scion_boot_arg_set("mtl_boost"))
 		setenv("RWA_NO_BOOST", "1", 1);
-	/* (hakios, metal drill) premultiplied source-over where the descriptor says no blending */
-	if (scion_boot_arg_set("mtl_blend"))
-		setenv("RWA_FORCE_BLEND", "1", 1);
-	/* (hakios, air drill) a draw's cost, split into setup, draw_vbo and tail, once a second */
-	if (scion_boot_arg_set("mtl_time"))
-		setenv("RWA_TIME", "1", 1);
-	/* (hakios, metal 135) a numbered line at every step of a pipeline and a draw, on stderr, so
-	 * the last line a crash leaves names the call that did not come back */
-	if (scion_boot_arg_set("mtl_trace"))
-		setenv("RWA_TRACE", "1", 1);
-	/* (hakios, metal 178) A DRILL, NOT A FIX: skip every draw whose primitive is
-	 * MTLPrimitiveTypeLine. The dashed rims and the bounding box with its diagonals are
-	 * the one thing left that the panel should not show, and this answers whether they are
-	 * drawn by the line pipeline at all before anything else is changed. */
-	if (scion_boot_arg_set("mtl_hidelines"))
-		setenv("RWA_HIDE_LINES", "1", 1);
-	/* (hakios, metal 179) WHICH DRAW PAINTS ONE PIXEL. The rims around the Control Center
-	 * modules and the thin box with its diagonals are not drawn by the line pipeline (they
-	 * survived a build that skipped every MTLPrimitiveTypeLine draw), so the next question
-	 * is theirs only: which draw puts them there. Read one pixel of the display surface
-	 * back after every full-screen draw and name the draw that changed it. */
-	if (scion_boot_arg_set("mtl_pixprobe"))
-		setenv("RWA_PIXPROBE", "1", 1);
-	/* (hakios, metal 189) the coverage histogram of the module masks, once each */
-	if (scion_boot_arg_set("mtl_maskstat"))
-		setenv("RWA_MASKSTAT", "1", 1);
-	/* (hakios, metal 190) the dither table CoreAnimation samples, replaced by 0.5 */
-	if (scion_boot_arg_set("mtl_nodither"))
-		setenv("RWA_NODITHER", "1", 1);
-	/* (hakios, metal 191) the small 9-slice pieces a rim is assembled from, as text */
-	if (scion_boot_arg_set("mtl_tinytex"))
-		setenv("RWA_TINYTEX", "1", 1);
-	/* (hakios, metal 197) the white plate CoreAnimation paints under a module */
-	if (scion_boot_arg_set("mtl_hideplate"))
-		setenv("RWA_HIDEPLATE", "1", 1);
-	/* (hakios, metal 199) what CoreAnimation clears with, made magenta */
-	if (scion_boot_arg_set("mtl_clearprobe"))
-		setenv("RWA_CLEARPROBE", "1", 1);
-	/* (hakios, metal 200) the 9-slice pieces, and a census of small textures */
-	if (scion_boot_arg_set("mtl_texsizes"))
-		setenv("RWA_TEXSIZES", "1", 1);
-	if (scion_boot_arg_set("mtl_hide9"))
-		setenv("RWA_HIDE9", "1", 1);
-	/* (hakios, metal 207) the shadow/blur pass that paints black */
-	if (scion_boot_arg_set("mtl_hideshadow"))
-		setenv("RWA_HIDESHADOW", "1", 1);
-	if (scion_boot_arg_set("mtl_noblend"))
-		setenv("RWA_NOBLEND", "1", 1);
-	if (scion_boot_arg_set("mtl_drawbox") || scion_boot_arg_set("mtl_box"))
-		setenv("RWA_DRAWBOX", "1", 1);
-	if (scion_boot_arg_set("mtl_nofilter"))
-		setenv("RWA_NOFILTER", "1", 1);
-	if (scion_boot_arg_set("mtl_hidetatc"))
-		setenv("RWA_HIDETATC", "1", 1);
-	if (scion_boot_arg_set("mtl_hidetcim"))
-		setenv("RWA_HIDETCIM", "1", 1);
-	if (scion_boot_arg_set("mtl_hidetlub"))
-		setenv("RWA_HIDETLUB", "1", 1);
-	if (scion_boot_arg_set("mtl_hidea2s1"))
-		setenv("RWA_HIDEA2S1", "1", 1);
-	if (scion_boot_arg_set("mtl_hidetn19"))
-		setenv("RWA_HIDETN19", "1", 1);
-	if (scion_boot_arg_set("mtl_hidebvcm"))
-		setenv("RWA_HIDEBVCM", "1", 1);
-	if (scion_boot_arg_set("mtl_bvcm"))
-		setenv("RWA_BVCM", "1", 1);
-	if (scion_boot_arg_set("mtl_flat32"))
-		setenv("RWA_NODITHER32", "1", 1);
-	if (scion_boot_arg_set("mtl_flatbig"))
-		setenv("RWA_FLATBIG", "1", 1);
-	if (scion_boot_arg_set("mtl_clamp"))
-		setenv("RWA_CLAMP", "1", 1);
-	if (scion_boot_arg_set("mtl_shift"))
-		setenv("RWA_SHIFT", "1", 1);
-	if (scion_boot_arg_set("mtl_uvdebug"))
-		setenv("RWA_UVDEBUG", "1", 1);
-	/*
-	 * (hakios, metal 258) Every CoreAnimation fragment entry replaced by one opaque
-	 * constant colour. metal 257 named the material that draws the rim: Bvcm arrives with
-	 * fixed_frag_lph_cph, and that function's AIR is a single `ret` of the interpolated
-	 * vertex colour -- no texture, no sample, no uniform. So the rim cannot be a sampling
-	 * fault, and this says which of the two remaining kinds it is: if it survives every
-	 * fragment being this one colour, it is a gap between triangles (the vertex stage);
-	 * if it goes, it is somewhere in what the vertex colour carries.
-	 */
-	if (scion_boot_arg_set("mtl_solid"))
-		setenv("RWA_SOLID", "1", 1);
 
 	self = [super init];
 	if (self == nil) {
@@ -4170,21 +3212,6 @@ rw_is_webkit_process(void)
 	if ((family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) &&
 	    rw_is_webkit_process())
 		answer = YES;
-	/* diag_start_xudaz */
-	/* (gl1407 diagnostic; remove when WebGL is confirmed) which families a process
-	 * asks that profile 1 does not claim (Apple3 = 1003, Apple4 = 1004), once each. */
-	if (family == (MTLGPUFamily) 1003 || family == (MTLGPUFamily) 1004) {
-		static unsigned seen;
-		unsigned bit = family == (MTLGPUFamily) 1003 ? 1u : 2u;
-
-		if (!(seen & bit)) {
-			seen |= bit;
-			rw_print("supportsFamily:%ld -> %s (profile %lu)\n",
-			         (long) family, answer ? "YES" : "NO",
-			         (unsigned long) [self featureProfile]);
-		}
-	}
-	/* diag_end_xudaz */
 	return answer;
 }
 
@@ -4204,17 +3231,6 @@ rw_is_webkit_process(void)
 	 * it to 2 or above aborts inside Apple's initLimits on this device. */
 	if (fs == 4 || fs == 7 || fs == 10 || fs == 14) {
 		answer = YES;
-		/* diag_start_xudaz */
-		/* (gl1407 diagnostic; remove when WebGL is confirmed) */
-		static unsigned seen;
-		unsigned bit = fs == 4 ? 1u : fs == 7 ? 2u : fs == 10 ? 4u : 8u;
-
-		if (!(seen & bit)) {
-			seen |= bit;
-			rw_print("supportsFeatureSet:%lu -> YES (profile %lu)\n", fs,
-			         (unsigned long) [self featureProfile]);
-		}
-		/* diag_end_xudaz */
 	}
 	return answer;
 }
@@ -4610,18 +3626,6 @@ rwa_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 	 * label/nearest path below.
 	 */
 	BOOL is_bvcm = pipeline != nil && [pipeline rangeOfString:@"Bvcm"].location != NSNotFound;
-	/*
-	 * (hakios, metal 274) A drill, by kind: every circular draw keeps its own module.
-	 * metal 256 (no variants at all) draws the icon-removal button correctly; metal 270/271
-	 * fill its square with black. The button's family is the Icir labels, so this is the
-	 * first half of the bisection: if the square is clean now, one of these variants is the
-	 * one that has no business being chosen; if it is not, the culprit is another label and
-	 * the next pass takes Ired/Ialp as well.
-	 */
-	if (RWA_ENV("RWA_NOVARIANT_ICIR") && pipeline != nil &&
-	    [pipeline rangeOfString:@"Icir"].location != NSNotFound) {
-		return nil;
-	}
 	rwa_ca_load();
 	if ([function respondsToSelector:@selector(label)])
 		label = [function label];
@@ -4984,7 +3988,6 @@ rw_warm_thread_fn(void *arg)
 		return NULL;
 	}
 
-	uint64_t t0 = perf_now_ns();
 	unsigned total = 0, built = 0;
 	while (total < RW_WARM_MAX) {
 		struct rw_warm_disk_hdr hdr;
@@ -5085,10 +4088,6 @@ rw_warm_thread_fn(void *arg)
 		free(buf);
 	}
 	close(fd);
-	if (total > 0) {
-		double ms = (double)(perf_now_ns() - t0) / 1e6;
-		rw_print("ca-warm: prewarmed %u/%u pipelines in %.1f ms\n", built, total, ms);
-	}
 	hakios_boot_ready_signal("cawarm");
 	return NULL;
 }
@@ -5239,8 +4238,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_PIPE, perf_now_ns(), 0 };
 	static SEL bitcode;
 
 	if (bitcode == NULL) {
@@ -5392,22 +4389,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 		shape.color_blend[i].write_mask = (unsigned)[attachment writeMask];
 	}
 	shape.color_blend_count = 8;
-	/* (hakios, metal drill) RWA_FORCE_BLEND: attachment 0 premultiplied source-over even where the
-	 * descriptor says no blending. The row caps in Settings are drawn with a rounded 9-slice whose corners
-	 * are transparent black, and the draw's own corners come back (0,0,0,0): with blending off that is the
-	 * black corner the panel shows. Opaque draws are unchanged by it (alpha 1 makes source-over a copy).
-	 */
-	if (RWA_ENV("RWA_FORCE_BLEND") && shape.color_blend_count > 0) {
-		if (!shape.color_blend[0].blending_enabled) {
-			shape.color_blend[0].blending_enabled = 1;
-			shape.color_blend[0].source_rgb_blend_factor = 1;   /* One */
-			shape.color_blend[0].destination_rgb_blend_factor = 5;   /* OneMinusSourceAlpha */
-			shape.color_blend[0].source_alpha_blend_factor = 1;
-			shape.color_blend[0].destination_alpha_blend_factor = 5;
-			shape.color_blend[0].rgb_blend_operation = 0;
-			shape.color_blend[0].alpha_blend_operation = 0;
-		}
-	}
 	/* Both aspect formats, as Metal's descriptor has them, and the library requires
 	 * them to name one texture: an application with a combined format sets the same
 	 * MTLPixelFormat on both, because there is one attachment behind the two
@@ -5467,9 +4448,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 
 	char why[512] = { 0 };
 	struct rwa_render_info info = { 0 };
-	rw_trace("pipeline: render_create begin (%s / %s)",
-		 vertex != nil ? [[vertex name] UTF8String] : "(generated)",
-		 fragment != nil ? [[fragment name] UTF8String] : "(none)");
 	/*
 	 * (hakios, metal 259) One pipeline, by the label CoreAnimation gave it, gets the
 	 * library's constant-colour fragment instead of its own. The label is the only thing
@@ -5484,14 +4462,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 	                             ? variant_vert_entry
 	                             : (vertex != nil && [vertex name] != nil
 	                                ? [[vertex name] UTF8String] : NULL);
-	{
-		NSString *plabel = [descriptor label];
-
-		if (RWA_ENV("RWA_SOLIDBVCM") && plabel != nil &&
-		    strstr([plabel UTF8String], "Bvcm") != NULL) {
-			frag_entry = "hakios-solid";
-		}
-	}
 	unsigned vertex_fc_count = 0, fragment_fc_count = 0;
 	const struct rw_fc_value *vertex_fc = rw_fc_get(vertex, &vertex_fc_count);
 	const struct rw_fc_value *fragment_fc = rw_fc_get(fragment, &fragment_fc_count);
@@ -5536,7 +4506,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 	free(vertex_fc_bits);
 	free(fragment_fc_index);
 	free(fragment_fc_bits);
-	rw_trace("pipeline: render_create returned %p", (void *) render);
 
 	if (render == NULL) {
 		if (vertex_fc_count != 0 || fragment_fc_count != 0) {
@@ -5783,8 +4752,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_TEXNEW, perf_now_ns(), 0 };
 	char why[256] = { 0 };
 
 	if (_mesa == NULL) {
@@ -6428,8 +5395,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_SURFNEW, perf_now_ns(), 0 };
 	char why[512] = { 0 };
 	struct rwd_surface took;
 	struct rwa_texture_shape shape;   /* this file's own declaration; rwd_texture_shape is the
@@ -6996,8 +5961,6 @@ rw_pipeline_key(id device, id descriptor, id vertex, id fragment,
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_BUF, perf_now_ns(), 0 };
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
 	HakiosMetalBuffer *made = [[HakiosMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 	return made;
@@ -7401,9 +6364,6 @@ rw_texture_slice_count(const struct rwa_texture_shape *shape)
 	}
 }
 
-/* diag_start_xudaz */
-static unsigned long rw_texture_view_logs;
-/* diag_end_xudaz */
 
 @implementation HakiosMetalTexture
 /* (gl1409) see -[HakiosMetalBuffer setOwnerWithIdentity:]: ANGLE sends this MTLResourceSPI
@@ -7722,10 +6682,6 @@ static unsigned long rw_texture_view_logs;
 	  bytesPerRow:(NSUInteger)stride
 	bytesPerImage:(NSUInteger)image
 {
-	uint64_t gl_p_bytes = (uint64_t) stride * (uint64_t) region.size.height *
-		(uint64_t) (region.size.depth != 0 ? region.size.depth : 1);
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_TEXWRITE, perf_now_ns(), gl_p_bytes };
 	char why[256] = { 0 };
 	unsigned origin[3] = { (unsigned)region.origin.x, (unsigned)region.origin.y,
 			       (unsigned)region.origin.z };
@@ -7892,24 +6848,6 @@ static unsigned long rw_texture_view_logs;
 	if (view == nil)
 		return nil;
 
-	/* diag_start_xudaz */
-	if (rw_texture_view_logs < 64) {
-		rw_texture_view_logs++;
-		rw_print("texture view: parent %lux%lu fmt %lu type %lu mips %lu slices %lu -> "
-			 "%lux%lu fmt %lu type %lu mips %lu layers %lu "
-			 "(levels %lu+%lu slices %lu+%lu, abs level %lu slice %lu)%s\n",
-			 (unsigned long)_shape.width, (unsigned long)_shape.height,
-			 (unsigned long)_shape.pixel_format, (unsigned long)_shape.type,
-			 (unsigned long)parentLevels, (unsigned long)parentSlices,
-			 (unsigned long)width, (unsigned long)height, (unsigned long)format,
-			 (unsigned long)type, (unsigned long)levels.length,
-			 (unsigned long)layers, (unsigned long)levels.location,
-			 (unsigned long)levels.length, (unsigned long)slices.location,
-			 (unsigned long)slices.length, (unsigned long)view->_viewLevel,
-			 (unsigned long)view->_viewSlice,
-			 format != _shape.pixel_format ? " (format differs from parent)" : "");
-	}
-	/* diag_end_xudaz */
 	return view;
 }
 
@@ -8939,28 +7877,6 @@ enum {
 	HakiosMetalDevice *dev = (HakiosMetalDevice *) [_queue device];
 	HakiosMetalCommandBuffer *finished = nil;
 	BOOL deferred = NO;
-	uint64_t gl_p_t0 = perf_now_ns();
-	uint64_t gl_p_prev = perf_commit_begin(gl_p_t0);
-	unsigned gl_p_works = (unsigned) [_work count];
-	uint64_t gl_p_st[PERF_ST_N] = { 0 };
-	uint64_t gl_p_s0;
-	/* (gl1299 diagnostic) run stage split by work kind, and the slowest single work of the frame */
-	uint64_t gl_p_wk_ns[PERF_WORK_N] = { 0 };
-	uint32_t gl_p_wk_n[PERF_WORK_N] = { 0 };
-	uint64_t gl_p_slow_ns = 0;
-	unsigned gl_p_slow_kind = PERF_WORK_DRAW;
-	char gl_p_slow_info[96] = "-";
-#define PERF_RUN_WORK(kind_, capture_) do { \
-	uint64_t _wn = perf_now_ns() - gl_p_w0; \
-	gl_p_st[PERF_ST_RUN] += _wn; \
-	gl_p_wk_ns[(kind_)] += _wn; \
-	gl_p_wk_n[(kind_)]++; \
-	if (_wn > gl_p_slow_ns) { \
-		gl_p_slow_ns = _wn; \
-		gl_p_slow_kind = (kind_); \
-		capture_; \
-	} \
-} while (0)
 
 	_status = RW_CB_COMMITTED;
 	/* (gl1420) MTLEvent: a wait holds this buffer back until the event reaches the value.
@@ -8969,157 +7885,29 @@ enum {
 	for (NSArray *w in _waits) {
 		[(HakiosMetalEvent *) [w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
-	rw_trace("commit: begin, %lu work", (unsigned long) [_work count]);
 	/* (gl1316) a new commit: each of its Metal buffers is cleaned out to memory once, the first
 	 * time a draw of this commit reads it, instead of at every one of the fifty-odd panfrost job
 	 * submissions a frame makes (air_metal.h rwa_frame_begin). */
 	if (mesa.frame_begin != NULL)
 		mesa.frame_begin([dev mesaDevice]);
-	/* (hakios, metal drill) WHAT THIS FRAME INHERITS: each distinct display target, read before any draw of
-	 * this command buffer runs. A frame that inherits its own last picture is what CoreAnimation's partial
-	 * updates are built on. */
-	if (mesa.texture_read != NULL && RWA_ENV("RWA_DUMP")) {
-		static struct timespec last_in;
-		struct timespec now_in;
-
-		clock_gettime(CLOCK_MONOTONIC, &now_in);
-		if (last_in.tv_sec == 0 || now_in.tv_sec - last_in.tv_sec >= 2) {
-			unsigned seen[4] = { 0 }, count = 0, checked = 0;
-
-			last_in = now_in;
-			for (HakiosMetalWork *w in _work) {
-				id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
-				unsigned sid;
-				bool dup = false;
-
-				if (c0 == nil || ![c0 isKindOfClass:[HakiosMetalTexture class]])
-					continue;
-				sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
-				for (unsigned k = 0; k < count; k++)
-					if (seen[k] == sid)
-						dup = true;
-				if (dup || count >= 4 || [c0 width] < 1000 || [c0 pixelFormat] != 80)
-					continue;
-				seen[count++] = sid;
-			}
-			for (unsigned k = 0; k < count; k++) {
-				id tex = nil;
-
-				for (HakiosMetalWork *w in _work) {
-					id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
-
-					if (c0 != nil && [c0 isKindOfClass:[HakiosMetalTexture class]] &&
-					    [(HakiosMetalTexture *) c0 hakiosSurfaceID] == seen[k]) {
-						tex = c0;
-						break;
-					}
-				}
-				if (tex == nil)
-					continue;
-				{
-					unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
-					unsigned char *px = malloc((size_t) tw * th * 4);
-					char iwhy[128] = { 0 };
-
-					if (px != NULL) {
-						if (mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0,
-								      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ tw, th, 1 },
-								      px, 0, iwhy, sizeof(iwhy)) == 0) {
-							unsigned long long sr = 0, sg = 0, sb = 0, white = 0;
-							unsigned long n = (unsigned long) tw * th;
-
-							for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
-								sb += px[i];
-								sg += px[i + 1];
-								sr += px[i + 2];
-								if ((px[i] + px[i + 1] + px[i + 2]) / 3 > 230)
-									white++;
-							}
-							rw_print("inherit: surface %u %ux%u enters with mean rgb %llu %llu %llu, "
-							         "%llu near-white\n", seen[k], tw, th, sr / n, sg / n, sb / n,
-							         white);
-							checked++;
-						}
-						free(px);
-					}
-				}
-			}
-		}
-	}
 	NSMutableArray *run = _work;
 
-	/* (hakios, metal drill) RWA_UI_LAST: the draws that sample a UI-sized texture last, everything else
-	 * first, with each group keeping its own order. A measurement of whether the UI is drawn under a
-	 * full-screen layer, not a behaviour: the boot line asks for it. */
-	if (RWA_ENV("RWA_UI_LAST")) {
-		run = [NSMutableArray arrayWithCapacity:[_work count]];
-		for (HakiosMetalWork *w in _work) {
-			bool ui = false;
-
-			for (unsigned i = 0; i < w->textureCount; i++) {
-				id tex = w->textures[i];
-
-				if (tex != nil && [tex width] >= 16 && [tex width] <= 900 &&
-				    [tex height] >= 16 && [tex height] <= 900)
-					ui = true;
-			}
-			if (!ui)
-				[run addObject:w];
-		}
-		for (HakiosMetalWork *w in _work) {
-			bool ui = false;
-
-			for (unsigned i = 0; i < w->textureCount; i++) {
-				id tex = w->textures[i];
-
-				if (tex != nil && [tex width] >= 16 && [tex width] <= 900 &&
-				    [tex height] >= 16 && [tex height] <= 900)
-					ui = true;
-			}
-			if (ui)
-				[run addObject:w];
-		}
-	}
 	for (HakiosMetalWork *work in run) {
-		uint64_t gl_p_w0 = perf_now_ns();
-
 		if (work->isClearOnly) {
-			rw_trace("commit: clear-only work");
 			if (![self runClearWork:work])
 				goto done;
 			continue;
 		}
 		if (work->isResolve) {
 			[self runResolveWork:work];
-			PERF_RUN_WORK(PERF_WORK_RESOLVE,
-			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "resolve"));
 			continue;
 		}
 		if (work->isBlit) {
-			rw_trace("commit: blit work");
 			[self runBlitWork:work];
-			PERF_RUN_WORK(PERF_WORK_BLIT,
-			    (work->blitOp == RWA_BLIT_TEX_TEX &&
-			     work->blitA != nil && [work->blitA isKindOfClass:[HakiosMetalTexture class]] &&
-			     work->blitB != nil && [work->blitB isKindOfClass:[HakiosMetalTexture class]]) ?
-			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			            "blit op=%u %ux%u fmt=%lu/%lu surf=%u/%u same=%d",
-			            work->blitOp, (unsigned) work->blitSize.width,
-			            (unsigned) work->blitSize.height,
-			            (unsigned long) [(HakiosMetalTexture *) work->blitA pixelFormat],
-			            (unsigned long) [(HakiosMetalTexture *) work->blitB pixelFormat],
-			            [(HakiosMetalTexture *) work->blitA hakiosSurfaceID],
-			            [(HakiosMetalTexture *) work->blitB hakiosSurfaceID],
-			            work->blitA == work->blitB ? 1 : 0) :
-			        snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "blit op=%u", work->blitOp));
 			continue;
 		}
 		if (work->render != nil) {
-			rw_trace("commit: draw work");
 			if (![self runDraw:work why:why size:sizeof(why)]) {
-				PERF_RUN_WORK(PERF_WORK_DRAW,
-				    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info), "draw failed prim=%u v=%u tex=%u",
-				        work->primitive, work->vertexCount, work->textureCount));
 				goto done;
 			}
 			/* (gl1191) a draw into an emulated render-target IOSurface
@@ -9130,19 +7918,6 @@ enum {
 				if (ct != nil && [ct isKindOfClass:[HakiosMetalTexture class]])
 					[(HakiosMetalTexture *) ct hakiosMarkSurfaceDirty];
 			}
-			PERF_RUN_WORK(PERF_WORK_DRAW,
-			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			        "draw %ux%u prim=%u v=%u idx=%u tex=%u",
-			        (work->colorCount > 0 && work->color[0] != nil &&
-			         [work->color[0] respondsToSelector:@selector(width)]) ?
-			            (unsigned) [work->color[0] width] : 0,
-			        (work->colorCount > 0 && work->color[0] != nil &&
-			         [work->color[0] respondsToSelector:@selector(height)]) ?
-			            (unsigned) [work->color[0] height] : 0,
-			        work->primitive, work->vertexCount,
-			        work->indexBuffer != nil ? work->vertexCount : 0,
-			        work->textureCount));
-			rw_trace("commit: draw work done");
 			continue;
 		}
 		struct rwa_buffer *buffers[RW_MAX_BUFFERS] = { NULL };
@@ -9196,11 +7971,6 @@ enum {
 							      [NSString stringWithUTF8String:why] }]
 				     retain];
 			_status = RW_CB_ERROR;
-			PERF_RUN_WORK(PERF_WORK_COMP,
-			    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-			        "comp failed groups=%ux%ux%u nbuf=%u ntex=%u",
-			        work->groups[0], work->groups[1], work->groups[2],
-			        work->count, work->textureCount));
 			goto done;
 		}
 		/* (gl1401) Mark writable _surfaceCopy targets dirty after compute dispatch. */
@@ -9214,18 +7984,11 @@ enum {
 					[(HakiosMetalTexture *)tObj hakiosMarkSurfaceDirty];
 			}
 		}
-		PERF_RUN_WORK(PERF_WORK_COMP,
-		    snprintf(gl_p_slow_info, sizeof(gl_p_slow_info),
-		        "comp groups=%ux%ux%u nbuf=%u ntex=%u",
-		        work->groups[0], work->groups[1], work->groups[2],
-		        work->count, work->textureCount));
 	}
 	/* (gl1191) flush the private copies of CA's offscreen render-target IOSurfaces
 	 * back into their IOSurface memory before this frame is handed to the display
 	 * (and before a later command buffer imports that surface again). */
-	gl_p_s0 = perf_now_ns();
 	rwa_surface_copies_sync_all();
-	gl_p_st[PERF_ST_SYNC] += perf_now_ns() - gl_p_s0;
 	/* (hakios) ONE SUBMIT FOR THE FRAME. The library submits what it has batched and returns; the draws of
 	 * this command buffer have all been recorded by now, so one submit here is what the display needs
 	 * before it scans the surface out. It used to submit and wait after every draw, which cost a round trip
@@ -9260,30 +8023,23 @@ enum {
 		 * GPU without waiting for it; the completion thread waits for it next. */
 		[dev hakiosLockAsyncSubmit];
 		finished = (HakiosMetalCommandBuffer *) [dev hakiosCurrentFenceCB];
-		gl_p_s0 = perf_now_ns();
 		[dev hakiosWaitFenceIdle];
-		gl_p_st[PERF_ST_WAIT] += perf_now_ns() - gl_p_s0;
 		if (finished != nil && (NSUInteger) [finished status] == RW_CB_ERROR) {
 			[self failWith:"the GPU did not finish the previous frame"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
-		gl_p_s0 = perf_now_ns();
 		if (mesa.submit([[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-			gl_p_st[PERF_ST_SUBMIT] += perf_now_ns() - gl_p_s0;
 			[self failWith:why[0] != '\0' ? why : "the GPU submit failed"];
 			[dev hakiosUnlockAsyncSubmit];
 			goto done;
 		}
-		gl_p_st[PERF_ST_SUBMIT] += perf_now_ns() - gl_p_s0;
 		_status = RW_CB_SCHEDULED;
 		if (![dev hakiosStartFenceFor:self]) {
 			/* The fence could not be queued (the device is stopping): finish this
 			 * frame here rather than failing CoreAnimation's command buffer. */
 			if (mesa.finish != NULL) {
-				gl_p_s0 = perf_now_ns();
 				mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
-				gl_p_st[PERF_ST_FINISH] += perf_now_ns() - gl_p_s0;
 			}
 			[dev hakiosUnlockAsyncSubmit];
 			if (mesa.finish == NULL) {
@@ -9298,209 +8054,19 @@ enum {
 	} else if (mesa.finish != NULL) {
 		int finish_rc;
 
-		gl_p_s0 = perf_now_ns();
 		[dev hakiosWaitFenceIdle];
-		gl_p_st[PERF_ST_WAIT] += perf_now_ns() - gl_p_s0;
-		rw_trace("commit: finish begin");
-		gl_p_s0 = perf_now_ns();
 		finish_rc = mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
-		gl_p_st[PERF_ST_FINISH] += perf_now_ns() - gl_p_s0;
 		if (finish_rc != 0)
 			rw_print("commit: mesa.finish failed: %s\n", why[0] != '\0' ? why : "(no reason)");
-		rw_trace("commit: finish done");
 		/* (gl1269) the fence was just paid for, so a queued GPU copy-back has landed */
 		__atomic_store_n(&rwa_surface_gpu_pending, 0, __ATOMIC_RELEASE);
 	}
-	/* (hakios, metal drill) THE FINISHED FRAME. Every readback before this one happened inside an
-	 * arbitrary draw, and CoreAnimation draws the wallpaper first: the target at that moment holds the
-	 * wallpaper and nothing above it. Every draw of this command buffer has run by now, so the last render
-	 * target on a DISPLAY surface (one with an IOSurface id) is the frame the screen is about to show. */
-	if (RWA_ENV("RWA_DUMP")) {
-		HakiosMetalWork *last = nil;
-		unsigned last_sid = 0;
-		const char *last_label = "(none)";
-
-		for (HakiosMetalWork *w in _work) {
-			id c0 = w->render != nil && w->colorCount > 0 ? w->color[0] : nil;
-
-			if (c0 != nil && [c0 isKindOfClass:[HakiosMetalTexture class]] &&
-			    [(HakiosMetalTexture *) c0 hakiosSurfaceID] != 0) {
-				last = w;
-				last_sid = [(HakiosMetalTexture *) c0 hakiosSurfaceID];
-				last_label = [w->render labelString];
-			}
-		}
-		if (last != nil && mesa.texture_read != NULL) {
-			id tex = last->color[0];
-			unsigned tw = (unsigned) [tex width], th = (unsigned) [tex height];
-
-			if (tw >= 1000 && th >= 1000 && [tex pixelFormat] != 80) {
-				static unsigned told_fmt;
-
-				if (told_fmt < 3) {
-					told_fmt++;
-					rw_print("frame: the last draw's target is format %lu and this readback "
-					         "reads BGRA8 (format 80) only\n", (unsigned long) [tex pixelFormat]);
-				}
-			}
-			if (tw >= 1000 && th >= 1000 && [tex pixelFormat] == 80) {
-				static struct timespec last_frame;
-				struct timespec nowf;
-
-				clock_gettime(CLOCK_MONOTONIC, &nowf);
-				if (last_frame.tv_sec == 0 || nowf.tv_sec - last_frame.tv_sec >= 2) {
-					size_t bytes = (size_t) tw * th * 4;
-					unsigned char *pixels = malloc(bytes);
-					char fwhy[128] = { 0 };
-
-					last_frame = nowf;
-					if (pixels != NULL &&
-					    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0,
-							      (unsigned[3]){ 0, 0, 0 }, (unsigned[3]){ tw, th, 1 },
-							      pixels, 0, fwhy, sizeof(fwhy)) == 0) {
-						enum { fc = 16, fr = 32 };
-						static const char shades[] = " .:-=+*#%@";
-						unsigned long white = 0, brightest = 0, bx = 0, by = 0;
-						unsigned long sumr = 0, sumg = 0, sumb = 0;
-						char line[fc + 1];
-
-						for (unsigned y = 0; y < th; y++) {
-							const unsigned char *row = pixels + (size_t) y * tw * 4;
-
-							for (unsigned x = 0; x < tw; x++) {
-								const unsigned char *q = row + (size_t) x * 4;
-								unsigned lum = (q[0] + q[1] + q[2]) / 3;
-
-								sumb += q[0];
-								sumg += q[1];
-								sumr += q[2];
-								if (lum > 230)
-									white++;
-								if (lum > brightest) {
-									brightest = lum;
-									bx = x;
-									by = y;
-								}
-							}
-						}
-						/* (hakios, metal drill) the icon's own region, out of EVERY display surface this
-						 * command buffer touched: 440..690 x 990..1280 is where the 194x237 layer is drawn. */
-						if (tw == 1125 && th == 2376) {
-							unsigned seen[4] = { 0 }, count = 0;
-
-							for (HakiosMetalWork *w2 in _work) {
-								id c2 = w2->render != nil && w2->colorCount > 0 ? w2->color[0] : nil;
-								bool dup = false;
-
-								if (c2 == nil || ![c2 isKindOfClass:[HakiosMetalTexture class]] ||
-								    [c2 width] != 1125 || [c2 pixelFormat] != 80)
-									continue;
-								for (unsigned k = 0; k < count; k++)
-									if (seen[k] == [(HakiosMetalTexture *) c2 hakiosSurfaceID])
-										dup = true;
-								if (!dup && count < 4)
-									seen[count++] = [(HakiosMetalTexture *) c2 hakiosSurfaceID];
-							}
-							for (unsigned k = 0; k < count; k++) {
-								unsigned bw = 250, bh = 290;
-								unsigned char *box = malloc((size_t) bw * bh * 4);
-								char bwhy2[128] = { 0 };
-
-								for (HakiosMetalWork *w2 in _work) {
-									id c2 = w2->render != nil && w2->colorCount > 0 ? w2->color[0] : nil;
-
-									if (c2 == nil || ![c2 isKindOfClass:[HakiosMetalTexture class]] ||
-									    [(HakiosMetalTexture *) c2 hakiosSurfaceID] != seen[k])
-										continue;
-									if (box != NULL && mesa.texture_read(
-										[(HakiosMetalTexture *) c2 mesaTexture], 0, 0,
-										(unsigned[3]){ 440, 990, 0 }, (unsigned[3]){ bw, bh, 1 },
-										box, 0, bwhy2, sizeof(bwhy2)) == 0) {
-										unsigned long long br = 0, bg2 = 0, bb = 0;
-										unsigned long n = (unsigned long) bw * bh;
-
-										for (unsigned long i = 0; i + 4 <= n * 4; i += 4) {
-											bb += box[i];
-											bg2 += box[i + 1];
-											br += box[i + 2];
-										}
-										rw_print("frame: surface %u icon box at the end: mean rgb %llu %llu "
-										         "%llu\n", seen[k], br / n, bg2 / n, bb / n);
-									}
-									break;
-								}
-								free(box);
-							}
-						}
-						rw_print("frame: surface %u, %ux%u, last draw %s, %lu near-white, "
-						         "brightest %lu at (%lu,%lu), mean rgb %lu %lu %lu "
-						         "(map: space dark, . grey, r g b a channel, # bright):\n", last_sid,
-						         tw, th, last_label, white, brightest, bx, by,
-						         sumr / ((unsigned long) tw * th), sumg / ((unsigned long) tw * th),
-						         sumb / ((unsigned long) tw * th));
-						for (unsigned cy = 0; cy < fr; cy++) {
-							unsigned sy0 = (unsigned) ((unsigned long long) cy * th / fr);
-							unsigned sy1 = (unsigned) ((unsigned long long) (cy + 1) * th / fr);
-
-							for (unsigned cx = 0; cx < fc; cx++) {
-								unsigned sx0 = (unsigned) ((unsigned long long) cx * tw / fc);
-								unsigned sx1 = (unsigned) ((unsigned long long) (cx + 1) * tw / fc);
-								unsigned long long br = 0, bg = 0, bb = 0;
-								unsigned long n = 0;
-								unsigned rr, gg, blo, lum, hi, lo;
-
-								for (unsigned sy = sy0; sy < sy1; sy += 4) {
-									const unsigned char *row = pixels + (size_t) sy * tw * 4;
-
-									for (unsigned sx = sx0; sx < sx1; sx += 4) {
-										const unsigned char *q = row + (size_t) sx * 4;
-
-										bb += q[0];
-										bg += q[1];
-										br += q[2];
-										n++;
-									}
-								}
-								if (n == 0)
-									n = 1;
-								rr = (unsigned) (br / n);
-								gg = (unsigned) (bg / n);
-								blo = (unsigned) (bb / n);
-								lum = (rr + gg + blo) / 3;
-								hi = rr > gg ? (rr > blo ? rr : blo) : (gg > blo ? gg : blo);
-								lo = rr < gg ? (rr < blo ? rr : blo) : (gg < blo ? gg : blo);
-								if (lum < 24)
-									line[cx] = ' ';
-								else if (lum > 205 && hi - lo < 40)
-									line[cx] = '#';
-								else if (hi - lo < 24)
-									line[cx] = '.';
-								else if (hi == blo)
-									line[cx] = 'b';
-								else if (hi == rr)
-									line[cx] = 'r';
-								else
-									line[cx] = 'g';
-							}
-							line[fc] = 0;
-							rw_print("frame: |%s|\n", line);
-						}
-					} else {
-						rw_print("frame: readback refused: %s\n", fwhy);
-					}
-					free(pixels);
-				}
-			}
-		}
-	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
-	rw_trace("commit: done");
 	/* The queue's slot goes back here and on every way out of this method, a failed draw
 	 * included: a buffer that errored is as finished as one that drew, and a slot kept
 	 * because of an error would turn one bad draw into a queue that blocks for ever. */
 	[self hakiosReturnSlot];
-	rw_trace("commit: slot returned");
 	/* (hakios, async) the previous frame is complete; its handlers may make the next
 	 * command buffer, which is safe now: its own arena was returned and the slot given back. */
 	if (finished != nil) {
@@ -9517,11 +8083,7 @@ done:
 	} else {
 		[self hakiosDeliverHandlers];
 	}
-	rw_trace("commit: handlers delivered");
-	perf_commit_end(gl_p_t0, gl_p_prev, gl_p_works, gl_p_st,
-	    gl_p_wk_ns, gl_p_wk_n, gl_p_slow_ns, gl_p_slow_kind, gl_p_slow_info);
 	rw_boot_signal_wallpaper_once();
-#undef PERF_RUN_WORK
 }
 
 /* (gl1419) Run one recorded clear-only render pass at commit. */
@@ -9688,17 +8250,7 @@ done:
  * mean a struct whose fields mean different things depending on a flag. */
 - (BOOL)runDraw:(HakiosMetalWork *)work why:(char *)why size:(size_t)size
 {
-	uint64_t dp_t0 = perf_now_ns(), dp_call0 = 0, dp_call1 = 0;
 
-	rw_trace("runDraw: begin");
-	if (RWA_ENV("RWA_HIDE_LINES") && work->primitive == 1) {
-		static unsigned long hidden;
-		hidden++;
-		if ((hidden % 50) == 1)
-			rw_print("hid %lu line draws (label %s)\n", hidden,
-				 [work->render labelString] != NULL ? [work->render labelString] : "-");
-		return YES;
-	}
 	/* (gl1327) Avoid zeroing ~3 KB of stack arrays per draw; populate only active [0..count) slots. */
 	struct rwa_texture *color[8];
 	struct rwa_buffer *vertex_buffers[RW_MAX_BUFFERS];
@@ -9919,488 +8471,7 @@ done:
 	{
 		int dread;
 
-		if (RWA_ENV("RWA_TRACE"))
-			rw_trace("runDraw: render_draw begin, pipeline %s, %u colours, %u verts",
-				 [work->render labelString] ? [work->render labelString] : "-",
-				 work->colorCount, work->vertexCount);
-	if (RWA_ENV("RWA_HIDEPLATE")) {
-		const char *lbl = [work->render labelString];
-
-		/* (hakios, metal 198) matched by SUFFIX, and the first match is printed with an
-		 * offset into the string, because metal 197's exact strcmp hid nothing and the
-		 * two candidates are "the label is not what the drawlog printed" and "the plate is
-		 * another pipeline". This answers both in one line. */
-		if (lbl != NULL) {
-			const char *tail = strstr(lbl, "PBGRAXm_A2Xhf");
-			static unsigned told_labels;
-
-			if (told_labels < 12) {
-				told_labels++;
-				rw_print("label %u: <%s>\n", told_labels, lbl);
-			}
-			if (tail != NULL && tail[sizeof("PBGRAXm_A2Xhf") - 1] == '\0') {
-				static unsigned long hidden;
-
-				hidden++;
-				if (hidden == 1)
-					rw_print("hid plate: <%s> at %ld\n", lbl, (long) (tail - lbl));
-				return YES;
-			}
-		}
-	}
-	if (RWA_ENV("RWA_TINYTEX") && mesa.texture_read != NULL) {
-		/* (hakios, metal 194) counted, not flagged by slot: a 1px texture that fails its
-		 * readback used to mark the slot and hide every later one in the same slot. */
-		static unsigned printed;
-
-		for (unsigned t = 0; t < work->textureCount && t < 4 && printed < 8; t++) {
-			id tex = work->textures[t];
-			unsigned w, h;
-
-			if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
-				continue;
-			w = (unsigned)[tex width];
-			h = (unsigned)[tex height];
-			if (w == 0 || h == 0 || w > 32 || h > 160 || w * h > 4096)
-				continue;
-			if ([tex pixelFormat] != 70)
-				continue;
-			printed++;
-			{
-				unsigned char *px = malloc((size_t) w * h * 4);
-				unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
-				char why[128] = { 0 };
-
-				if (px != NULL &&
-				    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0, org, sz,
-						      px, 0, why, sizeof(why)) == 0) {
-					/* one line, because the console ring drops new lines under the
-					 * drawlog's flood: the middle column down the slice's length, and
-					 * one row across its width, one hex digit each */
-					{
-						char col[24];
-						char row[24];
-						unsigned x = w / 2;
-						int at = 0, at2 = 0;
-
-						for (unsigned y = 0; y < h && at < 20; y++)
-							col[at++] = "0123456789abcdef"[px[((size_t) y * w + x) * 4 + 3] >> 4];
-						col[at] = 0;
-						for (x = 0; x < w && at2 < 20; x++)
-							row[at2++] = "0123456789abcdef"[px[((size_t) (h / 2) * w + x) * 4 + 3] >> 4];
-						row[at2] = 0;
-						rw_print("tinytex %ux%u %s col=%s row=%s\n", w, h,
-						         [work->render labelString] != NULL
-						            ? [work->render labelString] : "-",
-						         col, row);
-					}
-				}
-				free(px);
-			}
-		}
-	}
-	if (RWA_ENV("RWA_MASKSTAT") && mesa.texture_read != NULL) {
-		static unsigned told[128];
-
-		for (unsigned t = 0; t < work->textureCount && t < 4; t++) {
-			id tex = work->textures[t];
-			unsigned w, h, sid, slot;
-
-			if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
-				continue;
-			if ([tex pixelFormat] != 30)
-				continue;
-			w = (unsigned)[tex width];
-			h = (unsigned)[tex height];
-			if (w < 64 || h < 64)
-				continue;
-			sid = [(HakiosMetalTexture *) tex hakiosSurfaceID];
-			slot = sid & 127;
-			if (told[slot])
-				continue;
-			told[slot] = 1;
-			{
-				unsigned char *px = malloc((size_t) w * h * 2);
-				unsigned org[3] = { 0, 0, 0 }, sz[3] = { w, h, 1 };
-				char why[128] = { 0 };
-
-				if (px != NULL &&
-				    mesa.texture_read([(HakiosMetalTexture *) tex mesaTexture], 0, 0, org, sz,
-						      px, 0, why, sizeof(why)) == 0) {
-					unsigned long b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
-					size_t i, n = (size_t) w * h;
-
-					for (i = 0; i < n; i++) {
-						unsigned a = px[i * 2], c = px[i * 2 + 1];
-						unsigned v = a > c ? a : c;
-
-						if (v == 0) b0++;
-						else if (v < 16) b1++;
-						else if (v < 64) b2++;
-						else if (v < 128) b3++;
-						else if (v < 192) b4++;
-						else if (v < 255) b5++;
-						else b6++;
-					}
-					rw_print("maskstat %ux%u sid %u: 0:%lu 1-15:%lu 16-63:%lu "
-					         "64-127:%lu 128-191:%lu 192-254:%lu 255:%lu\n",
-					         w, h, sid, b0, b1, b2, b3, b4, b5, b6);
-				} else if (px != NULL) {
-					rw_print("maskstat %ux%u sid %u: readback refused: %s\n", w, h, sid,
-					         why);
-				}
-				free(px);
-			}
-		}
-	}
-		/*
-		 * (hakios, metal 200) The module rims are 9-slice pieces: the drawlog showed 6x79
-		 * and 6x6 tiles around a module and the dash period matches 6 px. Two switches:
-		 * RWA_TEXSIZES names every small sampled texture once, with its pipeline, so
-		 * the census does not depend on catching a capture window; RWA_HIDE9 skips
-		 * every draw that samples one of those pieces and prints a count -- a rim that
-		 * disappears is then answered by arithmetic, not by a lucky capture.
-		 */
-		if (RWA_ENV("RWA_TEXSIZES") || RWA_ENV("RWA_HIDE9")) {
-			{
-				static unsigned armed;
-
-				if (!armed) {
-					armed = 1;
-					rw_print("hide9: texsizes %s, hide9 %s, %u textures\n",
-					         RWA_ENV("RWA_TEXSIZES") ? "set" : "unset",
-					         RWA_ENV("RWA_HIDE9") ? "set" : "unset",
-					         work->textureCount);
-				}
-			}
-			unsigned nine = 0;
-
-			for (unsigned t = 0; t < work->textureCount && t < 8; t++) {
-				id tex = work->textures[t];
-				unsigned tw, th;
-
-				if (tex == nil || ![tex isKindOfClass:[HakiosMetalTexture class]])
-					continue;
-				tw = (unsigned)[tex width];
-				th = (unsigned)[tex height];
-				if (tw == 0 || th == 0 || tw > 1024 || th > 1024)
-					continue;
-				if (tw == 6 && th == 79)
-					nine = 1;
-				else if (tw == 6 && th == 6)
-					nine = 2;
-				if (RWA_ENV("RWA_TEXSIZES")) {
-					static unsigned long seen;
-					unsigned tw0 = 0, th0 = 0;
-
-					/* (hakios, metal 201) the target as well: a rim that comes from a mask
-					 * is interesting mostly because of the size it is stretched over. */
-					if (work->colorCount > 0 &&
-					    [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
-						tw0 = (unsigned)[work->color[0] width];
-						th0 = (unsigned)[work->color[0] height];
-					}
-					static unsigned short pairs[40][2];
-					static unsigned npairs;
-					unsigned k;
-
-					for (k = 0; k < npairs && k < 40; k++)
-						if (pairs[k][0] == tw && pairs[k][1] == th)
-							break;
-					if (k == npairs && npairs < 40) {
-						pairs[npairs][0] = (unsigned short)tw;
-						pairs[npairs][1] = (unsigned short)th;
-						npairs++;
-						rw_print("texsize %ux%u first in <%s> target %ux%u\n", tw, th,
-						         [work->render labelString], tw0, th0);
-					}
-					seen++;
-				}
-				if (nine)
-					break;
-			}
-			if (RWA_ENV("RWA_HIDE9") && nine) {
-				static unsigned long hid9;
-
-				hid9++;
-				if (hid9 <= 8)
-					rw_print("hid9 %lu: %s in <%s>\n", hid9,
-				         nine == 1 ? "6x79" : "6x6",
-				         [work->render labelString]);
-				return YES;
-			}
-		}
-		/*
-		 * (hakios, metal 207) Tn19A2Xhf: the pixel probe saw it write 0 0 0 over the
-		 * module's content, and the black blocks around the widgets came back with the
-		 * probe, so this pass is the first suspect for both the black corners and the
-		 * striped rim. Skipping it costs a shadow and answers both.
-		 */
-		if (RWA_ENV("RWA_HIDESHADOW")) {
-			const char *slbl = [work->render labelString];
-
-			if (slbl != NULL && strstr(slbl, "Tn19A2Xhf") != NULL) {
-				static unsigned long hidsh;
-
-				hidsh++;
-				if (hidsh <= 8)
-					rw_print("hidsh %lu: <%s>\n", hidsh, slbl);
-				return YES;
-			}
-		}
-		/*
-		 * (hakios, metal 209) Observation only: no draw is skipped, no state is written,
-		 * nothing is read back (metal 205 showed that a readback between draws breaks the
-		 * tile state). Each draw's label, target size and scissor are printed, with a '*'
-		 * when the scissor covers (400,378) -- the strip that measure came from. The
-		 * question this answers is which draws can even touch that pixel.
-		 */
-		if (RWA_ENV("RWA_DRAWBOX")) {
-			static unsigned long boxseq;
-			unsigned btw = 0, bth = 0;
-			const char *blbl = [work->render labelString];
-			int covers = 0;
-
-			boxseq++;
-			if (work->colorCount > 0 &&
-			    [work->color[0] isKindOfClass:[HakiosMetalTexture class]]) {
-				btw = (unsigned)[work->color[0] width];
-				bth = (unsigned)[work->color[0] height];
-			}
-			if (!work->hasScissor)
-				covers = 1;
-			else if (400 >= work->scissor[0] &&
-			         400 < work->scissor[0] + work->scissor[2] &&
-			         378 >= work->scissor[1] &&
-			         378 < work->scissor[1] + work->scissor[3])
-				covers = 1;
-			if (boxseq <= 500)
-				rw_print("draw %lu%s: <%s> target %ux%u scissor %d,%d,%d,%d verts %u\n",
-				         boxseq, covers ? " *" : "",
-				         blbl != NULL ? blbl : "(none)", btw, bth,
-				         work->scissor[0], work->scissor[1],
-				         work->scissor[2], work->scissor[3], work->vertexCount);
-		}
-		/*
-		 * (hakios, metal 213) Tatc: the attachment-copy quad that opens each module's run
-		 * of draws. An empty scissor keeps the draw in the stream (metal 207 showed that
-		 * dropping one deadlocks the window server) and only stops it writing pixels, so
-		 * "the strip is gone" is a real answer and not a crash.
-		 */
-		/*
-		 * (hakios, metal 214) Tcim: the module's content drawn through its clip mask.
-		 * Same treatment as Tatc -- an empty scissor, so the draw still runs -- because
-		 * the strip follows the rounded outline and a clip mask is the one thing in the
-		 * run of draws that knows that outline.
-		 */
-		/*
-		 * (hakios, metal 215) Tlub: the luma-boost pass, which samples CoreAnimation's
-		 * 128 x 1 curve table and covers the whole module. The strip is a brightness
-		 * difference of exactly the kind that table exists to make, so it is the next
-		 * draw to take out of the picture -- again by scissor, so it still runs.
-		 */
-		/*
-		 * (hakios, metal 216) The A2S1 pair: "attachment 2, surface 1". Tatc's A2S1 quad
-		 * was already taken out in metal 213 with no change, so these two are what is
-		 * left of that run of draws. Empty scissor again: the draws still execute.
-		 */
-		/*
-		 * (hakios, metal 217) Tn19: the pass the pixel probe saw write 0 0 0. metal 207
-		 * skipped it outright and the window server never came up, so this time it stays
-		 * in the stream and only loses its pixels. If the strip goes with it, the black
-		 * blocks and the rim are the same pipeline seen from two sides.
-		 */
-		/*
-		 * (hakios, metal 218) Bvcm: the vibrancy material, the last draw the pixel probe
-		 * saw take the pixel over. metal 217 showed Tn19 owns the Dock's background and
-		 * its rim but not Control Center's, so Control Center's module background is a
-		 * different pass -- this one.
-		 */
-		/*
-		 * (hakios, metal 219) What the vibrancy material samples. metal 218 showed that
-		 * this one draw owns both a module's background and its rim, and that the rim is
-		 * the background seen through sub-pixel gaps between the 48 vertices' segments.
-		 * The 10 textures decide whether a stretched 9-slice mask is among them: a 6-wide
-		 * mask over a 207 px module is 34.5 px a texel, which is the 36 px period measured.
-		 */
-		if (RWA_ENV("RWA_VERTC")) {
-			const char *vclbl = [work->render labelString];
-
-			if (vclbl != NULL && strstr(vclbl, "Bvcm") != NULL) {
-				static unsigned vcold;
-
-				if (vcold < 12 && work->vertexBufferCount > 1 &&
-				    work->vertexBuffers[1] != nil) {
-					id vb = work->vertexBuffers[1];
-					const uint8_t *base = (const uint8_t *) [vb contents];
-					unsigned n = work->vertexCount < 64 ? work->vertexCount : 64;
-
-					vcold++;
-					if (base != NULL) {
-						char line[900];
-						int at = 0;
-
-						at += snprintf(line + at, sizeof(line) - at,
-						               "vertc %s: %u verts, stride 48:",
-						               vclbl, work->vertexCount);
-						for (unsigned i = 0; i < n && at < 820; i++) {
-							const _Float16 *h =
-							    (const _Float16 *) (base + (size_t) i * 48 + 32);
-
-							at += snprintf(line + at, sizeof(line) - at,
-							               " %u:%.3f/%.3f/%.3f/%.3f", i,
-							               (double) h[0], (double) h[1],
-							               (double) h[2], (double) h[3]);
-						}
-						snprintf(line + at, sizeof(line) - at, "\n");
-						rw_print("%s", line);
-					}
-				}
-			}
-		}
-		if (RWA_ENV("RWA_HIDEBVCM")) {
-			const char *vlbl = [work->render labelString];
-
-			if (vlbl != NULL && strstr(vlbl, "Bvcm") != NULL) {
-				static const int32_t nothingv[4] = { 0, 0, 0, 0 };
-				static unsigned long hbvcm;
-
-				hbvcm++;
-				if (hbvcm <= 8)
-					rw_print("hidebvcm %lu: <%s>\n", hbvcm, vlbl);
-				draw.scissor = nothingv;
-			}
-		}
-		/*
-		 * (hakios, metal 271) Only the textured vibrancy draw, by the one label that names it.
-		 * Its fragment (268's variant frag.TimgBvcmA2Xhf_Isup, 192 lines) is not a
-		 * passthrough at all: it builds a rounded-rectangle distance field from fabs(texcoord),
-		 * mixes two radii out of the uniform, saturates it and, above 0.8, makes the edge with
-		 * fwidth. metal 259 replaced every fragment with one colour and the rim went, metal 263
-		 * only forced alpha to one and the rim stayed -- so the rim is in this colour. This
-		 * hides this draw alone (an empty scissor, so the stream is unchanged) to say whether
-		 * the rim is its pixels at all.
-		 */
-		if (RWA_ENV("RWA_HIDETIMGBVCM")) {
-			const char *tlbl = [work->render labelString];
-
-			if (tlbl != NULL && strstr(tlbl, "TimgBvcm") != NULL) {
-				static const int32_t nothingt[4] = { 0, 0, 0, 0 };
-				static unsigned htimg;
-
-				htimg++;
-				if (htimg <= 8)
-					rw_print("hidetimgbvcm %u: <%s>\n", htimg, tlbl);
-				draw.scissor = nothingt;
-			}
-		}
-		if (RWA_ENV("RWA_HIDETN19")) {
-			const char *nlbl = [work->render labelString];
-
-			if (nlbl != NULL && strstr(nlbl, "Tn19") != NULL) {
-				static const int32_t nothingn[4] = { 0, 0, 0, 0 };
-				static unsigned long htn19;
-
-				htn19++;
-				if (htn19 <= 8)
-					rw_print("hidetn19 %lu: <%s>\n", htn19, nlbl);
-				draw.scissor = nothingn;
-			}
-		}
-		if (RWA_ENV("RWA_HIDEA2S1")) {
-			const char *albl = [work->render labelString];
-
-			if (albl != NULL && strstr(albl, "A2S1") != NULL) {
-				static const int32_t nothinga[4] = { 0, 0, 0, 0 };
-				static unsigned long ha2s1;
-
-				ha2s1++;
-				if (ha2s1 <= 8)
-					rw_print("hidea2s1 %lu: <%s>\n", ha2s1, albl);
-				draw.scissor = nothinga;
-			}
-		}
-		if (RWA_ENV("RWA_HIDETLUB")) {
-			const char *llbl = [work->render labelString];
-
-			if (llbl != NULL && strstr(llbl, "Tlub") != NULL) {
-				static const int32_t nothingl[4] = { 0, 0, 0, 0 };
-				static unsigned long htlub;
-
-				htlub++;
-				if (htlub <= 8)
-					rw_print("hidetlub %lu: <%s>\n", htlub, llbl);
-				draw.scissor = nothingl;
-			}
-		}
-		if (RWA_ENV("RWA_HIDETCIM")) {
-			const char *clbl = [work->render labelString];
-
-			if (clbl != NULL && strstr(clbl, "Tcim") != NULL) {
-				static const int32_t nothingc[4] = { 0, 0, 0, 0 };
-				static unsigned long htcim;
-
-				htcim++;
-				if (htcim <= 8)
-					rw_print("hidetcim %lu: <%s>\n", htcim, clbl);
-				draw.scissor = nothingc;
-			}
-		}
-		if (RWA_ENV("RWA_HIDETATC")) {
-			const char *tlbl = [work->render labelString];
-
-			if (tlbl != NULL && strstr(tlbl, "Tatc") != NULL) {
-				static const int32_t nothing[4] = { 0, 0, 0, 0 };
-				static unsigned long htc;
-
-				htc++;
-				if (htc <= 8)
-					rw_print("hidetatc %lu: <%s>\n", htc, tlbl);
-				draw.scissor = nothing;
-			}
-		}
-		dp_call0 = perf_now_ns();
 		dread = mesa.render_draw([work->render render], &draw, why, size);
-		dp_call1 = perf_now_ns();
-		rw_trace("runDraw: render_draw returned %d", dread);
-		/* (hakios, metal 179) the pixel the modules' rim runs through, after every draw */
-		if (dread == 0 && RWA_ENV("RWA_PIXPROBE") && work->colorCount > 0 &&
-		    [work->color[0] isKindOfClass:[HakiosMetalTexture class]] &&
-		    [work->color[0] width] >= 1000 && mesa.texture_read != NULL) {
-			/* (hakios, metal 181) TWO PIXELS, the dash at (225,385) and the solid
-			 * hairline at (225,393): one readback each, named by index. */
-			static const int probe_at[2][2] = { { 225, 385 }, { 225, 394 } };
-			unsigned char px[4] = { 0 };
-			char pwhy[96] = { 0 };
-
-			for (unsigned k = 0; k < 2; k++) {
-				unsigned org[3] = { (unsigned) probe_at[k][0], (unsigned) probe_at[k][1], 0 };
-				unsigned sz[3] = { 1, 1, 1 };
-
-				if (mesa.texture_read([(HakiosMetalTexture *) work->color[0] mesaTexture],
-						      0, 0, org, sz, px, 0, pwhy,
-						      sizeof(pwhy)) != 0)
-					continue;
-				{
-					static unsigned char last[2][4];
-					static int have[2];
-
-					if (!have[k] || px[0] != last[k][0] || px[1] != last[k][1] ||
-					    px[2] != last[k][2]) {
-						have[k] = 1;
-						last[k][0] = px[0];
-						last[k][1] = px[1];
-						last[k][2] = px[2];
-						last[k][3] = px[3];
-						rw_print("pixprobe[%u] at (%d,%d): %u %u %u by %s\n",
-							 k, probe_at[k][0], probe_at[k][1], px[0],
-							 px[1], px[2],
-							 [work->render labelString] != NULL
-							    ? [work->render labelString] : "-");
-					}
-				}
-			}
-		}
 		if (dread != 0) {
 			const char *plbl = [work->render labelString];
 			const char *fnam = [work->render fragmentName];
@@ -10414,16 +8485,6 @@ done:
 			return NO;
 		}
 	}
-	if (perf_enabled() && dp_call1 != 0) {
-		uint64_t dp_t1 = perf_now_ns();
-
-		pthread_mutex_lock(&perf_lock);
-		perf.draw_prep_ns += dp_call0 - dp_t0;
-		perf.draw_post_ns += dp_t1 - dp_call1;
-		perf.draw_prof_draws++;
-		pthread_mutex_unlock(&perf_lock);
-	}
-	rw_trace("runDraw: done");
 	return YES;
 }
 
@@ -10989,31 +9050,6 @@ done:
 			_clearColor[1] = (float)c.green;
 			_clearColor[2] = (float)c.blue;
 			_clearColor[3] = (float)c.alpha;
-			/*
-			 * (hakios, metal 199) the pixel probe saw "PBGRAXm_A2Xhf -> 255 255 255"
-			 * and skipping that pipeline changed nothing (metal 197/198 proved the
-			 * label matched and the draw really was skipped). So the white can be this
-			 * clear, spent by whichever draw comes first. Print the colour CA asks for
-			 * together with the target it is asked on, then paint it magenta: a rim
-			 * that turns magenta is the clear showing through, not a 9-slice.
-			 */
-			if (RWA_ENV("RWA_CLEARPROBE")) {
-				static unsigned clear_said;
-				id ctex = [attachment texture];
-				unsigned cw = ctex == nil ? 0 : (unsigned)[ctex width];
-				unsigned ch = ctex == nil ? 0 : (unsigned)[ctex height];
-
-				if (clear_said < 24) {
-					clear_said++;
-					rw_print("clear %ux%u: %.3f %.3f %.3f %.3f\n", cw, ch,
-					         (double)c.red, (double)c.green,
-					         (double)c.blue, (double)c.alpha);
-				}
-				_clearColor[0] = 1.0f;
-				_clearColor[1] = 0.0f;
-				_clearColor[2] = 1.0f;
-				_clearColor[3] = 1.0f;
-			}
 			_clears = YES;
 		}
 	}
@@ -11241,8 +9277,6 @@ done:
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
-	struct perf_scope gl_p_scope __attribute__((cleanup(perf_scope_done), unused)) =
-		{ PERF_RES_ENCODE, perf_now_ns(), 0 };
 	HakiosMetalWork *work = [[HakiosMetalWork alloc] init];
 
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
@@ -12844,13 +10878,11 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		if (mesa.texture_copy([dst mesaTexture], (unsigned) dstLevel, (unsigned) dstSlice,
 		                      dof, [src mesaTexture], (unsigned) srcLevel,
 		                      (unsigned) srcSlice, so, sz, gwhy, sizeof(gwhy)) == 0) {
-			perf_record_blit_copy(1, (uint64_t) w * h * bpp * d);
 			[dst hakiosMarkSurfaceDirty];
 			return;
 		}
 		RW_ONCE("blit %s: the GPU copy refused (%s); falling back to the processor\n",
 		    what, gwhy);
-		perf_record_blit_refuse(gwhy);
 	}
 	tmp = malloc((size_t) w * h * bpp);
 	if (tmp == NULL) {
@@ -12878,7 +10910,6 @@ rwa_blit_texture_copy(HakiosMetalTexture *src, NSUInteger srcSlice, NSUInteger s
 		}
 	}
 	free(tmp);
-	perf_record_blit_copy(0, (uint64_t) w * h * bpp * d);
 	[dst hakiosMarkSurfaceDirty];
 }
 

@@ -100,327 +100,6 @@
  */
 #define RWA_MAX_TEXTURES 16
 
-/*
- * (hakios, metal 135) RWA_TRACE: a numbered line at every step of a pipeline's creation and of
- * a draw, kept in a ring in this process and written out when the process takes a SIGSEGV.
- * It exists because backboardd's crash is a crash loop that leaves no report on this port
- * (there is no crash reporter writing anywhere the console can reach), and the console's own
- * ring drops NEW bytes when the host falls behind -- so printing every step to a 115200-baud
- * console would lose exactly the lines before the crash. The ring here holds the last 256
- * steps, and the handler writes them with write(2) (the only async-signal-safe way out) and
- * then re-raises, so the process still dies as it did and launchd still sees a SIGSEGV.
- *
- * Off unless the boot line says mtl_trace: the plug-in sets RWA_TRACE from that argument.
- * RWA_TRACE_CONSOLE also prints each line as it happens, for a crash that is not a signal.
- */
-#define RWA_TRACE_RING 1024
-#define RWA_TRACE_LINE 192
-
-static int rwa_trace_on = -1;
-static int rwa_trace_console;
-static unsigned long rwa_trace_n;
-static char rwa_trace_ring[RWA_TRACE_RING][RWA_TRACE_LINE];
-static unsigned rwa_trace_head;
-static struct sigaction rwa_trace_old_segv;
-static bool rwa_trace_handler_installed;
-
-/* (hakios, metal 138) panfrost's submit path reports into the ring through this pointer (pan_job.c,
- * pan_fence.c). Defined HERE and not in panfrost, so this file has no undefined reference when the
- * driver is linked into libOSMesa (which has no air library) or when the panfrost tree is re-extracted. */
-void (*pan_trace_fn)(const char *fmt, ...);
-
-/* (gl1195) diagnostic: name the image and offset behind a faulting PC/LR/frame. */
-#if defined(__APPLE__)
-#define RWA_SIG_IMAGES 256
-struct rwa_sig_image {
-   uintptr_t start, end;
-   int64_t slide;
-   const char *name;
-};
-static struct rwa_sig_image rwa_sig_images[RWA_SIG_IMAGES];
-static int rwa_sig_image_count;
-static int64_t rwa_sig_primary_slide;
-
-static void
-rwa_sig_images_init(void)
-{
-   uint32_t n = _dyld_image_count();
-
-   rwa_sig_primary_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
-   for (uint32_t i = 0; i < n && rwa_sig_image_count < RWA_SIG_IMAGES; i++) {
-      const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
-      const struct load_command *lc;
-      uint64_t lo = ~0ull, hi = 0;
-
-      if (h == NULL || h->magic != MH_MAGIC_64 || h->cputype != CPU_TYPE_ARM64)
-         continue;
-      lc = (const struct load_command *)(h + 1);
-      for (uint32_t c = 0; c < h->ncmds; c++) {
-         if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *s = (const struct segment_command_64 *)lc;
-
-            if (s->vmaddr < lo)
-               lo = s->vmaddr;
-            if (s->vmaddr + s->vmsize > hi)
-               hi = s->vmaddr + s->vmsize;
-         }
-         lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
-      }
-      if (hi <= lo)
-         continue;
-      rwa_sig_images[rwa_sig_image_count].start = (uintptr_t)h;
-      rwa_sig_images[rwa_sig_image_count].end = (uintptr_t)h + (hi - lo);
-      rwa_sig_images[rwa_sig_image_count].slide = (int64_t)_dyld_get_image_vmaddr_slide(i);
-      rwa_sig_images[rwa_sig_image_count].name = _dyld_get_image_name(i);
-      rwa_sig_image_count++;
-   }
-}
-
-static const struct rwa_sig_image *
-rwa_sig_image_of(uintptr_t addr)
-{
-   for (int i = 0; i < rwa_sig_image_count; i++)
-      if (addr >= rwa_sig_images[i].start && addr < rwa_sig_images[i].end)
-         return &rwa_sig_images[i];
-   return NULL;
-}
-#endif
-
-static void
-rwa_sig_puts(char *b, size_t *n, size_t cap, const char *s)
-{
-   while (*s && *n + 1 < cap)
-      b[(*n)++] = *s++;
-}
-
-static void
-rwa_sig_hex(char *b, size_t *n, size_t cap, uint64_t v)
-{
-   static const char d[] = "0123456789abcdef";
-   char t[16];
-   int k = 0;
-
-   rwa_sig_puts(b, n, cap, "0x");
-   if (v == 0) {
-      rwa_sig_puts(b, n, cap, "0");
-      return;
-   }
-   while (v != 0 && k < 16) {
-      t[k++] = d[v & 15];
-      v >>= 4;
-   }
-   while (k > 0 && *n + 1 < cap)
-      b[(*n)++] = t[--k];
-}
-
-static void
-rwa_sig_addr(char *b, size_t *n, size_t cap, const char *label, uintptr_t a)
-{
-   rwa_sig_puts(b, n, cap, label);
-   rwa_sig_hex(b, n, cap, (uint64_t)a);
-#if defined(__APPLE__)
-   {
-      const struct rwa_sig_image *im = rwa_sig_image_of(a);
-
-      if (im != NULL) {
-         rwa_sig_puts(b, n, cap, "=");
-         rwa_sig_hex(b, n, cap, (uint64_t)(a - im->start));
-         rwa_sig_puts(b, n, cap, "@");
-         rwa_sig_puts(b, n, cap, im->name != NULL ? im->name : "?");
-      }
-   }
-#endif
-}
-
-static void
-rwa_sig_write(const char *b, size_t n)
-{
-   if (n > 0)
-      (void)write(2, b, n);
-}
-
-static void
-rwa_trace_signal(int sig, siginfo_t *info, void *context)
-{
-   unsigned count = rwa_trace_head < RWA_TRACE_RING ? rwa_trace_head : RWA_TRACE_RING;
-   unsigned first = rwa_trace_head - count;
-
-   for (unsigned i = first; i < rwa_trace_head; i++) {
-      const char *line = rwa_trace_ring[i % RWA_TRACE_RING];
-      size_t len = strnlen(line, RWA_TRACE_LINE);
-
-      if (len > 0)
-         (void) write(2, line, len);
-   }
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-   {
-      ucontext_t *uc = context;
-      uintptr_t pc = 0, lr = 0, fp = 0, sp = 0;
-      char line[512];
-      size_t n = 0;
-
-      if (uc != NULL && uc->uc_mcontext != NULL) {
-         pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
-         lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
-         fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
-         sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
-      }
-      rwa_sig_puts(line, &n, sizeof(line), "SIGNAL ");
-      rwa_sig_puts(line, &n, sizeof(line), sig == SIGSEGV ? "SIGSEGV" :
-                   sig == SIGBUS ? "SIGBUS" : "sig");
-      rwa_sig_puts(line, &n, sizeof(line), " fault=");
-      rwa_sig_hex(line, &n, sizeof(line), info != NULL ? (uintptr_t)info->si_addr : 0);
-      rwa_sig_addr(line, &n, sizeof(line), " pc", pc);
-      rwa_sig_addr(line, &n, sizeof(line), " lr", lr);
-      rwa_sig_puts(line, &n, sizeof(line), " fp=");
-      rwa_sig_hex(line, &n, sizeof(line), fp);
-      rwa_sig_puts(line, &n, sizeof(line), " sp=");
-      rwa_sig_hex(line, &n, sizeof(line), sp);
-      rwa_sig_puts(line, &n, sizeof(line), " slide=");
-      rwa_sig_hex(line, &n, sizeof(line), (uint64_t)rwa_sig_primary_slide);
-      rwa_sig_puts(line, &n, sizeof(line), "\n");
-      rwa_sig_write(line, n);
-
-      for (unsigned i = 0; i < 12 && fp >= sp && fp >= 0x1000 && (fp & 7) == 0; i++) {
-         uintptr_t next = ((const uintptr_t *)fp)[0];
-         uintptr_t ret = ((const uintptr_t *)fp)[1];
-
-         if (ret == 0)
-            break;
-         n = 0;
-         rwa_sig_puts(line, &n, sizeof(line), "SIGNAL frame ");
-         rwa_sig_hex(line, &n, sizeof(line), i);
-         rwa_sig_addr(line, &n, sizeof(line), " ret", ret);
-         rwa_sig_puts(line, &n, sizeof(line), " fp=");
-         rwa_sig_hex(line, &n, sizeof(line), fp);
-         rwa_sig_puts(line, &n, sizeof(line), "\n");
-         rwa_sig_write(line, n);
-         fp = next > fp ? next : 0;
-      }
-   }
-#else
-   (void) info;
-   (void) context;
-#endif
-   (void) write(2, "TRACE: segv, re-raising\n", 24);
-   /* the process still dies of the fault it took: put the old disposition back and take it again */
-   sigaction(sig, &rwa_trace_old_segv, NULL);
-   raise(sig);
-}
-
-static void
-rwa_trace_install(void)
-{   static char altstack[64 * 1024];
-   struct sigaction sa = { 0 };
-   stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) };
-
-   if (rwa_trace_handler_installed)
-      return;
-   rwa_trace_handler_installed = true;
-   (void) sigaltstack(&ss, NULL);
-   sa.sa_sigaction = rwa_trace_signal;
-   sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-   sigemptyset(&sa.sa_mask);
-   sigaction(SIGSEGV, &sa, &rwa_trace_old_segv);
-}
-
-/*
- * (hakios, metal 137) RWA_PROBE: the bring-up readbacks (a whole display surface, once or twice a
- * second) are off unless the boot line asks for them. They cost 10-20 MB of GPU-to-CPU copy and a
- * pass over every pixel of it, and they run inside a draw's own call -- so they are both the
- * stutter and, on an imported IOSurface, a crash candidate.
- */
-static bool
-rwa_probe_on(void)
-{
-   static int on = -1;
-
-   if (on < 0)
-      on = RWA_ENV("RWA_PROBE");
-   return on;
-}
-
-/*
- * (hakios, metal 136) Unconditional for the capture. The plug-in's mtl_trace never reached this
- * library: no log of this session has an RWA_TIME line either, so the userland boot line was not
- * being read in these processes and every mtl_* switch was falling back to its default. That is a
- * separate bug; this build does not wait for it. The constructor installs the handler when the
- * library is loaded, before any Metal object exists.
- */
-/* (hakios, metal 138) panfrost's submit path reports into this ring through a pointer it declares
- * (pan_job.c's pan_trace_fn); set here because the air library is the one that owns the ring. */
-extern void (*pan_trace_fn)(const char *fmt, ...);
-void rwa_trace_mark(const char *fmt, ...);
-
-__attribute__((constructor))
-static void
-rwa_trace_init(void)
-{
-   /* (hakios, metal 342) THE TRACE RING IS NOT FREE. It was left unconditional for a crash
-    * capture, and every draw writes eight to twelve lines into it: three snprintf passes
-    * each, about a thousand draws a frame. The ring is kept, and paid for only when the
-    * boot line asks (mtl_trace sets RWA_TRACE): a capture that says nothing is a frame's
-    * worth of milliseconds spent saying it.
-    */
-   rwa_trace_on = RWA_ENV("RWA_TRACE");
-   rwa_trace_console = RWA_ENV("RWA_TRACE_CONSOLE");
-   pan_trace_fn = rwa_trace_mark;
-#if defined(__APPLE__)
-   rwa_sig_images_init();
-#endif
-   rwa_trace_install();
-}
-
-static void
-rwa_trace(const char *fmt, ...)
-{
-   va_list ap;
-   char buf[RWA_TRACE_LINE];
-   int n;
-
-   if (!rwa_trace_on)
-      return;
-   n = snprintf(buf, sizeof(buf), "TRACE %lu: ", rwa_trace_n++);
-   va_start(ap, fmt);
-   vsnprintf(buf + (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1),
-             sizeof(buf) - (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1), fmt, ap);
-   va_end(ap);
-   if (rwa_trace_console)
-      fprintf(stderr, "%s\n", buf);
-   {
-      unsigned slot = rwa_trace_head % RWA_TRACE_RING;
-
-      snprintf(rwa_trace_ring[slot], sizeof(rwa_trace_ring[slot]), "%s\n", buf);
-      rwa_trace_head++;
-   }
-}
-
-/*
- * (hakios, metal 137) The plug-in's steps into the same ring: the crash that followed a draw's return
- * with no library step after it is either in the plug-in's own code or in CoreAnimation, and one
- * counter for both sides is what tells those apart.
- */
-void
-rwa_trace_mark(const char *fmt, ...)
-{
-   va_list ap;
-   char buf[RWA_TRACE_LINE];
-   int n;
-
-   if (!rwa_trace_on)
-      return;
-   n = snprintf(buf, sizeof(buf), "PLUGIN %lu: ", rwa_trace_n++);
-   va_start(ap, fmt);
-   vsnprintf(buf + (n < (int) sizeof(buf) ? n : (int) sizeof(buf) - 1),
-             sizeof(buf) - (n < (int) sizeof(buf) ? n : sizeof(buf) - 1), fmt, ap);
-   va_end(ap);
-   {
-      unsigned slot = rwa_trace_head % RWA_TRACE_RING;
-
-      snprintf(rwa_trace_ring[slot], sizeof(rwa_trace_ring[slot]), "%s\n", buf);
-      rwa_trace_head++;
-   }
-}
 
 /*
  * (hakios, metal 139) ONE LOCK FOR THE CONTEXT. CoreAnimation commits one command buffer on its
@@ -1789,8 +1468,6 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       say(why, why_size, "a texture with no descriptor");
       return NULL;
    }
-   rwa_trace("texture: shape fmt %u %ux%u type %u usage %#x import %d", shape->pixel_format,
-             shape->width, shape->height, shape->type, shape->usage, import ? import->id : 0);
 
    const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
    if (!fmt) {
@@ -3296,28 +2973,13 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
    };
 
    *out = (struct pipe_sampler_state){
-      /*
-       * (hakios, metal 244) RWA_CLAMP takes every sampler to clamp-to-edge. The rim moves
-       * sideways as the page scrolls, which is what a texture coordinate slightly past
-       * [0,1] does under repeat: the opposite edge comes back in, one period at a time.
-       * Clamping turns that into the edge texel instead of a travelling pattern.
-       */
-      .wrap_s = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[0]],
-      .wrap_t = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[1]],
-      .wrap_r = RWA_ENV("RWA_CLAMP") ? PIPE_TEX_WRAP_CLAMP : wrap[st->address[2]],
-      /*
-       * (hakios, metal 211) RWA_NOFILTER takes every sampler to nearest. The rim is a
-       * 1 px line that comes out as dashes, and a line thinner than one texel is
-       * exactly what a linear filter turns into a periodic pattern when the sampling
-       * position drifts: nearest either keeps the line or drops it in whole texels,
-       * and never turns it into something that repeats every 36 px.
-       */
-      .min_img_filter = RWA_ENV("RWA_NOFILTER") ? PIPE_TEX_FILTER_NEAREST
-                        : (st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
-                                                              : PIPE_TEX_FILTER_NEAREST),
-      .mag_img_filter = RWA_ENV("RWA_NOFILTER") ? PIPE_TEX_FILTER_NEAREST
-                        : (st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
-                                                              : PIPE_TEX_FILTER_NEAREST),
+      .wrap_s = wrap[st->address[0]],
+      .wrap_t = wrap[st->address[1]],
+      .wrap_r = wrap[st->address[2]],
+      .min_img_filter = (st->min_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                            : PIPE_TEX_FILTER_NEAREST),
+      .mag_img_filter = (st->mag_filter == RWA_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                            : PIPE_TEX_FILTER_NEAREST),
       .min_mip_filter = mip[st->mip_filter],
       /* Metal decides at the SAMPLE CALL whether a comparison happens
        * (sample_compare) and not in the sampler, so this state is the one a plain
@@ -4526,11 +4188,9 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
-   rwa_trace("finish: flush (%s)", what);
    device->pipe->flush(device->pipe, &fence, 0);
    if (device->panfrost)
       hakios_drm_flush_submits();
-   rwa_trace("finish: flushed, fence %p", (void *) fence);
    if (!fence) {
       if (!required)
          return 0;
@@ -4542,7 +4202,6 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
 
    bool done = device->screen->fence_finish(device->screen, NULL, fence,
                                             RWA_FENCE_TIMEOUT_NS);
-   rwa_trace("finish: fence_finish done %d", (int) done);
    device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
       say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
@@ -5016,86 +4675,6 @@ struct rwa_bound {
  * shadow texture instruction reads, which is what decides, per slot, which of a
  * sampler's two state objects is bound.
  */
-/* (hakios, metal 190) the 1 x 1 half-float 0.5 that a dither table is replaced with */
-static struct rwa_texture *nodither_tex;
-
-static struct rwa_texture *
-nodither_texture(struct rwa_device *device)
-{
-   if (nodither_tex == NULL) {
-      struct rwa_texture_shape shape = {
-         .width = 1, .height = 1, .depth = 1, .pixel_format = 115,
-         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
-      char why[128] = { 0 };
-      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
-
-      if (t != NULL) {
-         const uint16_t half[4] = { 0x3800, 0x3800, 0x3800, 0x3800 };
-         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
-
-         if (rwa_texture_write(t, 0, 0, org, sz, half, 8, why, sizeof(why)) != 0) {
-            rwa_texture_destroy(t);
-            t = NULL;
-         }
-      }
-      nodither_tex = t;
-   }
-   return nodither_tex;
-}
-
-/* (hakios, metal 222) a 1 x 1 BGRA8 grey, for the material's 1127 x 2378 backdrop */
-static struct rwa_texture *flatbig_tex;
-
-static struct rwa_texture *
-flatbig_texture(struct rwa_device *device)
-{
-   if (flatbig_tex == NULL) {
-      struct rwa_texture_shape shape = {
-         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
-         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
-      char why[128] = { 0 };
-      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
-
-      if (t != NULL) {
-         const uint8_t px[4] = { 128, 128, 128, 255 };
-         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
-
-         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
-            rwa_texture_destroy(t);
-            t = NULL;
-         }
-      }
-      flatbig_tex = t;
-   }
-   return flatbig_tex;
-}
-
-/* (hakios, metal 221) a 1 x 1 BGRA8 grey, for the 32 x 32 table the material samples */
-static struct rwa_texture *flat32_tex;
-
-static struct rwa_texture *
-flat32_texture(struct rwa_device *device)
-{
-   if (flat32_tex == NULL) {
-      struct rwa_texture_shape shape = {
-         .width = 1, .height = 1, .depth = 1, .pixel_format = 80,
-         .usage = RWA_USAGE_SHADER_READ, .type = RWA_TYPE_2D };
-      char why[128] = { 0 };
-      struct rwa_texture *t = rwa_texture_create(device, &shape, why, sizeof(why));
-
-      if (t != NULL) {
-         const uint8_t px[4] = { 128, 128, 128, 128 };
-         unsigned org[3] = { 0, 0, 0 }, sz[3] = { 1, 1, 1 };
-
-         if (rwa_texture_write(t, 0, 0, org, sz, px, 4, why, sizeof(why)) != 0) {
-            rwa_texture_destroy(t);
-            t = NULL;
-         }
-      }
-      flat32_tex = t;
-   }
-   return flat32_tex;
-}
 
 static int
 bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
@@ -5324,30 +4903,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
              * runtime index; metal 337 refuses to shrink that case (ubo_dynamic). */
             want = MIN2(left, need != 0 ? need : (size_t) 16384);
 
-            if (RWA_ENV("RWA_TIME")) {
-               static size_t biggest;
-               static unsigned long uploads;
-               static time_t last;
-
-               if (want > biggest)
-                  biggest = want;
-               uploads++;
-               {
-                  time_t now = time(NULL);
-
-                  if (now != last) {
-                     if (last != 0)
-                        fprintf(stderr, "air ubo upload: %lu uploads, largest %zu bytes, align %u, "
-                                "offset %zu, left %zu, declared %zu, index %u window %u max %u\n",
-                                uploads, biggest, (unsigned) device->ubo_offset_align,
-                                (size_t) boffset, left, (size_t) r->size, the_index, the_window,
-                                the_shader_max);
-                     last = now;
-                     uploads = 0;
-                     biggest = 0;
-                  }
-               }
-            }
 
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
@@ -5375,38 +4930,6 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
 
       case AIR_RESOURCE_TEXTURE:
-         /* (hakios, metal 190) A DRILL: CoreAnimation's dither table as a constant.
-          *
-          * The rims are a white plate seen through a mask whose edge is smooth (metal
-          * 189's maskstat: ~16k pixels between 0 and 255), so the dashes are added while
-          * compositing; the only texture in that path able to add a 1 px pattern is CA's
-          * 256 x 1 noise table (MTLPixelFormatRGBA16Float, sampled by the pipeline whose
-          * label carries hfn). With mtl_nodither=1 such a texture is replaced by a 1 x 1
-          * half-float 0.5, the value a dither is centred on.
-          */
-         if (RWA_ENV("RWA_NODITHER") && t != NULL && t->shape.width == 256 &&
-             t->shape.height == 1 && t->shape.pixel_format == 115) {
-            struct rwa_texture *flat = nodither_texture(device);
-
-            if (flat != NULL)
-               t = flat;
-         }
-         if (RWA_ENV("RWA_FLATBIG") && t != NULL &&
-             t->shape.width == 1127 && t->shape.height == 2378 &&
-             t->shape.pixel_format == 80) {
-            struct rwa_texture *flat = flatbig_texture(device);
-
-            if (flat != NULL)
-               t = flat;
-         }
-         if (RWA_ENV("RWA_NODITHER32") && t != NULL &&
-             t->shape.width == 32 && t->shape.height == 32 &&
-             t->shape.pixel_format == 80) {
-            struct rwa_texture *flat = flat32_texture(device);
-
-            if (flat != NULL)
-               t = flat;
-         }
          /* The view is made once and kept with the texture: a device has one context,
           * so a view of this texture is a view for every pipeline that will sample it.
           */
@@ -5746,7 +5269,6 @@ rwa_submit(struct rwa_device *device, char *why, size_t why_size)
    if (device->pending_fence != NULL)
       device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    device->pending_fence = fence;
-   rwa_trace("submit: fence %p", (void *) fence);
    /* (gl1316) the next work must clean its buffers again, in a new epoch */
    rwa_sync_epoch_advance_locked(device);
    pthread_mutex_unlock(&device->lock);
@@ -5772,7 +5294,6 @@ rwa_fence_wait(struct rwa_device *device, char *why, size_t why_size)
    pthread_mutex_unlock(&device->lock);
    if (fence == NULL)
       return 0;
-   rwa_trace("fence_wait: fence %p", (void *) fence);
    done = device->screen->fence_finish(device->screen, NULL, fence,
                                        RWA_FENCE_TIMEOUT_NS);
    device->screen->fence_reference(device->screen, &fence, NULL);
@@ -5860,122 +5381,6 @@ quad_vertex_shader(const struct nir_shader_compiler_options *options, unsigned n
    return b.shader;
 }
 
-/* (hakios, metal drill) opaque magenta, for RWA_SOLID=1 */
-static nir_shader *
-solid_fragment_shader(const struct nir_shader_compiler_options *options, float r, float g, float b)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "solid");
-
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-   nir_store_var(&nb, out, nir_imm_vec4(&nb, r, g, b, 1.0f), 0xf);
-   nb.shader->num_outputs = 1;
-   return nb.shader;
-}
-
-/*
- * (hakios, metal 231) The first varying, as a colour. RWA_UVDEBUG replaces a fragment
- * stage with this and the panel shows u in red and v in green, so an interpolated
- * coordinate that is sheared (u depends on y) is visible as bands instead of guessed at
- * from a one-pixel rim.
- */
-/*
- * (hakios, metal 260) The same vertex colour with its alpha forced to one, RGB kept.
- * metal 259 replaced the vibrancy material's whole fragment with one colour: the rim
- * went and so did the rounded corners, so both live in what the vertex stage hands the
- * fragment. The corners can only be alpha (a mesh that fades at its border), and the
- * question this asks is whether the rim is the same alpha or the colour beside it: a rim
- * that survives now is in RGB and the corners are not.
- *
- * The only varying fixed_frag_lph_cph declares is its colour (`cph.ll`: one
- * air.fragment_input, generated(5colorDv4_Dh)), and the frontend hands out slots in the
- * order the inputs appear, so it is VARYING_SLOT_VAR0.
- */
-/*
- * (hakios, metal 280) fwidth of the first varying, as grey -- the diagnostic that says which
- * half of the rim is wrong.
- *
- * The vibrancy fragment's rim is saturate((1 - d) / fwidth(d) + 0.5) where d is built from
- * the interpolated texcoord. A constant fwidth removes the rim, but a constant cannot say
- * WHY: either ddx/ddy are wrong on this GPU (panfrost's quad derivatives), or d itself is
- * discontinuous across the 48-vertex mesh and the derivative is faithfully reporting that.
- * This draws fwidth(texcoord.x): a smooth field means the derivative is sound and the mesh
- * is the problem, bands or blocks along triangle seams mean the derivative is the defect.
- */
-static nir_shader *
-fwidth_debug_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "fwidthdebug");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "vtex");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   nir_def *c, *u, *d;
-
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   c = nir_load_var(&nb, in);
-   u = nir_channel(&nb, c, 0);
-   d = nir_fadd(&nb, nir_fabs(&nb, nir_ddx(&nb, u)),
-                nir_fabs(&nb, nir_ddy(&nb, u)));
-   nir_store_var(&nb, out, nir_vec4(&nb, d, d, d, nir_imm_float(&nb, 1.0f)), 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   return nb.shader;
-}
-
-static nir_shader *
-opaque_color_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "opaque");
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec4_type(), "vcolor");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   nir_def *c;
-
-   in->data.location = VARYING_SLOT_VAR0;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   c = nir_load_var(&nb, in);
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, c, 0), nir_channel(&nb, c, 1),
-                          nir_channel(&nb, c, 2), nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   return nb.shader;
-}
-
-static nir_shader *
-uv_fragment_shader(const struct nir_shader_compiler_options *options)
-{
-   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "uvdebug");
-
-   nir_variable *in = nir_variable_create(nb.shader, nir_var_shader_in, glsl_vec2_type(), "v6");
-   nir_variable *out = nir_variable_create(nb.shader, nir_var_shader_out, glsl_vec4_type(), "color0");
-   nir_def *uv;
-
-   in->data.location = VARYING_SLOT_VAR6;
-   in->data.interpolation = INTERP_MODE_SMOOTH;
-   out->data.location = FRAG_RESULT_DATA0;
-   out->data.driver_location = 0;
-
-   /* (hakios, metal 248) VAR6, which fixed_frag_lph_cpf uses as the sampling
-    * coordinate (%202 = %7 in its AIR). Red is its x, green its y: a shear in the
-    * interpolation shows as a diagonal band that moves when the page scrolls. */
-   uv = nir_load_var(&nb, in);
-
-   nir_store_var(&nb, out,
-                 nir_vec4(&nb, nir_channel(&nb, uv, 0), nir_channel(&nb, uv, 1),
-                          nir_imm_float(&nb, 0.0f), nir_imm_float(&nb, 1.0f)),
-                 0xf);
-   nb.shader->num_inputs = 1;
-   nb.shader->num_outputs = 1;
-   return nb.shader;
-}
 
 /* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
 static bool
@@ -6979,14 +6384,6 @@ build_vertex_state(const struct air_shader_info *vinfo,
           * an unrecoverable error, and backboardd exits ("Metal failed to build render pipeline",
           * OS_REASON_COREANIMATION) with the panel never painted.
           */
-         static bool said;
-         if (!said) {
-            said = true;
-            fprintf(stderr, "air vertex: %s attribute %u is %s, which wants %s, and %s delivers %s; the vertex "
-                    "shader converts the fetched integer to float\n", vname, a->index,
-                    a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
-                    attribute_type_name(a->base_type), f->name, attribute_type_name(f->delivers));
-         }
       }
       /* The polite question, asked of the screen rather than assumed: fd6_screen.cc
        * answers it from fd6_vertex_format() != FMT6_NONE, which is the same test
@@ -7184,7 +6581,6 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    nir_shader *clone = nir_shader_clone(NULL, nir);
    const char *stage_name = nir->info.name ? nir->info.name : "(unnamed)";
 
-   rwa_trace("stage %s: clone %p", stage_name, (void *) clone);
    if (!clone) {
       say(why, why_size, "out of memory compiling a shader stage");
       return NULL;
@@ -7203,19 +6599,14 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why
    if (clone->info.stage == MESA_SHADER_VERTEX && device->screen->caps.viewport_transform_lowered) {
       bool lowered = nir_lower_viewport_transform(clone);
 
-      if (rwa_trace_on) fprintf(stderr, "air viewport: lowered %d for %s\n", (int) lowered,
-              clone->info.name ? clone->info.name : "(unnamed)");
    }
-   rwa_trace("stage %s: finalize", stage_name);
    finalize_for_gallium(clone, device->screen, device->ubo_base);
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
-   rwa_trace("stage %s: driver create", stage_name);
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
                   ? pipe->create_vs_state(pipe, &templ)
                   : pipe->create_fs_state(pipe, &templ);
-   rwa_trace("stage %s: driver create done %p", stage_name, cso);
    if (!cso)
       say(why, why_size, "%s would not compile the %s stage",
           device->screen->get_name(device->screen),
@@ -7778,18 +7169,6 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       }
 
       rt->blend_enable = 1;
-      /*
-       * (hakios, metal 208) RWA_NOBLEND takes the blender out of every pipeline without
-       * dropping a single draw. The strip under a module's top edge is the background
-       * at about 66%, so the question is whether it is blended at all: an unblended
-       * run turns it into a solid colour or removes it, while "no change" means it is
-       * in the sampled texture and the blender is innocent. Nothing here can hang the
-       * window server the way skipping a pipeline did (metal 207).
-       */
-      if (RWA_ENV("RWA_NOBLEND")) {
-         rt->blend_enable = 0;
-         continue;
-      }
       *enabled_mask |= 1u << i;
 
       snprintf(what, sizeof(what), "colour attachment %u's rgbBlendOperation", i);
@@ -8151,29 +7530,10 @@ rwa_render_create_fc(struct rwa_device *device,
     * error between the stages cannot surface until the draw, because ir3 compiles and
     * links at draw time (ir3_cache_lookup), so the two belong to two different calls.
     */
-   /*
-    * (hakios, metal 259) "hakios-solid" is not a function in any module: asking for it
-    * says make this pipeline with one opaque constant colour instead of the fragment the
-    * application handed over. The plug-in asks for it on exactly one pipeline -- the
-    * vibrancy material metal 257 named -- because metal 258 replaced every CoreAnimation
-    * fragment and left nothing on screen to look at. The picture this one makes is the
-    * test: that material's own pixels become magenta while everything under and over it
-    * stays, so a rim that survives is not in the fragment's output.
-    */
    nir_shader *fs;
    const char *error = NULL;
 
-   if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-fwidth") == 0) {
-      fs = fwidth_debug_shader(device->nir_options);
-      memset(&render->finfo, 0, sizeof(render->finfo));
-      render->finfo.stage = MESA_SHADER_FRAGMENT;
-      render->finfo.entry_point = "hakios-fwidth";
-   } else if (fragment_entry != NULL && strcmp(fragment_entry, "hakios-solid") == 0) {
-      fs = solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
-      memset(&render->finfo, 0, sizeof(render->finfo));
-      render->finfo.stage = MESA_SHADER_FRAGMENT;
-      render->finfo.entry_point = "hakios-solid";
-   } else {
+   {
       fragment_entry = air_pick_entry(render->mem_ctx, fragment_bitcode, fragment_size,
                                        fragment_entry, false);
       struct air_constant_value *ffc;
@@ -8193,47 +7553,6 @@ rwa_render_create_fc(struct rwa_device *device,
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
       goto fail;
-   }
-   /*
-    * (hakios, metal 235) No entry-name test. metal 232 matched "fixed_frag" and nothing
-    * changed, and the name this CoreAnimation build hands over is not known to include
-    * it -- so the switch alone decides, and every fragment stage becomes the UV view.
-    */
-   if (render->finfo.entry_point != NULL && RWA_ENV("RWA_UVDEBUG")) {
-      fs = uv_fragment_shader(device->nir_options);
-      memset(&render->finfo, 0, sizeof(render->finfo));
-      render->finfo.stage = MESA_SHADER_FRAGMENT;
-      render->finfo.entry_point = "uvdebug";
-   }
-   if (render->finfo.entry_point != NULL && strstr(render->finfo.entry_point, "fixed_frag") != NULL &&
-       RWA_ENV("RWA_SOLID")) {
-      /* magenta: the vertex-colour passthrough (cph); green: the textured variant (cpf) */
-      bool textured = strstr(render->finfo.entry_point, "cpf") != NULL;
-      fprintf(stderr, "air solid: %s replaced by opaque %s (RWA_SOLID)\n", render->finfo.entry_point,
-              textured ? "green" : "magenta");
-      fs = textured ? solid_fragment_shader(device->nir_options, 0.0f, 1.0f, 0.0f)
-                    : solid_fragment_shader(device->nir_options, 1.0f, 0.0f, 1.0f);
-      memset(&render->finfo, 0, sizeof(render->finfo));
-      render->finfo.stage = MESA_SHADER_FRAGMENT;
-      render->finfo.entry_point = "solid";
-   }
-   /*
-    * (hakios, metal 262) What the fragment stage's varyings really are. metal 260 declared
-    * a vec4 at VARYING_SLOT_VAR0 for fixed_frag_lph_cph and the screen showed texture
-    * coordinates, so either the colour is not at VAR0 or the half the module declares and
-    * the float this driver builds are not the same slot. This prints what the frontend
-    * made -- location, driver_location and width -- for every input, through stdout
-    * because stderr from this library has never reached the console.
-    */
-   if (RWA_ENV("RWA_SLOTLOG")) {
-      nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
-         printf("air slotlog: %s in %s loc %u driver %u bits %u\n",
-                render->finfo.entry_point ? render->finfo.entry_point : "(none)",
-                var->name ? var->name : "(noname)", var->data.location,
-                var->data.driver_location,
-                glsl_base_type_get_bit_size(var->type->base_type));
-      }
-      fflush(stdout);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -8402,12 +7721,9 @@ rwa_render_create_fc(struct rwa_device *device,
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
     */
-   rwa_trace("render create: fragment stage %s", render->finfo.entry_point ?
-             render->finfo.entry_point : "(generated)");
    render->fs_cso = make_stage_cso(device, fs, why, why_size);
    if (!render->fs_cso)
       goto fail;
-   rwa_trace("render create: vertex stage %s", vs ? (vs->info.name ? vs->info.name : "?") : "(none)");
    render->vs_cso = make_stage_cso(device, vs, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
@@ -8442,7 +7758,6 @@ rwa_render_create_fc(struct rwa_device *device,
                                &out.color_write_masks, why, why_size))
       goto fail;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
-   rwa_trace("render create: blend %p", render->blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
     * state before an application has set one. depth_enabled 0 is "no test", not
@@ -8453,7 +7768,6 @@ rwa_render_create_fc(struct rwa_device *device,
     */
    render->dsa = device->pipe->create_depth_stencil_alpha_state(device->pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 });
-   rwa_trace("render create: depth/stencil %p", render->dsa);
    /*
     * clip_halfz, because Metal's NDC z runs from 0 at the near plane to 1 at the far
     * one where Gallium's default is OpenGL's [-1, 1]. It is what decides what a window
@@ -8506,7 +7820,6 @@ rwa_render_create_fc(struct rwa_device *device,
           * replaces whatever a zeroed pipe_scissor_state would clamp the draws to. */
          .scissor = 1 };
    render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_base);
-   rwa_trace("render create: fixed state %p %p %p", render->blend, render->dsa, render->rast);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
       goto fail;
@@ -8550,7 +7863,6 @@ rwa_render_create_fc(struct rwa_device *device,
            &(struct pipe_vertex_element){
               .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
               .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
-   rwa_trace("render create: vertex elements %p (%u)", render->velem, render->vstate.count);
    render->vbuf = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
                                      PIPE_USAGE_DEFAULT, sizeof(rwa_quad_verts));
    if (!render->velem || !render->vbuf) {
@@ -8599,11 +7911,9 @@ rwa_render_create_fc(struct rwa_device *device,
 
    if (info)
       *info = out;
-   rwa_trace("render create: done %s/%s", fn, vn);
    return render;
 
 fail:
-   rwa_trace("render create: failed: %s", why ? why : "(no reason)");
    rwa_render_destroy(render);
    return NULL;
 }
@@ -8720,79 +8030,15 @@ attachment_shape_fits(const struct rwa_texture *t, const struct rwa_texture_view
    return true;
 }
 
-/* (hakios, metal 345) THE AIR TIMERS TOO. Four clock_gettime per draw, and the sums that
- * go with them, ran whether or not anything printed -- at a thousand draws a frame that is
- * thousands of calls a frame, measuring a draw that was never asked about. One getenv, and
- * the four calls happen only when RWA_TIME asked for them.
- */
-static bool
-air_time_on(void)
-{
-   static int on = -1;
-
-   if (on < 0)
-      on = RWA_ENV("RWA_TIME");
-   return on != 0;
-}
-
-/* (gl1305 diagnostic) rwa_render_draw segment counters, taken by the plug-in's perf line. */
-enum rwa_dp_seg {
-   RP_LOCK = 0, RP_VALID, RP_FB, RP_STATE, RP_BIND, RP_CLEAR, RP_VBO, RP_TAIL, RP_N
-};
-static uint64_t rwa_dp_ns[RP_N];
-static uint32_t rwa_dp_n;
-
-static inline bool
-rwa_draw_prof_on(void)
-{
-   static int on = -1;
-   if (on < 0) {
-      const char *v = getenv("RWA_DRAW_PROF");
-      on = (v && *v == '1') ? 1 : 0;
-   }
-   return on != 0;
-}
-
-static inline uint64_t
-rwa_dp_now(void)
-{
-   struct timespec ts;
-
-   clock_gettime(CLOCK_MONOTONIC, &ts);
-   return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
-}
-
-void
-rwa_draw_prof_take(uint64_t *out)
-{
-   for (unsigned i = 0; i < RP_N; i++) {
-      out[i] = rwa_dp_ns[i];
-      rwa_dp_ns[i] = 0;
-   }
-   out[RP_N] = rwa_dp_n;
-   rwa_dp_n = 0;
-}
-
 int
 rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                 char *why, size_t why_size)
 {
-   const bool dp_on = rwa_draw_prof_on();
-   uint64_t rp_prev = dp_on ? rwa_dp_now() : 0, rp_now;
    RWA_LOCK(render->device);
    struct rwa_device *device = render->device;
    struct pipe_context *pipe = device->pipe;
-   struct timespec t_begin, t_pre, t_vbo, t_end;
 
-   if (dp_on) {
-      rp_now = rwa_dp_now();
-      rwa_dp_ns[RP_LOCK] += rp_now - rp_prev;
-      rp_prev = rp_now;
-   }
-#define RP_MARK(seg) do { if (dp_on) { rp_now = rwa_dp_now(); rwa_dp_ns[(seg)] += rp_now - rp_prev; rp_prev = rp_now; } } while (0)
 
-   if (air_time_on())
-      clock_gettime(CLOCK_MONOTONIC, &t_begin);
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
 
@@ -8800,8 +8046,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
-   rwa_trace("draw begin: %s colours %u depth %d prim %u verts %u", fname, draw->color_count,
-             draw->depth ? 1 : 0, draw->primitive, draw->vertex_count);
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
     * state's, and a fragment shader writing a colour a different format would read back
@@ -9114,7 +8358,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                          draw->vertex_texture_views, vname, why, why_size) != 0)
          return -1;
    }
-   RP_MARK(RP_VALID);
 
    /* The framebuffer, from the caller's own textures. create_surface wants a context,
     * so it is a draw-time cost and not a pipeline one, and it is released again below
@@ -9153,70 +8396,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       fb.zsbuf = zsurf;
    }
-   /* (hakios, air drill) what the layer texture the composite samples actually holds, once a second: a
-    * coarse grid of texels read back through the same call Metal's -getBytes: uses, with the blend state
-    * of the pipeline that samples it. A transparent texture means the layer was never filled; content
-    * means the sample or the blend is what loses it. Read before the framebuffer is bound, so the
-    * readback cannot flush a batch this draw belongs to. */
-   if (rwa_trace_on && w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
-      static time_t last_probe;
-      static unsigned told_probe;
-      time_t now_probe = time(NULL);
-
-      if (now_probe != last_probe && told_probe < 12) {
-         const struct rwa_texture *pt = NULL;
-
-         for (unsigned t = 0; t < draw->fragment.texture_count && pt == NULL; t++) {
-            const struct rwa_texture *cand = draw->fragment.textures[t];
-
-            if (cand != NULL && cand->shape.width >= 64 && cand->shape.height >= 64 &&
-                cand->shape.pixel_format == 80)
-               pt = cand;
-         }
-         if (pt != NULL) {
-            unsigned tw = pt->shape.width, th = pt->shape.height;
-            double sum[4] = { 0, 0, 0, 0 };
-            unsigned n = 0, maxa = 0;
-            char rwhy[160] = { 0 };
-            const struct rwa_color_blend *cb = render->shape.color_blend_count > 0
-                                                  ? &render->shape.color_blend[0] : NULL;
-
-            last_probe = now_probe;
-            told_probe++;
-            for (unsigned gy = 0; gy < 8; gy++) {
-               for (unsigned gx = 0; gx < 8; gx++) {
-                  unsigned org[3] = { (gx * tw) / 8, (gy * th) / 8, 0 };
-                  unsigned size[3] = { 1, 1, 1 };
-                  uint8_t px[4] = { 0, 0, 0, 0 };
-
-                  if (rwa_texture_read((struct rwa_texture *) pt, 0, 0, org, size, px, 4,
-                                       rwhy, sizeof(rwhy)) != 0)
-                     break;
-                  sum[0] += px[0];
-                  sum[1] += px[1];
-                  sum[2] += px[2];
-                  sum[3] += px[3];
-                  if (px[3] > maxa)
-                     maxa = px[3];
-                  n++;
-               }
-            }
-            fprintf(stderr, "air texel: %ux%u fmt %u mips %u, %u texels: b %g g %g r %g a %g, "
-                    "max a %u%s%s\n", tw, th, pt->shape.pixel_format, pt->shape.mip_levels, n,
-                    n ? sum[0] / n : 0.0, n ? sum[1] / n : 0.0, n ? sum[2] / n : 0.0,
-                    n ? sum[3] / n : 0.0, maxa, rwhy[0] ? ", read refused: " : "",
-                    rwhy[0] ? rwhy : "");
-            if (cb != NULL) {
-               fprintf(stderr, "air blend: enabled %u, rgb %u %u op %u, alpha %u %u op %u, "
-                       "write mask %#x, %u attachments\n", cb->blending_enabled,
-                       cb->source_rgb_blend_factor, cb->destination_rgb_blend_factor,
-                       cb->rgb_blend_operation, cb->source_alpha_blend_factor,
-                       cb->destination_alpha_blend_factor, cb->alpha_blend_operation,
-                       cb->write_mask, render->shape.color_count);
-            }
-         }
-      }
-   }
    {
       bool same = device->bound.fb_valid && device->bound.width == w && device->bound.height == h &&
                   device->bound.colour_count == draw->color_count &&
@@ -9224,9 +8403,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                   memcmp(device->bound.colour, surf, sizeof(surf[0]) * draw->color_count) == 0;
 
       if (!same) {
-         rwa_trace("draw: set framebuffer %ux%u colours %u", w, h, draw->color_count);
          pipe->set_framebuffer_state(pipe, &fb);
-         rwa_trace("draw: framebuffer set");
          memcpy(device->bound.colour, surf, sizeof(surf[0]) * draw->color_count);
          device->bound.colour_count = draw->color_count;
          device->bound.depth = zsurf;
@@ -9235,7 +8412,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          device->bound.fb_valid = true;
       }
    }
-   RP_MARK(RP_FB);
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
     * above) the depth range [znear, zfar] is scale = zfar - znear, translate = znear --
@@ -9245,85 +8421,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    float znear = draw->depth_range ? draw->depth_range[0] : 0.0f;
    float zfar = draw->depth_range ? draw->depth_range[1] : 1.0f;
-   /* (hakios, air drill) a textured display draw's vertex inputs, once a second: every buffer argument
-    * with its first eight floats and each stream's first twelve words. What the fragment stage samples is
-    * `m.xy * texcoord + m.zw` from one of those arguments, so this says what the UV really is. */
-   if (rwa_trace_on && w >= 1000 && h >= 1000 && draw->fragment.textures != NULL) {
-      static time_t last_uv;
-      time_t now_uv = time(NULL);
-      bool has_texture = false;
-
-      for (unsigned t = 0; t < draw->fragment.texture_count; t++)
-         if (draw->fragment.textures[t] != NULL && draw->fragment.textures[t]->shape.width >= 64)
-            has_texture = true;
-      if (has_texture && now_uv != last_uv) {
-         last_uv = now_uv;
-         fprintf(stderr, "air uv: %u attributes, %u streams, %u vertex args, %u fragment args\n",
-                 vst->count, vst->stream_count, draw->vertex_buffer_table_count,
-                 draw->fragment_buffer_table_count);
-         for (unsigned e = 0; e < vst->count && e < 4; e++)
-            fprintf(stderr, "air uv: element %u buffer %u offset %u format %u stride %u\n", e,
-                    vst->element[e].vertex_buffer_index, vst->element[e].src_offset,
-                    vst->element[e].src_format, vst->element[e].src_stride);
-         for (unsigned b = 0; b < draw->vertex_buffer_table_count && b < 8; b++) {
-            const struct rwa_buffer_bind *bind = &draw->vertex_buffer_table[b];
-            const float *u;
-
-            if (bind->buffer == NULL)
-               continue;
-            u = (const float *) (rwa_buffer_map(bind->buffer) + bind->offset);
-            fprintf(stderr, "air uv: vertex arg %u offset %u: %g %g %g %g | %g %g %g %g\n", b,
-                    bind->offset, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
-         }
-         for (unsigned k = 0; k < vst->stream_count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
-            const float *f;
-
-            if (!(vst->stream_mask & (1u << k)) || draw->vertex_streams[k].buffer == NULL)
-               continue;
-            f = (const float *) (rwa_buffer_map(draw->vertex_streams[k].buffer) +
-                                 draw->vertex_streams[k].offset);
-            fprintf(stderr, "air uv: stream %u offset %u stride %u: %g %g %g %g | %g %g %g %g | "
-                    "%g %g %g %g\n", k, (unsigned) draw->vertex_streams[k].offset, vst->stride[k],
-                    f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
-         }
-         for (unsigned b = 0; b < draw->fragment_buffer_table_count && b < 8; b++) {
-            const struct rwa_buffer_bind *bind = &draw->fragment_buffer_table[b];
-            const float *u;
-
-            if (bind->buffer == NULL)
-               continue;
-            u = (const float *) (rwa_buffer_map(bind->buffer) + bind->offset);
-            fprintf(stderr, "air uv: fragment arg %u offset %u: %g %g %g %g\n", b, bind->offset,
-                    u[0], u[1], u[2], u[3]);
-         }
-      }
-   }
-   /* (hakios, air drill) the vertex formats and the first vertex's raw words, once a second: the rest frame and
-    * the animating frame are compared by reading this beside the quad box. */
-   if (rwa_trace_on && w >= 1000 && h >= 1000 && vst->count > 0 && draw->vertex_streams != NULL) {
-      static time_t last_elem;
-      time_t now_elem = time(NULL);
-
-      if (now_elem != last_elem) {
-         last_elem = now_elem;
-         fprintf(stderr, "air elem:");
-         for (unsigned e = 0; e < vst->count && e < 4; e++)
-            fprintf(stderr, " %u %s off %u stride %u", e,
-                    util_format_short_name(vst->element[e].src_format),
-                    vst->element[e].src_offset, vst->element[e].src_stride);
-         for (unsigned k = 0; k < vst->stream_count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
-            const float *f;
-
-            if (!(vst->stream_mask & (1u << k)) || draw->vertex_streams[k].buffer == NULL)
-               continue;
-            f = (const float *) (rwa_buffer_map(draw->vertex_streams[k].buffer) +
-                                 draw->vertex_streams[k].offset);
-            fprintf(stderr, " | stream %u: %g %g %g %g %g %g", k, f[0], f[1], f[2], f[3], f[4], f[5]);
-            break;
-         }
-         fprintf(stderr, "\n");
-      }
-   }
    {
       struct pipe_viewport_state vp = {
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
@@ -9338,17 +8435,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * it is landed against -- it must turn from (100+x, 200+y, ...) into
        * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
        */
-      /*
-       * (hakios, metal 224) RWA_SHIFT moves every draw half a pixel. The rim is drawn by
-       * sixteen independent triangles (prim 3, 48 vertices) whose shared edges are only
-       * equal in the vertices CoreAnimation sent; if the dashes come from those edges
-       * landing between samples, a half-pixel phase moves them, and if they do not move
-       * at all the gap is in the texture the triangles sample.
-       */
       .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
-      .translate = { w / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
-                     h / 2.0f + (RWA_ENV("RWA_SHIFT") ? 0.5f : 0.0f),
-                     znear } };
+      .translate = { w / 2.0f, h / 2.0f, znear } };
       /* (gl1118) only hand the state back when it actually changed: Panfrost's viewport setter
        * always marks PAN_DIRTY_VIEWPORT, which makes every draw re-emit its const-buffer block. */
       if (!device->bound.viewport_valid ||
@@ -9575,160 +8663,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->bound.vb_count = nvb;
       device->bound.vb_valid = true;
    }
-   rwa_trace("draw: vertex buffers bound (%u)", nvb);
-   RP_MARK(RP_STATE);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    int rc = -1;
-   rwa_trace("draw: fragment stage bind %s", fname);
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
                   render->frag_compare_sampler,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, why, why_size) != 0)
       goto unbind;
-   rwa_trace("draw: fragment stage bound");
-   /* (hakios, air drill) the quads of display-sized draws: the bounding box of their first position vertices */
-   if (rwa_trace_on && !render->generated_vertex && vst->count > 0 && w >= 1000 && draw->vertex_streams != NULL) {
-      static unsigned told_q;
-      static time_t last_q;
-      time_t now_q = time(NULL);
-
-      if (now_q != last_q) {
-         last_q = now_q;
-         told_q = 0;
-      }
-      if (told_q < 60) {
-         const struct pipe_vertex_element *e0 = &vst->element[0];
-         unsigned bi = e0->vertex_buffer_index;
-
-         if (bi < RWA_MAX_VERTEX_BUFFERS && (vst->stream_mask & (1u << bi)) &&
-             draw->vertex_streams[bi].buffer != NULL && e0->src_stride != 0) {
-            const uint8_t *base = rwa_buffer_map(draw->vertex_streams[bi].buffer) +
-                                  draw->vertex_streams[bi].offset + e0->src_offset +
-                                  (size_t) draw->vertex_start * e0->src_stride;
-            float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-            unsigned nv = MIN2(draw->vertex_count, 64);
-
-            /* (hakios, air drill) the vertices the indices name, not the first nv of the stream */
-            if (draw->index_buffer != NULL) {
-               const uint8_t *ib = rwa_buffer_map(draw->index_buffer);
-               unsigned isz = draw->index_type == 1 ? 4 : 2;
-
-               if (ib != NULL) {
-                  unsigned n = MIN2(draw->vertex_count, 64);
-
-                  for (unsigned v = 0; v < n; v++) {
-                     unsigned idx = isz == 4
-                        ? ((const uint32_t *) (ib + draw->index_buffer_offset))[v]
-                        : ((const uint16_t *) (ib + draw->index_buffer_offset))[v];
-                     const float *pv = (const float *) (base + (size_t) idx * e0->src_stride);
-
-                     minx = MIN2(minx, pv[0]);
-                     maxx = MAX2(maxx, pv[0]);
-                     if (e0->src_stride >= 8) {
-                        miny = MIN2(miny, pv[1]);
-                        maxy = MAX2(maxy, pv[1]);
-                     }
-                  }
-               }
-            } else {
-               for (unsigned v = 0; v < nv; v++) {
-                  const float *pv = (const float *) (base + (size_t) v * e0->src_stride);
-
-                  minx = MIN2(minx, pv[0]);
-                  maxx = MAX2(maxx, pv[0]);
-                  if (e0->src_stride >= 8) {
-                     miny = MIN2(miny, pv[1]);
-                     maxy = MAX2(maxy, pv[1]);
-                  }
-               }
-            }
-            told_q++;
-            {
-               const struct rwa_texture *t0 = draw->fragment.textures != NULL &&
-                                                 draw->fragment.texture_count > 0
-                                                    ? draw->fragment.textures[0] : NULL;
-               unsigned declared = 0, bound = 0, first_slot = 0, first_w = 0, first_h = 0, first_fmt = 0;
-               char slots[40] = { 0 };
-               const struct rwa_texture *first = NULL;
-
-               for (unsigned r = 0; r < render->finfo.num_resources && declared < 6; r++) {
-                  if (render->finfo.resources[r].kind == AIR_RESOURCE_TEXTURE) {
-                     size_t at = strlen(slots);
-                     snprintf(slots + at, sizeof(slots) - at, "%s%u", at ? "," : "",
-                              render->finfo.resources[r].index);
-                     declared++;
-                  }
-               }
-               for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
-                  if (draw->fragment.textures[t] != NULL) {
-                     bound++;
-                     if (first == NULL) {
-                        first = draw->fragment.textures[t];
-                        first_slot = t;
-                     }
-                  }
-               }
-               if (first != NULL) {
-                  first_w = first->res->width0;
-                  first_h = first->res->height0;
-                  first_fmt = (unsigned) first->shape.pixel_format;
-               }
-               {
-                  const float *mx = NULL;
-                  double sx = 0, sy = 0, tx = 0, ty = 0;
-
-                  if (draw->vertex_buffer_table != NULL && draw->vertex_buffer_table_count > 2 &&
-                      draw->vertex_buffer_table[2].buffer != NULL) {
-                     mx = (const float *) (rwa_buffer_map(draw->vertex_buffer_table[2].buffer) +
-                                           draw->vertex_buffer_table[2].offset);
-                     sx = mx[0];
-                     sy = mx[5];
-                     tx = mx[12];
-                     ty = mx[13];
-                  }
-                  {
-                     double u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-                     float uvx = 0, uvy = 0;
-
-                     if (draw->vertex_buffer_table != NULL && draw->vertex_buffer_table_count > 3 &&
-                         draw->vertex_buffer_table[3].buffer != NULL) {
-                        const float *t = (const float *) (rwa_buffer_map(draw->vertex_buffer_table[3].buffer) +
-                                                          draw->vertex_buffer_table[3].offset);
-
-                        u0 = t[0]; u1 = t[1]; u2 = t[2]; u3 = t[3];
-                     }
-                     if (vst->count > 1 && vst->element[1].src_stride != 0) {
-                        const uint8_t *b = rwa_buffer_map(draw->vertex_streams[vst->element[1].vertex_buffer_index].buffer) +
-                                            draw->vertex_streams[vst->element[1].vertex_buffer_index].offset +
-                                            vst->element[1].src_offset;
-                        const float *p0 = (const float *) b;
-
-                        uvx = p0[0]; uvy = p0[1];
-                     }
-                     fprintf(stderr, "air quad: %u vertices, x %g..%g y %g..%g, scale %g %g at %g %g, "
-                             "tex %g %g %g %g, uv0 %g %g, indexed %d, %s, first slot %u %ux%u fmt %u\n",
-                             nv, minx, maxx, miny, maxy, sx, sy, tx, ty, u0, u1, u2, u3, uvx, uvy,
-                             draw->index_buffer != NULL,
-                             render->finfo.entry_point ? render->finfo.entry_point : "-", first_slot,
-                             first_w, first_h, first_fmt);
-                  }
-               }
-            }
-         }
-      }
-   }
 
    if (!render->generated_vertex) {
-      rwa_trace("draw: vertex stage bind %s", vname);
       if (bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
                      render->vert_compare_sampler,
                      &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                      &vbound, why, why_size) != 0)
          goto unbind;
-      rwa_trace("draw: vertex stage bound");
    }
-   RP_MARK(RP_BIND);
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
@@ -9763,7 +8713,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
    }
-   RP_MARK(RP_CLEAR);
 
    {
       /*
@@ -9794,48 +8743,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .count = draw->vertex_count,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
-      /* (hakios, air drill) RWA_HIDE_BIG: a draw that samples a surface 1200 pixels wide or more (the
-       * wallpaper and its copies) clears and binds as usual but stores no fragment, so whatever it was
-       * covering stays visible. A measurement, not a behaviour: the boot line asks for it. */
       bool hide_big = false;
-      /* (hakios, air drill) RWA_GREEN: fill this attachment with opaque green and draw nothing. The
-       * framebuffer is bound here, so the clear lands where the draw would. */
-      if (RWA_ENV("RWA_GREEN")) {
-         union pipe_color_union green;
-
-         green.f[0] = 0.0f;
-         green.f[1] = 1.0f;
-         green.f[2] = 0.0f;
-         green.f[3] = 1.0f;
-         pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &green, 0.0, 0);
-         hide_big = true;
-      }
-      /* (hakios, air drill) RWA_ICON_ONLY: green, then only the draws that sample a 150..200 pixel texture
-       * (the icons). On a green screen an icon is either a picture or it is not. */
-      if (RWA_ENV("RWA_ICON_ONLY")) {
-         union pipe_color_union green;
-         bool icon = false;
-
-         green.f[0] = 0.0f;
-         green.f[1] = 1.0f;
-         green.f[2] = 0.0f;
-         green.f[3] = 1.0f;
-         pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &green, 0.0, 0);
-         if (draw->fragment.textures != NULL) {
-            for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
-               const struct rwa_texture *tx = draw->fragment.textures[t];
-
-               if (tx != NULL && tx->shape.width >= 150 && tx->shape.width <= 200 &&
-                   tx->shape.height >= 150 && tx->shape.height <= 200)
-                  icon = true;
-            }
-         }
-         if (!icon)
-            hide_big = true;
-      }
-      /* (hakios, air drill) RWA_HIDE_ALL: no draw at all, to see what the screen keeps when nothing draws. */
-      if (RWA_ENV("RWA_HIDE_ALL"))
-         hide_big = true;
       /* (hakios, metal drill) RWA_NO_BOOST: CoreAnimation's EDR luma-boost pass rewrites the whole attachment
        * through a framebuffer fetch and is the last draw of the frame. Skipped, the panel shows what the UI's
        * own draws produced. A measurement, not a behaviour.
@@ -9848,30 +8756,6 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
           strstr(render->finfo.entry_point, "luma_boost") != NULL) {
          hide_big = true;
       }
-      if (!hide_big && RWA_ENV("RWA_HIDE_BIG") && draw->fragment.textures != NULL) {
-         for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
-            const struct rwa_texture *tx = draw->fragment.textures[t];
-
-            if (tx != NULL && tx->shape.width >= 1200)
-               hide_big = true;
-         }
-      }
-      /* (hakios, air drill) RWA_UI_ONLY: keep only the draws that sample a texture 16..500 pixels wide --
-       * icons, glyphs, the clock -- and drop the wallpaper, its gradients and every full-screen fill. What
-       * is left is the UI itself, to be photographed. */
-      if (!hide_big && RWA_ENV("RWA_UI_ONLY")) {
-         bool keep = false;
-
-         for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
-            const struct rwa_texture *tx = draw->fragment.textures[t];
-
-            if (tx != NULL && tx->shape.width >= 16 && tx->shape.width <= 500 &&
-                tx->shape.height >= 16 && tx->shape.height <= 500)
-               keep = true;
-         }
-         if (!keep)
-            hide_big = true;
-      }
       /* (gl1316) every buffer this draw reads, cleaned once for this commit (rwa_frame_begin):
        * vertex/fragment bindings (and their argument-buffer tables, whose encoded buffers come
        * along recursively), the vertex streams and the index buffer. The kernel's submit() then
@@ -9883,121 +8767,23 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       for (unsigned s = 0; s < draw->vertex_stream_count; s++)
          rwa_buffer_sync_locked(draw->vertex_streams[s].buffer);
       rwa_buffer_sync_locked(draw->index_buffer);
-      if (air_time_on())
-      clock_gettime(CLOCK_MONOTONIC, &t_pre);
-      rwa_trace("draw: draw_vbo %s %ux%u prim %u verts %u %s", fname, w, h, (unsigned) prim,
-                draw->vertex_count, hide_big ? "HIDDEN" : "run");
       if (!hide_big)
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
    }
-   RP_MARK(RP_VBO);
-   if (air_time_on())
-      clock_gettime(CLOCK_MONOTONIC, &t_vbo);
-   rwa_trace("draw: draw_vbo returned");
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
     * must not read as a result, and this is the call that can say which draw did not
     * come back (docs/air.md section 5). A link error between the stages, which ir3 only
     * finds now, surfaces as this not finishing.
     */
-   /* (hakios) the flush and fence wait that used to be here was a bring-up aid: it made every draw's
-    * outcome observable and every draw cost a round trip to the GPU. A frame is hundreds of draws, so the
-    * panel ran slower than the CPU renderer did. RWA_SYNC_DRAW puts it back for a shader whose completion
-    * is in doubt; a readback finishes for itself (rwa_texture_read) and the plug-in submits once per frame.
-    */
-   if (RWA_ENV("RWA_SYNC_DRAW")) {
-      rc = finish_or_say_why(device, true, "draw", why, why_size);
-   } else {
-      /* Nothing here: the framebuffer reset at the end of this draw ends panfrost's batch, and the wait
-       * is once per frame in the plug-in's -commit. Submitting per draw was what metal 108 did to step
-       * around a crash that was really the surfaces being destroyed under a pending batch. */
-      rc = 0;
-   }
+   /* Nothing here: the framebuffer reset at the end of this draw ends panfrost's batch, and the wait
+    * is once per frame in the plug-in's -commit. Submitting per draw was what metal 108 did to step
+    * around a crash that was really the surfaces being destroyed under a pending batch. */
+   rc = 0;
 
-   /* (hakios, air drill) THE ICON'S OWN BOX. For a draw that samples a ~168 pixel texture, read the region
-    * the quad covers out of the target and print its mean and its centre texel: the answer is either "the
-    * icon is there" or "this draw writes nothing here", and nothing in between. */
-   if (rwa_probe_on() && rc == 0 && draw->color_count > 0 && draw->color[0] != NULL &&
-       draw->color[0]->shape.pixel_format == 80 && w >= 1000 && draw->fragment.textures != NULL &&
-       vst->count > 0 && draw->vertex_streams != NULL) {
-      static time_t last_box;
-      time_t now_box = time(NULL);
-      bool icon = false;
-
-      for (unsigned t = 0; t < draw->fragment.texture_count; t++) {
-         const struct rwa_texture *tx = draw->fragment.textures[t];
-
-         if (tx != NULL && tx->shape.width >= 150 && tx->shape.width <= 320 &&
-             tx->shape.height >= 150 && tx->shape.height <= 320)
-            icon = true;
-      }
-      if (icon && now_box != last_box) {
-         const struct pipe_vertex_element *e0 = &vst->element[0];
-         unsigned bi = e0->vertex_buffer_index;
-
-         if (bi < RWA_MAX_VERTEX_BUFFERS && (vst->stream_mask & (1u << bi)) &&
-             draw->vertex_streams[bi].buffer != NULL && e0->src_stride != 0) {
-            const uint8_t *base = rwa_buffer_map(draw->vertex_streams[bi].buffer) +
-                                  draw->vertex_streams[bi].offset + e0->src_offset;
-            float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
-
-            last_box = now_box;
-            if (draw->index_buffer != NULL) {
-               const uint8_t *ib = rwa_buffer_map(draw->index_buffer);
-               unsigned isz = draw->index_type == 1 ? 4 : 2;
-
-               for (unsigned v = 0; v < MIN2(draw->vertex_count, 64); v++) {
-                  unsigned idx = isz == 4
-                     ? ((const uint32_t *) (ib + draw->index_buffer_offset))[v]
-                     : ((const uint16_t *) (ib + draw->index_buffer_offset))[v];
-                  const float *pv = (const float *) (base + (size_t) idx * e0->src_stride);
-
-                  mnx = MIN2(mnx, pv[0]);
-                  mxx = MAX2(mxx, pv[0]);
-                  mny = MIN2(mny, pv[1]);
-                  mxy = MAX2(mxy, pv[1]);
-               }
-            }
-            if (mxx > mnx && mxy > mny) {
-               unsigned x0 = (unsigned) MAX2(0.0f, floorf(mnx));
-               unsigned y0 = (unsigned) MAX2(0.0f, floorf(mny));
-               unsigned x1 = (unsigned) MIN2((float) w, ceilf(mxx));
-               unsigned y1 = (unsigned) MIN2((float) h, ceilf(mxy));
-               unsigned rw = x1 - x0, rh = y1 - y0;
-
-               if (rw >= 8 && rh >= 8) {
-                  unsigned char *px = malloc((size_t) rw * rh * 4);
-                  char bwhy[128] = { 0 };
-
-                  if (px != NULL) {
-                     if (rwa_texture_read(draw->color[0], 0, 0, (unsigned[3]){ x0, y0, 0 },
-                                          (unsigned[3]){ rw, rh, 1 }, px, 0, bwhy,
-                                          sizeof(bwhy)) == 0) {
-                        unsigned long long sr = 0, sg = 0, sb = 0;
-                        unsigned long n = (unsigned long) rw * rh;
-                        const unsigned char *c = px + ((size_t) (rh / 2) * rw + rw / 2) * 4;
-
-                        for (unsigned long k = 0; k + 4 <= n * 4; k += 4) {
-                           sb += px[k];
-                           sg += px[k + 1];
-                           sr += px[k + 2];
-                        }
-                        fprintf(stderr, "air box: %ux%u at (%u,%u): mean rgb %llu %llu %llu, centre %u %u %u "
-                                "%u\n", rw, rh, x0, y0, sr / n, sg / n, sb / n, c[2], c[1], c[0], c[3]);
-                     } else {
-                        fprintf(stderr, "air box: readback refused: %s\n", bwhy);
-                     }
-                     free(px);
-                  }
-               }
-            }
-         }
-      }
-   }
 
 
 unbind:
-   rwa_trace("draw: unbind (rc %d)", rc);
    /* (gl1118) The sampler views and sampler states stay bound for the next draw and are
     * cached per stage; only shader images (which the context does not own a reference to)
     * are taken back here. A texture/sampler being destroyed clears its cached slots first.
@@ -10016,39 +8802,6 @@ unbind:
     * rwa_device's `bound` record). rwa_texture_destroy unbinds it when a bound surface goes away.
     */
 
-   if (air_time_on())
-      clock_gettime(CLOCK_MONOTONIC, &t_end);
-   rwa_trace("draw end");
-   if (air_time_on()) {
-      /* (hakios, air drill) the draw's four milliseconds, split. */
-      static unsigned long long setup_ns, vbo_ns, tail_ns;
-      static unsigned long timed;
-      static time_t last_time;
-
-      setup_ns += (unsigned long long) (t_pre.tv_sec - t_begin.tv_sec) * 1000000000ull +
-                  (unsigned long long) (t_pre.tv_nsec - t_begin.tv_nsec);
-      vbo_ns += (unsigned long long) (t_vbo.tv_sec - t_pre.tv_sec) * 1000000000ull +
-                (unsigned long long) (t_vbo.tv_nsec - t_pre.tv_nsec);
-      tail_ns += (unsigned long long) (t_end.tv_sec - t_vbo.tv_sec) * 1000000000ull +
-                 (unsigned long long) (t_end.tv_nsec - t_vbo.tv_nsec);
-      timed++;
-      if (RWA_ENV("RWA_TIME")) {
-         time_t now = time(NULL);
-
-         if (now != last_time) {
-            if (last_time != 0 && timed != 0)
-               fprintf(stderr, "air time: %lu draws, %llu us setup, %llu us draw_vbo, %llu us tail "
-                       "(%llu us each)\n", timed, setup_ns / 1000, vbo_ns / 1000, tail_ns / 1000,
-                       (setup_ns + vbo_ns + tail_ns) / 1000 / timed);
-            last_time = now;
-            setup_ns = vbo_ns = tail_ns = 0;
-            timed = 0;
-         }
-      }
-   }
-   RP_MARK(RP_TAIL);
-   rwa_dp_n++;
-#undef RP_MARK
    return rc;
 }
 

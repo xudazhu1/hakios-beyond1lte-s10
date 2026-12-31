@@ -65,10 +65,6 @@ void rwa_device_close(struct rwa_device *device);
 /* What the driver should call the GPU, as Mesa knows it ("Adreno 7c+ Gen 3"). Never NULL. */
 const char *rwa_device_name(struct rwa_device *device);
 
-/* (hakios, metal 137) A numbered line for the library's trace ring, for a caller that wants its own steps in
- * the same dump the SIGSEGV handler writes. A no-op when tracing is off. */
-void rwa_trace_mark(const char *fmt, ...);
-
 /* Submits whatever this device has recorded, and does not wait for it. One of these at the end of a frame's
  * work is what a caller needs before the display reads the surface; a submit and a wait after every draw is
  * what this library did during the bring-up and is not (see rwa_render_draw).
@@ -250,13 +246,6 @@ int rwa_texture_copy(struct rwa_texture *dst, unsigned dst_level, unsigned dst_l
  * rwa_texture_copy. 0, or -1 and a sentence.
  */
 int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size);
-
-/* (gl1305 diagnostic) Take and reset rwa_render_draw's segment sums: out[0..7] are
- * lock wait, validation, framebuffer, state/vertex buffers, stage bindings, clear,
- * draw_vbo and tail in nanoseconds; out[8] is the number of draws. Removed with the
- * other gl1305 timing once the draw path is understood.
- */
-void rwa_draw_prof_take(uint64_t *out);
 
 /*
  * GPU-accelerated rotated blit (rot=1: 90 CW, rot=3: 270 CW) from logical
