@@ -763,8 +763,10 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		}
 	}
 out:
-	OSSafeReleaseNULL(src);
-	OSSafeReleaseNULL(dst);
+	/* MiniIOSurfaceCopy() is paired with MiniIOSurfaceDrop(), not an OSObject release: the surface table owns the
+	 * object and holders counts the copies; releasing the object here frees it while the table still points at it. */
+	MiniIOSurfaceDrop(src);
+	MiniIOSurfaceDrop(dst);
 	OSSafeReleaseNULL(map);
 	return ret;
 }
