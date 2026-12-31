@@ -64,3 +64,9 @@
 - `refs/hackios-redmi-k90-annibale/docs/progress/2026-12-17-issue29-screen-recording.md`（录屏两层问题、编码器注册矩阵、ProfileLevel 缺口、Iris 硬件编码插件经验）
 - `src/scion-kernel/docs/ios27/M2M-SCALER.md`（第一层 M2M 缩放，不是编码）
 - `D:\adb\s10`（原厂 AP/固件参考）
+
+## 附：其他待办笔记（用户 2027-01-01 补充，后续排查）
+
+- **“文件” App（Files）缺少“我的 iPhone”本地存储分类**：
+  - 现象：在“文件”App 中看不到“我的 iPhone”本地储存空间；从浏览器下载文件后点击“存储到文件”，弹窗里没有任何位置/分类可选，导致无法保存文件到本地。
+  - 排查方向：`fileproviderd` / `LocalStorageFileProvider`（`com.apple.FileProvider.LocalStorage`）及 `launchd` 服务启动、容器/沙盒路径与权限。
