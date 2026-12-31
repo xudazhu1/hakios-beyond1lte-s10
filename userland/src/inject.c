@@ -1464,6 +1464,138 @@ gl1434_backboard_diag_install(void)
 }
 /* diag_end_xudaz */
 
+/* diag_start_xudaz */
+/*
+ * gl1435: gl1434 showed the QuartzCore IOMFB display update path calls SwapBegin and
+ * GetWirelessSurfaceWithOptions every frame but never reaches IOMobileFramebufferSwapEnd.
+ * Static analysis puts the deciding branch at 0x18831fc68 (render/copy layers into the wireless
+ * surface, which calls the surface vtable +0xa0 -> 0x188321ff0 scale_iosurface): when it returns
+ * bit0=0 the function takes the "failed to copy main layer" exit and skips SwapEnd. Hook the
+ * surface wrapper (0x18834c7d0), the render/copy entry and scale_iosurface to see their
+ * arguments, return values (and object vptrs) without changing behaviour.
+ */
+static int (*real_bk145_render_copy)(void *, void *, void *, uint32_t, uint32_t, void *, void *);
+static int (*real_bk145_scale_iso)(void *, void *, uint32_t, uint32_t, void *, void *, float);
+static void *(*real_bk145_wrap_surface)(void *, void *, uint32_t, uint32_t);
+static unsigned long c145_render, c145_render_ok, c145_render_fail;
+static unsigned long c145_scale, c145_scale_ok, c145_scale_fail;
+static unsigned long c145_wrap, c145_wrap_null;
+
+static void *
+bk145_read_vptr(const void *p)
+{
+	uintptr_t v = (uintptr_t)p;
+
+	if (v < 0x100000000UL || (v & 7) != 0) {
+		return NULL;
+	}
+	return *(void * const *)p;
+}
+
+static int
+my_bk145_render_copy(void *disp, void *surface, void *layer, uint32_t flags, uint32_t a4, void *a5,
+    void *a6)
+{
+	unsigned long n = __atomic_add_fetch(&c145_render, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r;
+
+	if (real_bk145_render_copy == NULL) {
+		return 0;
+	}
+	r = real_bk145_render_copy(disp, surface, layer, flags, a4, a5, a6);
+	if (r & 1) {
+		__atomic_add_fetch(&c145_render_ok, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&c145_render_fail, 1, __ATOMIC_RELAXED);
+	}
+	if (n <= 12 || (n % 120) == 1) {
+		say("hakios bk: gl1435 render_copy #%lu disp=%p(sv=%p) surf=%p(sv=%p) layer=%p(sv=%p) flags=%#x a4=%#x a5=%p a6=%p -> %d caller rel=%#lx\n",
+		    n, disp, bk145_read_vptr(disp), surface, bk145_read_vptr(surface), layer,
+		    bk145_read_vptr(layer), flags, a4, a5, a6, r,
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static int
+my_bk145_scale_iso(void *self, void *iso, uint32_t flags, uint32_t a3, void *a4, void *a5, float s0)
+{
+	unsigned long n = __atomic_add_fetch(&c145_scale, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	int r;
+
+	if (real_bk145_scale_iso == NULL) {
+		return 0;
+	}
+	r = real_bk145_scale_iso(self, iso, flags, a3, a4, a5, s0);
+	if (r & 1) {
+		__atomic_add_fetch(&c145_scale_ok, 1, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&c145_scale_fail, 1, __ATOMIC_RELAXED);
+	}
+	if (n <= 12 || (n % 120) == 1) {
+		say("hakios bk: gl1435 scale_iso #%lu self=%p(sv=%p) iso=%p(iso_sv=%p) flags=%#x a3=%#x a4=%p a5=%p s0=%g -> %d caller rel=%#lx\n",
+		    n, self, bk145_read_vptr(self), iso, bk145_read_vptr(iso), flags, a3, a4, a5,
+		    (double)s0, r, (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void *
+my_bk145_wrap_surface(void *disp, void *surf, uint32_t w2, uint32_t w3)
+{
+	unsigned long n = __atomic_add_fetch(&c145_wrap, 1, __ATOMIC_RELAXED);
+	void *caller = __builtin_return_address(0);
+	void *r;
+
+	if (real_bk145_wrap_surface == NULL) {
+		return NULL;
+	}
+	r = real_bk145_wrap_surface(disp, surf, w2, w3);
+	if (r == NULL) {
+		__atomic_add_fetch(&c145_wrap_null, 1, __ATOMIC_RELAXED);
+	}
+	if (n <= 8 || (n % 120) == 1) {
+		say("hakios bk: gl1435 wrap_surface #%lu disp=%p(sv=%p) surf=%p w2=%u w3=%u -> %p(sv=%p) caller rel=%#lx\n",
+		    n, disp, bk145_read_vptr(disp), surf, w2, w3, r, bk145_read_vptr(r),
+		    (unsigned long)((uintptr_t)caller - slide));
+	}
+	return r;
+}
+
+static void *
+bk145_count_thread(void *unused)
+{
+	int i;
+
+	for (i = 0; i < 60; i++) {
+		sleep(2);
+		say("hakios bk: gl1435 cntC render=%lu ok=%lu fail=%lu scale=%lu s_ok=%lu s_fail=%lu wrap=%lu wrap_null=%lu\n",
+		    c145_render, c145_render_ok, c145_render_fail, c145_scale, c145_scale_ok,
+		    c145_scale_fail, c145_wrap, c145_wrap_null);
+	}
+	return NULL;
+}
+
+static void
+gl1435_backboard_diag_install(void)
+{
+	pthread_t thread;
+
+	real_bk145_render_copy = (int (*)(void *, void *, void *, uint32_t, uint32_t, void *, void *))
+	    bk144_patch_head("gl1435_render_copy", 0x18831fc68UL, (void *)my_bk145_render_copy);
+	real_bk145_scale_iso = (int (*)(void *, void *, uint32_t, uint32_t, void *, void *, float))
+	    bk144_patch_head("gl1435_scale_iosurface", 0x188321ff0UL, (void *)my_bk145_scale_iso);
+	real_bk145_wrap_surface = (void *(*)(void *, void *, uint32_t, uint32_t))
+	    bk144_patch_head("gl1435_wrap_surface", 0x18834c7d0UL, (void *)my_bk145_wrap_surface);
+
+	if (pthread_create(&thread, NULL, bk145_count_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+/* diag_end_xudaz */
+
 /* ---- backboardd: no ambient light sensor ------------------------------------------------------------ */
 
 /*
@@ -3453,6 +3585,7 @@ hakios_init(void)
 		/* diag_start_xudaz */
 		gl1433_backboard_diag_install();
 		gl1434_backboard_diag_install();
+		gl1435_backboard_diag_install();
 		/* diag_end_xudaz */
 		harmony_fixes();
 		als_fixes();
