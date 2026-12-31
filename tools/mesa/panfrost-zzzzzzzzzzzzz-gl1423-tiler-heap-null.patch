@@ -1,0 +1,106 @@
+--- a/src/gallium/drivers/panfrost/pan_device.c
++++ b/src/gallium/drivers/panfrost/pan_device.c
+@@ -164,10 +164,23 @@
+ 
+       if (mb < 4 || mb > 128)
+          mb = 32;
+-      heap = panfrost_bo_create(dev, (size_t)mb * 1024 * 1024,
+-                                PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
++      /* (gl1423) Fall back to smaller heaps when the requested size cannot be
++       * allocated (kernel memory or GPU VA pressure): a smaller heap still
++       * draws, and the callers need not handle a NULL tiler heap. */
++      const unsigned sizes[4] = {
++         mb,
++         mb > 16 ? 16 : mb,
++         mb > 8 ? 8 : mb,
++         mb > 4 ? 4 : mb,
++      };
++      for (unsigned i = 0; i < 4 && !heap; i++) {
++         if (i > 0 && sizes[i] == sizes[i - 1])
++            continue;
++         heap = panfrost_bo_create(dev, (size_t)sizes[i] * 1024 * 1024,
++                                   PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
++      }
+       if (!heap)
+-         mesa_loge("panfrost: no memory for a %u MB tiler heap", mb);
++         mesa_loge("panfrost: no memory for a tiler heap (tried down to 4 MB)");
+       p_atomic_set(&dev->tiler_heap, heap);
+    }
+    heap = dev->tiler_heap;
+--- a/src/gallium/drivers/panfrost/pan_jm.c
++++ b/src/gallium/drivers/panfrost/pan_jm.c
+@@ -171,9 +171,16 @@
+     * least one tiler job. Tiler heap is written by tiler jobs and read
+     * by fragment jobs (the polygon list is coming from this heap).
+     */
+-   if (batch->jm.jobs.vtc_jc.first_tiler)
+-      bo_handles[submit.bo_handle_count++] =
+-         panfrost_bo_handle(panfrost_device_tiler_heap(dev));
++   if (batch->jm.jobs.vtc_jc.first_tiler) {
++      struct panfrost_bo *tiler_heap = panfrost_device_tiler_heap(dev);
++
++      /* (gl1423) a missing heap cannot be described: fail the submit. */
++      if (!tiler_heap) {
++         free(bo_handles);
++         return ENOMEM;
++      }
++      bo_handles[submit.bo_handle_count++] = panfrost_bo_handle(tiler_heap);
++   }
+ 
+    /* Always used on Bifrost, occassionally used on Midgard */
+    bo_handles[submit.bo_handle_count++] =
+@@ -425,8 +432,15 @@
+    if (tiler_desc)
+       return tiler_desc;
+ 
+-   struct panfrost_ptr t = pan_pool_alloc_desc(&batch->pool.base, TILER_HEAP);
++   /* (gl1423) No tiler heap: report failure to the caller rather than
++    * dereferencing NULL below. */
+    struct panfrost_bo *tiler_heap = panfrost_device_tiler_heap(dev);
++   if (!tiler_heap)
++      return 0;
++
++   struct panfrost_ptr t = pan_pool_alloc_desc(&batch->pool.base, TILER_HEAP);
++   if (!t.cpu || !t.gpu)
++      return 0;
+ 
+    pan_cast_and_pack(t.cpu, TILER_HEAP, heap) {
+       heap.size = panfrost_bo_size(tiler_heap);
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3093,6 +3093,12 @@
+    if (!draw->count || !info->instance_count)
+       return;
+ 
++   /* (gl1423) Without a tiler heap a tiler draw cannot be described; skip it
++    * instead of dereferencing a NULL BO, and leave draw_count untouched so
++    * no fragment job is submitted for it. A later draw retries the heap. */
++   if (!panfrost_device_tiler_heap(pan_device(batch->ctx->base.screen)))
++      return;
++
+    struct panfrost_context *ctx = batch->ctx;
+ 
+    panfrost_update_active_prim(ctx, info);
+@@ -4129,6 +4135,11 @@
+ 
+    if (!batch->tiler_ctx.midgard.polygon_list) {
+       bool has_draws = batch->draw_count > 0;
++      /* (gl1423) no tiler heap: no tiler draw can be described */
++      struct panfrost_bo *tiler_heap = panfrost_device_tiler_heap(dev);
++
++      if (!tiler_heap)
++         return 0;
+       unsigned size = panfrost_tiler_get_polygon_list_size(
+          batch->key.width, batch->key.height, batch->vertex_count,
+          !dev->model->quirks.no_hierarchical_tiling);
+@@ -4168,8 +4179,8 @@
+       batch->tiler_ctx.midgard.disable = !has_draws;
+       batch->tiler_ctx.midgard.no_hierarchical_tiling =
+          dev->model->quirks.no_hierarchical_tiling;
+-      batch->tiler_ctx.midgard.heap.start = panfrost_device_tiler_heap(dev)->ptr.gpu;
+-      batch->tiler_ctx.midgard.heap.size = panfrost_bo_size(panfrost_device_tiler_heap(dev));
++      batch->tiler_ctx.midgard.heap.start = tiler_heap->ptr.gpu;
++      batch->tiler_ctx.midgard.heap.size = panfrost_bo_size(tiler_heap);
+    }
+ 
+    return batch->tiler_ctx.midgard.polygon_list;
