@@ -690,6 +690,246 @@ window_server_fixes(void)
 	    orig_finish_update && orig_renderer && orig_render_update ? "installed" : "INCOMPLETE");
 }
 
+/* diag_start_xudaz */
+/*
+ * gl1433: temporary backboardd screen recording diagnostics. Dump the CAWindowServerDisplay /
+ * CADisplay method lists once, the CAWindowServer display list every two seconds, and hook a few
+ * simple display setters if present, to see what backboardd does (or does not do) for the
+ * Wireless display around recording.
+ */
+static const char *
+bk_obj_desc(id obj, char *buf, size_t room)
+{
+	id desc;
+	const char *u;
+
+	buf[0] = '?';
+	buf[1] = '\0';
+	if (obj == nil) {
+		return "(nil)";
+	}
+	desc = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("description"));
+	if (desc == nil) {
+		return "?";
+	}
+	u = ((const char *(*)(id, SEL))objc_msgSend)(desc, sel_registerName("UTF8String"));
+	if (u == NULL) {
+		return "?";
+	}
+	snprintf(buf, room, "%s", u);
+	return buf;
+}
+
+static void
+bk_dump_methods(const char *class_name)
+{
+	Class cls = objc_getClass(class_name);
+	unsigned int count = 0, i;
+	Method *methods;
+
+	if (cls == NULL) {
+		say("hakios bk: class %s not found\n", class_name);
+		return;
+	}
+	methods = class_copyMethodList(cls, &count);
+	say("hakios bk: %s has %u instance methods\n", class_name, count);
+	for (i = 0; methods != NULL && i < count && i < 200; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+		const char *types = method_getTypeEncoding(methods[i]);
+
+		say("hakios bk: method %s -%s %s\n", class_name, name != NULL ? name : "?",
+		    types != NULL ? types : "?");
+	}
+	if (methods != NULL) {
+		free(methods);
+	}
+}
+
+static void
+bk_dump_displays(void)
+{
+	Class cls = objc_getClass("CAWindowServer");
+	id server = nil;
+	id list = nil;
+	CFIndex count, i;
+
+	if (cls == NULL) {
+		say("hakios bk: CAWindowServer not found\n");
+		return;
+	}
+	if (class_getClassMethod(cls, sel_registerName("serverIfRunning")) != NULL) {
+		server = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("serverIfRunning"));
+	} else if (class_getClassMethod(cls, sel_registerName("server")) != NULL) {
+		server = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("server"));
+	} else {
+		say("hakios bk: no +[CAWindowServer serverIfRunning] or server\n");
+		return;
+	}
+	if (server == nil) {
+		say("hakios bk: CAWindowServer server is nil\n");
+		return;
+	}
+	if (class_getInstanceMethod(cls, sel_registerName("displays")) == NULL) {
+		say("hakios bk: no -[CAWindowServer displays]\n");
+		return;
+	}
+	list = ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays"));
+	if (list == nil) {
+		say("hakios bk: displays is nil\n");
+		return;
+	}
+	count = CFArrayGetCount((CFArrayRef)list);
+	say("hakios bk: displays count=%ld\n", (long)count);
+	for (i = 0; i < count && i < 8; i++) {
+		id d = (id)CFArrayGetValueAtIndex((CFArrayRef)list, i);
+		char buf[200];
+
+		say("hakios bk: display[%ld] class=%s desc=%s\n", (long)i, object_getClassName(d),
+		    bk_obj_desc(d, buf, sizeof(buf)));
+	}
+}
+
+#define BK_MAX_SETTERS 8
+static IMP bk_orig_id[BK_MAX_SETTERS];
+static char bk_id_name[BK_MAX_SETTERS][64];
+static int bk_id_n;
+static IMP bk_orig_bool[BK_MAX_SETTERS];
+static char bk_bool_name[BK_MAX_SETTERS][64];
+static int bk_bool_n;
+
+static void bk_void1_id(id self, SEL cmd, id arg);
+static void bk_void1_bool(id self, SEL cmd, BOOL arg);
+
+static void
+bk_hook_setter_id(const char *class_name, const char *selector)
+{
+	Class cls = objc_getClass(class_name);
+	Method m;
+	const char *types;
+
+	if (cls == NULL) {
+		say("hakios bk: setter: class %s not found\n", class_name);
+		return;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName(selector));
+	if (m == NULL) {
+		say("hakios bk: setter: -[%s %s] not found\n", class_name, selector);
+		return;
+	}
+	types = method_getTypeEncoding(m);
+	if (types == NULL || strcmp(types, "v@:@") != 0 || bk_id_n >= BK_MAX_SETTERS) {
+		say("hakios bk: setter: -[%s %s] types=%s, skip\n", class_name, selector,
+		    types != NULL ? types : "?");
+		return;
+	}
+	bk_orig_id[bk_id_n] = method_setImplementation(m, (IMP)bk_void1_id);
+	snprintf(bk_id_name[bk_id_n], sizeof(bk_id_name[0]), "%s", selector);
+	say("hakios bk: setter: hooked -[%s %s] old=%p\n", class_name, selector,
+	    (void *)(uintptr_t)bk_orig_id[bk_id_n]);
+	bk_id_n++;
+}
+
+static void
+bk_hook_setter_bool(const char *class_name, const char *selector)
+{
+	Class cls = objc_getClass(class_name);
+	Method m;
+	const char *types;
+
+	if (cls == NULL) {
+		say("hakios bk: setter: class %s not found\n", class_name);
+		return;
+	}
+	m = class_getInstanceMethod(cls, sel_registerName(selector));
+	if (m == NULL) {
+		say("hakios bk: setter: -[%s %s] not found\n", class_name, selector);
+		return;
+	}
+	types = method_getTypeEncoding(m);
+	if (types == NULL || (strcmp(types, "v@:B") != 0 && strcmp(types, "v@:c") != 0) ||
+	    bk_bool_n >= BK_MAX_SETTERS) {
+		say("hakios bk: setter: -[%s %s] types=%s, skip\n", class_name, selector,
+		    types != NULL ? types : "?");
+		return;
+	}
+	bk_orig_bool[bk_bool_n] = method_setImplementation(m, (IMP)bk_void1_bool);
+	snprintf(bk_bool_name[bk_bool_n], sizeof(bk_bool_name[0]), "%s", selector);
+	say("hakios bk: setter: hooked -[%s %s] types=%s old=%p\n", class_name, selector, types,
+	    (void *)(uintptr_t)bk_orig_bool[bk_bool_n]);
+	bk_bool_n++;
+}
+
+static void
+bk_void1_id(id self, SEL cmd, id arg)
+{
+	IMP orig = NULL;
+	char buf[120];
+	int i;
+
+	for (i = 0; i < bk_id_n; i++) {
+		if (sel_isEqual(cmd, sel_registerName(bk_id_name[i]))) {
+			orig = bk_orig_id[i];
+			break;
+		}
+	}
+	say("hakios bk: -[%s %s] arg=%s:%s\n", object_getClassName(self), sel_getName(cmd),
+	    arg != nil ? object_getClassName(arg) : "(nil)", bk_obj_desc(arg, buf, sizeof(buf)));
+	if (orig != NULL) {
+		((void (*)(id, SEL, id))(uintptr_t)orig)(self, cmd, arg);
+	}
+}
+
+static void
+bk_void1_bool(id self, SEL cmd, BOOL arg)
+{
+	IMP orig = NULL;
+	int i;
+
+	for (i = 0; i < bk_bool_n; i++) {
+		if (sel_isEqual(cmd, sel_registerName(bk_bool_name[i]))) {
+			orig = bk_orig_bool[i];
+			break;
+		}
+	}
+	say("hakios bk: -[%s %s] arg=%d\n", object_getClassName(self), sel_getName(cmd), (int)arg);
+	if (orig != NULL) {
+		((void (*)(id, SEL, BOOL))(uintptr_t)orig)(self, cmd, arg);
+	}
+}
+
+static void *
+bk_diag_thread(void *unused)
+{
+	int i;
+
+	sleep(3);
+	bk_dump_methods("CAWindowServerDisplay");
+	bk_dump_methods("CADisplay");
+	bk_dump_displays();
+	for (i = 0; i < 24; i++) {
+		sleep(2);
+		bk_dump_displays();
+	}
+	return NULL;
+}
+
+static void
+gl1433_backboard_diag_install(void)
+{
+	pthread_t thread;
+
+	bk_hook_setter_id("CAWindowServerDisplay", "setCurrentMode:");
+	bk_hook_setter_id("CAWindowServerDisplay", "setClonedFromDisplay:");
+	bk_hook_setter_bool("CAWindowServerDisplay", "setBlanked:");
+	bk_hook_setter_bool("CAWindowServerDisplay", "setHidden:");
+	bk_hook_setter_bool("CAWindowServerDisplay", "setDisplayActive:");
+	bk_hook_setter_bool("CAWindowServerDisplay", "setEnabled:");
+	if (pthread_create(&thread, NULL, bk_diag_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+}
+/* diag_end_xudaz */
+
 /* ---- backboardd: no ambient light sensor ------------------------------------------------------------ */
 
 /*
@@ -2676,6 +2916,9 @@ hakios_init(void)
 		watch_metallib_lookups(arguments);
 		opengl_es();
 		window_server_fixes();
+		/* diag_start_xudaz */
+		gl1433_backboard_diag_install();
+		/* diag_end_xudaz */
 		harmony_fixes();
 		als_fixes();
 		boot_gate_install(arguments);

@@ -1649,19 +1649,28 @@ diag_vfb_xpc_handler(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 	int op_ret = -1;
 	uint64_t r;
 
-	if (n <= 24) {
+	if (n <= 768) {
 		if (a1 != 0) {
 			op_ret = getop(a1, &op);
 		}
-		vd_diag_log("gl1431 vfb_xpc #%d a0=%#llx a1=%#llx a2=%#llx a3=%#llx op_ret=%d op=%#x [%c%c%c%c]",
-		    n, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
-		    (unsigned long long)a3, op_ret, op,
-		    (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff),
-		    (char)((op >> 8) & 0xff), (char)(op & 0xff));
+		vd_diag_log("gl1433 vfb_xpc #%d op_ret=%d op=%#x [%c%c%c%c] a0=%p a1=%p a2=%p",
+		    n, op_ret, op, (char)((op >> 24) & 0xff), (char)((op >> 16) & 0xff),
+		    (char)((op >> 8) & 0xff), (char)(op & 0xff), (void *)a0, (void *)a1, (void *)a2);
+	}
+	if (n <= 96 && a1 != 0) {
+		typedef char *(*copy_desc_fn)(void *);
+		copy_desc_fn copy_desc = (copy_desc_fn)dlsym(RTLD_DEFAULT, "xpc_copy_description");
+		if (copy_desc != NULL) {
+			char *desc = copy_desc((void *)a1);
+			if (desc != NULL) {
+				vd_diag_log("gl1433 vfb_xpc #%d msg=%.1400s", n, desc);
+				free(desc);
+			}
+		}
 	}
 	r = real_vfb_xpc_handler != NULL ? real_vfb_xpc_handler(a0, a1, a2, a3) : 0xdeadbeefULL;
-	if (n <= 24) {
-		vd_diag_log("gl1431 vfb_xpc #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
+	if (n <= 768) {
+		vd_diag_log("gl1433 vfb_xpc #%d -> %lld (%#llx)", n, (long long)(int64_t)r,
 		    (unsigned long long)r);
 	}
 	return r;
