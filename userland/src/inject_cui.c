@@ -809,16 +809,19 @@ typedef struct {
 static bool dm_hooked;
 static bool dm_active;
 static bool dm_has_grav;
+static bool dm_has_mag;
 static bool dm_has_heading;
+static bool dm_upright;
 static dm_vec3 dm_grav = { 0.0, 0.0, -1.0 };
 static dm_vec3 dm_user_acc = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_mag = { 0.0, 0.0, 0.0 };
+static dm_vec3 dm_mag_raw = { 0.0, 0.0, 0.0 };
 static double dm_heading = 0.0;
 static double dm_timestamp = 0.0;
 static id dm_singleton;
 static os_unfair_lock dm_lock = OS_UNFAIR_LOCK_INIT;
 /* diag_start_xudaz */
-static unsigned dm_log_cnt;
+static unsigned dm_mag_log_cnt;
 /* diag_end_xudaz */
 
 static id (*orig_dm_deviceMotion)(id, SEL);
@@ -991,7 +994,20 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 	}
 	if (magData != nil) {
 		dm_vec3 m = ((dm_vec3 (*)(id, SEL))objc_msgSend)(magData, sel_registerName("magneticField"));
-		dm_mag = m;
+		double mnorm = sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
+
+		if (mnorm > 0.01) {
+			dm_mag_raw = m;
+			if (!dm_has_mag) {
+				dm_mag = m;
+				dm_has_mag = true;
+			} else {
+				const double malpha = 0.25;
+				dm_mag.x += malpha * (m.x - dm_mag.x);
+				dm_mag.y += malpha * (m.y - dm_mag.y);
+				dm_mag.z += malpha * (m.z - dm_mag.z);
+			}
+		}
 
 		/* Tilt-compensated magnetic heading using gravity unit up vector u = -g/|g|. */
 		double gnorm = sqrt(dm_grav.x * dm_grav.x + dm_grav.y * dm_grav.y + dm_grav.z * dm_grav.z);
@@ -1001,9 +1017,9 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 			double uz = -dm_grav.z / gnorm;
 
 			/* East = M x u */
-			double ex = m.y * uz - m.z * uy;
-			double ey = m.z * ux - m.x * uz;
-			double ez = m.x * uy - m.y * ux;
+			double ex = dm_mag.y * uz - dm_mag.z * uy;
+			double ey = dm_mag.z * ux - dm_mag.x * uz;
+			double ez = dm_mag.x * uy - dm_mag.y * ux;
 			double enorm = sqrt(ex * ex + ey * ey + ez * ez);
 			if (enorm > 0.1) {
 				ex /= enorm;
@@ -1014,15 +1030,15 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 				double ny = uz * ex - ux * ez;
 				double nz = ux * ey - uy * ex;
 
-				/* Forward axis: phone top (+Y) when flat, camera back (-Z) when upright. */
-				double east_p, north_p;
-				if (fabs(uz) >= 0.5) {
-					east_p = ey;
-					north_p = ny;
-				} else {
-					east_p = -ez;
-					north_p = -nz;
+				/* Hysteresis between flat (+Y forward) and upright (-Z forward). */
+				if (fabs(uz) < 0.25) {
+					dm_upright = true;
+				} else if (fabs(uz) > 0.35) {
+					dm_upright = false;
 				}
+				double east_p = dm_upright ? -ez : ey;
+				double north_p = dm_upright ? -nz : ny;
+
 				double h = atan2(east_p, north_p) * (180.0 / M_PI);
 				if (h < 0.0) {
 					h += 360.0;
@@ -1040,16 +1056,18 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 				}
 			}
 		}
+		/* diag_start_xudaz */
+		if (dm_mag_log_cnt < 3 || (dm_mag_log_cnt <= 3600 && (dm_mag_log_cnt % 30) == 0)) {
+			say("[gl1507-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) filt=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
+			    dm_mag_log_cnt, dm_grav.x, dm_grav.y, dm_grav.z,
+			    dm_mag_raw.x, dm_mag_raw.y, dm_mag_raw.z,
+			    dm_mag.x, dm_mag.y, dm_mag.z,
+			    dm_upright ? 1 : 0, dm_heading);
+		}
+		dm_mag_log_cnt++;
+		/* diag_end_xudaz */
 	}
 	dm_timestamp = dm_now_sec();
-	/* diag_start_xudaz */
-	if (dm_log_cnt < 3 || (dm_log_cnt <= 180 && (dm_log_cnt % 60) == 0)) {
-		say("[gl1504-diag] DM[%u] acc=%d mag=%d g=(%.2f,%.2f,%.2f) m=(%.1f,%.1f,%.1f) h=%.1f\n",
-		    dm_log_cnt, accData != nil ? 1 : 0, magData != nil ? 1 : 0,
-		    dm_grav.x, dm_grav.y, dm_grav.z, dm_mag.x, dm_mag.y, dm_mag.z, dm_heading);
-	}
-	dm_log_cnt++;
-	/* diag_end_xudaz */
 	os_unfair_lock_unlock(&dm_lock);
 	return dm_singleton;
 }
