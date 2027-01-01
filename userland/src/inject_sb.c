@@ -4634,24 +4634,6 @@ home_screen_layout(void)
 			if (m_hbt) {
 				original_bs_home_button_type = (long (*)(id, SEL))method_setImplementation(m_hbt, (IMP)bs_home_button_type_full);
 			}
-			// diag_start_xudaz
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-				Class c_bs = objc_getClass("BSPlatform");
-				id shared = (c_bs && class_getClassMethod(c_bs, sel_registerName("sharedInstance")))
-				    ? ((id (*)(Class, SEL))objc_msgSend)(c_bs, sel_registerName("sharedInstance")) : nil;
-				long orig_hbt = (shared && original_bs_home_button_type)
-				    ? original_bs_home_button_type(shared, sel_registerName("homeButtonType")) : -99;
-				long cur_hbt = shared ? ((long (*)(id, SEL))objc_msgSend)(shared, sel_registerName("homeButtonType")) : -99;
-				Class scr_cls = objc_getClass("UIScreen");
-				id main_scr = scr_cls ? ((id (*)(Class, SEL))objc_msgSend)(scr_cls, sel_registerName("mainScreen")) : nil;
-				double corner = -1.0;
-				if (main_scr && class_getInstanceMethod(object_getClass(main_scr), sel_registerName("_displayCornerRadius"))) {
-					corner = ((double (*)(id, SEL))objc_msgSend)(main_scr, sel_registerName("_displayCornerRadius"));
-				}
-				csay("hakios: diag_gl1469: swiz=%d orig_hbt=%ld cur_hbt=%ld corner=%.1f\n",
-				    original_bs_home_button_type != NULL, orig_hbt, cur_hbt, corner);
-			});
-			// diag_end_xudaz
 		}
 		return;
 	}
