@@ -36,6 +36,7 @@ void hakios_adsp_stop(void);
 void hakios_adsp_quiesce(void);
 void hakios_mpss_stop(void);
 void hakios_mpss_quiesce(void);
+void hakios_shannon_stop(void);
 void hakios_ddr_quiesce(void);
 void hakios_ufs_quiesce(void);
 void hakios_var_save_on_return(void);
@@ -43,6 +44,10 @@ void hakios_mic_quiesce(void);
 void HakiosWLANStart(const char *interface, const uint8_t *address);
 void hakios_exynos_halt_off(boolean_t reboot);          /* (machine_routines.c's halt_all_cpus(), patch 1510) */
 bool hakios_s6e3ha8_blank(int (*say)(const char *, ...));
+
+#ifndef HAKIOS_SHANNON
+void hakios_shannon_stop(void) {}
+#endif
 
 #ifndef HAKIOS_EXYNOS_ACPM
 void hakios_exynos_dvfs_start(void);

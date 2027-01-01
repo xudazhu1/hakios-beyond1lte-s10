@@ -6604,7 +6604,7 @@ ims_probe(void)
 		    "To: <%s>\r\n"
 		    "Call-ID: hakios%08x@[%s]\r\n"
 		    "CSeq: 1 REGISTER\r\n"
-		    "Contact: <sip:%s@[%s]:5062;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
+		    "Contact: <sip:%s@[%s]:5062;transport=udp>;+g.3gpp.smsip;expires=3600\r\n"
 		    "%s"
 		    "P-Access-Network-Info: 3GPP-E-UTRAN-FDD\r\n"
 		    "Require: sec-agree\r\n"
@@ -6697,7 +6697,7 @@ ims_probe(void)
 		    "To: <%s>\r\n"
 		    "Call-ID: hakios%08x@[%s]\r\n"
 		    "CSeq: %u REGISTER\r\n"
-		    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
+		    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=3600\r\n"
 		    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
 		    "response=\"%s\", algorithm=%s\r\n"
 		    "Security-Verify: %s\r\n"
@@ -6751,7 +6751,7 @@ ims_probe(void)
 
 					ims_save_reg_hdrs(rbuf, rl);
 					if (exp == 0) {
-						exp = 600;
+						exp = 3600;
 					}
 					cp.ims_expires_s = exp;
 					cp.ims_registered = true;
@@ -6827,7 +6827,7 @@ ims_probe(void)
 			    "To: <%s>\r\n"
 			    "Call-ID: hakios%08x@[%s]\r\n"
 			    "CSeq: %u REGISTER\r\n"
-			    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=600\r\n"
+			    "Contact: <sip:%s@[%s]:5071;transport=udp>;+g.3gpp.smsip;expires=3600\r\n"
 			    "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", "
 			    "response=\"%s\", algorithm=%s\r\n"
 			    "Security-Verify: %s\r\n"
@@ -7386,12 +7386,12 @@ cp_thread(__unused void *arg, __unused wait_result_t result)
 
 			if (!CP_S5000AP && cp.registered_ms != 0 && now_ms() - cp.registered_ms > 120000 && !cp.if_on) {
 				back = "registered for two minutes";
-			} else if (cp.registered_ms == 0 && now_ms() - cp.normal_ms > 90000) {
+			} else if (!cp.if_on && cp.registered_ms == 0 && now_ms() - cp.normal_ms > 90000) {
 				back = "NOT registered 90 s after normal mode was asked for";
 				why5 = "not registered in time";
-			} else if (cp.registered_ms != 0 && cp.reg_state != 2 && cp.reg_state != 6 &&
-			    now_ms() - cp.registered_ms > 5000 && (!cp.if_on || now_ms() - cp.lost_ms > 600000)) {
-				/* (cp_if=1, the everyday mode: the CP looks for its network again by itself; given 10 minutes) */
+			} else if (!cp.if_on && cp.registered_ms != 0 && cp.reg_state != 2 && cp.reg_state != 6 &&
+			    now_ms() - cp.registered_ms > 5000) {
+				/* Everyday mode (cp_if=1) never powers the modem down on temporary no-service/backoff. */
 				back = "the registration was lost";
 				why5 = "registration lost";
 			} else if (cp.stop || go == 2) {
@@ -7584,5 +7584,23 @@ hakios_shannon_init(void)
 	if (kernel_thread_start(cp_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
+	}
+}
+
+/* Graceful shutdown hook: ask the CP for LPM (EPS Detach) before AP reset/poweroff. */
+void hakios_shannon_stop(void);
+
+void
+hakios_shannon_stop(void)
+{
+	if (cp.stage < 5 || !cp.normal_asked || cp.back_asked) {
+		return;
+	}
+	cp_go = 2;
+	for (int i = 0; i < 30; i++) {
+		if (cp.back_asked && cp.phone_state == 1) {
+			break;
+		}
+		IOSleep(50);
 	}
 }
