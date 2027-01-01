@@ -815,7 +815,7 @@ static bool dm_has_mag;
 static bool dm_has_prev_raw;
 static bool dm_has_heading;
 static bool dm_upright;
-static bool dm_prefs_loaded;
+static bool dm_prefs_cleared;
 static bool dm_cal_2d_ok;
 static bool dm_cal_3d_ok;
 static dm_vec3 dm_grav = { 0.0, 0.0, -1.0 };
@@ -824,12 +824,13 @@ static dm_vec3 dm_mag = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_mag_raw = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_prev_raw = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_bias = { 0.0, 0.0, 0.0 };
-static dm_vec3 dm_saved_bias = { 0.0, 0.0, 0.0 };
 static double dm_cal_radius = 0.0;
+static double dm_cal_radius_2d = 0.0;
 static dm_vec3 dm_cal_pts[DM_CAL_MAX_PTS];
 static unsigned dm_cal_count;
 static unsigned dm_cal_head;
 static unsigned dm_cal_since_fit;
+static unsigned dm_cal_shift_cnt;
 static double dm_heading = 0.0;
 static double dm_timestamp = 0.0;
 static id dm_singleton;
@@ -880,88 +881,52 @@ dm_solve_linear(int n, double a[4][5], double out[4])
 	return true;
 }
 
-static bool
-dm_pref_read_double(CFStringRef key, double *out)
-{
-	CFPropertyListRef v = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
-	bool ok = false;
-
-	if (v != NULL) {
-		if (CFGetTypeID(v) == CFNumberGetTypeID()) {
-			ok = CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, out);
-		}
-		CFRelease(v);
-	}
-	return ok;
-}
-
 static void
-dm_pref_write_double(CFStringRef key, double val)
+dm_prefs_clear_once(void)
 {
-	CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &val);
-	if (n != NULL) {
-		CFPreferencesSetAppValue(key, n, kCFPreferencesCurrentApplication);
-		CFRelease(n);
-	}
-}
-
-static void
-dm_prefs_load(void)
-{
-	double bx = 0.0, by = 0.0, bz = 0.0, br = 0.0;
-
-	if (dm_prefs_loaded) {
+	if (dm_prefs_cleared) {
 		return;
 	}
-	dm_prefs_loaded = true;
-	if (dm_pref_read_double(CFSTR("hakios_mag_bias_x"), &bx) &&
-	    dm_pref_read_double(CFSTR("hakios_mag_bias_y"), &by) &&
-	    dm_pref_read_double(CFSTR("hakios_mag_bias_z"), &bz) &&
-	    dm_pref_read_double(CFSTR("hakios_mag_bias_r"), &br) &&
-	    br >= 5.0 && br <= 80.0 &&
-	    fabs(bx) < 500.0 && fabs(by) < 500.0 && fabs(bz) < 500.0) {
-		dm_bias.x = bx;
-		dm_bias.y = by;
-		dm_bias.z = bz;
-		dm_saved_bias = dm_bias;
-		dm_cal_radius = br;
-		dm_cal_3d_ok = true;
-		dm_cal_2d_ok = true;
-		/* diag_start_xudaz */
-		say("[gl1508-diag] CAL loaded prefs bias=(%.2f,%.2f,%.2f) R=%.2f\n", bx, by, bz, br);
-		/* diag_end_xudaz */
-	}
+	dm_prefs_cleared = true;
+	CFPreferencesSetAppValue(CFSTR("hakios_mag_bias_x"), NULL, kCFPreferencesCurrentApplication);
+	CFPreferencesSetAppValue(CFSTR("hakios_mag_bias_y"), NULL, kCFPreferencesCurrentApplication);
+	CFPreferencesSetAppValue(CFSTR("hakios_mag_bias_z"), NULL, kCFPreferencesCurrentApplication);
+	CFPreferencesSetAppValue(CFSTR("hakios_mag_bias_r"), NULL, kCFPreferencesCurrentApplication);
+	CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
 }
 
 static void
-dm_prefs_save_if_changed(void)
+dm_cal_reset(void)
 {
-	double dx = dm_bias.x - dm_saved_bias.x;
-	double dy = dm_bias.y - dm_saved_bias.y;
-	double dz = dm_bias.z - dm_saved_bias.z;
-
-	if (dm_saved_bias.x != 0.0 || dm_saved_bias.y != 0.0 || dm_saved_bias.z != 0.0) {
-		if (sqrt(dx * dx + dy * dy + dz * dz) < 0.5) {
-			return;
-		}
-	}
-	dm_pref_write_double(CFSTR("hakios_mag_bias_x"), dm_bias.x);
-	dm_pref_write_double(CFSTR("hakios_mag_bias_y"), dm_bias.y);
-	dm_pref_write_double(CFSTR("hakios_mag_bias_z"), dm_bias.z);
-	dm_pref_write_double(CFSTR("hakios_mag_bias_r"), dm_cal_radius);
-	CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
-	dm_saved_bias = dm_bias;
+	dm_bias.x = 0.0;
+	dm_bias.y = 0.0;
+	dm_bias.z = 0.0;
+	dm_cal_radius = 0.0;
+	dm_cal_radius_2d = 0.0;
+	dm_cal_3d_ok = false;
+	dm_cal_2d_ok = false;
+	dm_cal_count = 0;
+	dm_cal_head = 0;
+	dm_cal_since_fit = 0;
+	dm_cal_shift_cnt = 0;
+	dm_has_mag = false;
+	/* diag_start_xudaz */
+	say("[gl1509-diag] CAL reset (hub bias shift detected)\n");
+	/* diag_end_xudaz */
 }
 
 static void
 dm_cal_update(dm_vec3 m)
 {
+	double step2 = 0.0;
+
 	/* Reject sudden strong-magnet spikes (> 12 uT jump between consecutive samples). */
 	if (dm_has_prev_raw) {
 		double dx = m.x - dm_prev_raw.x;
 		double dy = m.y - dm_prev_raw.y;
 		double dz = m.z - dm_prev_raw.z;
-		if (dx * dx + dy * dy + dz * dz > 144.0) {
+		step2 = dx * dx + dy * dy + dz * dz;
+		if (step2 > 144.0) {
 			dm_prev_raw = m;
 			return;
 		}
@@ -969,15 +934,38 @@ dm_cal_update(dm_vec3 m)
 	dm_prev_raw = m;
 	dm_has_prev_raw = true;
 
-	/* Once 3D sphere is known, reject outliers far from the Earth field sphere. */
+	/* Once calibrated, reject transient spikes, but auto-reset if the hub permanently shifts/zeros its bias. */
 	if (dm_cal_3d_ok && dm_cal_radius >= 5.0) {
 		double dx = m.x - dm_bias.x;
 		double dy = m.y - dm_bias.y;
 		double dz = m.z - dm_bias.z;
 		double r = sqrt(dx * dx + dy * dy + dz * dz);
 		if (r < 0.5 * dm_cal_radius || r > 1.8 * dm_cal_radius) {
+			if (step2 < 9.0) {
+				if (++dm_cal_shift_cnt >= 20) {
+					dm_cal_reset();
+				}
+			} else {
+				dm_cal_shift_cnt = 0;
+			}
 			return;
 		}
+		dm_cal_shift_cnt = 0;
+	} else if (dm_cal_2d_ok && dm_cal_radius_2d >= 4.0) {
+		double dx = m.x - dm_bias.x;
+		double dy = m.y - dm_bias.y;
+		double r2 = sqrt(dx * dx + dy * dy);
+		if (r2 > 2.2 * dm_cal_radius_2d) {
+			if (step2 < 9.0) {
+				if (++dm_cal_shift_cnt >= 20) {
+					dm_cal_reset();
+				}
+			} else {
+				dm_cal_shift_cnt = 0;
+			}
+			return;
+		}
+		dm_cal_shift_cnt = 0;
 	}
 
 	/* Only accept spatially distinct points (>= 1.2 uT from every buffered sample). */
@@ -1066,9 +1054,8 @@ dm_cal_update(dm_vec3 m)
 					dm_cal_radius = rad;
 					dm_cal_3d_ok = true;
 					dm_cal_2d_ok = true;
-					dm_prefs_save_if_changed();
 					/* diag_start_xudaz */
-					say("[gl1508-diag] CAL 3D N=%u bias=(%.2f,%.2f,%.2f) R=%.2f rms=%.2f\n",
+					say("[gl1509-diag] CAL 3D N=%u bias=(%.2f,%.2f,%.2f) R=%.2f rms=%.2f\n",
 					    dm_cal_count, bx, by, bz, rad, rms);
 					/* diag_end_xudaz */
 					return;
@@ -1111,9 +1098,10 @@ dm_cal_update(dm_vec3 m)
 				if (rms < 0.25 * rad) {
 					dm_bias.x = bx;
 					dm_bias.y = by;
+					dm_cal_radius_2d = rad;
 					dm_cal_2d_ok = true;
 					/* diag_start_xudaz */
-					say("[gl1508-diag] CAL 2D N=%u bias=(%.2f,%.2f,%.2f) Rh=%.2f rms=%.2f\n",
+					say("[gl1509-diag] CAL 2D N=%u bias=(%.2f,%.2f,%.2f) Rh=%.2f rms=%.2f\n",
 					    dm_cal_count, bx, by, dm_bias.z, rad, rms);
 					/* diag_end_xudaz */
 				}
@@ -1194,7 +1182,7 @@ dm_start_sensors(id self)
 	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startAccelerometerUpdates"));
 	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startMagnetometerUpdates"));
 	os_unfair_lock_lock(&dm_lock);
-	dm_prefs_load();
+	dm_prefs_clear_once();
 	dm_active = true;
 	os_unfair_lock_unlock(&dm_lock);
 }
@@ -1363,7 +1351,7 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 		}
 		/* diag_start_xudaz */
 		if (dm_mag_log_cnt < 3 || (dm_mag_log_cnt <= 3600 && (dm_mag_log_cnt % 30) == 0)) {
-			say("[gl1508-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) cal=(%.1f,%.1f,%.1f) bias=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
+			say("[gl1509-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) cal=(%.1f,%.1f,%.1f) bias=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
 			    dm_mag_log_cnt, dm_grav.x, dm_grav.y, dm_grav.z,
 			    dm_mag_raw.x, dm_mag_raw.y, dm_mag_raw.z,
 			    dm_mag.x, dm_mag.y, dm_mag.z,
