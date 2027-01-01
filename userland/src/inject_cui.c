@@ -16,6 +16,8 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -791,6 +793,287 @@ fr_hook(Class cls, const char *name, IMP imp)
 	return m != NULL ? method_setImplementation(m, imp) : NULL;
 }
 
+/* ---- Software CMDeviceMotion fusion (accel + magnetometer) for devices without Apple SPU ------------ */
+
+typedef struct {
+	double x;
+	double y;
+	double z;
+} dm_vec3;
+
+typedef struct {
+	dm_vec3 field;
+	int32_t accuracy;
+} dm_cal_mag;
+
+static bool dm_hooked;
+static bool dm_active;
+static bool dm_has_grav;
+static bool dm_has_heading;
+static dm_vec3 dm_grav = { 0.0, 0.0, -1.0 };
+static dm_vec3 dm_user_acc = { 0.0, 0.0, 0.0 };
+static dm_vec3 dm_mag = { 0.0, 0.0, 0.0 };
+static double dm_heading = 0.0;
+static double dm_timestamp = 0.0;
+static id dm_singleton;
+static os_unfair_lock dm_lock = OS_UNFAIR_LOCK_INIT;
+/* diag_start_xudaz */
+static unsigned dm_log_cnt;
+/* diag_end_xudaz */
+
+static id (*orig_dm_deviceMotion)(id, SEL);
+static BOOL (*orig_dm_isAvailable)(id, SEL);
+static BOOL (*orig_dm_isActive)(id, SEL);
+static void (*orig_dm_start)(id, SEL);
+static void (*orig_dm_startRef)(id, SEL, unsigned long);
+static void (*orig_dm_stop)(id, SEL);
+
+static double
+dm_now_sec(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)mach_absolute_time() * (double)tb.numer / ((double)tb.denom * 1e9);
+}
+
+static id dm_retain_noop(id self, SEL _cmd) { (void)_cmd; return self; }
+static void dm_release_noop(id self, SEL _cmd) { (void)self; (void)_cmd; }
+static double dm_get_heading(id self, SEL _cmd) { (void)self; (void)_cmd; return dm_heading; }
+static dm_vec3 dm_get_gravity(id self, SEL _cmd) { (void)self; (void)_cmd; return dm_grav; }
+static dm_vec3 dm_get_user_acc(id self, SEL _cmd) { (void)self; (void)_cmd; return dm_user_acc; }
+static dm_vec3 dm_get_rot_rate(id self, SEL _cmd) { (void)self; (void)_cmd; dm_vec3 z = { 0.0, 0.0, 0.0 }; return z; }
+static dm_cal_mag dm_get_mag_field(id self, SEL _cmd) { (void)self; (void)_cmd; dm_cal_mag m = { dm_mag, 2 }; return m; }
+static int dm_get_cal_level(id self, SEL _cmd) { (void)self; (void)_cmd; return 3; }
+static double dm_get_timestamp(id self, SEL _cmd) { (void)self; (void)_cmd; return dm_timestamp; }
+static id dm_get_attitude(id self, SEL _cmd) { (void)self; (void)_cmd; return nil; }
+static double dm_get_heading_acc(id self, SEL _cmd) { (void)self; (void)_cmd; return 15.0; }
+
+static void
+dm_create_singleton(void)
+{
+	if (dm_singleton != nil) {
+		return;
+	}
+	Class base = objc_getClass("NSObject");
+	if (base == NULL) {
+		return;
+	}
+	Class cls = objc_allocateClassPair(base, "HakiosDeviceMotion", 0);
+	if (cls == NULL) {
+		cls = objc_getClass("HakiosDeviceMotion");
+	} else {
+		class_addMethod(cls, sel_registerName("retain"), (IMP)dm_retain_noop, "@@:");
+		class_addMethod(cls, sel_registerName("autorelease"), (IMP)dm_retain_noop, "@@:");
+		class_addMethod(cls, sel_registerName("release"), (IMP)dm_release_noop, "v@:");
+		class_addMethod(cls, sel_registerName("heading"), (IMP)dm_get_heading, "d@:");
+		class_addMethod(cls, sel_registerName("gravity"), (IMP)dm_get_gravity, "{?=ddd}@:");
+		class_addMethod(cls, sel_registerName("userAcceleration"), (IMP)dm_get_user_acc, "{?=ddd}@:");
+		class_addMethod(cls, sel_registerName("rotationRate"), (IMP)dm_get_rot_rate, "{?=ddd}@:");
+		class_addMethod(cls, sel_registerName("magneticField"), (IMP)dm_get_mag_field, "{?={?=ddd}i}@:");
+		class_addMethod(cls, sel_registerName("magneticFieldCalibrationLevel"), (IMP)dm_get_cal_level, "i@:");
+		class_addMethod(cls, sel_registerName("headingAccuracy"), (IMP)dm_get_heading_acc, "d@:");
+		class_addMethod(cls, sel_registerName("timestamp"), (IMP)dm_get_timestamp, "d@:");
+		class_addMethod(cls, sel_registerName("attitude"), (IMP)dm_get_attitude, "@@:");
+		objc_registerClassPair(cls);
+	}
+	if (cls != NULL) {
+		id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+		dm_singleton = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
+	}
+}
+
+static void
+dm_start_sensors(id self)
+{
+	((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setAccelerometerUpdateInterval:"), 0.02);
+	((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setMagnetometerUpdateInterval:"), 0.025);
+	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startAccelerometerUpdates"));
+	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startMagnetometerUpdates"));
+	os_unfair_lock_lock(&dm_lock);
+	dm_active = true;
+	os_unfair_lock_unlock(&dm_lock);
+}
+
+static BOOL
+hakios_dm_isAvailable(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
+static BOOL
+hakios_dm_isActive(id self, SEL _cmd)
+{
+	if (dm_active) {
+		return YES;
+	}
+	return orig_dm_isActive ? orig_dm_isActive(self, _cmd) : NO;
+}
+
+static void
+hakios_dm_start(id self, SEL _cmd)
+{
+	if (orig_dm_start) {
+		orig_dm_start(self, _cmd);
+	}
+	dm_start_sensors(self);
+	/* diag_start_xudaz */
+	say("[gl1504-diag] CMMotionManager startDeviceMotionUpdates -> accel+mag fusion active\n");
+	/* diag_end_xudaz */
+}
+
+static void
+hakios_dm_startRef(id self, SEL _cmd, unsigned long frame)
+{
+	if (orig_dm_startRef) {
+		orig_dm_startRef(self, _cmd, frame);
+	}
+	dm_start_sensors(self);
+	/* diag_start_xudaz */
+	say("[gl1504-diag] CMMotionManager startDeviceMotionUpdatesUsingReferenceFrame:%lu -> accel+mag fusion active\n", frame);
+	/* diag_end_xudaz */
+}
+
+static void
+hakios_dm_stop(id self, SEL _cmd)
+{
+	if (dm_active) {
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("stopAccelerometerUpdates"));
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("stopMagnetometerUpdates"));
+		os_unfair_lock_lock(&dm_lock);
+		dm_active = false;
+		os_unfair_lock_unlock(&dm_lock);
+	}
+	if (orig_dm_stop) {
+		orig_dm_stop(self, _cmd);
+	}
+}
+
+static id
+hakios_dm_deviceMotion(id self, SEL _cmd)
+{
+	if (orig_dm_deviceMotion) {
+		id orig = orig_dm_deviceMotion(self, _cmd);
+		if (orig != nil) {
+			return orig;
+		}
+	}
+	if (!dm_active) {
+		return nil;
+	}
+	dm_create_singleton();
+	if (dm_singleton == nil) {
+		return nil;
+	}
+
+	id accData = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("accelerometerData"));
+	id magData = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("magnetometerData"));
+
+	os_unfair_lock_lock(&dm_lock);
+	if (accData != nil) {
+		dm_vec3 a = ((dm_vec3 (*)(id, SEL))objc_msgSend)(accData, sel_registerName("acceleration"));
+		if (!dm_has_grav) {
+			dm_grav = a;
+			dm_has_grav = true;
+		} else {
+			const double alpha = 0.2;
+			dm_grav.x += alpha * (a.x - dm_grav.x);
+			dm_grav.y += alpha * (a.y - dm_grav.y);
+			dm_grav.z += alpha * (a.z - dm_grav.z);
+		}
+		dm_user_acc.x = a.x - dm_grav.x;
+		dm_user_acc.y = a.y - dm_grav.y;
+		dm_user_acc.z = a.z - dm_grav.z;
+	}
+	if (magData != nil) {
+		dm_vec3 m = ((dm_vec3 (*)(id, SEL))objc_msgSend)(magData, sel_registerName("magneticField"));
+		dm_mag = m;
+
+		/* Tilt-compensated magnetic heading using gravity unit up vector u = -g/|g|. */
+		double gnorm = sqrt(dm_grav.x * dm_grav.x + dm_grav.y * dm_grav.y + dm_grav.z * dm_grav.z);
+		if (gnorm > 0.1) {
+			double ux = -dm_grav.x / gnorm;
+			double uy = -dm_grav.y / gnorm;
+			double uz = -dm_grav.z / gnorm;
+
+			/* East = M x u */
+			double ex = m.y * uz - m.z * uy;
+			double ey = m.z * ux - m.x * uz;
+			double ez = m.x * uy - m.y * ux;
+			double enorm = sqrt(ex * ex + ey * ey + ez * ez);
+			if (enorm > 0.1) {
+				ex /= enorm;
+				ey /= enorm;
+				ez /= enorm;
+				/* North = u x E */
+				double nx = uy * ez - uz * ey;
+				double ny = uz * ex - ux * ez;
+				double nz = ux * ey - uy * ex;
+
+				/* Forward axis: phone top (+Y) when flat, camera back (-Z) when upright. */
+				double east_p, north_p;
+				if (fabs(uz) >= 0.5) {
+					east_p = ey;
+					north_p = ny;
+				} else {
+					east_p = -ez;
+					north_p = -nz;
+				}
+				double h = atan2(east_p, north_p) * (180.0 / M_PI);
+				if (h < 0.0) {
+					h += 360.0;
+				}
+				if (!dm_has_heading) {
+					dm_heading = h;
+					dm_has_heading = true;
+				} else {
+					double diff = h - dm_heading;
+					while (diff > 180.0) diff -= 360.0;
+					while (diff < -180.0) diff += 360.0;
+					dm_heading += 0.25 * diff;
+					if (dm_heading < 0.0) dm_heading += 360.0;
+					if (dm_heading >= 360.0) dm_heading -= 360.0;
+				}
+			}
+		}
+	}
+	dm_timestamp = dm_now_sec();
+	/* diag_start_xudaz */
+	if (dm_log_cnt < 3 || (dm_log_cnt <= 180 && (dm_log_cnt % 60) == 0)) {
+		say("[gl1504-diag] DM[%u] acc=%d mag=%d g=(%.2f,%.2f,%.2f) m=(%.1f,%.1f,%.1f) h=%.1f\n",
+		    dm_log_cnt, accData != nil ? 1 : 0, magData != nil ? 1 : 0,
+		    dm_grav.x, dm_grav.y, dm_grav.z, dm_mag.x, dm_mag.y, dm_mag.z, dm_heading);
+	}
+	dm_log_cnt++;
+	/* diag_end_xudaz */
+	os_unfair_lock_unlock(&dm_lock);
+	return dm_singleton;
+}
+
+static void
+try_hook_device_motion(void)
+{
+	if (dm_hooked) {
+		return;
+	}
+	Class cls = objc_getClass("CMMotionManager");
+	if (cls == NULL) {
+		return;
+	}
+	orig_dm_isAvailable = (BOOL (*)(id, SEL))fr_hook(cls, "isDeviceMotionAvailable", (IMP)hakios_dm_isAvailable);
+	orig_dm_isActive = (BOOL (*)(id, SEL))fr_hook(cls, "isDeviceMotionActive", (IMP)hakios_dm_isActive);
+	orig_dm_start = (void (*)(id, SEL))fr_hook(cls, "startDeviceMotionUpdates", (IMP)hakios_dm_start);
+	orig_dm_startRef = (void (*)(id, SEL, unsigned long))fr_hook(cls, "startDeviceMotionUpdatesUsingReferenceFrame:",
+	    (IMP)hakios_dm_startRef);
+	orig_dm_stop = (void (*)(id, SEL))fr_hook(cls, "stopDeviceMotionUpdates", (IMP)hakios_dm_stop);
+	orig_dm_deviceMotion = (id (*)(id, SEL))fr_hook(cls, "deviceMotion", (IMP)hakios_dm_deviceMotion);
+	dm_hooked = true;
+}
+
 static void
 image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 {
@@ -801,6 +1084,9 @@ image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	}
 	if (!wk_should_hooked) {
 		try_hook_wk_should_load();
+	}
+	if (!dm_hooked) {
+		try_hook_device_motion();
 	}
 	gl_lazy_hooks();
 }
@@ -816,6 +1102,7 @@ hakios_cui_init(void)
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	try_hook();
 	try_hook_wk_should_load();
+	try_hook_device_motion();
 	_dyld_register_func_for_add_image(image_added);
 	app_opengl_es();
 }
