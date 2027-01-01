@@ -68,6 +68,31 @@ const char hakios_builtin_args[] = HAKIOS_BUILTIN_ARGS;     /* pexpert/gen/boota
 SYSCTL_STRING(_kern_hakios, OID_AUTO, drivers, CTLFLAG_RD | CTLFLAG_LOCKED, hakios_drivers_string, 0,
     "the drivers this kernel was built with (CONFIG_HAKIOS_* of its configuration, lowercase)");
 
+extern volatile int hakios_fps_osd_visible;
+extern void hakios_fps_overlay_erase(void);
+extern void hakios_fps_overlay_redraw(void);
+
+static int
+hakios_fps_visible_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = hakios_fps_osd_visible ? 1 : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		int next = val ? 1 : 0;
+		hakios_fps_osd_visible = next;
+		if (next == 0) {
+			hakios_fps_overlay_erase();
+		} else {
+			hakios_fps_overlay_redraw();
+		}
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fps_visible, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, hakios_fps_visible_sysctl, "I", "show or hide the top-left FPS/CPU OSD");
+
 extern void halt_all_cpus(boolean_t reboot);    /* osfmk/arm64/machine_routines.c */
 
 /* reset_test=N: a test of the reset path (and its marker), N seconds after boot. */

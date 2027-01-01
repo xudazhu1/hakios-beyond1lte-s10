@@ -1624,27 +1624,154 @@ ui_lite(void)
  * the overlay and erases the three digits the moment it is 0.
  */
 static void (*original_backlight_set)(id, SEL, long, long, BOOL, id);
+static int osd_user_enabled = 1;
+static id cc_osd_button;
+static id cc_osd_target;
 
 static void
 fps_overlay_visible(int on)
 {
 	int v = on ? 1 : 0;
+	(void)sysctlbyname("kern.hakios.fps_visible", NULL, NULL, &v, sizeof(v));
+}
 
-	if (sysctlbyname("kern.hakios.fps_visible", NULL, NULL, &v, sizeof(v)) != 0) {
-		say("hakios: fps: kern.hakios.fps_visible = %d refused (%s)\n", v, strerror(errno));
+static void
+osd_prefs_load_and_apply(void)
+{
+	static bool loaded;
+	if (loaded) {
+		return;
 	}
+	loaded = true;
+	CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("HakiosFPSOSDEnabled"), CFSTR("com.apple.springboard"));
+	if (v != NULL) {
+		if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+			osd_user_enabled = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+		}
+		CFRelease(v);
+	}
+	fps_overlay_visible(osd_user_enabled);
+}
+
+static inline id
+osd_msg0(id obj, const char *sel)
+{
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static inline void
+osd_msg1(id obj, const char *sel, id arg)
+{
+	((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName(sel), arg);
+}
+
+static void
+cc_osd_update_button_style(id btn)
+{
+	if (btn == NULL) {
+		return;
+	}
+	Class uicolor = objc_getClass("UIColor");
+	if (uicolor == Nil) {
+		return;
+	}
+	CFStringRef title = osd_user_enabled ? CFSTR("OSD 开") : CFSTR("OSD 关");
+	((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, sel_registerName("setTitle:forState:"), (id)title, 0);
+	id bg = osd_user_enabled
+	    ? ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(uicolor,
+		sel_registerName("colorWithRed:green:blue:alpha:"), 0.0, 0.48, 1.0, 0.85)
+	    : ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(uicolor,
+		sel_registerName("colorWithRed:green:blue:alpha:"), 0.20, 0.20, 0.22, 0.72);
+	osd_msg1(btn, "setBackgroundColor:", bg);
+}
+
+static void
+cc_osd_toggle_imp(id self __unused, SEL _cmd __unused, id sender)
+{
+	osd_user_enabled = osd_user_enabled ? 0 : 1;
+	CFPreferencesSetAppValue(CFSTR("HakiosFPSOSDEnabled"), osd_user_enabled ? kCFBooleanTrue : kCFBooleanFalse,
+	    CFSTR("com.apple.springboard"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
+	fps_overlay_visible(osd_user_enabled);
+	cc_osd_update_button_style(sender != NULL ? sender : cc_osd_button);
+}
+
+static void
+cc_osd_ensure_button(id displayModuleVC)
+{
+	osd_prefs_load_and_apply();
+	id view = displayModuleVC != NULL ? osd_msg0(displayModuleVC, "view") : NULL;
+	id win = view != NULL ? osd_msg0(view, "window") : NULL;
+	id rvc = win != NULL ? osd_msg0(win, "rootViewController") : NULL;
+	id host = rvc != NULL ? osd_msg0(rvc, "view") : win;
+	if (host == NULL) {
+		return;
+	}
+	if (cc_osd_button == NULL) {
+		Class uibtn = objc_getClass("UIButton");
+		Class uifont = objc_getClass("UIFont");
+		Class uicolor = objc_getClass("UIColor");
+		if (uibtn == Nil || uifont == Nil || uicolor == Nil) {
+			return;
+		}
+		Class tcls = objc_getClass("HakiosCCOSDTarget");
+		if (tcls == Nil) {
+			tcls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosCCOSDTarget", 0);
+			if (tcls != Nil) {
+				class_addMethod(tcls, sel_registerName("toggleOSD:"), (IMP)cc_osd_toggle_imp, "v@:@");
+				objc_registerClassPair(tcls);
+			}
+		}
+		if (tcls != Nil && cc_osd_target == NULL) {
+			cc_osd_target = osd_msg0(osd_msg0((id)tcls, "alloc"), "init");
+		}
+		id btn = ((id (*)(Class, SEL, long))objc_msgSend)(uibtn, sel_registerName("buttonWithType:"), 0);
+		if (btn == NULL) {
+			return;
+		}
+		struct { double x, y, w, h; } frame = { 18.0, 44.0, 84.0, 30.0 };
+		((void (*)(id, SEL, double, double, double, double))objc_msgSend)(btn,
+		    sel_registerName("setFrame:"), frame.x, frame.y, frame.w, frame.h);
+		id layer = osd_msg0(btn, "layer");
+		if (layer != NULL) {
+			((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setCornerRadius:"), 15.0);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setMasksToBounds:"), YES);
+		}
+		id titleLbl = osd_msg0(btn, "titleLabel");
+		if (titleLbl != NULL) {
+			id font = ((id (*)(Class, SEL, double))objc_msgSend)(uifont,
+			    sel_registerName("boldSystemFontOfSize:"), 13.0);
+			osd_msg1(titleLbl, "setFont:", font);
+		}
+		id white = osd_msg0((id)uicolor, "whiteColor");
+		((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, sel_registerName("setTitleColor:forState:"),
+		    white, 0);
+		if (cc_osd_target != NULL) {
+			((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(btn,
+			    sel_registerName("addTarget:action:forControlEvents:"), cc_osd_target,
+			    sel_registerName("toggleOSD:"), 1UL << 6 /* UIControlEventTouchUpInside */);
+		}
+		cc_osd_button = btn;
+		cc_osd_update_button_style(cc_osd_button);
+	}
+	if (osd_msg0(cc_osd_button, "superview") != host) {
+		osd_msg1(host, "addSubview:", cc_osd_button);
+	}
+	osd_msg1(host, "bringSubviewToFront:", cc_osd_button);
+	cc_osd_update_button_style(cc_osd_button);
 }
 
 static void
 backlight_state_followed(id self, SEL selector, long state, long source, BOOL animated, id completion)
 {
 	original_backlight_set(self, selector, state, source, animated, completion);
-	fps_overlay_visible(state == 3 ? 0 : 1);
+	/* Keep OSD state controlled solely by the Control Center toggle (do not auto-hide on screen off). */
 }
 
 static void
 fps_overlay_follow_once(void)
 {
+	osd_prefs_load_and_apply();
 	Class cls = objc_getClass("SBBacklightController");
 	Method method = cls != NULL ?
 	    class_getInstanceMethod(cls, sel_registerName("setBacklightState:source:animated:completion:")) : NULL;
@@ -1654,7 +1781,6 @@ fps_overlay_follow_once(void)
 	}
 	original_backlight_set = (void (*)(id, SEL, long, long, BOOL, id))method_getImplementation(method);
 	method_setImplementation(method, (IMP)backlight_state_followed);
-	say("hakios: fps: the overlay follows the display's backlight state\n");
 }
 
 /* SpringBoard's own classes may not all be there when this library comes up: five tries, two seconds
@@ -3758,6 +3884,10 @@ cc_will_appear(id self, SEL selector, BOOL animated)
 	original_cc_will_appear(self, selector, animated);
 	BRIGHTNESS_FIRST(said, "hakios: brightness: Control Center's display module appears (first time)\n");
 	brightness_unlock(self, "viewWillAppear:");
+	cc_osd_ensure_button(self);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		cc_osd_ensure_button(self);
+	});
 }
 
 /* the module's slider actions: 14's _sliderValueDidChange:, 16+'s _sliderPresentationValueDidChange:, editing */
