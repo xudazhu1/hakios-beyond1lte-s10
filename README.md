@@ -9,20 +9,40 @@
 | 子系统 | 状态 | 说明 |
 |---|---|---|
 | 开机 | ✅ | Odin 刷 AP（`boot-*.tar`），能进 SpringBoard |
-| 显示 / GPU | ✅ | DPU + Mali（panfrost/metal），硬件合成 |
+| 真关机 / 真重启 | ✅ | 关机、重启正常，已修复关机后自动开机 |
+| 显示 / GPU | ✅ | DPU + Mali：Panfrost 原生驱动 + Metal AIR 转译层（AIR→NIR→Mali），硬件合成；实测系统 UI 大部分地方可以满帧，第三方 App 不理想 |
+| WebGL | ✅ | Safari / WebKit WebGL 1/2 可用（Metal / ANGLE 后端） |
 | UFS / 根卷 | ✅ | `ufs_native=4/5`，split 布局（system APFS + data HFS） |
-| 触摸 | ✅ | S6SY761（`s6sy761=1`，构建时内建） |
-| 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40 |
-| 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic` |
-| Wi-Fi | ✅ | BCM4375（PCIe） |
+| 触摸 | ✅ | S6SY761（`s6sy761=1`，构建时内建），120 Hz 采样 |
+| 扬声器 | ✅ | ABOX UAIF1 → RDMA0 → 两颗 CS35L40；双扬声器（听筒 + 底部）；耳机孔暂未实现 |
+| 麦克风 | ✅ | CS47L93 的 DMIC（IN3L）→ ABOX UAIF0 → WDMA1 → `/dev/hakios-mic`；目前只实现了主麦克风，降噪麦克风还没有 |
+| Wi-Fi | ✅ | BCM4375（PCIe），2.4G / 5G 都可以 |
 | GPS | 🚧 | BCM4773/BCM47765 on spi@10970000：应用固件已运行，GNSS 引擎经 `gnss_start`(0x401) 启动并回 `$pglirm`(0x38)，下一步 MEIF/定位，见 [`docs/GNSS-S10.zh.md`](docs/GNSS-S10.zh.md) |
-| 蓝牙 | ❌ | BCM4375，固件/配对未完成 |
-| 蜂窝 | ❌ | 无通话/SMS |
-| 摄像头 | ❌ | 未开始 |
-| 背光 | ❌ | 未开始（面板驱动未做） |
-| 重力感应 | ❌ | 未开始（SSP 传感器未接） |
+| 蓝牙 | ✅ | BCM4375；实测蓝牙耳机没问题，开关蓝牙比较慢 |
+| 蜂窝 | ✅ | 短信、通话（VoLTE）、上网；只实测了中国电信，其他运营商尚未适配 |
+| 视频硬件编解码 | ✅ | MFC 硬件解码（H.264 / HEVC）+ MFC 硬件编码（H.264，VideoToolbox `avc1`） |
+| 摄像头 / 手电筒 | 🚧 | 手电筒已完成；摄像头未开始 |
+| 背光 / 自动背光 | ✅ | 已完成 |
+| 重力感应 / 自动旋转屏幕 | ✅ | 已完成，支持自动旋转屏幕 |
+| 振动 | ✅ | MAX77705 线性马达，系统触觉反馈正常 |
+| 按键 | ✅ | 音量 +/−、Bixby、电源/侧键；侧键锁屏/亮屏，点屏唤醒 |
+| 电池 / 充电 | ✅ | 电量和充电状态显示 |
+| USB | ✅ | 简单 USB 驱动（USB 串口控制台、`usbmuxd` 连接电脑） |
+| 越狱环境 | ✅ | AppSync 签名校验绕过（`installd`） |
+| 第三方脱壳 App 安装 | ✅ | 爱思助手侧载脱壳 IPA |
+| 温控和调频 / CPU 大小核调度 | ✅ | CPU 大小核调度与动态调频、GPU 调频与三档温控 |
 
 详细的验证记录见 [`docs/`](docs/)，麦克风见 [`docs/AUDIO-S10.zh.md`](docs/AUDIO-S10.zh.md)。
+
+## 未来计划
+
+- 耳机孔音频与耳机麦克风
+- 降噪麦克风
+- 屏下指纹接入 Touch ID
+- 摄像头功能
+- 内置越狱商店
+- MTP 文件传输
+- 功耗优化
 
 ## 仓库布局
 
@@ -119,10 +139,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\project\hakios\scripts\ca
 - 基于 [Scion-Project](https://github.com/Scion-Project) 的上游树（详见 `README.scion.md`）。
 - 驱动事实来自三星 GPL 内核（Exynos 9820/9810）、Cirrus/Madera 与 ABOX 的上游源码，以及设备自己的 `/vendor/etc/mixer_paths.xml`；只读事实，不复制代码。
 - 自己的代码与文档沿用上游的许可（见 `LICENSE`）。
-
-## 文档
-
-- [交接说明](docs/AUDIO-S10.zh.md)（S10 麦克风）
-- [构建与踩坑](docs/) 
-- [驱动配置](docs/drivers-config.md)
-- [启动参数](docs/boot-args.md)
