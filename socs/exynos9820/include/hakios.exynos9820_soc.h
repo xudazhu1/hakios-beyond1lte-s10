@@ -276,6 +276,24 @@
 #define EXYNOS_MFC_MEM_END                    0xCA000000ULL
 #define EXYNOS_MFC_NO_MIF_LOOK                1
 
+/* Multi-Scaler (MSCL, scaler@18B10000) in pd-g2d, from Samsung's exynos9820.dts, cmucal-sfr.c and flexpmu_cal_local_exynos9820.h. */
+#define EXYNOS_MSCL_PA                        0x18B10000UL   /* B: scaler@18B10000, size 0x3000, dma-coherent */
+#define EXYNOS_MSCL_SIZE                      0x3000UL
+#define EXYNOS_CMU_G2D_PA                     0x18A00000UL   /* cmucal-sfr.c: CMU_G2D, size 0x8000 */
+#define EXYNOS_G2D_PMU_CONFIG                 0x2300u        /* pd-g2d@15862300 */
+#define EXYNOS_G2D_PMU_STATUS                 0x2304u
+#define EXYNOS_G2D_PD_ON                      0x1u           /* flexpmu_cal_local_exynos9820.h: g2d_on bit 0 */
+#define EXYNOS_G2D_DTZPC                      0x18A10204u    /* pd-g2d need_smc */
+#define EXYNOS_G2D_DTZPC_GROUP                2u             /* RUNTIME_PM_TZPC_GROUP */
+#define EXYNOS_MSCL_TOP_GATE                  0x2088u        /* CLK_CON_GAT_GATE_CLKCMU_G2D_MSCL */
+#define EXYNOS_G2D_TOP_GATE                   0x2084u        /* CLK_CON_GAT_GATE_CLKCMU_G2D_G2D */
+#define EXYNOS_G2D_USER_MUX_G2D               0x0100u        /* PLL_CON0_MUX_CLKCMU_G2D_G2D_USER */
+#define EXYNOS_G2D_USER_MUX_MSCL              0x0120u        /* PLL_CON0_MUX_CLKCMU_G2D_MSCL_USER */
+#define EXYNOS_G2D_QCH_FIRST                  0x3020u        /* QCH_CON_D_TZPC_G2D_QCH */
+#define EXYNOS_G2D_QCH_LAST                   0x3074u        /* QCH_CON_VGEN_LITE_G2D_QCH */
+#define EXYNOS_MSCL_SYSMMU_PA                 0x18B90000UL   /* sysmmu_g2d2 = /sysmmu@18B90000 (M2M scaler, SMFC) */
+#define EXYNOS_MSCL_SYSMMU_SIZE               0x9000UL
+
 /*
  * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates
  * all exist in this SoC's tables): conservative, and only used with gov_policy=3, under cpufreq_gov=1.

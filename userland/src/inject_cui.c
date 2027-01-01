@@ -420,13 +420,6 @@ wk_should_load_hook(id self, SEL _cmd, id url)
 			char buf[256] = "";
 			CFStringGetCString((CFStringRef)pstr, buf, sizeof(buf), kCFStringEncodingUTF8);
 			if (strstr(buf, "375w-812h@3x~iphone") != NULL) {
-				// diag_start_xudaz
-				static int allow_cnt = 0;
-				if (allow_cnt < 10) {
-					allow_cnt++;
-					say("diag_gl1475: allow %s\n", buf);
-				}
-				// diag_end_xudaz
 				return YES;
 			}
 		}
@@ -447,9 +440,6 @@ try_hook_wk_should_load(void)
 	Method m = class_getClassMethod(bnd, sel_registerName("shouldLoadWallpaperBundleAtURL:"));
 	if (m != NULL) {
 		orig_wk_should_load = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)wk_should_load_hook);
-		// diag_start_xudaz
-		say("diag_gl1475: hooked +[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]\n");
-		// diag_end_xudaz
 	}
 	wk_should_hooked = 1;
 }

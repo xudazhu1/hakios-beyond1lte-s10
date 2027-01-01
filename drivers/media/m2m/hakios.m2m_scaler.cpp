@@ -414,10 +414,18 @@ HakiosM2MScalerUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
  * BGRA surface (1125x2436) scaled into the virtual display's 420f surface (886x1918), done on the CPU here.
  */
 #include "MiniIOSurface.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <string.h>
 #include <sys/systm.h>
 #include <libkern/OSAtomic.h>
+#if defined(__has_include)
+#if __has_include("../../bsd/sys/hakios.exynos9820_soc.h")
+#include "../../bsd/sys/hakios.exynos9820_soc.h"
+#endif
+#endif
 #include "hakios.m2m_core.h"
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 #define M2M_LOG "hakios: m2m: "
 #define M2M_FMT_BGRA M2M_FOURCC('B', 'G', 'R', 'A')
@@ -486,6 +494,583 @@ m2m_clamp8(int v)
 {
 	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t) v;
 }
+
+#ifdef EXYNOS_MSCL_PA
+/*
+ * Exynos 9820 hardware Multi-Scaler (MSCL, scaler@18B10000): hardware BGRA8888 -> 420f (NV12, BT.601 Full-Range)
+ * scaling + color-space conversion with 8-tap H / 4-tap V polyphase filtering.
+ * Register layout, filter coefficients and CSC matrices are verified from Samsung's GPL Exynos 9820 kernel
+ * (drivers/media/platform/exynos/scaler/scaler-regs.{h,c}, scaler-core.c, exynos9820.dts, cmucal-sfr.c).
+ */
+#define MSCL_CFG                    0x004u
+#define MSCL_CFG_DRCG_EN            (1u << 31)
+#define MSCL_CFG_CORE_BYP_EN        (1u << 29)
+#define MSCL_CFG_SRAM_CG_EN         (1u << 28)
+#define MSCL_CFG_CSC_Y_OFFSET_DST   (1u << 9)
+#define MSCL_CFG_BURST_WR           (1u << 8)
+#define MSCL_CFG_BURST_RD           (1u << 7)
+#define MSCL_CFG_STOP_REQ           (1u << 3)
+#define MSCL_CFG_RESET_OKAY         (1u << 2)
+#define MSCL_CFG_SOFT_RST           (1u << 1)
+#define MSCL_CFG_START_CMD          (1u << 0)
+
+#define MSCL_INT_EN                 0x008u
+#define MSCL_INT_EN_FRAME_END       (1u << 0)
+#define MSCL_INT_STATUS             0x00Cu
+#define MSCL_INT_STATUS_FRAME_END   (1u << 0)
+
+#define MSCL_SRC_CFG                0x010u
+#define MSCL_SRC_Y_BASE             0x014u
+#define MSCL_SRC_CB_BASE            0x018u
+#define MSCL_SRC_SPAN               0x01Cu
+#define MSCL_SRC_Y_POS              0x020u
+#define MSCL_SRC_WH                 0x024u
+#define MSCL_SRC_C_POS              0x028u
+
+#define MSCL_DST_CFG                0x030u
+#define MSCL_DST_Y_BASE             0x034u
+#define MSCL_DST_CB_BASE            0x038u
+#define MSCL_DST_SPAN               0x03Cu
+#define MSCL_DST_WH                 0x040u
+#define MSCL_DST_POS                0x044u
+
+#define MSCL_H_RATIO                0x050u
+#define MSCL_V_RATIO                0x054u
+#define MSCL_ROT_CFG                0x058u
+
+#define MSCL_YHCOEF                 0x060u
+#define MSCL_YVCOEF                 0x0F0u
+#define MSCL_CHCOEF                 0x140u
+#define MSCL_CVCOEF                 0x1D0u
+
+#define MSCL_CSC_COEF00             0x220u
+#define MSCL_DITH_CFG               0x250u
+#define MSCL_VER                    0x260u
+#define MSCL_SRC_CR_BASE            0x294u
+#define MSCL_DST_CR_BASE            0x298u
+#define MSCL_CLK_REQ                0x2CCu
+#define MSCL_SRC_YH_INIT_PHASE      0x2D0u
+#define MSCL_SRC_YV_INIT_PHASE      0x2D4u
+#define MSCL_SRC_CH_INIT_PHASE      0x2D8u
+#define MSCL_SRC_CV_INIT_PHASE      0x2DCu
+
+#define MSCL_FMT_YCBCR420_2P        0u
+#define MSCL_FMT_ARGB8888           6u /* memory order B,G,R,A (BGRA8888) */
+
+#define MSCL_WH(w, h)               ((((uint32_t)(w) & 0x3FFFu) << 16) | ((uint32_t)(h) & 0x3FFFu))
+#define MSCL_COEF(lo, hi)           (((((uint32_t)(hi)) & 0x7FFu) << 16) | (((uint32_t)(lo)) & 0x7FFu))
+
+#define MSCL_DST_BUF_BYTES          (4u * 1024u * 1024u)
+
+static const uint32_t mscl_ratio_thresh[6] = {
+	1048576u, 1198372u, 1398101u, 1677721u, 2097152u, 2796202u
+};
+
+static const uint32_t mscl_coef_8t[7][9][4] = {
+	{ /* 8:8 or zoom-in */
+		{MSCL_COEF( 0,   0), MSCL_COEF(  0,   0), MSCL_COEF(512,   0), MSCL_COEF(  0,   0)},
+		{MSCL_COEF(-1,   2), MSCL_COEF( -9,  30), MSCL_COEF(509, -25), MSCL_COEF(  8,  -2)},
+		{MSCL_COEF(-1,   5), MSCL_COEF(-19,  64), MSCL_COEF(499, -46), MSCL_COEF( 14,  -4)},
+		{MSCL_COEF(-2,   8), MSCL_COEF(-30, 101), MSCL_COEF(482, -62), MSCL_COEF( 20,  -5)},
+		{MSCL_COEF(-3,  12), MSCL_COEF(-41, 142), MSCL_COEF(458, -73), MSCL_COEF( 23,  -6)},
+		{MSCL_COEF(-3,  15), MSCL_COEF(-53, 185), MSCL_COEF(429, -80), MSCL_COEF( 25,  -6)},
+		{MSCL_COEF(-4,  19), MSCL_COEF(-63, 228), MSCL_COEF(395, -83), MSCL_COEF( 26,  -6)},
+		{MSCL_COEF(-5,  21), MSCL_COEF(-71, 273), MSCL_COEF(357, -82), MSCL_COEF( 25,  -6)},
+		{MSCL_COEF(-5,  23), MSCL_COEF(-78, 316), MSCL_COEF(316, -78), MSCL_COEF( 23,  -5)},
+	}, { /* 8:7 */
+		{MSCL_COEF( 0,  12), MSCL_COEF(-32,  52), MSCL_COEF(444,  56), MSCL_COEF(-32,  12)},
+		{MSCL_COEF(-3,  13), MSCL_COEF(-39,  82), MSCL_COEF(445,  29), MSCL_COEF(-24,   9)},
+		{MSCL_COEF(-3,  14), MSCL_COEF(-46, 112), MSCL_COEF(438,   6), MSCL_COEF(-16,   7)},
+		{MSCL_COEF(-3,  15), MSCL_COEF(-52, 144), MSCL_COEF(426, -14), MSCL_COEF( -9,   5)},
+		{MSCL_COEF(-3,  16), MSCL_COEF(-58, 177), MSCL_COEF(410, -30), MSCL_COEF( -3,   3)},
+		{MSCL_COEF(-3,  16), MSCL_COEF(-63, 211), MSCL_COEF(390, -43), MSCL_COEF(  2,   2)},
+		{MSCL_COEF(-2,  16), MSCL_COEF(-66, 244), MSCL_COEF(365, -53), MSCL_COEF(  7,   1)},
+		{MSCL_COEF(-2,  15), MSCL_COEF(-66, 277), MSCL_COEF(338, -60), MSCL_COEF( 10,   0)},
+		{MSCL_COEF(-1,  13), MSCL_COEF(-65, 309), MSCL_COEF(309, -65), MSCL_COEF( 13,  -1)},
+	}, { /* 8:6 */
+		{MSCL_COEF( 0,   8), MSCL_COEF(-44, 100), MSCL_COEF(384, 100), MSCL_COEF(-44,   8)},
+		{MSCL_COEF( 0,   8), MSCL_COEF(-47, 123), MSCL_COEF(382,  77), MSCL_COEF(-40,   9)},
+		{MSCL_COEF( 1,   7), MSCL_COEF(-49, 147), MSCL_COEF(377,  57), MSCL_COEF(-36,   8)},
+		{MSCL_COEF( 2,   5), MSCL_COEF(-49, 171), MSCL_COEF(369,  38), MSCL_COEF(-32,   8)},
+		{MSCL_COEF( 2,   3), MSCL_COEF(-48, 196), MSCL_COEF(358,  20), MSCL_COEF(-27,   8)},
+		{MSCL_COEF( 3,   1), MSCL_COEF(-47, 221), MSCL_COEF(344,   5), MSCL_COEF(-22,   7)},
+		{MSCL_COEF( 3,  -2), MSCL_COEF(-43, 245), MSCL_COEF(329,  -9), MSCL_COEF(-18,   7)},
+		{MSCL_COEF( 4,  -5), MSCL_COEF(-37, 268), MSCL_COEF(310, -20), MSCL_COEF(-13,   5)},
+		{MSCL_COEF( 5,  -9), MSCL_COEF(-30, 290), MSCL_COEF(290, -30), MSCL_COEF( -9,   5)},
+	}, { /* 8:5 */
+		{MSCL_COEF( 0,  -3), MSCL_COEF(-31, 130), MSCL_COEF(320, 130), MSCL_COEF(-31,  -3)},
+		{MSCL_COEF( 3,  -6), MSCL_COEF(-29, 147), MSCL_COEF(319, 113), MSCL_COEF(-32,  -3)},
+		{MSCL_COEF( 3,  -8), MSCL_COEF(-26, 165), MSCL_COEF(315,  97), MSCL_COEF(-33,  -1)},
+		{MSCL_COEF( 3, -11), MSCL_COEF(-22, 182), MSCL_COEF(311,  81), MSCL_COEF(-32,   0)},
+		{MSCL_COEF( 3, -13), MSCL_COEF(-17, 199), MSCL_COEF(304,  66), MSCL_COEF(-31,   1)},
+		{MSCL_COEF( 3, -16), MSCL_COEF(-11, 216), MSCL_COEF(296,  52), MSCL_COEF(-30,   2)},
+		{MSCL_COEF( 3, -18), MSCL_COEF( -3, 232), MSCL_COEF(286,  38), MSCL_COEF(-28,   2)},
+		{MSCL_COEF( 3, -21), MSCL_COEF(  5, 247), MSCL_COEF(274,  26), MSCL_COEF(-25,   3)},
+		{MSCL_COEF( 3, -23), MSCL_COEF( 15, 261), MSCL_COEF(261,  15), MSCL_COEF(-23,   3)},
+	}, { /* 8:4 */
+		{MSCL_COEF( 0, -12), MSCL_COEF(  0, 140), MSCL_COEF(255, 140), MSCL_COEF(  0, -11)},
+		{MSCL_COEF( 0, -13), MSCL_COEF(  5, 151), MSCL_COEF(254, 129), MSCL_COEF( -4, -10)},
+		{MSCL_COEF(-1, -14), MSCL_COEF( 10, 163), MSCL_COEF(253, 117), MSCL_COEF( -7,  -9)},
+		{MSCL_COEF(-1, -15), MSCL_COEF( 16, 174), MSCL_COEF(250, 106), MSCL_COEF(-10,  -8)},
+		{MSCL_COEF(-1, -16), MSCL_COEF( 22, 185), MSCL_COEF(246,  95), MSCL_COEF(-12,  -7)},
+		{MSCL_COEF(-2, -16), MSCL_COEF( 29, 195), MSCL_COEF(241,  85), MSCL_COEF(-14,  -6)},
+		{MSCL_COEF(-2, -17), MSCL_COEF( 37, 204), MSCL_COEF(236,  74), MSCL_COEF(-15,  -5)},
+		{MSCL_COEF(-3, -17), MSCL_COEF( 46, 214), MSCL_COEF(229,  64), MSCL_COEF(-16,  -5)},
+		{MSCL_COEF(-4, -17), MSCL_COEF( 55, 222), MSCL_COEF(222,  55), MSCL_COEF(-17,  -4)},
+	}, { /* 8:3 */
+		{MSCL_COEF( 0,  -6), MSCL_COEF( 31, 133), MSCL_COEF(195, 133), MSCL_COEF( 31,  -5)},
+		{MSCL_COEF(-3,  -4), MSCL_COEF( 37, 139), MSCL_COEF(195, 126), MSCL_COEF( 27,  -5)},
+		{MSCL_COEF(-3,  -3), MSCL_COEF( 41, 146), MSCL_COEF(194, 119), MSCL_COEF( 23,  -5)},
+		{MSCL_COEF(-4,  -2), MSCL_COEF( 47, 152), MSCL_COEF(193, 112), MSCL_COEF( 19,  -5)},
+		{MSCL_COEF(-4,  -2), MSCL_COEF( 53, 158), MSCL_COEF(191, 105), MSCL_COEF( 16,  -5)},
+		{MSCL_COEF(-4,   0), MSCL_COEF( 59, 163), MSCL_COEF(189,  98), MSCL_COEF( 12,  -5)},
+		{MSCL_COEF(-4,   1), MSCL_COEF( 65, 169), MSCL_COEF(185,  91), MSCL_COEF( 10,  -5)},
+		{MSCL_COEF(-4,   3), MSCL_COEF( 71, 174), MSCL_COEF(182,  84), MSCL_COEF(  7,  -5)},
+		{MSCL_COEF(-5,   5), MSCL_COEF( 78, 178), MSCL_COEF(178,  78), MSCL_COEF(  5,  -5)},
+	}, { /* 8:2 */
+		{MSCL_COEF( 0,  10), MSCL_COEF( 52, 118), MSCL_COEF(152, 118), MSCL_COEF( 52,  10)},
+		{MSCL_COEF( 0,  11), MSCL_COEF( 56, 122), MSCL_COEF(152, 114), MSCL_COEF( 48,   9)},
+		{MSCL_COEF( 1,  13), MSCL_COEF( 60, 125), MSCL_COEF(151, 110), MSCL_COEF( 45,   7)},
+		{MSCL_COEF( 1,  15), MSCL_COEF( 64, 129), MSCL_COEF(150, 106), MSCL_COEF( 41,   6)},
+		{MSCL_COEF( 1,  17), MSCL_COEF( 68, 132), MSCL_COEF(149, 102), MSCL_COEF( 38,   5)},
+		{MSCL_COEF( 1,  19), MSCL_COEF( 72, 135), MSCL_COEF(148,  98), MSCL_COEF( 35,   4)},
+		{MSCL_COEF( 1,  21), MSCL_COEF( 77, 138), MSCL_COEF(146,  94), MSCL_COEF( 31,   4)},
+		{MSCL_COEF( 2,  23), MSCL_COEF( 81, 140), MSCL_COEF(145,  89), MSCL_COEF( 29,   3)},
+		{MSCL_COEF( 2,  26), MSCL_COEF( 85, 143), MSCL_COEF(143,  85), MSCL_COEF( 26,   2)},
+	}
+};
+
+static const uint32_t mscl_coef_4t[7][9][2] = {
+	{ /* 8:8 or zoom-in */
+		{MSCL_COEF(  0,   0), MSCL_COEF(512,   0)},
+		{MSCL_COEF( -1,  20), MSCL_COEF(508, -15)},
+		{MSCL_COEF( -3,  45), MSCL_COEF(495, -25)},
+		{MSCL_COEF( -5,  75), MSCL_COEF(473, -31)},
+		{MSCL_COEF( -8, 110), MSCL_COEF(443, -33)},
+		{MSCL_COEF(-11, 148), MSCL_COEF(408, -33)},
+		{MSCL_COEF(-14, 190), MSCL_COEF(367, -31)},
+		{MSCL_COEF(-19, 234), MSCL_COEF(324, -27)},
+		{MSCL_COEF(-23, 279), MSCL_COEF(279, -23)},
+	}, { /* 8:7 */
+		{MSCL_COEF(  0,  32), MSCL_COEF(448,  32)},
+		{MSCL_COEF( -6,  55), MSCL_COEF(446,  17)},
+		{MSCL_COEF( -7,  79), MSCL_COEF(437,   3)},
+		{MSCL_COEF( -9, 107), MSCL_COEF(421,  -7)},
+		{MSCL_COEF(-11, 138), MSCL_COEF(399, -14)},
+		{MSCL_COEF(-13, 170), MSCL_COEF(373, -18)},
+		{MSCL_COEF(-15, 204), MSCL_COEF(343, -20)},
+		{MSCL_COEF(-18, 240), MSCL_COEF(310, -20)},
+		{MSCL_COEF(-19, 275), MSCL_COEF(275, -19)},
+	}, { /* 8:6 */
+		{MSCL_COEF(  0,  61), MSCL_COEF(390,  61)},
+		{MSCL_COEF( -7,  83), MSCL_COEF(390,  46)},
+		{MSCL_COEF( -8, 106), MSCL_COEF(383,  31)},
+		{MSCL_COEF( -8, 130), MSCL_COEF(371,  19)},
+		{MSCL_COEF( -9, 156), MSCL_COEF(356,   9)},
+		{MSCL_COEF(-10, 183), MSCL_COEF(337,   2)},
+		{MSCL_COEF(-10, 210), MSCL_COEF(315,  -3)},
+		{MSCL_COEF(-10, 238), MSCL_COEF(291,  -7)},
+		{MSCL_COEF( -9, 265), MSCL_COEF(265,  -9)},
+	}, { /* 8:5 */
+		{MSCL_COEF(  0,  86), MSCL_COEF(341,  85)},
+		{MSCL_COEF( -5, 105), MSCL_COEF(341,  71)},
+		{MSCL_COEF( -4, 124), MSCL_COEF(336,  56)},
+		{MSCL_COEF( -4, 145), MSCL_COEF(328,  43)},
+		{MSCL_COEF( -3, 166), MSCL_COEF(317,  32)},
+		{MSCL_COEF( -2, 187), MSCL_COEF(304,  23)},
+		{MSCL_COEF( -1, 209), MSCL_COEF(288,  16)},
+		{MSCL_COEF(  1, 231), MSCL_COEF(271,   9)},
+		{MSCL_COEF(  5, 251), MSCL_COEF(251,   5)},
+	}, { /* 8:4 */
+		{MSCL_COEF(  0, 104), MSCL_COEF(304, 104)},
+		{MSCL_COEF(  1, 120), MSCL_COEF(302,  89)},
+		{MSCL_COEF(  2, 136), MSCL_COEF(298,  76)},
+		{MSCL_COEF(  3, 153), MSCL_COEF(293,  63)},
+		{MSCL_COEF(  5, 170), MSCL_COEF(285,  52)},
+		{MSCL_COEF(  7, 188), MSCL_COEF(275,  42)},
+		{MSCL_COEF( 10, 205), MSCL_COEF(264,  33)},
+		{MSCL_COEF( 14, 221), MSCL_COEF(251,  26)},
+		{MSCL_COEF( 20, 236), MSCL_COEF(236,  20)},
+	}, { /* 8:3 */
+		{MSCL_COEF(  0, 118), MSCL_COEF(276, 118)},
+		{MSCL_COEF(  7, 129), MSCL_COEF(273, 103)},
+		{MSCL_COEF(  9, 143), MSCL_COEF(270,  90)},
+		{MSCL_COEF( 11, 157), MSCL_COEF(266,  78)},
+		{MSCL_COEF( 14, 171), MSCL_COEF(260,  67)},
+		{MSCL_COEF( 17, 185), MSCL_COEF(253,  57)},
+		{MSCL_COEF( 21, 199), MSCL_COEF(244,  48)},
+		{MSCL_COEF( 27, 211), MSCL_COEF(234,  40)},
+		{MSCL_COEF( 33, 223), MSCL_COEF(223,  33)},
+	}, { /* 8:2 */
+		{MSCL_COEF(  0, 127), MSCL_COEF(258, 127)},
+		{MSCL_COEF( 14, 135), MSCL_COEF(252, 111)},
+		{MSCL_COEF( 15, 147), MSCL_COEF(250, 100)},
+		{MSCL_COEF( 18, 159), MSCL_COEF(247,  88)},
+		{MSCL_COEF( 21, 171), MSCL_COEF(242,  78)},
+		{MSCL_COEF( 25, 182), MSCL_COEF(237,  68)},
+		{MSCL_COEF( 30, 193), MSCL_COEF(230,  59)},
+		{MSCL_COEF( 36, 204), MSCL_COEF(222,  50)},
+		{MSCL_COEF( 43, 213), MSCL_COEF(213,  43)},
+	},
+};
+
+/* REC.601 Wide (Full Range 420f) RGB -> YCbCr */
+static const uint32_t mscl_csc_r2y_601_wide[9] = {
+	0x0099u, 0x012Du, 0x003Au,
+	0xFFA8u, 0xFF53u, 0x0106u,
+	0x0106u, 0xFF25u, 0xFFD5u
+};
+
+static IOLock *mscl_lock;
+static int mscl_state; /* 0 = uninit, 1 = ready, -1 = disabled/failed */
+static volatile uint8_t *mscl_regs;
+static uint32_t mscl_ver;
+static bool mscl_need_clk_req;
+static bool mscl_need_bus_idle;
+static IOBufferMemoryDescriptor *mscl_dst_desc;
+static uint8_t *mscl_dst_kva;
+static uint32_t mscl_dst_phys;
+
+static inline uint32_t
+mscl_rd(volatile uint8_t *b, uint32_t off)
+{
+	return *(volatile uint32_t *)(b + off);
+}
+
+static inline void
+mscl_wr(volatile uint8_t *b, uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(b + off) = v;
+	__builtin_arm_dsb(15);
+}
+
+static uint64_t
+mscl_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	return x0;
+}
+
+static bool
+mscl_wait_bits(volatile uint8_t *b, uint32_t off, uint32_t mask, uint32_t want, uint32_t us)
+{
+	for (uint32_t i = 0; i < us; i += 10) {
+		if ((mscl_rd(b, off) & mask) == want) {
+			return true;
+		}
+		IODelay(10);
+	}
+	return (mscl_rd(b, off) & mask) == want;
+}
+
+static unsigned int
+mscl_filter_idx(uint32_t ratio)
+{
+	for (unsigned int i = 0; i < 6; i++) {
+		if (ratio <= mscl_ratio_thresh[i]) {
+			return i;
+		}
+	}
+	return 6;
+}
+
+static bool
+mscl_hw_init_locked(void)
+{
+	uint32_t hw_on = 1;
+	volatile uint8_t *pmu, *cmu_top, *cmu_g2d, *mmu;
+	uint32_t mmu_ctrl;
+	IOByteCount seg_len = 0;
+	addr64_t phys;
+
+	if (mscl_state != 0) {
+		return mscl_state == 1;
+	}
+	(void)PE_parse_boot_argn("m2m_hw", &hw_on, sizeof(hw_on));
+	if (hw_on == 0) {
+		mscl_state = -1;
+		return false;
+	}
+
+	pmu = (volatile uint8_t *)ml_io_map(EXYNOS_PMU_PA, 0x5000UL);
+	cmu_top = (volatile uint8_t *)ml_io_map(EXYNOS_CMU_TOP_PA, 0x8000UL);
+	if (pmu == NULL || cmu_top == NULL) {
+		mscl_state = -1;
+		return false;
+	}
+
+	if ((mscl_rd(pmu, EXYNOS_G2D_PMU_STATUS) & EXYNOS_G2D_PD_ON) != EXYNOS_G2D_PD_ON) {
+		mscl_wr(pmu, EXYNOS_G2D_PMU_CONFIG, mscl_rd(pmu, EXYNOS_G2D_PMU_CONFIG) | EXYNOS_G2D_PD_ON);
+		if (!mscl_wait_bits(pmu, EXYNOS_G2D_PMU_STATUS, EXYNOS_G2D_PD_ON, EXYNOS_G2D_PD_ON, 20000)) {
+			/* diag_start_xudaz */
+			m2m_log(M2M_LOG "mscl: pd-g2d power-up timeout (status=%#x)\n", mscl_rd(pmu, EXYNOS_G2D_PMU_STATUS));
+			/* diag_end_xudaz */
+			mscl_state = -1;
+			return false;
+		}
+		uint64_t ans = mscl_smc(0x82000410u, 1u, EXYNOS_G2D_DTZPC, EXYNOS_G2D_DTZPC_GROUP);
+		if ((uint32_t)ans != 0) {
+			/* diag_start_xudaz */
+			m2m_log(M2M_LOG "mscl: pd-g2d DTZPC SMC failed (%#llx)\n", ans);
+			/* diag_end_xudaz */
+			mscl_state = -1;
+			return false;
+		}
+	}
+
+	mscl_wr(cmu_top, EXYNOS_G2D_TOP_GATE, mscl_rd(cmu_top, EXYNOS_G2D_TOP_GATE) | (1u << 20) | (1u << 21));
+	mscl_wr(cmu_top, EXYNOS_MSCL_TOP_GATE, mscl_rd(cmu_top, EXYNOS_MSCL_TOP_GATE) | (1u << 20) | (1u << 21));
+
+	cmu_g2d = (volatile uint8_t *)ml_io_map(EXYNOS_CMU_G2D_PA, 0x8000UL);
+	if (cmu_g2d == NULL) {
+		mscl_state = -1;
+		return false;
+	}
+	mscl_wr(cmu_g2d, EXYNOS_G2D_USER_MUX_G2D, mscl_rd(cmu_g2d, EXYNOS_G2D_USER_MUX_G2D) | (1u << 4));
+	(void)mscl_wait_bits(cmu_g2d, EXYNOS_G2D_USER_MUX_G2D, 1u << 7, 0, 1000);
+	mscl_wr(cmu_g2d, EXYNOS_G2D_USER_MUX_MSCL, mscl_rd(cmu_g2d, EXYNOS_G2D_USER_MUX_MSCL) | (1u << 4));
+	(void)mscl_wait_bits(cmu_g2d, EXYNOS_G2D_USER_MUX_MSCL, 1u << 7, 0, 1000);
+	for (uint32_t q = EXYNOS_G2D_QCH_FIRST; q <= EXYNOS_G2D_QCH_LAST; q += 4) {
+		mscl_wr(cmu_g2d, q, mscl_rd(cmu_g2d, q) | (1u << 1));
+	}
+	IODelay(100);
+
+	mmu = (volatile uint8_t *)ml_io_map(EXYNOS_MSCL_SYSMMU_PA, EXYNOS_MSCL_SYSMMU_SIZE);
+	if (mmu != NULL) {
+		mmu_ctrl = mscl_rd(mmu, 0x0000u);
+		if (mmu_ctrl & 5u) {
+			mscl_wr(mmu, 0x0000u, 0u);
+		}
+	}
+
+	mscl_regs = (volatile uint8_t *)ml_io_map(EXYNOS_MSCL_PA, EXYNOS_MSCL_SIZE);
+	if (mscl_regs == NULL) {
+		mscl_state = -1;
+		return false;
+	}
+	mscl_ver = mscl_rd(mscl_regs, MSCL_VER);
+	if (mscl_ver == 0u || mscl_ver == 0xFFFFFFFFu) {
+		/* diag_start_xudaz */
+		m2m_log(M2M_LOG "mscl: bad SCALER_VER=%#x\n", mscl_ver);
+		/* diag_end_xudaz */
+		mscl_state = -1;
+		return false;
+	}
+	mscl_need_clk_req = (mscl_ver == 0x04000001u || mscl_ver == 0x04000000u || mscl_ver == 0x02000100u);
+	mscl_need_bus_idle = (mscl_ver == 0x02000100u);
+
+	mscl_dst_desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIOMemoryPhysicallyContiguous | kIODirectionInOut, MSCL_DST_BUF_BYTES, 0xFFFFF000ULL);
+	if (mscl_dst_desc == NULL || mscl_dst_desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		/* diag_start_xudaz */
+		m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed\n");
+		/* diag_end_xudaz */
+		OSSafeReleaseNULL(mscl_dst_desc);
+		mscl_state = -1;
+		return false;
+	}
+	phys = mscl_dst_desc->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
+	mscl_dst_kva = (uint8_t *)mscl_dst_desc->getBytesNoCopy();
+	if (phys == 0 || (phys + MSCL_DST_BUF_BYTES) > 0x100000000ULL || seg_len < MSCL_DST_BUF_BYTES || mscl_dst_kva == NULL) {
+		/* diag_start_xudaz */
+		m2m_log(M2M_LOG "mscl: bad dst DMA phys=%#llx len=%llu\n", (uint64_t)phys, (uint64_t)seg_len);
+		/* diag_end_xudaz */
+		mscl_dst_desc->complete(kIODirectionInOut);
+		OSSafeReleaseNULL(mscl_dst_desc);
+		mscl_state = -1;
+		return false;
+	}
+	mscl_dst_phys = (uint32_t)phys;
+	mscl_state = 1;
+	/* diag_start_xudaz */
+	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
+	    mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
+	/* diag_end_xudaz */
+	return true;
+}
+
+static bool
+m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr,
+    uint8_t *dy, uint32_t dybpr, uint8_t *duv, uint32_t duvbpr, uint32_t dw, uint32_t dh)
+{
+	uint32_t src_span_px, y_stride, uv_stride, y_bytes, uv_bytes, total_bytes;
+	uint32_t h_ratio, v_ratio, ch_ratio, cv_ratio;
+	unsigned int yh_f, ch_f, yv_f, cv_f;
+	uint32_t cfg, status = 0;
+	bool ok = false;
+
+	if (mscl_lock == NULL || src_phys == 0 || (src_phys + (uint64_t)sbpr * sh) > 0x100000000ULL) {
+		return false;
+	}
+	if ((sbpr & 3u) != 0 || sw < 16 || sh < 16 || dw < 4 || dh < 4 ||
+	    sw > 8192 || sh > 8192 || dw > 8192 || dh > 8192 || (dw & 1u) != 0 || (dh & 1u) != 0) {
+		return false;
+	}
+	/* MSCL hardware single-pass scaling limits: up 8x, down 4x */
+	if (sw > dw * 4u || sh > dh * 4u || dw > sw * 8u || dh > sh * 8u) {
+		return false;
+	}
+	src_span_px = sbpr >> 2;
+	if (src_span_px < sw || src_span_px > 0x3FFFu) {
+		return false;
+	}
+	y_stride = (dw + 15u) & ~15u;
+	uv_stride = y_stride;
+	y_bytes = (y_stride * dh + 4095u) & ~4095u;
+	uv_bytes = uv_stride * (dh >> 1);
+	total_bytes = y_bytes + uv_bytes;
+	if (total_bytes > MSCL_DST_BUF_BYTES) {
+		return false;
+	}
+
+	IOLockLock(mscl_lock);
+	if (!mscl_hw_init_locked()) {
+		IOLockUnlock(mscl_lock);
+		return false;
+	}
+
+	if (mscl_need_clk_req) {
+		mscl_wr(mscl_regs, MSCL_CLK_REQ, 1u);
+	}
+	if (mscl_need_bus_idle) {
+		mscl_wr(mscl_regs, MSCL_CFG, MSCL_CFG_STOP_REQ);
+		(void)mscl_wait_bits(mscl_regs, MSCL_CFG, MSCL_CFG_RESET_OKAY, MSCL_CFG_RESET_OKAY, 1000);
+	}
+	mscl_wr(mscl_regs, MSCL_CFG, MSCL_CFG_SOFT_RST);
+	cfg = mscl_rd(mscl_regs, MSCL_CFG);
+	cfg |= MSCL_CFG_DRCG_EN | MSCL_CFG_BURST_RD;
+	cfg &= ~(MSCL_CFG_BURST_WR | MSCL_CFG_CSC_Y_OFFSET_DST);
+	mscl_wr(mscl_regs, MSCL_CFG, cfg);
+
+	/* CSC: REC.601 Wide (Full Range 420f) */
+	for (uint32_t i = 0; i < 9; i++) {
+		mscl_wr(mscl_regs, MSCL_CSC_COEF00 + i * 4u, mscl_csc_r2y_601_wide[i]);
+	}
+
+	mscl_wr(mscl_regs, MSCL_SRC_CFG, MSCL_FMT_ARGB8888);
+	mscl_wr(mscl_regs, MSCL_DST_CFG, MSCL_FMT_YCBCR420_2P);
+
+	mscl_wr(mscl_regs, MSCL_SRC_SPAN, src_span_px);
+	mscl_wr(mscl_regs, MSCL_DST_SPAN, (uv_stride << 16) | y_stride);
+
+	h_ratio = (uint32_t)(((uint64_t)sw << 20) / dw);
+	v_ratio = (uint32_t)(((uint64_t)sh << 20) / dh);
+	ch_ratio = h_ratio * 2u; /* 4:4:4 RGB -> 4:2:0 NV12 chroma downscale */
+	cv_ratio = v_ratio * 2u;
+
+	mscl_wr(mscl_regs, MSCL_H_RATIO, h_ratio);
+	mscl_wr(mscl_regs, MSCL_V_RATIO, v_ratio);
+
+	yh_f = mscl_filter_idx(h_ratio);
+	ch_f = mscl_filter_idx(ch_ratio);
+	yv_f = mscl_filter_idx(v_ratio);
+	cv_f = mscl_filter_idx(cv_ratio);
+
+	for (uint32_t p = 0; p < 9; p++) {
+		mscl_wr(mscl_regs, MSCL_YHCOEF + p * 16u + 0u,  mscl_coef_8t[yh_f][p][3]);
+		mscl_wr(mscl_regs, MSCL_YHCOEF + p * 16u + 4u,  mscl_coef_8t[yh_f][p][2]);
+		mscl_wr(mscl_regs, MSCL_YHCOEF + p * 16u + 8u,  mscl_coef_8t[yh_f][p][1]);
+		mscl_wr(mscl_regs, MSCL_YHCOEF + p * 16u + 12u, mscl_coef_8t[yh_f][p][0]);
+		mscl_wr(mscl_regs, MSCL_CHCOEF + p * 16u + 0u,  mscl_coef_8t[ch_f][p][3]);
+		mscl_wr(mscl_regs, MSCL_CHCOEF + p * 16u + 4u,  mscl_coef_8t[ch_f][p][2]);
+		mscl_wr(mscl_regs, MSCL_CHCOEF + p * 16u + 8u,  mscl_coef_8t[ch_f][p][1]);
+		mscl_wr(mscl_regs, MSCL_CHCOEF + p * 16u + 12u, mscl_coef_8t[ch_f][p][0]);
+		mscl_wr(mscl_regs, MSCL_YVCOEF + p * 8u + 0u,   mscl_coef_4t[yv_f][p][1]);
+		mscl_wr(mscl_regs, MSCL_YVCOEF + p * 8u + 4u,   mscl_coef_4t[yv_f][p][0]);
+		mscl_wr(mscl_regs, MSCL_CVCOEF + p * 8u + 0u,   mscl_coef_4t[cv_f][p][1]);
+		mscl_wr(mscl_regs, MSCL_CVCOEF + p * 8u + 4u,   mscl_coef_4t[cv_f][p][0]);
+	}
+
+	mscl_wr(mscl_regs, MSCL_SRC_Y_POS, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_C_POS, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_WH, MSCL_WH(sw, sh));
+	mscl_wr(mscl_regs, MSCL_DST_POS, 0u);
+	mscl_wr(mscl_regs, MSCL_DST_WH, MSCL_WH(dw, dh));
+
+	mscl_wr(mscl_regs, MSCL_SRC_YH_INIT_PHASE, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_YV_INIT_PHASE, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_CH_INIT_PHASE, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_CV_INIT_PHASE, 0u);
+
+	mscl_wr(mscl_regs, MSCL_SRC_Y_BASE, (uint32_t)src_phys);
+	mscl_wr(mscl_regs, MSCL_SRC_CB_BASE, 0u);
+	mscl_wr(mscl_regs, MSCL_SRC_CR_BASE, 0u);
+	mscl_wr(mscl_regs, MSCL_DST_Y_BASE, mscl_dst_phys);
+	mscl_wr(mscl_regs, MSCL_DST_CB_BASE, mscl_dst_phys + y_bytes);
+	mscl_wr(mscl_regs, MSCL_DST_CR_BASE, 0u);
+
+	mscl_wr(mscl_regs, MSCL_DITH_CFG, 0u);
+	mscl_wr(mscl_regs, MSCL_ROT_CFG, 0u);
+	mscl_wr(mscl_regs, MSCL_INT_STATUS, 0xFFFFFFFFu);
+	mscl_wr(mscl_regs, MSCL_INT_EN, MSCL_INT_EN_FRAME_END);
+
+	cfg = mscl_rd(mscl_regs, MSCL_CFG);
+	cfg |= MSCL_CFG_START_CMD | MSCL_CFG_CORE_BYP_EN | MSCL_CFG_SRAM_CG_EN;
+	mscl_wr(mscl_regs, MSCL_CFG, cfg);
+
+	for (uint32_t i = 0; i < 200; i++) {
+		status = mscl_rd(mscl_regs, MSCL_INT_STATUS);
+		if (status != 0u) {
+			break;
+		}
+		IODelay(10);
+	}
+	if (status == 0u) {
+		for (uint32_t i = 0; i < 48; i++) {
+			IOSleep(1);
+			status = mscl_rd(mscl_regs, MSCL_INT_STATUS);
+			if (status != 0u) {
+				break;
+			}
+		}
+	}
+	mscl_wr(mscl_regs, MSCL_INT_STATUS, status);
+	if (mscl_need_clk_req) {
+		mscl_wr(mscl_regs, MSCL_CLK_REQ, 0u);
+	}
+
+	if (status == MSCL_INT_STATUS_FRAME_END) {
+		(void)mscl_dst_desc->performOperation(kIOMemoryIncoherentIOFlush, 0, total_bytes);
+		const uint8_t *sy = mscl_dst_kva;
+		const uint8_t *suv = mscl_dst_kva + y_bytes;
+		if (dybpr == y_stride) {
+			memcpy(dy, sy, (size_t)y_stride * dh);
+		} else {
+			for (uint32_t y = 0; y < dh; y++) {
+				memcpy(dy + (size_t)y * dybpr, sy + (size_t)y * y_stride, dw);
+			}
+		}
+		uint32_t ch = dh >> 1;
+		if (duvbpr == uv_stride) {
+			memcpy(duv, suv, (size_t)uv_stride * ch);
+		} else {
+			for (uint32_t y = 0; y < ch; y++) {
+				memcpy(duv + (size_t)y * duvbpr, suv + (size_t)y * uv_stride, dw);
+			}
+		}
+		ok = true;
+	} else {
+		/* diag_start_xudaz */
+		static uint32_t err_cnt;
+		if (++err_cnt <= 8) {
+			m2m_log(M2M_LOG "mscl: HW run failed status=%#x (%ux%u bpr=%u -> %ux%u), fallback CPU\n",
+			    status, sw, sh, sbpr, dw, dh);
+		}
+		/* diag_end_xudaz */
+		if (status == 0u) {
+			mscl_wr(mscl_regs, MSCL_CFG, MSCL_CFG_SOFT_RST);
+		}
+	}
+	IOLockUnlock(mscl_lock);
+	return ok;
+}
+#endif /* EXYNOS_MSCL_PA */
 
 /*
  * BGRA (one plane, 8-bit sRGB) into 420f (two planes, full-range Y'CbCr 4:2:0, BT.601 matrix), whole source surface
@@ -599,13 +1184,7 @@ AppleM2ScalerCSCDriver::start(IOService * provider)
 {
 	uint32_t on = 1;
 
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "start: this=%p provider=%p\n", this, provider);
-	/* diag_end_xudaz */
 	(void)PE_parse_boot_argn("m2m", &on, sizeof(on));
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "start: m2m on=%u\n", on);
-	/* diag_end_xudaz */
 	if (on == 0) {
 		static bool said;
 		if (!said) {
@@ -617,12 +1196,14 @@ AppleM2ScalerCSCDriver::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+#ifdef EXYNOS_MSCL_PA
+	if (mscl_lock == NULL) {
+		mscl_lock = IOLockAlloc();
+	}
+#endif
 	setProperty(kIOUserClientClassKey, "HakiosM2MScalerUserClient");
 	registerService();
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "start: registered, user client class set\n");
-	/* diag_end_xudaz */
-	IOLog(M2M_LOG "AppleM2ScalerCSCDriver registered (MiniIOSurface, CPU BGRA -> 420f)\n");
+	IOLog(M2M_LOG "AppleM2ScalerCSCDriver registered (MiniIOSurface, Exynos MSCL HW + CPU fallback BGRA -> 420f)\n");
 	return true;
 }
 
@@ -648,9 +1229,6 @@ OSDefineMetaClassAndStructors(HakiosM2MScalerUserClient, IOUserClient);
 bool
 HakiosM2MScalerUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
 {
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "client init: type=%u task=%p\n", type, (void *) owningTask);
-	/* diag_end_xudaz */
 	if (type != 0 || !IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
 		return false;
 	}
@@ -666,9 +1244,6 @@ HakiosM2MScalerUserClient::initWithTask(task_t owningTask, void * securityID, UI
 IOReturn
 HakiosM2MScalerUserClient::clientClose(void)
 {
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "client %u close (pid %d)\n", fID, proc_selfpid());
-	/* diag_end_xudaz */
 	if (!isInactive()) {
 		terminate();
 	}
@@ -692,15 +1267,7 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 	uint32_t n = OSIncrementAtomic((volatile SInt32 *)&m2m_transfers) + 1;
 	IOReturn ret = kIOReturnSuccess;
 	uint32_t src_id, dst_id;
-	uint64_t cb, bits;
-	/* diag_start_xudaz */
-	bool verbose = (n <= 12) || ((n % 120) == 1);
-
-	if (verbose) {
-		m2m_log(M2M_LOG "transform %u enter: in=%p size=%zu desc=%p\n", n, args->structureInput,
-		    args->structureInputSize, args->structureInputDescriptor);
-	}
-	/* diag_end_xudaz */
+	uint64_t bits;
 	if (t == NULL && args->structureInputDescriptor != NULL) {
 		map = args->structureInputDescriptor->map(kIOMapReadOnly);
 		if (map != NULL) {
@@ -714,14 +1281,7 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 	}
 	src_id = m2m_get32(t, 0x00);
 	dst_id = m2m_get32(t, 0x04);
-	cb = m2m_get64(t, 0x08);
 	bits = m2m_get64(t, 0x20);
-	/* diag_start_xudaz */
-	if (verbose) {
-		m2m_log(M2M_LOG "transform %u args: src=%u dst=%u cb=%#llx bits=%#llx tsize=%zu\n",
-		    n, src_id, dst_id, cb, bits, tsize);
-	}
-	/* diag_end_xudaz */
 	/* The synchronous path of iOS 16.5's IOSurfaceAccelerator also fills the completion structure at 0x08
 	 * with a non-zero pointer (seen from CA's mirror scale); the transfer is completed synchronously here
 	 * and the callback is not used. */
@@ -735,16 +1295,6 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		ret = m2m_refuse(n, "no such surface", ((uint64_t) src_id << 32) | dst_id);
 		goto out;
 	}
-	/* diag_start_xudaz */
-	if (verbose) {
-		m2m_log(M2M_LOG "transform %u: src %u fmt=%#x %ux%u pc=%u bpr=%u; dst %u fmt=%#x %ux%u pc=%u p0bpr=%u p1bpr=%u\n",
-		    n, src_id, src->info.pixelFormat, src->info.width, src->info.height, src->info.planeCount,
-		    src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow, dst_id,
-		    dst->info.pixelFormat, dst->info.width, dst->info.height, dst->info.planeCount,
-		    dst->info.planeCount > 0 ? dst->planes[0].bytesPerRow : 0,
-		    dst->info.planeCount > 1 ? dst->planes[1].bytesPerRow : 0);
-	}
-	/* diag_end_xudaz */
 	if (src->info.pixelFormat != M2M_FMT_BGRA || dst->info.pixelFormat != M2M_FMT_420F ||
 	    src->info.planeCount > 1 || dst->info.planeCount != 2 ||
 	    src->info.width == 0 || src->info.height == 0 || dst->info.width == 0 || dst->info.height == 0) {
@@ -758,10 +1308,9 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		uint32_t sbpr, dybpr, duvbpr, dw = dst->info.width, dh = dst->info.height;
 		uint32_t mine = ++fTransfers;
 		uint64_t t0, t1, ns = 0;
+		bool used_hw = false;
 
 		(void) MiniIOSurfaceDrawn(src, 30);
-		MiniIOSurfaceSyncRead(src);
-		spix = src->readPixels() + (src->info.planeCount > 0 ? src->planes[0].offset : 0);
 		sbpr = src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow;
 		dbase = dst->kpixels + dst->info.offset;
 		dy = dbase + dst->planes[0].offset;
@@ -773,32 +1322,33 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			ret = m2m_refuse(n, "destination planes too small", ((uint64_t) dybpr << 32) | duvbpr);
 			goto out;
 		}
-		/* diag_start_xudaz */
-		if (verbose) {
-			m2m_log(M2M_LOG "transform %u: convert spix=%p sbpr=%u dy=%p dybpr=%u duv=%p duvbpr=%u dw=%u dh=%u\n",
-			    n, spix, sbpr, dy, dybpr, duv, duvbpr, dw, dh);
-		}
-		/* diag_end_xudaz */
 		t0 = mach_absolute_time();
-		if (!m2m_bgra_to_420f(spix, src->info.width, src->info.height, sbpr, dy, dybpr, duv, duvbpr, dw, dh)) {
-			ret = m2m_refuse(n, "bad dimensions", ((uint64_t) src->info.width << 32) | src->info.height);
-			goto out;
+#ifdef EXYNOS_MSCL_PA
+		if (src->scanPhys != 0) {
+			uint64_t src_pa = src->scanPhys + src->info.offset +
+			    (src->info.planeCount > 0 ? src->planes[0].offset : 0);
+			used_hw = m2m_mscl_bgra_to_420f(src_pa, src->info.width, src->info.height, sbpr,
+			    dy, dybpr, duv, duvbpr, dw, dh);
+		}
+#endif
+		if (!used_hw) {
+			MiniIOSurfaceSyncRead(src);
+			spix = src->readPixels() + (src->info.planeCount > 0 ? src->planes[0].offset : 0);
+			if (!m2m_bgra_to_420f(spix, src->info.width, src->info.height, sbpr, dy, dybpr, duv, duvbpr, dw, dh)) {
+				ret = m2m_refuse(n, "bad dimensions", ((uint64_t) src->info.width << 32) | src->info.height);
+				goto out;
+			}
 		}
 		MiniIOSurfaceWritten(dst);
-		/* diag_start_xudaz */
-		if (verbose) {
-			m2m_log(M2M_LOG "transform %u: converted, flushing dst\n", n);
-		}
-		/* diag_end_xudaz */
 		if (dst->memory != NULL) {
 			(void) dst->memory->performOperation(kIOMemoryIncoherentIOStore, 0, dst->memory->getLength());
 		}
 		t1 = mach_absolute_time();
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
 		/* diag_start_xudaz */
-		if (mine <= 12 || (mine % 120) == 1 || n == 30) {
-			m2m_log(M2M_LOG "transfer %u (client %u, pid %d): surface %u BGRA %ux%u -> surface %u 420f %ux%u: done in %llu us\n",
-			    n, fID, proc_selfpid(), src_id, src->info.width, src->info.height, dst_id, dw, dh, ns / 1000);
+		if (mine <= 3 || (mine % 120) == 1) {
+			m2m_log(M2M_LOG "transfer %u (%s): %ux%u -> %ux%u in %llu us\n",
+			    n, used_hw ? "MSCL-HW" : "CPU", src->info.width, src->info.height, dw, dh, ns / 1000);
 		}
 		/* diag_end_xudaz */
 	}
@@ -816,18 +1366,6 @@ HakiosM2MScalerUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
 {
 	(void) dispatch; (void) target; (void) reference;
-	/* diag_start_xudaz */
-	{
-		static uint32_t emn;
-
-		emn++;
-		if (emn <= 12 || (emn % 120) == 1) {
-			m2m_log(M2M_LOG "client %u externalMethod sel=%u in=%p inSize=%zu desc=%p outCnt=%lu\n", fID,
-			    selector, args->structureInput, args->structureInputSize, args->structureInputDescriptor,
-			    (unsigned long) args->scalarOutputCount);
-		}
-	}
-	/* diag_end_xudaz */
 	switch (selector) {
 	case kM2MSelTransform:
 		return transform(args);
@@ -857,37 +1395,22 @@ hakios_m2m_publish(IOService * provider)
 {
 	AppleM2ScalerCSCDriver * svc;
 
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "publish: provider=%p\n", provider);
-	/* diag_end_xudaz */
 	if (provider == NULL) {
 		return;
 	}
 	svc = OSTypeAlloc(AppleM2ScalerCSCDriver);
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "publish: svc=%p\n", svc);
-	/* diag_end_xudaz */
 	if (svc == NULL) {
 		return;
 	}
 	if (!svc->init()) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "publish: init failed\n");
-		/* diag_end_xudaz */
 		svc->release();
 		return;
 	}
 	if (!svc->attach(provider)) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "publish: attach failed\n");
-		/* diag_end_xudaz */
 		svc->release();
 		return;
 	}
 	if (!svc->start(provider)) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "publish: start failed\n");
-		/* diag_end_xudaz */
 		svc->detach(provider);
 		svc->release();
 		return;
