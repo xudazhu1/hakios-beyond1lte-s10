@@ -5381,6 +5381,9 @@ sb_volte_incoming_watch(void)
 		}
 		if (is_in && !was_incoming) {
 			was_incoming = true;
+			/* diag_start_xudaz */
+			say("[gl1491-diag] SpringBoard: incoming call detected, waking MobilePhone\n");
+			/* diag_end_xudaz */
 			wake();
 			notify_post("com.hakios.phone.incoming");
 			(void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
