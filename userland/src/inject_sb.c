@@ -1697,13 +1697,9 @@ cc_osd_toggle_imp(id self __unused, SEL _cmd __unused, id sender)
 }
 
 static void
-cc_osd_ensure_button(id displayModuleVC)
+cc_osd_ensure_button_in_host(id host)
 {
 	osd_prefs_load_and_apply();
-	id view = displayModuleVC != NULL ? osd_msg0(displayModuleVC, "view") : NULL;
-	id win = view != NULL ? osd_msg0(view, "window") : NULL;
-	id rvc = win != NULL ? osd_msg0(win, "rootViewController") : NULL;
-	id host = rvc != NULL ? osd_msg0(rvc, "view") : win;
 	if (host == NULL) {
 		return;
 	}
@@ -1762,6 +1758,122 @@ cc_osd_ensure_button(id displayModuleVC)
 }
 
 static void
+cc_osd_ensure_button(id vc)
+{
+	if (vc == NULL) {
+		return;
+	}
+	id view = osd_msg0(vc, "view");
+	if (view == NULL) {
+		return;
+	}
+	const char *cname = object_getClassName(vc);
+	if (cname != NULL && strcmp(cname, "CCUIModularControlCenterOverlayViewController") == 0) {
+		cc_osd_ensure_button_in_host(view);
+		return;
+	}
+	id win = osd_msg0(view, "window");
+	id rvc = win != NULL ? osd_msg0(win, "rootViewController") : NULL;
+	id host = rvc != NULL ? osd_msg0(rvc, "view") : win;
+	cc_osd_ensure_button_in_host(host);
+}
+
+static void (*orig_cc_overlay_will_appear)(id, SEL, BOOL);
+static void (*orig_cc_overlay_layout)(id, SEL);
+static void (*orig_cc_disp_will_appear_osd)(id, SEL, BOOL);
+
+static void
+cc_osd_overlay_will_appear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_cc_overlay_will_appear != NULL) {
+		orig_cc_overlay_will_appear(self, _cmd, animated);
+	}
+	cc_osd_ensure_button(self);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		cc_osd_ensure_button(self);
+	});
+}
+
+static void
+cc_osd_overlay_layout(id self, SEL _cmd)
+{
+	if (orig_cc_overlay_layout != NULL) {
+		orig_cc_overlay_layout(self, _cmd);
+	}
+	cc_osd_ensure_button(self);
+}
+
+static void
+cc_osd_disp_will_appear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_cc_disp_will_appear_osd != NULL) {
+		orig_cc_disp_will_appear_osd(self, _cmd, animated);
+	}
+	cc_osd_ensure_button(self);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		cc_osd_ensure_button(self);
+	});
+}
+
+static IMP
+cc_osd_swizzle(Class cls, const char *selname, IMP newImp)
+{
+	SEL sel = sel_registerName(selname);
+	Method m = class_getInstanceMethod(cls, sel);
+	if (m == NULL) {
+		return NULL;
+	}
+	IMP orig = method_getImplementation(m);
+	if (orig == newImp) {
+		return NULL;
+	}
+	if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
+		orig = method_setImplementation(m, newImp);
+	}
+	return orig;
+}
+
+static void
+cc_osd_try_hook_classes(void)
+{
+	static bool hooked_overlay;
+	static bool hooked_disp;
+
+	if (!hooked_overlay) {
+		Class cls = objc_getClass("CCUIModularControlCenterOverlayViewController");
+		if (cls != Nil) {
+			IMP o1 = cc_osd_swizzle(cls, "viewWillAppear:", (IMP)cc_osd_overlay_will_appear);
+			if (o1 != NULL) {
+				orig_cc_overlay_will_appear = (void (*)(id, SEL, BOOL))o1;
+			}
+			IMP o2 = cc_osd_swizzle(cls, "viewDidLayoutSubviews", (IMP)cc_osd_overlay_layout);
+			if (o2 != NULL) {
+				orig_cc_overlay_layout = (void (*)(id, SEL))o2;
+			}
+			hooked_overlay = true;
+		}
+	}
+	if (!hooked_disp) {
+		Class cls = objc_getClass("CCUIDisplayModuleViewController");
+		if (cls != Nil) {
+			IMP o = cc_osd_swizzle(cls, "viewWillAppear:", (IMP)cc_osd_disp_will_appear);
+			if (o != NULL) {
+				orig_cc_disp_will_appear_osd = (void (*)(id, SEL, BOOL))o;
+			}
+			hooked_disp = true;
+		}
+	}
+}
+
+static void
+cc_osd_image_added(const struct mach_header *mh __unused, intptr_t slide __unused)
+{
+	dispatch_async(dispatch_get_main_queue(), ^{
+		cc_osd_try_hook_classes();
+	});
+}
+
+static void
 backlight_state_followed(id self, SEL selector, long state, long source, BOOL animated, id completion)
 {
 	original_backlight_set(self, selector, state, source, animated, completion);
@@ -1771,7 +1883,14 @@ backlight_state_followed(id self, SEL selector, long state, long source, BOOL an
 static void
 fps_overlay_follow_once(void)
 {
+	static bool cc_registered;
+
 	osd_prefs_load_and_apply();
+	if (!cc_registered) {
+		cc_registered = true;
+		cc_osd_try_hook_classes();
+		_dyld_register_func_for_add_image(cc_osd_image_added);
+	}
 	Class cls = objc_getClass("SBBacklightController");
 	Method method = cls != NULL ?
 	    class_getInstanceMethod(cls, sel_registerName("setBacklightState:source:animated:completion:")) : NULL;
