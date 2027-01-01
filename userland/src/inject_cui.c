@@ -400,92 +400,59 @@ gl_bundle_function(CFBundleRef bundle, CFStringRef name)
 	return p;
 }
 
-// diag_start_xudaz
-static int wk_diag_hooked;
-static id (*orig_wk_init_url)(id, SEL, id);
+static int wk_should_hooked;
+static BOOL (*orig_wk_should_load)(id, SEL, id);
 
 static bool
-is_collections_poster(void)
+is_poster_proc(void)
 {
 	const char *p = getprogname();
-	return p != NULL && strcmp(p, "CollectionsPoster") == 0;
+	return p != NULL && (strcmp(p, "CollectionsPoster") == 0 || strcmp(p, "PosterBoard") == 0);
 }
 
-static id
-diag_wk_init_url(id self, SEL _cmd, id url)
+static BOOL
+wk_should_load_hook(id self, SEL _cmd, id url)
 {
-	id ret = orig_wk_init_url(self, _cmd, url);
-	if (url != NULL) {
+	BOOL r = orig_wk_should_load(self, _cmd, url);
+	if (!r && url != NULL) {
 		id pstr = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
 		if (pstr != NULL && CFGetTypeID((CFTypeRef)pstr) == CFStringGetTypeID()) {
 			char buf[256] = "";
 			CFStringGetCString((CFStringRef)pstr, buf, sizeof(buf), kCFStringEncodingUTF8);
-			if (strstr(buf, "7400.WWDC_2022") != NULL) {
-				say("diag_gl1474 initWithURL(%s) -> %p\n", buf, (void *)ret);
+			if (strstr(buf, "375w-812h@3x~iphone") != NULL) {
+				// diag_start_xudaz
+				static int allow_cnt = 0;
+				if (allow_cnt < 10) {
+					allow_cnt++;
+					say("diag_gl1475: allow %s\n", buf);
+				}
+				// diag_end_xudaz
+				return YES;
 			}
 		}
 	}
-	return ret;
+	return r;
 }
 
 static void
-try_hook_wk_diag(void)
+try_hook_wk_should_load(void)
 {
-	if (wk_diag_hooked || !is_collections_poster()) {
+	if (wk_should_hooked || !is_poster_proc()) {
 		return;
 	}
 	Class bnd = objc_getClass("WKWallpaperBundle");
 	if (bnd == NULL) {
 		return;
 	}
-	Method m = class_getInstanceMethod(bnd, sel_registerName("initWithURL:"));
+	Method m = class_getClassMethod(bnd, sel_registerName("shouldLoadWallpaperBundleAtURL:"));
 	if (m != NULL) {
-		orig_wk_init_url = (id (*)(id, SEL, id))method_setImplementation(m, (IMP)diag_wk_init_url);
-		say("diag_gl1474: hooked WKWallpaperBundle.initWithURL:\n");
+		orig_wk_should_load = (BOOL (*)(id, SEL, id))method_setImplementation(m, (IMP)wk_should_load_hook);
+		// diag_start_xudaz
+		say("diag_gl1475: hooked +[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]\n");
+		// diag_end_xudaz
 	}
-	wk_diag_hooked = 1;
+	wk_should_hooked = 1;
 }
-
-static void
-diag_dump_cp_classes(void)
-{
-	const char *img = _dyld_get_image_name(main_image());
-	if (img != NULL) {
-		unsigned int cnt = 0;
-		const char **names = objc_copyClassNamesForImage(img, &cnt);
-		char buf[420] = "";
-		for (unsigned int i = 0; i < cnt; i++) {
-			if (strlen(buf) + strlen(names[i]) + 2 >= sizeof(buf)) {
-				say("diag_gl1474 CP_classes(%u): %s\n", cnt, buf);
-				buf[0] = '\0';
-			}
-			if (buf[0]) strlcat(buf, " ", sizeof(buf));
-			strlcat(buf, names[i], sizeof(buf));
-		}
-		if (buf[0]) {
-			say("diag_gl1474 CP_classes(%u): %s\n", cnt, buf);
-		}
-		free(names);
-	}
-	static const char *const cls_names[] = { "WKWallpaperBundle", "WKDefaultWallpaperManager" };
-	for (unsigned k = 0; k < 2; k++) {
-		Class c = objc_getClass(cls_names[k]);
-		if (c == NULL) continue;
-		unsigned int cnt = 0;
-		Method *ms = class_copyMethodList(object_getClass((id)c), &cnt);
-		char buf[420] = "";
-		for (unsigned int i = 0; i < cnt; i++) {
-			const char *n = sel_getName(method_getName(ms[i]));
-			if (strlen(buf) + strlen(n) + 2 < sizeof(buf)) {
-				if (buf[0]) strlcat(buf, " ", sizeof(buf));
-				strlcat(buf, n, sizeof(buf));
-			}
-		}
-		free(ms);
-		say("diag_gl1474 +%s(%u): %s\n", cls_names[k], cnt, buf);
-	}
-}
-// diag_end_xudaz
 
 /* (dyld's interposing: this library is inserted, DYLD_INSERT_LIBRARIES) */
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
@@ -842,11 +809,9 @@ image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
 	if (!hooked) {
 		try_hook();
 	}
-	// diag_start_xudaz
-	if (!wk_diag_hooked) {
-		try_hook_wk_diag();
+	if (!wk_should_hooked) {
+		try_hook_wk_should_load();
 	}
-	// diag_end_xudaz
 	gl_lazy_hooks();
 }
 
@@ -860,15 +825,7 @@ hakios_cui_init(void)
 	crash_diag_init();
 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	try_hook();
-	// diag_start_xudaz
-	try_hook_wk_diag();
-	if (is_collections_poster()) {
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
-		    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-			diag_dump_cp_classes();
-		});
-	}
-	// diag_end_xudaz
+	try_hook_wk_should_load();
 	_dyld_register_func_for_add_image(image_added);
 	app_opengl_es();
 }
