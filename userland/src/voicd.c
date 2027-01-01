@@ -81,7 +81,7 @@ now_ms(void)
 
 struct call_status {
 	char state[24], remote[80], lip[80], reason[48], number[48];
-	unsigned rport, last, dtmf_seq, dtmf_digit, muted;
+	unsigned rport, last, dtmf_seq, dtmf_digit, muted, pt;
 	long long elapsed;
 };
 
@@ -141,6 +141,8 @@ read_status(struct call_status *st)
 			st->dtmf_digit = (unsigned)strtoul(val, NULL, 10);
 		} else if (strcmp(p, "muted") == 0) {
 			st->muted = (unsigned)strtoul(val, NULL, 10);
+		} else if (strcmp(p, "pt") == 0) {
+			st->pt = (unsigned)strtoul(val, NULL, 10);
 		} else if (strcmp(p, "elapsed_ms") == 0) {
 			st->elapsed = strtoll(val, NULL, 10);
 		}
@@ -191,6 +193,7 @@ static int rtp_errno;
 static char rtp_lip[80];
 static struct sockaddr_in6 remote_sa;
 static int remote_valid;
+static uint8_t active_amr_pt = AMR_NB_PT;
 static void *amr_enc, *amr_dec;
 
 static pthread_mutex_t pq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -365,6 +368,11 @@ set_remote(const struct call_status *st)
 	remote_sa.sin6_len = sizeof(remote_sa);
 	remote_sa.sin6_family = AF_INET6;
 	remote_sa.sin6_port = htons((uint16_t)st->rport);
+	if (st->pt >= 96 && st->pt <= 127) {
+		active_amr_pt = (uint8_t)st->pt;
+	} else {
+		active_amr_pt = AMR_NB_PT;
+	}
 	if (inet_pton(AF_INET6, st->remote, &remote_sa.sin6_addr) == 1) {
 		remote_valid = 1;
 	}
@@ -593,7 +601,7 @@ rx_drain(void)
 		if (!session_active || !remote_valid || n < 14) {
 			continue;
 		}
-		if ((pkt[0] >> 6) != 2 || (pkt[1] & 0x7f) != AMR_NB_PT) {
+		if ((pkt[0] >> 6) != 2 || (pkt[1] & 0x7f) != active_amr_pt) {
 			continue;
 		}
 		rx_packets++;
@@ -848,7 +856,7 @@ tx_tick(void)
 		plen += sp;
 	}
 	pkt[0] = 0x80;
-	pkt[1] = (uint8_t)((rtp_first ? 0x80 : 0) | AMR_NB_PT);
+	pkt[1] = (uint8_t)((rtp_first ? 0x80 : 0) | active_amr_pt);
 	pkt[2] = (uint8_t)(rtp_seq >> 8);
 	pkt[3] = (uint8_t)rtp_seq;
 	pkt[4] = (uint8_t)(rtp_ts >> 24);

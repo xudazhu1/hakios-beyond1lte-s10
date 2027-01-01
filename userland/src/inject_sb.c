@@ -5358,6 +5358,48 @@ sb_boot_prewarm_install(void)
 	});
 }
 
+static void
+sb_volte_incoming_watch(void)
+{
+	static dispatch_source_t t;
+	static bool was_incoming;
+
+	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+	if (t == NULL) {
+		return;
+	}
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+	    NSEC_PER_SEC / 2, NSEC_PER_MSEC * 50);
+	dispatch_source_set_event_handler(t, ^{
+		char buf[256];
+		size_t len = sizeof(buf);
+		bool is_in = false;
+
+		if (sysctlbyname("kern.hakios.cp.ims.call", buf, &len, NULL, 0) == 0 && len > 0) {
+			buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = 0;
+			is_in = strncmp(buf, "state=incoming ", 15) == 0 || strcmp(buf, "state=incoming") == 0;
+		}
+		if (is_in && !was_incoming) {
+			was_incoming = true;
+			wake();
+			notify_post("com.hakios.phone.incoming");
+			(void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+			Class fbs = objc_getClass("FBSOpenApplicationService");
+			SEL svc_sel = sel_registerName("serviceWithDefaultShellEndpoint");
+			SEL open_sel = sel_registerName("openApplication:withOptions:completion:");
+			id svc = fbs ? ((id (*)(Class, SEL))objc_msgSend)(fbs, svc_sel) : nil;
+			if (svc && class_getInstanceMethod(object_getClass(svc), open_sel)) {
+				id bid = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+				    sel_registerName("stringWithUTF8String:"), "com.apple.mobilephone");
+				((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, open_sel, bid, nil, nil);
+			}
+		} else if (!is_in) {
+			was_incoming = false;
+		}
+	});
+	dispatch_resume(t);
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -5550,4 +5592,5 @@ hakios_springboard_init(void)
 	});
 	sb_boot_prewarm_install();
 	brightness_bridge(scion_boot_line());
+	sb_volte_incoming_watch();
 }
