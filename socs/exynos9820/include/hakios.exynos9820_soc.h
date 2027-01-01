@@ -294,6 +294,14 @@
 #define EXYNOS_MSCL_SYSMMU_PA                 0x18B90000UL   /* sysmmu_g2d2 = /sysmmu@18B90000 (M2M scaler, SMFC) */
 #define EXYNOS_MSCL_SYSMMU_SIZE               0x9000UL
 
+/* CPU cluster PLL_CON0 registers for real-time frequency readout (cmucal-sfr.c) */
+#define EXYNOS_CMU_CPUCL0_PA                  0x1D020000UL   /* LIT (A55) */
+#define EXYNOS_CMU_CPUCL1_PA                  0x1D030000UL   /* MID (A75) */
+#define EXYNOS_CMU_CPUCL2_PA                  0x1D120000UL   /* BIG (M4) */
+#define EXYNOS_PLL_CPUCL0_OFF                 0x160u         /* PLL_CON0_PLL_CPUCL0 */
+#define EXYNOS_PLL_CPUCL1_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL1 */
+#define EXYNOS_PLL_CPUCL2_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL2 */
+
 /*
  * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates
  * all exist in this SoC's tables): conservative, and only used with gov_policy=3, under cpufreq_gov=1.

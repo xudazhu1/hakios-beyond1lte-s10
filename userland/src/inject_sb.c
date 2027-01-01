@@ -1696,6 +1696,21 @@ cc_osd_toggle_imp(id self __unused, SEL _cmd __unused, id sender)
 	cc_osd_update_button_style(sender != NULL ? sender : cc_osd_button);
 }
 
+typedef struct { double x, y, w, h; } cc_osd_rect;
+
+static void
+cc_osd_apply_frame(id btn)
+{
+	if (btn == NULL) {
+		return;
+	}
+	cc_osd_rect frame = { 18.0, 48.0, 84.0, 30.0 };
+	((void (*)(id, SEL, BOOL))objc_msgSend)(btn,
+	    sel_registerName("setTranslatesAutoresizingMaskIntoConstraints:"), YES);
+	((void (*)(id, SEL, unsigned long))objc_msgSend)(btn, sel_registerName("setAutoresizingMask:"), 0);
+	((void (*)(id, SEL, cc_osd_rect))objc_msgSend)(btn, sel_registerName("setFrame:"), frame);
+}
+
 static void
 cc_osd_ensure_button_in_host(id host)
 {
@@ -1725,9 +1740,7 @@ cc_osd_ensure_button_in_host(id host)
 		if (btn == NULL) {
 			return;
 		}
-		struct { double x, y, w, h; } frame = { 18.0, 44.0, 84.0, 30.0 };
-		((void (*)(id, SEL, double, double, double, double))objc_msgSend)(btn,
-		    sel_registerName("setFrame:"), frame.x, frame.y, frame.w, frame.h);
+		cc_osd_apply_frame(btn);
 		id layer = osd_msg0(btn, "layer");
 		if (layer != NULL) {
 			((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setCornerRadius:"), 15.0);
@@ -1753,6 +1766,8 @@ cc_osd_ensure_button_in_host(id host)
 	if (osd_msg0(cc_osd_button, "superview") != host) {
 		osd_msg1(host, "addSubview:", cc_osd_button);
 	}
+	((void (*)(id, SEL, BOOL))objc_msgSend)(cc_osd_button, sel_registerName("setHidden:"), NO);
+	cc_osd_apply_frame(cc_osd_button);
 	osd_msg1(host, "bringSubviewToFront:", cc_osd_button);
 	cc_osd_update_button_style(cc_osd_button);
 }
@@ -1767,18 +1782,15 @@ cc_osd_ensure_button(id vc)
 	if (view == NULL) {
 		return;
 	}
-	const char *cname = object_getClassName(vc);
-	if (cname != NULL && strcmp(cname, "CCUIModularControlCenterOverlayViewController") == 0) {
-		cc_osd_ensure_button_in_host(view);
-		return;
-	}
+	/* Attach directly to SBControlCenterWindow so Control Center's overlay view layout cannot stretch it full-screen. */
 	id win = osd_msg0(view, "window");
-	id rvc = win != NULL ? osd_msg0(win, "rootViewController") : NULL;
-	id host = rvc != NULL ? osd_msg0(rvc, "view") : win;
-	cc_osd_ensure_button_in_host(host);
+	if (win != NULL) {
+		cc_osd_ensure_button_in_host(win);
+	}
 }
 
 static void (*orig_cc_overlay_will_appear)(id, SEL, BOOL);
+static void (*orig_cc_overlay_did_disappear)(id, SEL, BOOL);
 static void (*orig_cc_overlay_layout)(id, SEL);
 static void (*orig_cc_disp_will_appear_osd)(id, SEL, BOOL);
 
@@ -1795,12 +1807,25 @@ cc_osd_overlay_will_appear(id self, SEL _cmd, BOOL animated)
 }
 
 static void
+cc_osd_overlay_did_disappear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_cc_overlay_did_disappear != NULL) {
+		orig_cc_overlay_did_disappear(self, _cmd, animated);
+	}
+	if (cc_osd_button != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cc_osd_button, sel_registerName("setHidden:"), YES);
+	}
+}
+
+static void
 cc_osd_overlay_layout(id self, SEL _cmd)
 {
 	if (orig_cc_overlay_layout != NULL) {
 		orig_cc_overlay_layout(self, _cmd);
 	}
-	cc_osd_ensure_button(self);
+	if (cc_osd_button != NULL && !((BOOL (*)(id, SEL))objc_msgSend)(cc_osd_button, sel_registerName("isHidden"))) {
+		cc_osd_apply_frame(cc_osd_button);
+	}
 }
 
 static void
@@ -1849,6 +1874,10 @@ cc_osd_try_hook_classes(void)
 			IMP o2 = cc_osd_swizzle(cls, "viewDidLayoutSubviews", (IMP)cc_osd_overlay_layout);
 			if (o2 != NULL) {
 				orig_cc_overlay_layout = (void (*)(id, SEL))o2;
+			}
+			IMP o3 = cc_osd_swizzle(cls, "viewDidDisappear:", (IMP)cc_osd_overlay_did_disappear);
+			if (o3 != NULL) {
+				orig_cc_overlay_did_disappear = (void (*)(id, SEL, BOOL))o3;
 			}
 			hooked_overlay = true;
 		}
