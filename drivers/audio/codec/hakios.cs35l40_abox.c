@@ -330,7 +330,7 @@ follow_mic(void)
 /* ---- (574) iOS's sound: /dev/hakios-audio's frames into the ring, the S9's step 8 without its guard ---- */
 #define PERIOD_FRAMES   512u
 #define PERIODS         8u
-#define SINK_FRAMES     8192u
+#define SINK_FRAMES     16384u
 
 static int16_t sink_ring[SINK_FRAMES * 2];
 static volatile uint32_t sink_head, sink_tail;

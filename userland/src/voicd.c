@@ -42,7 +42,7 @@
 #define MIC_RING_SAMPLES 24000      /* 0.5 s at 48 kHz */
 #define MIC_PREFILL_SAMPLES 3840    /* 80 ms before the uplink starts */
 #define AQ_BUFFER_FRAMES 960        /* 20 ms at 48 kHz */
-#define AQ_BUFFERS 4
+#define AQ_BUFFERS 10               /* 200 ms capacity: survives mediaserverd 4096-frame (85 ms) blanked I/O period */
 #define AQ_BUFFER_BYTES (AQ_BUFFER_FRAMES * 4)
 #define DTMF_PACKETS 10             /* 200 ms per digit */
 #define UP_PHASES 6

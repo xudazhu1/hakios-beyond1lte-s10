@@ -554,9 +554,9 @@ extern void hakios_s6e3ha9_als_update(uint32_t lux);
 static const uint8_t ssp_s10_sample_size[SSP_SENSORS] = {
 	[0]  = 6,       /* accelerometer */
 	[1]  = 12,      /* gyroscope */
-	[2]  = 13,      /* magnetometer uncal */
+	[2]  = 12,      /* magnetometer uncal (S10 without OVERFLOW: UNCAL_MAGNETIC_SIZE=12) */
 	[3]  = 6,       /* magnetometer raw */
-	[4]  = 8,       /* magnetometer */
+	[4]  = 7,       /* magnetometer (S10 without OVERFLOW: MAGNETIC_SIZE=7: s16 x/y/z + u8 acc) */
 	[5]  = 6,       /* pressure */
 	[6]  = 20,      /* gesture */
 	[7]  = 3,       /* proximity */
@@ -599,6 +599,7 @@ static struct {
 	uint32_t mag_samples;
 	uint32_t prox_samples;
 	int prox_last;
+	uint64_t prox_ignore_until;
 	bool als_enabled;
 	bool panel_sent;
 	int32_t last_panel_brt;
@@ -1318,8 +1319,13 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
 
 				ssp_st.prox_samples++;
-				ssp_st.prox_last = near ? 1 : 0;
-				s10_sensors_post_proximity(near, adc, hub_ns);
+				if (ssp_st.prox_ignore_until != 0 && mach_absolute_time() < ssp_st.prox_ignore_until) {
+					/* TMD4910 emits a transient near=1 sample ~100 ms after power-on before auto-cal settles. */
+				} else {
+					ssp_st.prox_ignore_until = 0;
+					ssp_st.prox_last = near ? 1 : 0;
+					s10_sensors_post_proximity(near, adc, hub_ns);
+				}
 			} else if (sensor == SSP_LIGHT) {
 				const uint8_t *d = p + at;
 				uint32_t lux = shub_le32(d);
@@ -1903,6 +1909,12 @@ ssp_sensor_on(uint8_t id, uint32_t ms)
 	b[9] = 0;
 	if (ssp_cmd_ms(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, 0, b, sizeof(b), 500, false)) {
 		ssp_st.enabled |= (1ull << id);
+		if (id == SSP_PROXIMITY) {
+			uint64_t hold;
+			nanoseconds_to_absolutetime(350ULL * NSEC_PER_MSEC, &hold);
+			ssp_st.prox_ignore_until = mach_absolute_time() + hold;
+			ssp_st.prox_last = 0;
+		}
 		return true;
 	}
 	return false;
