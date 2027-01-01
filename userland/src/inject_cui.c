@@ -806,16 +806,30 @@ typedef struct {
 	int32_t accuracy;
 } dm_cal_mag;
 
+#define DM_CAL_MAX_PTS 64
+
 static bool dm_hooked;
 static bool dm_active;
 static bool dm_has_grav;
 static bool dm_has_mag;
+static bool dm_has_prev_raw;
 static bool dm_has_heading;
 static bool dm_upright;
+static bool dm_prefs_loaded;
+static bool dm_cal_2d_ok;
+static bool dm_cal_3d_ok;
 static dm_vec3 dm_grav = { 0.0, 0.0, -1.0 };
 static dm_vec3 dm_user_acc = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_mag = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_mag_raw = { 0.0, 0.0, 0.0 };
+static dm_vec3 dm_prev_raw = { 0.0, 0.0, 0.0 };
+static dm_vec3 dm_bias = { 0.0, 0.0, 0.0 };
+static dm_vec3 dm_saved_bias = { 0.0, 0.0, 0.0 };
+static double dm_cal_radius = 0.0;
+static dm_vec3 dm_cal_pts[DM_CAL_MAX_PTS];
+static unsigned dm_cal_count;
+static unsigned dm_cal_head;
+static unsigned dm_cal_since_fit;
 static double dm_heading = 0.0;
 static double dm_timestamp = 0.0;
 static id dm_singleton;
@@ -823,6 +837,290 @@ static os_unfair_lock dm_lock = OS_UNFAIR_LOCK_INIT;
 /* diag_start_xudaz */
 static unsigned dm_mag_log_cnt;
 /* diag_end_xudaz */
+
+static bool
+dm_solve_linear(int n, double a[4][5], double out[4])
+{
+	for (int i = 0; i < n; i++) {
+		int piv = i;
+		double best = fabs(a[i][i]);
+		for (int r = i + 1; r < n; r++) {
+			if (fabs(a[r][i]) > best) {
+				best = fabs(a[r][i]);
+				piv = r;
+			}
+		}
+		if (best < 1e-9) {
+			return false;
+		}
+		if (piv != i) {
+			for (int c = i; c <= n; c++) {
+				double tmp = a[i][c];
+				a[i][c] = a[piv][c];
+				a[piv][c] = tmp;
+			}
+		}
+		double diag = a[i][i];
+		for (int c = i; c <= n; c++) {
+			a[i][c] /= diag;
+		}
+		for (int r = 0; r < n; r++) {
+			if (r == i) {
+				continue;
+			}
+			double f = a[r][i];
+			for (int c = i; c <= n; c++) {
+				a[r][c] -= f * a[i][c];
+			}
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		out[i] = a[i][n];
+	}
+	return true;
+}
+
+static bool
+dm_pref_read_double(CFStringRef key, double *out)
+{
+	CFPropertyListRef v = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+	bool ok = false;
+
+	if (v != NULL) {
+		if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+			ok = CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, out);
+		}
+		CFRelease(v);
+	}
+	return ok;
+}
+
+static void
+dm_pref_write_double(CFStringRef key, double val)
+{
+	CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &val);
+	if (n != NULL) {
+		CFPreferencesSetAppValue(key, n, kCFPreferencesCurrentApplication);
+		CFRelease(n);
+	}
+}
+
+static void
+dm_prefs_load(void)
+{
+	double bx = 0.0, by = 0.0, bz = 0.0, br = 0.0;
+
+	if (dm_prefs_loaded) {
+		return;
+	}
+	dm_prefs_loaded = true;
+	if (dm_pref_read_double(CFSTR("hakios_mag_bias_x"), &bx) &&
+	    dm_pref_read_double(CFSTR("hakios_mag_bias_y"), &by) &&
+	    dm_pref_read_double(CFSTR("hakios_mag_bias_z"), &bz) &&
+	    dm_pref_read_double(CFSTR("hakios_mag_bias_r"), &br) &&
+	    br >= 5.0 && br <= 80.0 &&
+	    fabs(bx) < 500.0 && fabs(by) < 500.0 && fabs(bz) < 500.0) {
+		dm_bias.x = bx;
+		dm_bias.y = by;
+		dm_bias.z = bz;
+		dm_saved_bias = dm_bias;
+		dm_cal_radius = br;
+		dm_cal_3d_ok = true;
+		dm_cal_2d_ok = true;
+		/* diag_start_xudaz */
+		say("[gl1508-diag] CAL loaded prefs bias=(%.2f,%.2f,%.2f) R=%.2f\n", bx, by, bz, br);
+		/* diag_end_xudaz */
+	}
+}
+
+static void
+dm_prefs_save_if_changed(void)
+{
+	double dx = dm_bias.x - dm_saved_bias.x;
+	double dy = dm_bias.y - dm_saved_bias.y;
+	double dz = dm_bias.z - dm_saved_bias.z;
+
+	if (dm_saved_bias.x != 0.0 || dm_saved_bias.y != 0.0 || dm_saved_bias.z != 0.0) {
+		if (sqrt(dx * dx + dy * dy + dz * dz) < 0.5) {
+			return;
+		}
+	}
+	dm_pref_write_double(CFSTR("hakios_mag_bias_x"), dm_bias.x);
+	dm_pref_write_double(CFSTR("hakios_mag_bias_y"), dm_bias.y);
+	dm_pref_write_double(CFSTR("hakios_mag_bias_z"), dm_bias.z);
+	dm_pref_write_double(CFSTR("hakios_mag_bias_r"), dm_cal_radius);
+	CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+	dm_saved_bias = dm_bias;
+}
+
+static void
+dm_cal_update(dm_vec3 m)
+{
+	/* Reject sudden strong-magnet spikes (> 12 uT jump between consecutive samples). */
+	if (dm_has_prev_raw) {
+		double dx = m.x - dm_prev_raw.x;
+		double dy = m.y - dm_prev_raw.y;
+		double dz = m.z - dm_prev_raw.z;
+		if (dx * dx + dy * dy + dz * dz > 144.0) {
+			dm_prev_raw = m;
+			return;
+		}
+	}
+	dm_prev_raw = m;
+	dm_has_prev_raw = true;
+
+	/* Once 3D sphere is known, reject outliers far from the Earth field sphere. */
+	if (dm_cal_3d_ok && dm_cal_radius >= 5.0) {
+		double dx = m.x - dm_bias.x;
+		double dy = m.y - dm_bias.y;
+		double dz = m.z - dm_bias.z;
+		double r = sqrt(dx * dx + dy * dy + dz * dz);
+		if (r < 0.5 * dm_cal_radius || r > 1.8 * dm_cal_radius) {
+			return;
+		}
+	}
+
+	/* Only accept spatially distinct points (>= 1.2 uT from every buffered sample). */
+	for (unsigned i = 0; i < dm_cal_count; i++) {
+		double dx = m.x - dm_cal_pts[i].x;
+		double dy = m.y - dm_cal_pts[i].y;
+		double dz = m.z - dm_cal_pts[i].z;
+		if (dx * dx + dy * dy + dz * dz < 1.44) {
+			return;
+		}
+	}
+	dm_cal_pts[dm_cal_head] = m;
+	dm_cal_head = (dm_cal_head + 1) % DM_CAL_MAX_PTS;
+	if (dm_cal_count < DM_CAL_MAX_PTS) {
+		dm_cal_count++;
+	}
+	dm_cal_since_fit++;
+	if (dm_cal_count < 10 || dm_cal_since_fit < 4) {
+		return;
+	}
+	dm_cal_since_fit = 0;
+
+	/* Compute bounds and mean for numerical centering. */
+	double minx = dm_cal_pts[0].x, maxx = minx;
+	double miny = dm_cal_pts[0].y, maxy = miny;
+	double minz = dm_cal_pts[0].z, maxz = minz;
+	double mx = 0.0, my = 0.0, mz = 0.0;
+	for (unsigned i = 0; i < dm_cal_count; i++) {
+		dm_vec3 p = dm_cal_pts[i];
+		if (p.x < minx) minx = p.x;
+		if (p.x > maxx) maxx = p.x;
+		if (p.y < miny) miny = p.y;
+		if (p.y > maxy) maxy = p.y;
+		if (p.z < minz) minz = p.z;
+		if (p.z > maxz) maxz = p.z;
+		mx += p.x;
+		my += p.y;
+		mz += p.z;
+	}
+	mx /= (double)dm_cal_count;
+	my /= (double)dm_cal_count;
+	mz /= (double)dm_cal_count;
+
+	double spanx = maxx - minx;
+	double spany = maxy - miny;
+	double spanz = maxz - minz;
+
+	/* 3D Kasa sphere fit when all 3 axes have sufficient spread. */
+	if (dm_cal_count >= 16 && spanx >= 8.0 && spany >= 8.0 && spanz >= 8.0) {
+		double mat[4][5];
+		double sol[4];
+		memset(mat, 0, sizeof(mat));
+		for (unsigned i = 0; i < dm_cal_count; i++) {
+			double x = dm_cal_pts[i].x - mx;
+			double y = dm_cal_pts[i].y - my;
+			double z = dm_cal_pts[i].z - mz;
+			double row[4] = { 2.0 * x, 2.0 * y, 2.0 * z, 1.0 };
+			double rhs = x * x + y * y + z * z;
+			for (int r = 0; r < 4; r++) {
+				for (int c = 0; c < 4; c++) {
+					mat[r][c] += row[r] * row[c];
+				}
+				mat[r][4] += row[r] * rhs;
+			}
+		}
+		if (dm_solve_linear(4, mat, sol)) {
+			double rad2 = sol[0] * sol[0] + sol[1] * sol[1] + sol[2] * sol[2] + sol[3];
+			if (rad2 > 25.0 && rad2 < 6400.0) {
+				double rad = sqrt(rad2);
+				double bx = sol[0] + mx;
+				double by = sol[1] + my;
+				double bz = sol[2] + mz;
+				double err2 = 0.0;
+				for (unsigned i = 0; i < dm_cal_count; i++) {
+					double dx = dm_cal_pts[i].x - bx;
+					double dy = dm_cal_pts[i].y - by;
+					double dz = dm_cal_pts[i].z - bz;
+					double e = sqrt(dx * dx + dy * dy + dz * dz) - rad;
+					err2 += e * e;
+				}
+				double rms = sqrt(err2 / (double)dm_cal_count);
+				if (rms < 0.25 * rad) {
+					dm_bias.x = bx;
+					dm_bias.y = by;
+					dm_bias.z = bz;
+					dm_cal_radius = rad;
+					dm_cal_3d_ok = true;
+					dm_cal_2d_ok = true;
+					dm_prefs_save_if_changed();
+					/* diag_start_xudaz */
+					say("[gl1508-diag] CAL 3D N=%u bias=(%.2f,%.2f,%.2f) R=%.2f rms=%.2f\n",
+					    dm_cal_count, bx, by, bz, rad, rms);
+					/* diag_end_xudaz */
+					return;
+				}
+			}
+		}
+	}
+
+	/* 2D horizontal circle fallback before 3D figure-8 completes. */
+	if (!dm_cal_3d_ok && dm_cal_count >= 10 && spanx >= 8.0 && spany >= 8.0) {
+		double mat[4][5];
+		double sol[4];
+		memset(mat, 0, sizeof(mat));
+		for (unsigned i = 0; i < dm_cal_count; i++) {
+			double x = dm_cal_pts[i].x - mx;
+			double y = dm_cal_pts[i].y - my;
+			double row[3] = { 2.0 * x, 2.0 * y, 1.0 };
+			double rhs = x * x + y * y;
+			for (int r = 0; r < 3; r++) {
+				for (int c = 0; c < 3; c++) {
+					mat[r][c] += row[r] * row[c];
+				}
+				mat[r][3] += row[r] * rhs;
+			}
+		}
+		if (dm_solve_linear(3, mat, sol)) {
+			double rad2 = sol[0] * sol[0] + sol[1] * sol[1] + sol[2];
+			if (rad2 > 16.0 && rad2 < 4225.0) {
+				double rad = sqrt(rad2);
+				double bx = sol[0] + mx;
+				double by = sol[1] + my;
+				double err2 = 0.0;
+				for (unsigned i = 0; i < dm_cal_count; i++) {
+					double dx = dm_cal_pts[i].x - bx;
+					double dy = dm_cal_pts[i].y - by;
+					double e = sqrt(dx * dx + dy * dy) - rad;
+					err2 += e * e;
+				}
+				double rms = sqrt(err2 / (double)dm_cal_count);
+				if (rms < 0.25 * rad) {
+					dm_bias.x = bx;
+					dm_bias.y = by;
+					dm_cal_2d_ok = true;
+					/* diag_start_xudaz */
+					say("[gl1508-diag] CAL 2D N=%u bias=(%.2f,%.2f,%.2f) Rh=%.2f rms=%.2f\n",
+					    dm_cal_count, bx, by, dm_bias.z, rad, rms);
+					/* diag_end_xudaz */
+				}
+			}
+		}
+	}
+}
 
 static id (*orig_dm_deviceMotion)(id, SEL);
 static BOOL (*orig_dm_isAvailable)(id, SEL);
@@ -896,6 +1194,7 @@ dm_start_sensors(id self)
 	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startAccelerometerUpdates"));
 	((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("startMagnetometerUpdates"));
 	os_unfair_lock_lock(&dm_lock);
+	dm_prefs_load();
 	dm_active = true;
 	os_unfair_lock_unlock(&dm_lock);
 }
@@ -996,16 +1295,22 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 		dm_vec3 m = ((dm_vec3 (*)(id, SEL))objc_msgSend)(magData, sel_registerName("magneticField"));
 		double mnorm = sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
 
-		if (mnorm > 0.01) {
+		if (mnorm > 0.01 && mnorm < 500.0) {
 			dm_mag_raw = m;
+			dm_cal_update(m);
+			dm_vec3 mc = {
+				m.x - dm_bias.x,
+				m.y - dm_bias.y,
+				m.z - dm_bias.z,
+			};
 			if (!dm_has_mag) {
-				dm_mag = m;
+				dm_mag = mc;
 				dm_has_mag = true;
 			} else {
 				const double malpha = 0.25;
-				dm_mag.x += malpha * (m.x - dm_mag.x);
-				dm_mag.y += malpha * (m.y - dm_mag.y);
-				dm_mag.z += malpha * (m.z - dm_mag.z);
+				dm_mag.x += malpha * (mc.x - dm_mag.x);
+				dm_mag.y += malpha * (mc.y - dm_mag.y);
+				dm_mag.z += malpha * (mc.z - dm_mag.z);
 			}
 		}
 
@@ -1058,10 +1363,11 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 		}
 		/* diag_start_xudaz */
 		if (dm_mag_log_cnt < 3 || (dm_mag_log_cnt <= 3600 && (dm_mag_log_cnt % 30) == 0)) {
-			say("[gl1507-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) filt=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
+			say("[gl1508-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) cal=(%.1f,%.1f,%.1f) bias=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
 			    dm_mag_log_cnt, dm_grav.x, dm_grav.y, dm_grav.z,
 			    dm_mag_raw.x, dm_mag_raw.y, dm_mag_raw.z,
 			    dm_mag.x, dm_mag.y, dm_mag.z,
+			    dm_bias.x, dm_bias.y, dm_bias.z,
 			    dm_upright ? 1 : 0, dm_heading);
 		}
 		dm_mag_log_cnt++;
