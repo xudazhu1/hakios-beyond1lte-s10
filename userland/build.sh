@@ -237,7 +237,7 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.locationd.dylib locationd
 /redwood/lib/libhakios.im.dylib imagent
 /redwood/lib/libhi.dylib installd
-/redwood/lib/libhc.dylib @app CollectionsPoster PosterBoard"}
+/redwood/lib/libhc.dylib @app CollectionsPoster PosterBoard Compass"}
 [ -n "$BT" ] && INJECT="$INJECT
 /redwood/lib/libhakios.bluetool.dylib BlueTool
 /redwood/lib/libhakios.bluetoothd.dylib bluetoothd"
