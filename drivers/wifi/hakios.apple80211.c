@@ -224,6 +224,8 @@ _Static_assert(sizeof(struct apple80211_scan_result) == A80211_RESULT_SIZE && of
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
        EVENT_SCAN_DONE = 10, EVENT_RSSI_CHANGED = 39 };
 
+#define HAKIOS_STAND_IN_NOISE (-92)     /* dBm */
+
 static const char interface_name[16] = "en0";   /* (drivers/net/hakios.net.c makes one interface, and that is its name) */
 
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
@@ -504,6 +506,16 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 17: {                              /* NOISE: dBm, same layout as RSSI (apple80211_noise_data) */
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { HAKIOS_STAND_IN_NOISE }, .all = HAKIOS_STAND_IN_NOISE,
+			     .each_ext = { HAKIOS_STAND_IN_NOISE }, .all_ext = HAKIOS_STAND_IN_NOISE };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
@@ -737,13 +749,10 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	}
 }
 
-#define HAKIOS_STAND_IN_NOISE (-92)     /* dBm */
-
 /* How the network joined is heard now (drivers/wifi/hakios.sta.c, on its thread): what wifid scales the status bar's bars from. */
 void
 hakios_apple80211_quality(const struct hakios_sta_quality *quality)
 {
-	static unsigned said;
 	/*
 	 * Noise is a stand-in until the radio's own floor is read (brcmfmac's phy noise): -92 dBm is a typical
 	 * indoor floor. SNR is what the radio hears above it.
@@ -754,12 +763,6 @@ hakios_apple80211_quality(const struct hakios_sta_quality *quality)
 		                                 .tx_rate = quality->tx_rate, .tx_fallback_rate = quality->tx_rate,
 		                                 .rx_rate = quality->rx_rate };
 
-	/* (the first few, then now and then) */
-	if (said < 40 || said % 60 == 0) {
-		printf("apple80211: the link as the radio hears it: %d dBm, %u Mbit/s out, %u in\n", quality->rssi, quality->tx_rate,
-		    quality->rx_rate);
-	}
-	said++;
 	post(EVENT_RSSI_CHANGED, &event, sizeof(event));
 }
 

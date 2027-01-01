@@ -41,7 +41,7 @@
 #define CHANNELS_MOST   96
 #define QUALITY_EVERY_S 5               /* how often the link is measured while joined */
 #define QUALITY_SAY_DB  2               /* a change this big is told at once; ... */
-#define QUALITY_SAY_MOST 6              /* ... a link that holds still, every so many measurements */
+#define QUALITY_SAY_MOST 1              /* ... keep wifid's 30s LQM rolling window fed (>=5 samples/30s) */
 
 static LCK_GRP_DECLARE(sta_lock_group, "hakios-sta");
 static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
@@ -90,7 +90,7 @@ quality_measure(const struct hakios_sta_ops *ops)
 	static int16_t told_rssi;
 	static unsigned since_told;
 
-	if (ops->link_quality(&quality) == 0) {
+	if (ops->link_quality(&quality) == 0 && quality.rssi < 0) {
 		int moved = quality.rssi - told_rssi;
 
 		if (!quality_told || moved >= QUALITY_SAY_DB || moved <= -QUALITY_SAY_DB || ++since_told >= QUALITY_SAY_MOST) {
@@ -99,6 +99,10 @@ quality_measure(const struct hakios_sta_ops *ops)
 			since_told = 0;
 			hakios_apple80211_quality(&quality);
 		}
+	} else if (quality_told && told_rssi < 0) {
+		/* Keep status bar bars synced if a background scan briefly blocks get_station(). */
+		quality.rssi = told_rssi;
+		hakios_apple80211_quality(&quality);
 	}
 }
 
