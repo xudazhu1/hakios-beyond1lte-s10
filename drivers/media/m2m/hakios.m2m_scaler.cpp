@@ -568,6 +568,7 @@ m2m_clamp8(int v)
 #define MSCL_COEF(lo, hi)           (((((uint32_t)(hi)) & 0x7FFu) << 16) | (((uint32_t)(lo)) & 0x7FFu))
 
 #define MSCL_DST_BUF_BYTES          (3u * 1024u * 1024u)
+#define MSCL_SRC_BUF_BYTES          (6u * 1024u * 1024u)
 
 static const uint32_t mscl_ratio_thresh[6] = {
 	1048576u, 1198372u, 1398101u, 1677721u, 2097152u, 2796202u
@@ -738,6 +739,10 @@ static IOMemoryDescriptor *mscl_dst_desc;
 static IOMemoryMap *mscl_dst_map;
 static uint8_t *mscl_dst_kva;
 static uint32_t mscl_dst_phys;
+static IOMemoryDescriptor *mscl_src_desc;
+static IOMemoryMap *mscl_src_map;
+static uint8_t *mscl_src_kva;
+static uint32_t mscl_src_phys;
 
 static inline uint32_t
 mscl_rd(volatile uint8_t *b, uint32_t off)
@@ -874,11 +879,11 @@ mscl_hw_init_locked(void)
 	mscl_need_bus_idle = (mscl_ver == 0x02000100u);
 
 	uint64_t carve_phys = 0;
-	const char *pool_name = "scanout";
+	const char *pool_name = "mfc";
 
-	if (hakios_scanout_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
-		pool_name = "mfc";
-		if (hakios_mfc_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
+	if (hakios_mfc_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
+		pool_name = "scanout";
+		if (hakios_scanout_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
 			carve_phys = 0;
 		}
 	}
@@ -889,10 +894,10 @@ mscl_hw_init_locked(void)
 		    kIOMapAnywhere | kIOMapCopybackCache) : NULL;
 		if (mscl_dst_map == NULL) {
 			OSSafeReleaseNULL(mscl_dst_desc);
-			if (pool_name[0] == 's') {
-				hakios_scanout_uncarve(carve_phys);
-			} else {
+			if (pool_name[0] == 'm') {
 				hakios_mfc_uncarve(carve_phys);
+			} else {
+				hakios_scanout_uncarve(carve_phys);
 			}
 			/* diag_start_xudaz */
 			m2m_log(M2M_LOG "mscl: map carved %s phys=%#llx failed\n", pool_name, carve_phys);
@@ -908,7 +913,7 @@ mscl_hw_init_locked(void)
 		    kIOMemoryPhysicallyContiguous | kIODirectionInOut, MSCL_DST_BUF_BYTES, 0xFFFFF000ULL);
 		if (bmd == NULL || bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed (scanout/mfc/iobuf)\n");
+			m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed (mfc/scanout/iobuf)\n");
 			/* diag_end_xudaz */
 			OSSafeReleaseNULL(bmd);
 			mscl_state = -1;
@@ -928,16 +933,44 @@ mscl_hw_init_locked(void)
 		mscl_dst_desc = bmd;
 		mscl_dst_phys = (uint32_t)phys;
 	}
+
+	/* Optional 6 MB contiguous bounce buffer for non-contiguous BGRA sources (eliminates 20-30 ms CPU spikes). */
+	uint64_t src_carve = 0;
+	bool src_from_mfc = true;
+	if (hakios_mfc_carve(MSCL_SRC_BUF_BYTES, &src_carve) != 0) {
+		src_from_mfc = false;
+		if (hakios_scanout_carve(MSCL_SRC_BUF_BYTES, &src_carve) != 0) {
+			src_carve = 0;
+		}
+	}
+	if (src_carve != 0 && (src_carve + MSCL_SRC_BUF_BYTES) <= 0x100000000ULL) {
+		mscl_src_desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)src_carve,
+		    MSCL_SRC_BUF_BYTES, kIODirectionInOut);
+		mscl_src_map = mscl_src_desc != NULL ? mscl_src_desc->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapCopybackCache) : NULL;
+		if (mscl_src_map != NULL) {
+			mscl_src_kva = (uint8_t *)mscl_src_map->getVirtualAddress();
+			mscl_src_phys = (uint32_t)src_carve;
+		} else {
+			OSSafeReleaseNULL(mscl_src_desc);
+			if (src_from_mfc) {
+				hakios_mfc_uncarve(src_carve);
+			} else {
+				hakios_scanout_uncarve(src_carve);
+			}
+		}
+	}
+
 	mscl_state = 1;
 	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x (%s) mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
-	    pool_name, mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
+	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x (%s) src_phys=%#x mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
+	    pool_name, mscl_src_phys, mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
 	/* diag_end_xudaz */
 	return true;
 }
 
 static bool
-m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr,
+m2m_mscl_bgra_to_420f(uint64_t src_phys, const uint8_t *src_kva, uint32_t sw, uint32_t sh, uint32_t sbpr,
     uint8_t *dy, uint32_t dybpr, uint8_t *duv, uint32_t duvbpr, uint32_t dw, uint32_t dh)
 {
 	uint32_t src_span_px, y_stride, uv_stride, y_bytes, uv_bytes, total_bytes;
@@ -946,7 +979,10 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	uint32_t cfg, status = 0;
 	bool ok = false;
 
-	if (mscl_lock == NULL || src_phys == 0 || (src_phys + (uint64_t)sbpr * sh) > 0x100000000ULL) {
+	if (mscl_lock == NULL || (src_phys == 0 && src_kva == NULL)) {
+		return false;
+	}
+	if (src_phys != 0 && (src_phys + (uint64_t)sbpr * sh) > 0x100000000ULL) {
 		return false;
 	}
 	if ((sbpr & 3u) != 0 || sw < 16 || sh < 16 || dw < 4 || dh < 4 ||
@@ -955,10 +991,6 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	}
 	/* MSCL hardware single-pass scaling limits: up 8x, down 4x */
 	if (sw > dw * 4u || sh > dh * 4u || dw > sw * 8u || dh > sh * 8u) {
-		return false;
-	}
-	src_span_px = sbpr >> 2;
-	if (src_span_px < sw || src_span_px > 0x3FFFu) {
 		return false;
 	}
 	y_stride = (dw + 15u) & ~15u;
@@ -974,6 +1006,33 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	if (!mscl_hw_init_locked()) {
 		IOLockUnlock(mscl_lock);
 		return false;
+	}
+
+	uint32_t hw_src_phys;
+	if (src_phys != 0) {
+		src_span_px = sbpr >> 2;
+		if (src_span_px < sw || src_span_px > 0x3FFFu) {
+			IOLockUnlock(mscl_lock);
+			return false;
+		}
+		hw_src_phys = (uint32_t)src_phys;
+	} else {
+		uint32_t tight_bpr = sw * 4u;
+		uint64_t copy_bytes = (uint64_t)tight_bpr * sh;
+		if (mscl_src_phys == 0 || mscl_src_kva == NULL || copy_bytes > MSCL_SRC_BUF_BYTES || sw > 0x3FFFu) {
+			IOLockUnlock(mscl_lock);
+			return false;
+		}
+		if (sbpr == tight_bpr) {
+			memcpy(mscl_src_kva, src_kva, (size_t)copy_bytes);
+		} else {
+			for (uint32_t y = 0; y < sh; y++) {
+				memcpy(mscl_src_kva + (size_t)y * tight_bpr, src_kva + (size_t)y * sbpr, tight_bpr);
+			}
+		}
+		FlushPoC_DcacheRegion((vm_offset_t)mscl_src_kva, (size_t)copy_bytes);
+		src_span_px = sw;
+		hw_src_phys = mscl_src_phys;
 	}
 
 	if (mscl_need_clk_req) {
@@ -1039,7 +1098,7 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	mscl_wr(mscl_regs, MSCL_SRC_CH_INIT_PHASE, 0u);
 	mscl_wr(mscl_regs, MSCL_SRC_CV_INIT_PHASE, 0u);
 
-	mscl_wr(mscl_regs, MSCL_SRC_Y_BASE, (uint32_t)src_phys);
+	mscl_wr(mscl_regs, MSCL_SRC_Y_BASE, hw_src_phys);
 	mscl_wr(mscl_regs, MSCL_SRC_CB_BASE, 0u);
 	mscl_wr(mscl_regs, MSCL_SRC_CR_BASE, 0u);
 	mscl_wr(mscl_regs, MSCL_DST_Y_BASE, mscl_dst_phys);
@@ -1055,12 +1114,12 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	cfg |= MSCL_CFG_START_CMD | MSCL_CFG_CORE_BYP_EN | MSCL_CFG_SRAM_CG_EN;
 	mscl_wr(mscl_regs, MSCL_CFG, cfg);
 
-	for (uint32_t i = 0; i < 200; i++) {
+	for (uint32_t i = 0; i < 300; i++) {
 		status = mscl_rd(mscl_regs, MSCL_INT_STATUS);
 		if (status != 0u) {
 			break;
 		}
-		IODelay(10);
+		IODelay(5);
 	}
 	if (status == 0u) {
 		for (uint32_t i = 0; i < 48; i++) {
@@ -1364,12 +1423,24 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			goto out;
 		}
 		t0 = mach_absolute_time();
+		const char *mode = "CPU";
 #ifdef EXYNOS_MSCL_PA
 		if (src->scanPhys != 0) {
 			uint64_t src_pa = src->scanPhys + src->info.offset +
 			    (src->info.planeCount > 0 ? src->planes[0].offset : 0);
-			used_hw = m2m_mscl_bgra_to_420f(src_pa, src->info.width, src->info.height, sbpr,
+			used_hw = m2m_mscl_bgra_to_420f(src_pa, NULL, src->info.width, src->info.height, sbpr,
 			    dy, dybpr, duv, duvbpr, dw, dh);
+			if (used_hw) {
+				mode = "MSCL-HW";
+			}
+		} else {
+			MiniIOSurfaceSyncRead(src);
+			spix = src->readPixels() + (src->info.planeCount > 0 ? src->planes[0].offset : 0);
+			used_hw = m2m_mscl_bgra_to_420f(0, spix, src->info.width, src->info.height, sbpr,
+			    dy, dybpr, duv, duvbpr, dw, dh);
+			if (used_hw) {
+				mode = "MSCL-HW-CP";
+			}
 		}
 #endif
 		if (!used_hw) {
@@ -1381,15 +1452,12 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			}
 		}
 		MiniIOSurfaceWritten(dst);
-		if (dst->memory != NULL) {
-			(void) dst->memory->performOperation(kIOMemoryIncoherentIOStore, 0, dst->memory->getLength());
-		}
 		t1 = mach_absolute_time();
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
 		/* diag_start_xudaz */
-		if (mine <= 3 || (mine % 120) == 1) {
+		if (mine <= 3 || (mine % 120) == 1 || mode[0] == 'C' || (mode[7] == '-' && ns > 5000000ULL)) {
 			m2m_log(M2M_LOG "transfer %u (%s): %ux%u -> %ux%u in %llu us\n",
-			    n, used_hw ? "MSCL-HW" : "CPU", src->info.width, src->info.height, dw, dh, ns / 1000);
+			    n, mode, src->info.width, src->info.height, dw, dh, ns / 1000);
 		}
 		/* diag_end_xudaz */
 	}
