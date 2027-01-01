@@ -477,25 +477,6 @@ m2m_fourcc(uint32_t f, char out[5])
 	out[4] = 0;
 }
 
-extern "C" void loader_log_line(const char * line);
-
-/* A line to the loader's log, which the USB gadget streams to the serial console even after the kernel
- * console output is off. */
-static void
-m2m_log(const char * format, ...) __printflike(1, 2);
-
-static void
-m2m_log(const char * format, ...)
-{
-	char line[320];
-	va_list list;
-
-	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
-	va_end(list);
-	loader_log_line(line);
-}
-
 static inline uint8_t
 m2m_clamp8(int v)
 {
@@ -821,17 +802,11 @@ mscl_hw_init_locked(void)
 	if ((mscl_rd(pmu, EXYNOS_G2D_PMU_STATUS) & EXYNOS_G2D_PD_ON) != EXYNOS_G2D_PD_ON) {
 		mscl_wr(pmu, EXYNOS_G2D_PMU_CONFIG, mscl_rd(pmu, EXYNOS_G2D_PMU_CONFIG) | EXYNOS_G2D_PD_ON);
 		if (!mscl_wait_bits(pmu, EXYNOS_G2D_PMU_STATUS, EXYNOS_G2D_PD_ON, EXYNOS_G2D_PD_ON, 20000)) {
-			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: pd-g2d power-up timeout (status=%#x)\n", mscl_rd(pmu, EXYNOS_G2D_PMU_STATUS));
-			/* diag_end_xudaz */
 			mscl_state = -1;
 			return false;
 		}
 		uint64_t ans = mscl_smc(0x82000410u, 1u, EXYNOS_G2D_DTZPC, EXYNOS_G2D_DTZPC_GROUP);
 		if ((uint32_t)ans != 0) {
-			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: pd-g2d DTZPC SMC failed (%#llx)\n", ans);
-			/* diag_end_xudaz */
 			mscl_state = -1;
 			return false;
 		}
@@ -869,9 +844,6 @@ mscl_hw_init_locked(void)
 	}
 	mscl_ver = mscl_rd(mscl_regs, MSCL_VER);
 	if (mscl_ver == 0u || mscl_ver == 0xFFFFFFFFu) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "mscl: bad SCALER_VER=%#x\n", mscl_ver);
-		/* diag_end_xudaz */
 		mscl_state = -1;
 		return false;
 	}
@@ -879,10 +851,10 @@ mscl_hw_init_locked(void)
 	mscl_need_bus_idle = (mscl_ver == 0x02000100u);
 
 	uint64_t carve_phys = 0;
-	const char *pool_name = "mfc";
+	bool dst_from_mfc = true;
 
 	if (hakios_mfc_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
-		pool_name = "scanout";
+		dst_from_mfc = false;
 		if (hakios_scanout_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
 			carve_phys = 0;
 		}
@@ -894,27 +866,20 @@ mscl_hw_init_locked(void)
 		    kIOMapAnywhere | kIOMapCopybackCache) : NULL;
 		if (mscl_dst_map == NULL) {
 			OSSafeReleaseNULL(mscl_dst_desc);
-			if (pool_name[0] == 'm') {
+			if (dst_from_mfc) {
 				hakios_mfc_uncarve(carve_phys);
 			} else {
 				hakios_scanout_uncarve(carve_phys);
 			}
-			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: map carved %s phys=%#llx failed\n", pool_name, carve_phys);
-			/* diag_end_xudaz */
 			mscl_state = -1;
 			return false;
 		}
 		mscl_dst_kva = (uint8_t *)mscl_dst_map->getVirtualAddress();
 		mscl_dst_phys = (uint32_t)carve_phys;
 	} else {
-		pool_name = "iobuf";
 		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIOMemoryPhysicallyContiguous | kIODirectionInOut, MSCL_DST_BUF_BYTES, 0xFFFFF000ULL);
 		if (bmd == NULL || bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed (mfc/scanout/iobuf)\n");
-			/* diag_end_xudaz */
 			OSSafeReleaseNULL(bmd);
 			mscl_state = -1;
 			return false;
@@ -922,9 +887,6 @@ mscl_hw_init_locked(void)
 		phys = bmd->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
 		mscl_dst_kva = (uint8_t *)bmd->getBytesNoCopy();
 		if (phys == 0 || (phys + MSCL_DST_BUF_BYTES) > 0x100000000ULL || seg_len < MSCL_DST_BUF_BYTES || mscl_dst_kva == NULL) {
-			/* diag_start_xudaz */
-			m2m_log(M2M_LOG "mscl: bad dst DMA phys=%#llx len=%llu\n", (uint64_t)phys, (uint64_t)seg_len);
-			/* diag_end_xudaz */
 			bmd->complete(kIODirectionInOut);
 			OSSafeReleaseNULL(bmd);
 			mscl_state = -1;
@@ -962,10 +924,6 @@ mscl_hw_init_locked(void)
 	}
 
 	mscl_state = 1;
-	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x (%s) src_phys=%#x mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
-	    pool_name, mscl_src_phys, mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
-	/* diag_end_xudaz */
 	return true;
 }
 
@@ -1156,13 +1114,6 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, const uint8_t *src_kva, uint32_t sw, ui
 		}
 		ok = true;
 	} else {
-		/* diag_start_xudaz */
-		static uint32_t err_cnt;
-		if (++err_cnt <= 8) {
-			m2m_log(M2M_LOG "mscl: HW run failed status=%#x (%ux%u bpr=%u -> %ux%u), fallback CPU\n",
-			    status, sw, sh, sbpr, dw, dh);
-		}
-		/* diag_end_xudaz */
 		if (status == 0u) {
 			mscl_wr(mscl_regs, MSCL_CFG, MSCL_CFG_SOFT_RST);
 		}
@@ -1260,13 +1211,8 @@ m2m_bgra_to_420f(const uint8_t * spix, uint32_t sw, uint32_t sh, uint32_t sbpr,
 static IOReturn
 m2m_refuse(uint32_t n, const char * why, uint64_t value)
 {
-	uint32_t r = OSIncrementAtomic((volatile SInt32 *)&m2m_refusals) + 1;
-
-	/* diag_start_xudaz */
-	if (r <= 20 || (n % 120) <= 1 || (r % 1000) == 0) {
-		m2m_log(M2M_LOG "transfer %u refused: %s (%#llx); %u refused so far\n", n, why, value, r);
-	}
-	/* diag_end_xudaz */
+	(void)n; (void)why; (void)value;
+	(void)OSIncrementAtomic((volatile SInt32 *)&m2m_refusals);
 	return kIOReturnUnsupported;
 }
 
@@ -1406,10 +1352,9 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		const uint8_t * spix;
 		uint8_t * dbase, * dy, * duv;
 		uint32_t sbpr, dybpr, duvbpr, dw = dst->info.width, dh = dst->info.height;
-		uint32_t mine = ++fTransfers;
-		uint64_t t0, t1, ns = 0;
 		bool used_hw = false;
 
+		++fTransfers;
 		(void) MiniIOSurfaceDrawn(src, 30);
 		sbpr = src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow;
 		dbase = dst->kpixels + dst->info.offset;
@@ -1422,25 +1367,17 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			ret = m2m_refuse(n, "destination planes too small", ((uint64_t) dybpr << 32) | duvbpr);
 			goto out;
 		}
-		t0 = mach_absolute_time();
-		const char *mode = "CPU";
 #ifdef EXYNOS_MSCL_PA
 		if (src->scanPhys != 0) {
 			uint64_t src_pa = src->scanPhys + src->info.offset +
 			    (src->info.planeCount > 0 ? src->planes[0].offset : 0);
 			used_hw = m2m_mscl_bgra_to_420f(src_pa, NULL, src->info.width, src->info.height, sbpr,
 			    dy, dybpr, duv, duvbpr, dw, dh);
-			if (used_hw) {
-				mode = "MSCL-HW";
-			}
 		} else {
 			MiniIOSurfaceSyncRead(src);
 			spix = src->readPixels() + (src->info.planeCount > 0 ? src->planes[0].offset : 0);
 			used_hw = m2m_mscl_bgra_to_420f(0, spix, src->info.width, src->info.height, sbpr,
 			    dy, dybpr, duv, duvbpr, dw, dh);
-			if (used_hw) {
-				mode = "MSCL-HW-CP";
-			}
 		}
 #endif
 		if (!used_hw) {
@@ -1452,14 +1389,6 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 			}
 		}
 		MiniIOSurfaceWritten(dst);
-		t1 = mach_absolute_time();
-		absolutetime_to_nanoseconds(t1 - t0, &ns);
-		/* diag_start_xudaz */
-		if (mine <= 3 || (mine % 120) == 1 || mode[0] == 'C' || (mode[7] == '-' && ns > 5000000ULL)) {
-			m2m_log(M2M_LOG "transfer %u (%s): %ux%u -> %ux%u in %llu us\n",
-			    n, mode, src->info.width, src->info.height, dw, dh, ns / 1000);
-		}
-		/* diag_end_xudaz */
 	}
 out:
 	/* MiniIOSurfaceCopy() is paired with MiniIOSurfaceDrop(), not an OSObject release: the surface table owns the
