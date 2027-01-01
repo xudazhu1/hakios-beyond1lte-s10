@@ -1323,13 +1323,6 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				uint8_t accuracy = d[6];
 				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
 
-				/* diag_start_xudaz */
-				if (ssp_st.mag_samples < 3 ||
-				    (ssp_st.mag_samples <= 200 && (ssp_st.mag_samples % 40) == 0)) {
-					hakios_say("[gl1500-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u ovf=%u\n",
-					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy, (unsigned)d[7]);
-				}
-				/* diag_end_xudaz */
 				ssp_st.mag_samples++;
 				s10_sensors_post_mag(x, y, z, accuracy, hub_ns);
 			} else if (sensor == SSP_PROXIMITY) {
@@ -1396,9 +1389,6 @@ bad:
 
 			tl_hex(fhex, sizeof(fhex), p + rec_at, (uint16_t)((len - rec_at) < 36 ? (len - rec_at) : 36));
 			say("gps: SSP: frame (%zu bytes) stopped at %zu (rec 0x%02x):%s\n", len, rec_at, rec, fhex);
-			/* diag_start_xudaz */
-			hakios_say("[gl1500-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
-			/* diag_end_xudaz */
 		}
 		return;
 	}
@@ -2001,12 +1991,6 @@ ssp_apply_rates(void)
 		bool on_ok = ssp_sensor_on(id, ms);
 		say("gps: SSP: sensor %u every %u ms (asked by user space): %s\n", id, ms,
 		    on_ok ? "on" : "NOT taken");
-		/* diag_start_xudaz */
-		if (id == SSP_MAG) {
-			hakios_say("[gl1500-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
-			    ms, on_ok ? "ok" : "FAILED", (unsigned)((ssp_st.found >> SSP_MAG) & 1ULL));
-		}
-		/* diag_end_xudaz */
 	}
 	ssp_applying_rates = false;
 }
@@ -2081,13 +2065,9 @@ ssp_als_init(void)
 			0x86, 0x07, 0xbf, 0xfd, 0x5c, 0x63, 0x0a, 0x99, 0x1c,
 		};
 		uint8_t mat[27];
-		bool mat_ok;
 
 		memcpy(mat, s10_mag_matrix, sizeof(mat));
-		mat_ok = ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
-		/* diag_start_xudaz */
-		hakios_say("[gl1500-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
-		/* diag_end_xudaz */
+		(void)ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
 	}
 
 	ssp_send_panel_info(true);

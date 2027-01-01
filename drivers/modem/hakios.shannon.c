@@ -5876,15 +5876,9 @@ ims_call_accept_invite_locked(const uint8_t *b, size_t n, uint64_t now)
 		}
 	}
 	ims_call_extract_number(b, n, ic.number, sizeof(ic.number));
-	bool sdp_ok = false;
 	if (ims_call_body(b, n, &body, &blen) && blen > 0) {
-		sdp_ok = ims_call_parse_sdp(body, blen);
+		(void)ims_call_parse_sdp(body, blen);
 	}
-	/* diag_start_xudaz */
-	say("[gl1491-diag] cp: call: incoming INVITE len=%u blen=%u num=%s sdp_ok=%d pt=%u rport=%u media=%s\n",
-	    (unsigned)n, (unsigned)blen, ic.number, sdp_ok ? 1 : 0, (unsigned)ic.codec_pt,
-	    (unsigned)ic.remote_port, ic.media_ip);
-	/* diag_end_xudaz */
 	ic.in_100rel = ims_hdr_copy(b, n, "require", req, sizeof(req)) && ims_find(req, "100rel") != NULL;
 	ims_call_set_reason("incoming");
 	ims_call_in_reply_send(100, "Trying", NULL, NULL, NULL, 0);

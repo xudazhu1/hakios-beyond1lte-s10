@@ -1426,16 +1426,8 @@ telephony_call_poll(void)
 			if ([update respondsToSelector:@selector(setSupportsAddCall:)]) {
 				[update setSupportsAddCall:NO];
 			}
-			/* diag_start_xudaz */
-			telephony_call_diag([NSString stringWithFormat:@"incoming reportNewIncomingCall digits=%lu",
-			    (unsigned long)num.length]);
-			/* diag_end_xudaz */
 			[telephony_call_provider reportNewIncomingCallWithUUID:callID update:update completion:^(NSError *error) {
 				dispatch_async(dispatch_get_main_queue(), ^{
-					/* diag_start_xudaz */
-					telephony_call_diag([NSString stringWithFormat:@"incoming report completion err=%@",
-					    error != nil ? error.description : @"ok"]);
-					/* diag_end_xudaz */
 					if (error != nil && [telephony_call_uuid isEqual:callID]) {
 						(void)telephony_call_command(@"reject");
 						telephony_call_reset_state();
@@ -1625,18 +1617,10 @@ telephony_call_poll(void)
 {
 	if (telephony_call_uuid == nil || ![action.callUUID isEqual:telephony_call_uuid] ||
 	    !telephony_call_incoming || telephony_call_connected) {
-		/* diag_start_xudaz */
-		telephony_call_diag(@"answer action rejected: state mismatch");
-		/* diag_end_xudaz */
 		[action fail];
 		return;
 	}
 	int error = telephony_call_command(@"answer");
-	/* diag_start_xudaz */
-	char message[128];
-	snprintf(message, sizeof(message), "answer action errno=%d", error);
-	telephony_call_diag([NSString stringWithUTF8String:message]);
-	/* diag_end_xudaz */
 	if (error != 0) {
 		[action fail];
 		return;

@@ -821,7 +821,6 @@ static bool dm_cal_3d_ok;
 static dm_vec3 dm_grav = { 0.0, 0.0, -1.0 };
 static dm_vec3 dm_user_acc = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_mag = { 0.0, 0.0, 0.0 };
-static dm_vec3 dm_mag_raw = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_prev_raw = { 0.0, 0.0, 0.0 };
 static dm_vec3 dm_bias = { 0.0, 0.0, 0.0 };
 static double dm_cal_radius = 0.0;
@@ -835,9 +834,6 @@ static double dm_heading = 0.0;
 static double dm_timestamp = 0.0;
 static id dm_singleton;
 static os_unfair_lock dm_lock = OS_UNFAIR_LOCK_INIT;
-/* diag_start_xudaz */
-static unsigned dm_mag_log_cnt;
-/* diag_end_xudaz */
 
 static bool
 dm_solve_linear(int n, double a[4][5], double out[4])
@@ -910,9 +906,6 @@ dm_cal_reset(void)
 	dm_cal_since_fit = 0;
 	dm_cal_shift_cnt = 0;
 	dm_has_mag = false;
-	/* diag_start_xudaz */
-	say("[gl1509-diag] CAL reset (hub bias shift detected)\n");
-	/* diag_end_xudaz */
 }
 
 static void
@@ -1054,10 +1047,6 @@ dm_cal_update(dm_vec3 m)
 					dm_cal_radius = rad;
 					dm_cal_3d_ok = true;
 					dm_cal_2d_ok = true;
-					/* diag_start_xudaz */
-					say("[gl1509-diag] CAL 3D N=%u bias=(%.2f,%.2f,%.2f) R=%.2f rms=%.2f\n",
-					    dm_cal_count, bx, by, bz, rad, rms);
-					/* diag_end_xudaz */
 					return;
 				}
 			}
@@ -1100,10 +1089,6 @@ dm_cal_update(dm_vec3 m)
 					dm_bias.y = by;
 					dm_cal_radius_2d = rad;
 					dm_cal_2d_ok = true;
-					/* diag_start_xudaz */
-					say("[gl1509-diag] CAL 2D N=%u bias=(%.2f,%.2f,%.2f) Rh=%.2f rms=%.2f\n",
-					    dm_cal_count, bx, by, dm_bias.z, rad, rms);
-					/* diag_end_xudaz */
 				}
 			}
 		}
@@ -1211,9 +1196,6 @@ hakios_dm_start(id self, SEL _cmd)
 		orig_dm_start(self, _cmd);
 	}
 	dm_start_sensors(self);
-	/* diag_start_xudaz */
-	say("[gl1504-diag] CMMotionManager startDeviceMotionUpdates -> accel+mag fusion active\n");
-	/* diag_end_xudaz */
 }
 
 static void
@@ -1223,9 +1205,6 @@ hakios_dm_startRef(id self, SEL _cmd, unsigned long frame)
 		orig_dm_startRef(self, _cmd, frame);
 	}
 	dm_start_sensors(self);
-	/* diag_start_xudaz */
-	say("[gl1504-diag] CMMotionManager startDeviceMotionUpdatesUsingReferenceFrame:%lu -> accel+mag fusion active\n", frame);
-	/* diag_end_xudaz */
 }
 
 static void
@@ -1284,7 +1263,6 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 		double mnorm = sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
 
 		if (mnorm > 0.01 && mnorm < 500.0) {
-			dm_mag_raw = m;
 			dm_cal_update(m);
 			dm_vec3 mc = {
 				m.x - dm_bias.x,
@@ -1349,17 +1327,6 @@ hakios_dm_deviceMotion(id self, SEL _cmd)
 				}
 			}
 		}
-		/* diag_start_xudaz */
-		if (dm_mag_log_cnt < 3 || (dm_mag_log_cnt <= 3600 && (dm_mag_log_cnt % 30) == 0)) {
-			say("[gl1509-diag] DM_MAG[%u] g=(%.2f,%.2f,%.2f) raw=(%.1f,%.1f,%.1f) cal=(%.1f,%.1f,%.1f) bias=(%.1f,%.1f,%.1f) up=%d h=%.1f\n",
-			    dm_mag_log_cnt, dm_grav.x, dm_grav.y, dm_grav.z,
-			    dm_mag_raw.x, dm_mag_raw.y, dm_mag_raw.z,
-			    dm_mag.x, dm_mag.y, dm_mag.z,
-			    dm_bias.x, dm_bias.y, dm_bias.z,
-			    dm_upright ? 1 : 0, dm_heading);
-		}
-		dm_mag_log_cnt++;
-		/* diag_end_xudaz */
 	}
 	dm_timestamp = dm_now_sec();
 	os_unfair_lock_unlock(&dm_lock);
