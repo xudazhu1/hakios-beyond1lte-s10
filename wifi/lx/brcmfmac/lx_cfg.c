@@ -406,17 +406,37 @@ station_up(void)
 static void
 station_leave(void)
 {
+	uint8_t old_bssid[ETH_ALEN];
+	uint8_t old_group_idx;
+	bool was_protected;
+
 	if (!c.joined && !c.joining) {
 		return;
 	}
 	lx_os_lock();
 	c.leaving = true;
 	c.connected = 0;
+	was_protected = c.protected;
+	memcpy(old_bssid, c.target.bssid, sizeof(old_bssid));
+	old_group_idx = (uint8_t)c.wpa.group_index;
 	lx_os_unlock();
+	if (was_protected && c.ops->del_key != NULL) {
+		c.ops->del_key(c.wiphy, c.ndev, -1, 0, true, old_bssid);
+		c.ops->del_key(c.wiphy, c.ndev, -1, old_group_idx, false, NULL);
+	}
 	c.ops->disconnect(c.wiphy, c.ndev, WLAN_REASON_DEAUTH_LEAVING);
 	lx_os_lock();
 	for (unsigned long long until = lx_os_nanoseconds() + 2000000000ull; c.connected == 0 && lx_os_nanoseconds() < until;) {
 		lx_os_sleep(&c.connected, 100000000ull);
+	}
+	/*
+	 * brcmf_cfg80211_disconnect() invokes cfg80211_disconnected() synchronously before sending
+	 * BRCMF_C_DISASSOC, so c.connected becomes -1 immediately above. Wait 300 ms for the firmware
+	 * to emit BRCMF_E_LINK down and for brcmf_proto_delete_peer() to tear down the old AP's TX
+	 * flow rings before another AP (possibly on the other RSDB band) is joined.
+	 */
+	for (unsigned long long until = lx_os_nanoseconds() + 300000000ull; lx_os_nanoseconds() < until;) {
+		lx_os_sleep(&c.leaving, 100000000ull);
 	}
 	if (c.joined) {
 		c.joined = false;
@@ -424,8 +444,10 @@ station_leave(void)
 		lx_os_net_link(0);
 		lx_os_lock();
 	}
+	c.protected = false;
 	c.joining = false;
 	c.leaving = false;
+	bzero(&c.target, sizeof(c.target));
 	lx_os_unlock();
 	lx_tell("lx: the network is left: %llu frames sent, %llu received\n", c.sent, c.received);
 }
