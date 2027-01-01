@@ -554,9 +554,9 @@ extern void hakios_s6e3ha9_als_update(uint32_t lux);
 static const uint8_t ssp_s10_sample_size[SSP_SENSORS] = {
 	[0]  = 6,       /* accelerometer */
 	[1]  = 12,      /* gyroscope */
-	[2]  = 12,      /* magnetometer uncal (S10 without OVERFLOW: UNCAL_MAGNETIC_SIZE=12) */
+	[2]  = 13,      /* magnetometer uncal (S10 bbd_patch_file_beyond firmware: UNCAL_MAGNETIC_SIZE=13) */
 	[3]  = 6,       /* magnetometer raw */
-	[4]  = 7,       /* magnetometer (S10 without OVERFLOW: MAGNETIC_SIZE=7: s16 x/y/z + u8 acc) */
+	[4]  = 8,       /* magnetometer (S10 bbd_patch_file_beyond firmware: MAGNETIC_SIZE=8: s16 x/y/z + u8 acc + u8 overflow) */
 	[5]  = 6,       /* pressure */
 	[6]  = 20,      /* gesture */
 	[7]  = 3,       /* proximity */
@@ -1234,6 +1234,19 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 			}
 			at += 13;
 			break;
+		case SSP_REC_COLLECT_BIGDATA:
+			if (at + 2 > len) {
+				goto bad;
+			}
+			if (p[at] == 0x01 && (p[at + 1] == SSP_ACCEL || p[at + 1] == SSP_GYRO)) {
+				if (at + 19 > len) {
+					goto bad;
+				}
+				at += 19;
+			} else {
+				at += 2;
+			}
+			break;
 		case SSP_REC_SCONTEXT:
 			if (at + 72 > len) {
 				goto bad;
@@ -1313,8 +1326,8 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				/* diag_start_xudaz */
 				if (ssp_st.mag_samples < 3 ||
 				    (ssp_st.mag_samples <= 200 && (ssp_st.mag_samples % 40) == 0)) {
-					hakios_say("[gl1499-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
-					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy);
+					hakios_say("[gl1500-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u ovf=%u\n",
+					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy, (unsigned)d[7]);
 				}
 				/* diag_end_xudaz */
 				ssp_st.mag_samples++;
@@ -1384,7 +1397,7 @@ bad:
 			tl_hex(fhex, sizeof(fhex), p + rec_at, (uint16_t)((len - rec_at) < 36 ? (len - rec_at) : 36));
 			say("gps: SSP: frame (%zu bytes) stopped at %zu (rec 0x%02x):%s\n", len, rec_at, rec, fhex);
 			/* diag_start_xudaz */
-			hakios_say("[gl1499-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
+			hakios_say("[gl1500-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
 			/* diag_end_xudaz */
 		}
 		return;
@@ -1990,7 +2003,7 @@ ssp_apply_rates(void)
 		    on_ok ? "on" : "NOT taken");
 		/* diag_start_xudaz */
 		if (id == SSP_MAG) {
-			hakios_say("[gl1499-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
+			hakios_say("[gl1500-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
 			    ms, on_ok ? "ok" : "FAILED", (unsigned)((ssp_st.found >> SSP_MAG) & 1ULL));
 		}
 		/* diag_end_xudaz */
@@ -2073,7 +2086,7 @@ ssp_als_init(void)
 		memcpy(mat, s10_mag_matrix, sizeof(mat));
 		mat_ok = ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
 		/* diag_start_xudaz */
-		hakios_say("[gl1499-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
+		hakios_say("[gl1500-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
 		/* diag_end_xudaz */
 	}
 
