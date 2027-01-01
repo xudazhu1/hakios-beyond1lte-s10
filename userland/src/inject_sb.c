@@ -4610,9 +4610,10 @@ home_screen_layout(void)
 	void *lookup, *root, *root_widgets;
 	long *once = (long *)(SCREEN_TYPE_ONCE + slide), *value = (long *)(SCREEN_TYPE_VALUE + slide);
 
-	/* Galaxy S10 (beyond1lte): gl1008 uses the iPhone X's 1125 x 2436 at 3x (was 1125 x 2376);
+	/* Galaxy S10 (beyond1lte): 1125 x 2436 @3x or iPhone XR 828 x 1792 @2x;
 	 * only the status bar's right group needs moving */
-	if (screen_width == 1125 && (screen_height == 2436 || screen_height == 2376) && screen_scale == 3) {
+	if ((screen_width == 1125 && (screen_height == 2436 || screen_height == 2376) && screen_scale == 3) ||
+	    (screen_width == 828 && screen_height == 1792 && screen_scale == 2)) {
 		original_bar_trailing = (edge_insets (*)(id, SEL))replace_method("_UIStatusBarVisualProvider_FixedSplit",
 		    "trailingEdgeInsets", 0x189ab10c4UL, (IMP)bar_trailing_s10);
 		say("hakios: SpringBoard: status bar: S10 camera hole, right icons %s (%.0f points left)\n",
