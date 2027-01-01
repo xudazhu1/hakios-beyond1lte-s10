@@ -235,8 +235,6 @@ install_phone_info_plist_voip(void)
 
 @interface HKSystemCall : NSObject <CXProviderDelegate>
 - (void)startNumber:(NSString *)number;
-- (void)incomingNumber:(NSString *)number;
-- (BOOL)hasActiveCall;
 - (void)makeProvider;
 @end
 
@@ -247,7 +245,7 @@ install_phone_info_plist_voip(void)
 	NSString *_number;
 	dispatch_source_t _timer;
 	CXEndCallAction *_endAction;
-	BOOL _submitted, _connected, _incoming, _incomingReported, _ready, _transactionRequested, _waitingReady, _waitingProvider, _everLive;
+	BOOL _submitted, _connected, _ready, _transactionRequested, _waitingReady, _waitingProvider, _everLive;
 	NSUInteger _startRetries, _presentAttempts, _providerRebuilds, _transactionSeq;
 	UIBackgroundTaskIdentifier _backgroundTask;
 	int _presentationToken;
@@ -294,113 +292,12 @@ install_phone_info_plist_voip(void)
 	_callID = nil;
 	_number = nil;
 	_endAction = nil;
-	_submitted = _connected = _incoming = _incomingReported = _transactionRequested = _waitingReady = _waitingProvider = _everLive = NO;
+	_submitted = _connected = _transactionRequested = _waitingReady = _waitingProvider = _everLive = NO;
 	_startRetries = 0;
 	_presentAttempts = 0;
 	_providerRebuilds = 0;
 	_transactionSeq++;
 	_lastState = nil;
-}
-
-- (BOOL)hasActiveCall
-{
-	return _callID != nil;
-}
-
-- (void)reportIncomingNow
-{
-	if (!_incoming || _incomingReported || _callID == nil) {
-		return;
-	}
-	_incomingReported = YES;
-	CXCallUpdate *update = [[CXCallUpdate alloc] init];
-	update.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:_number];
-	update.localizedCallerName = _number;
-	update.hasVideo = NO;
-	update.supportsHolding = NO;
-	update.supportsGrouping = NO;
-	update.supportsUngrouping = NO;
-	update.supportsDTMF = YES;
-	if ([update respondsToSelector:@selector(setSupportsAddCall:)]) {
-		[update setSupportsAddCall:NO];
-	}
-
-	NSUUID *callID = _callID;
-	__weak HKSystemCall *weakSelf = self;
-	/* diag_start_xudaz */
-	phone_diag([NSString stringWithFormat:@"incoming reportNewIncomingCall num=%@ ready=%d", _number, _ready]);
-	/* diag_end_xudaz */
-	[_provider reportNewIncomingCallWithUUID:callID update:update completion:^(NSError *error) {
-		HKSystemCall *strongSelf = weakSelf;
-		/* diag_start_xudaz */
-		phone_diag([NSString stringWithFormat:@"incoming report completion err=%@", error != nil ? error.description : @"ok"]);
-		/* diag_end_xudaz */
-		if (strongSelf == nil || ![strongSelf->_callID isEqual:callID]) {
-			return;
-		}
-		if (error != nil) {
-			(void)call_command(@"reject");
-			[strongSelf clearCall];
-			return;
-		}
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-			if ([strongSelf->_callID isEqual:callID] && strongSelf->_endAction == nil) {
-				[strongSelf presentCall:callID];
-			}
-		});
-	}];
-}
-
-- (void)incomingNumber:(NSString *)number
-{
-	if (_callID != nil) {
-		return;
-	}
-	if (number == nil || number.length == 0) {
-		number = @"unknown";
-	}
-	if (_provider == nil) {
-		[self makeProvider];
-	}
-	_callID = NSUUID.UUID;
-	_number = [number copy];
-	_incoming = YES;
-	_incomingReported = NO;
-	_submitted = YES;
-	_connected = NO;
-	_everLive = YES;
-	[self observePresentationForCall:_callID];
-
-	NSUUID *callID = _callID;
-	__weak HKSystemCall *weakSelf = self;
-	_backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Incoming call" expirationHandler:^{
-		HKSystemCall *strongSelf = weakSelf;
-		if (strongSelf != nil && strongSelf->_backgroundTask != UIBackgroundTaskInvalid) {
-			[UIApplication.sharedApplication endBackgroundTask:strongSelf->_backgroundTask];
-			strongSelf->_backgroundTask = UIBackgroundTaskInvalid;
-		}
-	}];
-	if (_ready) {
-		[self reportIncomingNow];
-	} else {
-		/* diag_start_xudaz */
-		phone_diag(@"incoming waiting for providerDidBegin");
-		/* diag_end_xudaz */
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-			HKSystemCall *strongSelf = weakSelf;
-			if (strongSelf != nil && [strongSelf->_callID isEqual:callID] && !strongSelf->_incomingReported) {
-				[strongSelf reportIncomingNow];
-			}
-		});
-	}
-
-	_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-	dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 4, NSEC_PER_MSEC * 30);
-	dispatch_source_set_event_handler(_timer, ^{
-		[weakSelf poll];
-	});
-	dispatch_resume(_timer);
-	[self poll];
 }
 
 - (void)startNumber:(NSString *)number
@@ -562,10 +459,6 @@ install_phone_info_plist_voip(void)
 	_ready = YES;
 	_waitingProvider = NO;
 	phone_diag(@"system call provider ready");
-	if (_callID != nil && _incoming && !_incomingReported) {
-		[self reportIncomingNow];
-		return;
-	}
 	if (_callID != nil && !_submitted && !_transactionRequested) {
 		[self requestStart];
 	}
@@ -687,15 +580,13 @@ install_phone_info_plist_voip(void)
 	}
 	BOOL active = [state isEqualToString:@"active"];
 	BOOL live = active || [state isEqualToString:@"dialing"] || [state isEqualToString:@"early"] ||
-	    [state isEqualToString:@"incoming"] || [state isEqualToString:@"ending"];
+	    [state isEqualToString:@"ending"];
 	if (live) {
 		_everLive = YES;
 	}
 	if (active && !_connected) {
 		_connected = YES;
-		if (!_incoming) {
-			[_provider reportOutgoingCallWithUUID:_callID connectedAtDate:NSDate.date];
-		}
+		[_provider reportOutgoingCallWithUUID:_callID connectedAtDate:NSDate.date];
 		phone_diag(@"system call connected");
 		NSUUID *callID = _callID;
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -725,22 +616,6 @@ install_phone_info_plist_voip(void)
 	[self clearCall];
 }
 
-- (void)provider:(__unused CXProvider *)provider performAnswerCallAction:(CXAnswerCallAction *)action
-{
-	if (![_callID isEqual:action.callUUID] || !_incoming || _connected || _endAction != nil) {
-		[action fail];
-		return;
-	}
-	int error = call_command(@"answer");
-	if (error != 0) {
-		[action fail];
-		return;
-	}
-	_connected = YES;
-	[action fulfill];
-	[self poll];
-}
-
 - (void)provider:(__unused CXProvider *)provider performEndCallAction:(CXEndCallAction *)action
 {
 	if (![_callID isEqual:action.callUUID] || !_submitted || _endAction != nil) {
@@ -749,9 +624,9 @@ install_phone_info_plist_voip(void)
 		return;
 	}
 	_endAction = action;
-	int error = call_command((_incoming && !_connected) ? @"reject" : @"hangup");
+	int error = call_command(@"hangup");
 	char message[96];
-	snprintf(message, sizeof(message), "end action %s errno=%d", (_incoming && !_connected) ? "reject" : "hangup", error);
+	snprintf(message, sizeof(message), "end action hangup errno=%d", error);
 	phone_diag([NSString stringWithUTF8String:message]);
 	if (error != 0) {
 		[_endAction fail];
@@ -851,7 +726,7 @@ static BOOL
 owns_phone_call(TUProxyCall *call)
 {
 	id provider = [call provider];
-	return [[provider bundleIdentifier] isEqualToString:@"com.apple.mobilephone"];
+	return [call isOutgoing] && [[provider bundleIdentifier] isEqualToString:@"com.apple.mobilephone"];
 }
 
 static BOOL
@@ -1156,35 +1031,4 @@ install_phone_keypad(void)
 		class_replaceMethod(dialer, update, (IMP)keypad_update, method_getTypeEncoding(updateMethod));
 		phone_diag(@"native call button installed (CallKit)");
 	});
-
-	/* Poll & listen for incoming VoLTE calls so CallKit rings whether MobilePhone was just woken or already running. */
-	static dispatch_source_t incoming_timer;
-	static int incoming_token = -1;
-	void (^check_incoming)(void) = ^{
-		NSString *line = call_status_line();
-		if (line == nil) {
-			return;
-		}
-		NSString *state = field_of(line, @"state");
-		if (![state isEqualToString:@"incoming"]) {
-			return;
-		}
-		HKSystemCall *bridge = system_call();
-		if (bridge == nil || [bridge hasActiveCall]) {
-			return;
-		}
-		NSString *num = field_of(line, @"number");
-		/* diag_start_xudaz */
-		phone_diag([NSString stringWithFormat:@"incoming detected in MobilePhone num=%@", num]);
-		/* diag_end_xudaz */
-		[bridge incomingNumber:num];
-	};
-	notify_register_dispatch("com.hakios.phone.incoming", &incoming_token, dispatch_get_main_queue(), ^(__unused int t) {
-		check_incoming();
-	});
-	incoming_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-	dispatch_source_set_timer(incoming_timer, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
-	    NSEC_PER_SEC / 2, NSEC_PER_MSEC * 50);
-	dispatch_source_set_event_handler(incoming_timer, check_incoming);
-	dispatch_resume(incoming_timer);
 }

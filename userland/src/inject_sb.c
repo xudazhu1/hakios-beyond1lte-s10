@@ -5381,21 +5381,7 @@ sb_volte_incoming_watch(void)
 		}
 		if (is_in && !was_incoming) {
 			was_incoming = true;
-			/* diag_start_xudaz */
-			say("[gl1491-diag] SpringBoard: incoming call detected, waking MobilePhone\n");
-			/* diag_end_xudaz */
 			wake();
-			notify_post("com.hakios.phone.incoming");
-			(void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
-			Class fbs = objc_getClass("FBSOpenApplicationService");
-			SEL svc_sel = sel_registerName("serviceWithDefaultShellEndpoint");
-			SEL open_sel = sel_registerName("openApplication:withOptions:completion:");
-			id svc = fbs ? ((id (*)(Class, SEL))objc_msgSend)(fbs, svc_sel) : nil;
-			if (svc && class_getInstanceMethod(object_getClass(svc), open_sel)) {
-				id bid = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
-				    sel_registerName("stringWithUTF8String:"), "com.apple.mobilephone");
-				((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, open_sel, bid, nil, nil);
-			}
 		} else if (!is_in) {
 			was_incoming = false;
 		}

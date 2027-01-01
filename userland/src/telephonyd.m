@@ -1282,7 +1282,7 @@ listen_coretelephony(TelephonyService *service)
 
 static CXProvider *telephony_call_provider;
 static NSUUID *telephony_call_uuid;
-static BOOL telephony_call_submitted, telephony_call_connected, telephony_call_live;
+static BOOL telephony_call_submitted, telephony_call_connected, telephony_call_live, telephony_call_incoming, telephony_call_provider_ready;
 static NSString *telephony_call_last_state;
 static dispatch_source_t telephony_call_timer;
 
@@ -1338,16 +1338,69 @@ telephony_call_field(NSString *line, NSString *key)
 }
 
 static void
+telephony_call_reset_state(void)
+{
+	telephony_call_uuid = nil;
+	telephony_call_submitted = NO;
+	telephony_call_connected = NO;
+	telephony_call_live = NO;
+	telephony_call_incoming = NO;
+	telephony_call_last_state = nil;
+}
+
+static void
 telephony_call_poll(void)
 {
-	if (!telephony_call_submitted || telephony_call_uuid == nil) {
-		return;
-	}
 	NSString *line = telephony_call_status();
 	if (line == nil) {
 		return;
 	}
 	NSString *state = telephony_call_field(line, @"state");
+
+	if (!telephony_call_submitted || telephony_call_uuid == nil) {
+		if ([state isEqualToString:@"incoming"] && telephony_call_provider != nil && telephony_call_provider_ready) {
+			NSString *num = telephony_call_field(line, @"number");
+			if (num.length == 0) {
+				num = @"Unknown";
+			}
+			NSUUID *callID = NSUUID.UUID;
+			telephony_call_uuid = callID;
+			telephony_call_submitted = YES;
+			telephony_call_incoming = YES;
+			telephony_call_connected = NO;
+			telephony_call_live = YES;
+			telephony_call_last_state = @"incoming";
+
+			CXCallUpdate *update = [[CXCallUpdate alloc] init];
+			update.remoteHandle = [[CXHandle alloc] initWithType:CXHandleTypePhoneNumber value:num];
+			update.localizedCallerName = num;
+			update.hasVideo = NO;
+			update.supportsHolding = NO;
+			update.supportsGrouping = NO;
+			update.supportsUngrouping = NO;
+			update.supportsDTMF = YES;
+			if ([update respondsToSelector:@selector(setSupportsAddCall:)]) {
+				[update setSupportsAddCall:NO];
+			}
+			/* diag_start_xudaz */
+			telephony_call_diag([NSString stringWithFormat:@"incoming reportNewIncomingCall digits=%lu",
+			    (unsigned long)num.length]);
+			/* diag_end_xudaz */
+			[telephony_call_provider reportNewIncomingCallWithUUID:callID update:update completion:^(NSError *error) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					/* diag_start_xudaz */
+					telephony_call_diag([NSString stringWithFormat:@"incoming report completion err=%@",
+					    error != nil ? error.description : @"ok"]);
+					/* diag_end_xudaz */
+					if (error != nil && [telephony_call_uuid isEqual:callID]) {
+						(void)telephony_call_command(@"reject");
+						telephony_call_reset_state();
+					}
+				});
+			}];
+		}
+		return;
+	}
 	NSString *last = telephony_call_field(line, @"last");
 	NSString *muted = telephony_call_field(line, @"muted");
 
@@ -1361,13 +1414,15 @@ telephony_call_poll(void)
 	}
 	BOOL active = [state isEqualToString:@"active"];
 	BOOL live = active || [state isEqualToString:@"dialing"] || [state isEqualToString:@"early"] ||
-	    [state isEqualToString:@"ending"];
+	    [state isEqualToString:@"incoming"] || [state isEqualToString:@"ending"];
 	if (live) {
 		telephony_call_live = YES;
 	}
 	if (active && !telephony_call_connected) {
 		telephony_call_connected = YES;
-		[telephony_call_provider reportOutgoingCallWithUUID:telephony_call_uuid connectedAtDate:NSDate.date];
+		if (!telephony_call_incoming) {
+			[telephony_call_provider reportOutgoingCallWithUUID:telephony_call_uuid connectedAtDate:NSDate.date];
+		}
 		telephony_call_diag(@"call connected");
 	}
 	BOOL finished = [state isEqualToString:@"ended"] || [state isEqualToString:@"failed"] ||
@@ -1376,34 +1431,30 @@ telephony_call_poll(void)
 		return;
 	}
 	BOOL ended = ![state isEqualToString:@"failed"];
-	[telephony_call_provider reportCallWithUUID:telephony_call_uuid endedAtDate:NSDate.date
-	    reason:ended ? CXCallEndedReasonRemoteEnded : CXCallEndedReasonFailed];
+	CXCallEndedReason reason = !ended ? CXCallEndedReasonFailed :
+	    (telephony_call_incoming && !telephony_call_connected) ? CXCallEndedReasonUnanswered :
+	    CXCallEndedReasonRemoteEnded;
+	[telephony_call_provider reportCallWithUUID:telephony_call_uuid endedAtDate:NSDate.date reason:reason];
 	telephony_call_diag(ended ? @"call finished: ended" : @"call finished: failed");
-	telephony_call_uuid = nil;
-	telephony_call_submitted = NO;
-	telephony_call_connected = NO;
-	telephony_call_live = NO;
-	telephony_call_last_state = nil;
+	telephony_call_reset_state();
 }
 
 @implementation HKTelephonyCallDelegate
 
 - (void)providerDidBegin:(CXProvider *)provider
 {
+	telephony_call_provider_ready = YES;
 	telephony_call_diag(@"provider ready");
 }
 
 - (void)providerDidReset:(CXProvider *)provider
 {
+	telephony_call_provider_ready = NO;
 	telephony_call_diag(@"provider reset");
 	if (telephony_call_submitted && telephony_call_uuid != nil) {
-		(void)telephony_call_command(@"hangup");
+		(void)telephony_call_command((telephony_call_incoming && !telephony_call_connected) ? @"reject" : @"hangup");
 	}
-	telephony_call_uuid = nil;
-	telephony_call_submitted = NO;
-	telephony_call_connected = NO;
-	telephony_call_live = NO;
-	telephony_call_last_state = nil;
+	telephony_call_reset_state();
 }
 
 - (void)provider:(CXProvider *)provider performStartCallAction:(CXStartCallAction *)action
@@ -1433,6 +1484,7 @@ telephony_call_poll(void)
 	}
 	telephony_call_uuid = [action.callUUID copy];
 	telephony_call_submitted = YES;
+	telephony_call_incoming = NO;
 	telephony_call_connected = NO;
 	telephony_call_live = NO;
 	telephony_call_last_state = nil;
@@ -1458,20 +1510,17 @@ telephony_call_poll(void)
 		[action fail];
 		return;
 	}
-	int error = telephony_call_command(@"hangup");
+	NSString *cmd = (telephony_call_incoming && !telephony_call_connected) ? @"reject" : @"hangup";
+	int error = telephony_call_command(cmd);
 	char message[128];
-	snprintf(message, sizeof(message), "end action hangup errno=%d", error);
+	snprintf(message, sizeof(message), "end action %s errno=%d", cmd.UTF8String, error);
 	telephony_call_diag([NSString stringWithUTF8String:message]);
 	if (error != 0) {
 		[action fail];
 		return;
 	}
 	[action fulfill];
-	telephony_call_uuid = nil;
-	telephony_call_submitted = NO;
-	telephony_call_connected = NO;
-	telephony_call_live = NO;
-	telephony_call_last_state = nil;
+	telephony_call_reset_state();
 }
 
 - (void)provider:(CXProvider *)provider performSetMutedCallAction:(CXSetMutedCallAction *)action
@@ -1530,8 +1579,26 @@ telephony_call_poll(void)
 
 - (void)provider:(CXProvider *)provider performAnswerCallAction:(CXAnswerCallAction *)action
 {
-	telephony_call_diag(@"answer action unsupported");
-	[action fail];
+	if (telephony_call_uuid == nil || ![action.callUUID isEqual:telephony_call_uuid] ||
+	    !telephony_call_incoming || telephony_call_connected) {
+		/* diag_start_xudaz */
+		telephony_call_diag(@"answer action rejected: state mismatch");
+		/* diag_end_xudaz */
+		[action fail];
+		return;
+	}
+	int error = telephony_call_command(@"answer");
+	/* diag_start_xudaz */
+	char message[128];
+	snprintf(message, sizeof(message), "answer action errno=%d", error);
+	telephony_call_diag([NSString stringWithUTF8String:message]);
+	/* diag_end_xudaz */
+	if (error != 0) {
+		[action fail];
+		return;
+	}
+	telephony_call_connected = YES;
+	[action fulfill];
 }
 
 - (void)provider:(CXProvider *)provider performSetHeldCallAction:(CXSetHeldCallAction *)action
