@@ -596,6 +596,9 @@ static struct {
 	uint32_t debug_logged;
 	uint32_t accel_samples;
 	uint32_t gyro_samples;
+	uint32_t mag_samples;
+	uint32_t prox_samples;
+	int prox_last;
 	bool als_enabled;
 	bool panel_sent;
 	int32_t last_panel_brt;
@@ -638,9 +641,11 @@ static int
 s10_ssp_id_of(uint32_t type)
 {
 	switch (type) {
-	case HAKIOS_SENSOR_ACCEL: return SSP_ACCEL;
-	case HAKIOS_SENSOR_GYRO:  return SSP_GYRO;
-	default:                  return -1;
+	case HAKIOS_SENSOR_ACCEL:     return SSP_ACCEL;
+	case HAKIOS_SENSOR_GYRO:      return SSP_GYRO;
+	case HAKIOS_SENSOR_MAG:       return SSP_MAG;
+	case HAKIOS_SENSOR_PROXIMITY: return SSP_PROXIMITY;
+	default:                      return -1;
 	}
 }
 
@@ -709,6 +714,38 @@ s10_sensors_post_gyro(int32_t x, int32_t y, int32_t z, uint64_t hub_ns)
 	s10_sensors_post(&o);
 }
 
+static void
+s10_sensors_post_mag(int16_t x, int16_t y, int16_t z, uint8_t accuracy, uint64_t hub_ns)
+{
+	struct hakios_sensor_sample o;
+
+	memset(&o, 0, sizeof(o));
+	o.time = mach_absolute_time();
+	o.hub_ns = hub_ns;
+	o.type = HAKIOS_SENSOR_MAG;
+	o.scale = 0;
+	o.v[0] = x;
+	o.v[1] = y;
+	o.v[2] = z;
+	o.v[3] = accuracy;
+	s10_sensors_post(&o);
+}
+
+static void
+s10_sensors_post_proximity(uint8_t near, uint16_t adc, uint64_t hub_ns)
+{
+	struct hakios_sensor_sample o;
+
+	memset(&o, 0, sizeof(o));
+	o.time = mach_absolute_time();
+	o.hub_ns = hub_ns;
+	o.type = HAKIOS_SENSOR_PROXIMITY;
+	o.scale = 0;
+	o.v[0] = near;
+	o.v[1] = adc;
+	s10_sensors_post(&o);
+}
+
 static const char *const s10_sensors_programs[] = { "/usr/libexec/backboardd", NULL };
 
 static int
@@ -735,7 +772,8 @@ s10_sensors_close(__unused dev_t dev, __unused int flags, __unused int devtype, 
 	if (s10_q_readers == 0) {
 		s10_rate_ms[SSP_ACCEL] = HAKIOS_SENSOR_RATE_OFF;
 		s10_rate_ms[SSP_GYRO] = HAKIOS_SENSOR_RATE_OFF;
-		s10_rate_pending |= (1ull << SSP_ACCEL) | (1ull << SSP_GYRO);
+		s10_rate_ms[SSP_MAG] = HAKIOS_SENSOR_RATE_OFF;
+		s10_rate_pending |= (1ull << SSP_ACCEL) | (1ull << SSP_GYRO) | (1ull << SSP_MAG);
 	}
 	lck_mtx_unlock(&s10_sens_lock);
 	return 0;
@@ -1255,6 +1293,25 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				}
 				ssp_st.gyro_samples++;
 				s10_sensors_post_gyro(x, y, z, hub_ns);
+			} else if (sensor == SSP_MAG) {
+				const uint8_t *d = p + at;
+				int16_t x = (int16_t)shub_le16(d);
+				int16_t y = (int16_t)shub_le16(d + 2);
+				int16_t z = (int16_t)shub_le16(d + 4);
+				uint8_t accuracy = d[6];
+				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
+
+				ssp_st.mag_samples++;
+				s10_sensors_post_mag(x, y, z, accuracy, hub_ns);
+			} else if (sensor == SSP_PROXIMITY) {
+				const uint8_t *d = p + at;
+				uint8_t near = d[0];
+				uint16_t adc = shub_le16(d + 1);
+				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
+
+				ssp_st.prox_samples++;
+				ssp_st.prox_last = near ? 1 : 0;
+				s10_sensors_post_proximity(near, adc, hub_ns);
 			} else if (sensor == SSP_LIGHT) {
 				const uint8_t *d = p + at;
 				uint32_t lux = shub_le32(d);
@@ -1866,7 +1923,8 @@ ssp_apply_rates(void)
 		if (!(ssp_st.found & (1ull << id))) {
 			continue;
 		}
-		ms = want[id] == HAKIOS_SENSOR_RATE_BOOT ? (id == SSP_ACCEL ? 40u : 0u) : want[id];
+		ms = want[id] == HAKIOS_SENSOR_RATE_BOOT ?
+		    (id == SSP_ACCEL ? 40u : (id == SSP_PROXIMITY ? 200u : 0u)) : want[id];
 		memset(b, 0, sizeof(b));
 		b[0] = id;
 		if (ms == 0) {
@@ -1968,6 +2026,13 @@ ssp_als_init(void)
 	if ((ssp_st.found & (1ull << SSP_ACCEL)) && !(ssp_st.enabled & (1ull << SSP_ACCEL))) {
 		if (ssp_sensor_on(SSP_ACCEL, 40u)) {
 			say("gps: SSP: accelerometer enabled at boot (40 ms)\n");
+		}
+	}
+	/* Start proximity sensor (200 ms) so calls turn the screen off at the ear and pocket tap-to-wake works. */
+	ssp_st.prox_last = -1;
+	if ((ssp_st.found & (1ull << SSP_PROXIMITY)) && !(ssp_st.enabled & (1ull << SSP_PROXIMITY))) {
+		if (ssp_sensor_on(SSP_PROXIMITY, 200u)) {
+			say("gps: SSP: proximity sensor enabled at boot (200 ms)\n");
 		}
 	}
 	ssp_apply_rates();
