@@ -304,6 +304,16 @@
 #define EXYNOS_PLL_CPUCL1_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL1 */
 #define EXYNOS_PLL_CPUCL2_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL2 */
 
+/* Exynos 9820 TMU_TOP (BIG/MID/LIT thermal sensors, exynos9820.dts & exynos_tmu.c) */
+#define EXYNOS_CMU_PERIS_PA                   0x10020000UL   /* cmucal-sfr.c: CMU_PERIS */
+#define EXYNOS_CMU_PERIS_TMU_TOP_GATE         0x204Cu        /* CLK_CON_GAT_GOUT_BLK_PERIS_UID_TMU_TOP_IPCLKPORT_PCLK */
+#define EXYNOS_TMU_TOP_PA                     0x10090000UL   /* BIG/MID/LITTLE@10090000 */
+#define EXYNOS_TMU_9820_CONTROL               0x50u          /* bit 0: CORE_EN */
+#define EXYNOS_TMU_9820_CURRENT_TEMP1_0       0x84u          /* sensor s: + (s/2)*4, shift (s%2)*16, mask 0x1ff */
+#define EXYNOS_TMU_9820_BIG_MASK              0x7C0u         /* sensors 6..10 */
+#define EXYNOS_TMU_9820_MID_MASK              0x020u         /* sensor 5 */
+#define EXYNOS_TMU_9820_LIT_MASK              0x010u         /* sensor 4 */
+
 /*
  * The scion governor's limits (struct scion_soc, sys/hakios.scion_gov.h). The 9810's measured set for now (its rates
  * all exist in this SoC's tables): conservative, and only used with gov_policy=3, under cpufreq_gov=1.

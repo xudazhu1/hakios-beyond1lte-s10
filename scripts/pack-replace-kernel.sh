@@ -92,17 +92,19 @@ for name, data in entries:
             toks = [t for t in data.rstrip(b'\0').decode('ascii').split() if not t.startswith('autounlock=')]
             data = ' '.join(toks).encode('ascii') + b'\0'
             print('cmdline: 去掉 autounlock=（不再开机自动解锁）')
-        # gl1043: 去掉冗余/默认项，给后续 boot-arg 腾出空间：
-        #   torch=3    S10 的 hakios.s2mpb02_torch.c 默认 steps 即 3 (8 chars with space)
-        #   ax_rt=0/ax_rm=0  inject_sb.c 的降低透明度/减弱动态效果强制开关，默认即关 (15 chars)
-        drop = {b'ax_rt=0', b'ax_rm=0', b'torch=3'}
+        # gl1043: 去掉冗余/默认项 ax_rt=0/ax_rm=0；
+        # gl1484: 恢复 torch=3（loader 依赖 cmdline 里的 torch=3 往设备树注入 /product/camera flash 属性，
+        #         缺失会导致锁屏界面与控制中心的手电筒按钮全部消失）。
+        drop = {b'ax_rt=0', b'ax_rm=0'}
         toks = data.rstrip(b'\0').split()
         kept = [t for t in toks if t not in drop]
-        if len(kept) != len(toks):
+        if not any(t.startswith(b'torch=') for t in kept):
+            kept.append(b'torch=3')
+            print('cmdline: 补回 torch=3（恢复锁屏与控制中心手电筒）')
+        if kept != toks:
             s = b' '.join(kept)
             if len(s) > 527:
-                sys.exit('cmdline exceeds 527 characters after removing redundant tokens: %d' % len(s))
-            print('cmdline: 去掉 ax_rt=0/ax_rm=0/torch=3 (%d chars)' % len(s))
+                sys.exit('cmdline exceeds 527 characters after updating tokens: %d' % len(s))
             data = s + b'\0'
         # gl1046: keep metal=1 in the cmdline; the window server is the only daemon
         # shown NativeMetal, through HakiosMetal.clients beside the bundle (backboardd
@@ -142,12 +144,12 @@ for name, data in entries:
                 sys.exit('cmdline exceeds 527 characters (607 boot line less the loader prefix): %d' % len(s))
             data = s.encode('ascii') + b'\0'
             print('cmdline: + %s (%d chars)' % (extra_cmd, len(s)))
-        # Keep the payload entry's original size (528 bytes) so every following entry
-        # stays at the same offset as in the base image.
-        if len(data) < orig_len:
-            data = data + b'\0' * (orig_len - len(data))
-        elif len(data) > orig_len:
-            sys.exit('cmdline entry grew beyond its original %d bytes' % orig_len)
+        # Keep the payload entry at 528 bytes (527 chars + NUL, within 608-byte boot_args limit).
+        target_len = max(orig_len, 528)
+        if len(data) < target_len:
+            data = data + b'\0' * (target_len - len(data))
+        elif len(data) > target_len:
+            sys.exit('cmdline entry grew beyond %d bytes: %d' % (target_len, len(data)))
     rebuilt.append((name, data))
 if not found:
     sys.exit('基底 payload 里没有 kernel 条目')
