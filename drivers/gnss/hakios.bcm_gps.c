@@ -1228,6 +1228,12 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 			}
 			at += 12;
 			break;
+		case SSP_REC_MAG_CAL:
+			if (at + 13 > len) {
+				goto bad;
+			}
+			at += 13;
+			break;
 		case SSP_REC_SCONTEXT:
 			if (at + 72 > len) {
 				goto bad;
@@ -1306,7 +1312,7 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 
 				/* diag_start_xudaz */
 				if (ssp_st.mag_samples < 3) {
-					kprintf("[gl1495-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
+					printf("[gl1498-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
 					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy);
 				}
 				/* diag_end_xudaz */
@@ -1376,6 +1382,9 @@ bad:
 
 			tl_hex(fhex, sizeof(fhex), p + rec_at, (uint16_t)((len - rec_at) < 36 ? (len - rec_at) : 36));
 			say("gps: SSP: frame (%zu bytes) stopped at %zu (rec 0x%02x):%s\n", len, rec_at, rec, fhex);
+			/* diag_start_xudaz */
+			printf("[gl1498-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
+			/* diag_end_xudaz */
 		}
 		return;
 	}
@@ -1965,8 +1974,15 @@ ssp_apply_rates(void)
 				ssp_st.enabled &= ~(1ull << id);
 			}
 		}
+		bool on_ok = ssp_sensor_on(id, ms);
 		say("gps: SSP: sensor %u every %u ms (asked by user space): %s\n", id, ms,
-		    ssp_sensor_on(id, ms) ? "on" : "NOT taken");
+		    on_ok ? "on" : "NOT taken");
+		/* diag_start_xudaz */
+		if (id == SSP_MAG) {
+			printf("[gl1498-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
+			    ms, on_ok ? "ok" : "FAILED", (unsigned)((ssp_st.found >> SSP_MAG) & 1ULL));
+		}
+		/* diag_end_xudaz */
 	}
 }
 
@@ -2045,7 +2061,7 @@ ssp_als_init(void)
 		memcpy(mat, s10_mag_matrix, sizeof(mat));
 		mat_ok = ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
 		/* diag_start_xudaz */
-		kprintf("[gl1495-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
+		printf("[gl1498-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
 		/* diag_end_xudaz */
 	}
 
