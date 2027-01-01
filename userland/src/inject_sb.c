@@ -4603,6 +4603,16 @@ phone_layout(const char *name)
 	    original_screen_size_category != NULL ? "too" : "NOT");
 }
 
+static long (*original_bs_home_button_type)(id, SEL);
+
+static long
+bs_home_button_type_full(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 2;
+}
+
 /* After `slide`, and after status_bar_provider(), which measures the framebuffer. */
 static void
 home_screen_layout(void)
@@ -4618,6 +4628,31 @@ home_screen_layout(void)
 		    "trailingEdgeInsets", 0x189ab10c4UL, (IMP)bar_trailing_s10);
 		say("hakios: SpringBoard: status bar: S10 camera hole, right icons %s (%.0f points left)\n",
 		    original_bar_trailing != NULL ? "moved left" : "NOT moved", S10_BAR_SHIFT);
+		if (screen_width == 828 && screen_height == 1792 && screen_scale == 2) {
+			Class bs_cls = objc_getClass("BSPlatform");
+			Method m_hbt = bs_cls ? class_getInstanceMethod(bs_cls, sel_registerName("homeButtonType")) : NULL;
+			if (m_hbt) {
+				original_bs_home_button_type = (long (*)(id, SEL))method_setImplementation(m_hbt, (IMP)bs_home_button_type_full);
+			}
+			// diag_start_xudaz
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				Class c_bs = objc_getClass("BSPlatform");
+				id shared = (c_bs && class_getClassMethod(c_bs, sel_registerName("sharedInstance")))
+				    ? ((id (*)(Class, SEL))objc_msgSend)(c_bs, sel_registerName("sharedInstance")) : nil;
+				long orig_hbt = (shared && original_bs_home_button_type)
+				    ? original_bs_home_button_type(shared, sel_registerName("homeButtonType")) : -99;
+				long cur_hbt = shared ? ((long (*)(id, SEL))objc_msgSend)(shared, sel_registerName("homeButtonType")) : -99;
+				Class scr_cls = objc_getClass("UIScreen");
+				id main_scr = scr_cls ? ((id (*)(Class, SEL))objc_msgSend)(scr_cls, sel_registerName("mainScreen")) : nil;
+				double corner = -1.0;
+				if (main_scr && class_getInstanceMethod(object_getClass(main_scr), sel_registerName("_displayCornerRadius"))) {
+					corner = ((double (*)(id, SEL))objc_msgSend)(main_scr, sel_registerName("_displayCornerRadius"));
+				}
+				csay("hakios: diag_gl1469: swiz=%d orig_hbt=%ld cur_hbt=%ld corner=%.1f\n",
+				    original_bs_home_button_type != NULL, orig_hbt, cur_hbt, corner);
+			});
+			// diag_end_xudaz
+		}
 		return;
 	}
 	if (screen_width != 1125 || screen_height != 2313 || screen_scale != 3) {
