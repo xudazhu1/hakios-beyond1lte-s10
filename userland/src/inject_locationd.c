@@ -17,6 +17,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,6 +27,12 @@
 #define FACADE_CREATE_HAS_GPSD  0x1011eb0e0UL   /* CLGnssDeviceFacade::create: bl <the "has gpsd" predicate> */
 #define BL_HAS_GPSD             0x97c71409u     /* bl 0x1003b0104 */
 #define MOV_W0_1                0x52800020u     /* mov w0, #1 */
+#define COMPASS_CREATE_HAS_C7   0x1006e4344UL   /* CLCompass::create: bl CLCompass7::isSupported */
+#define BL_COMPASS7_SUPPORTED   0x97ff63a1u     /* bl 0x1006bd1c8 */
+#define MOV_W0_0                0x52800000u     /* mov w0, #0 (skip SPU CLCompass7, instantiate CLCompass6) */
+#define COMPASS6_USE_GYRO_CSET  0x1003dc060UL   /* CLCompass6::CLCompass6: cset w8, ne (fUseGyro = CLDeviceMotion != NULL) */
+#define CSET_W8_NE              0x1a9f07e8u     /* cset w8, ne */
+#define MOV_W8_0                0x52800008u     /* mov w8, #0 (same as CompassIgnoreGyro=true: use CLAccelerometer + CLMagnetometer) */
 #define TEXT_BASE               0x100000000UL   /* locationd's unslid __TEXT */
 
 extern const struct mach_header_64 *_NSGetMachExecuteHeader(void);
@@ -43,29 +50,43 @@ say(const char *format, ...)
 	if (n > 0) write(2, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
 }
 
+static bool
+patch_insn(uintptr_t base, uintptr_t vma, uint32_t expected, uint32_t replacement, const char *what)
+{
+	uint32_t *insn = (uint32_t *)(vma - TEXT_BASE + base);
+	vm_address_t page = (vm_address_t)insn & ~(vm_address_t)(vm_page_size - 1);
+
+	if (*insn != expected) {
+		say("libhakios.locationd: %s: unexpected insn %#x (want %#x); left alone\n", what, *insn, expected);
+		return false;
+	}
+	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		say("libhakios.locationd: %s: cannot write locationd's code\n", what);
+		return false;
+	}
+	*insn = replacement;
+	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate(insn, 4);
+	return true;
+}
+
 __attribute__((constructor)) static void
 gnss_from_gnssd(void)
 {
 	char machine[32] = "";
 	size_t len = sizeof(machine);
-	uint32_t *insn = (uint32_t *)(FACADE_CREATE_HAS_GPSD - TEXT_BASE + (uintptr_t)_NSGetMachExecuteHeader());
-	vm_address_t page = (vm_address_t)insn & ~(vm_address_t)(vm_page_size - 1);
+	uintptr_t base = (uintptr_t)_NSGetMachExecuteHeader();
 
 	sysctlbyname("hw.machine", machine, &len, NULL, 0);
 	if (strcmp(machine, "iPhone10,3") != 0) {
 		say("libhakios.locationd: %s is not the identity this is for; locationd left alone\n", machine);
 		return;
 	}
-	if (*insn != BL_HAS_GPSD) {
-		say("libhakios.locationd: not build 20F66's locationd (%#x); left alone, no GNSS from gnssd\n", *insn);
-		return;
+	if (patch_insn(base, FACADE_CREATE_HAS_GPSD, BL_HAS_GPSD, MOV_W0_1, "gpsd")) {
+		say("libhakios.locationd: GNSS device is gpsd's (com.apple.gpsd, served by gnssd)\n");
 	}
-	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
-		say("libhakios.locationd: cannot write locationd's code; no GNSS from gnssd\n");
-		return;
+	if (patch_insn(base, COMPASS_CREATE_HAS_C7, BL_COMPASS7_SUPPORTED, MOV_W0_0, "compass7-skip") &&
+	    patch_insn(base, COMPASS6_USE_GYRO_CSET, CSET_W8_NE, MOV_W8_0, "compass6-accel")) {
+		say("libhakios.locationd: CLCompass6 enabled with accelerometer + magnetometer\n");
 	}
-	*insn = MOV_W0_1;
-	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	sys_icache_invalidate(insn, 4);
-	say("libhakios.locationd: GNSS device is gpsd's (com.apple.gpsd, served by gnssd)\n");
 }
