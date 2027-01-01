@@ -71,6 +71,7 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
 extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
 extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
 extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
 extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
 extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
 
@@ -379,6 +380,121 @@ reach(const char *name)
  * makes has none (Settings then shows a spinner where the tick belongs). Only a kernel without
  * those IOKit objects gets the call.
  */
+static bool
+is_private_ipv4(NSString *addr)
+{
+	struct in_addr in;
+	uint32_t ip;
+
+	if (![addr isKindOfClass:NSString.class] || inet_pton(AF_INET, addr.UTF8String, &in) != 1) {
+		return false;
+	}
+	ip = ntohl(in.s_addr);
+	return (ip & 0xff000000u) == 0x0a000000u ||     /* 10.0.0.0/8 */
+	       (ip & 0xfff00000u) == 0xac100000u ||     /* 172.16.0.0/12 */
+	       (ip & 0xffff0000u) == 0xc0a80000u;       /* 192.168.0.0/16 */
+}
+
+/*
+ * Append public fallback DNS servers when en0's DHCP-assigned DNS contains only private IPv4
+ * address(es) matching the router (e.g. Android/Samsung mobile hotspot local DNS relays that
+ * silently drop iOS mDNSResponder's EDNS0/HTTPS queries). User-configured Setup:/.../DNS is
+ * never touched, and the original router DNS stays first so local LAN names keep working.
+ */
+static void
+wifi_dns_ensure(SCDynamicStoreRef session)
+{
+	NSArray *keys = CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("State:/Network/Service/[^/]+/DNS")));
+
+	for (NSString *dns_key in keys) {
+		NSString *prefix = [dns_key stringByDeletingLastPathComponent];
+		NSString *ipv4_key = [prefix stringByAppendingPathComponent:@"IPv4"];
+		NSString *setup_dns_key = [@"Setup:" stringByAppendingString:[dns_key substringFromIndex:6]];
+		NSDictionary *ipv4 = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)ipv4_key));
+		NSDictionary *setup_dns;
+		NSDictionary *dns;
+		NSArray *servers;
+		NSString *router;
+		bool all_private = true, has_router = false;
+
+		if (![ipv4 isKindOfClass:NSDictionary.class] || ![ipv4[@"InterfaceName"] isEqual:@"en0"]) {
+			continue;
+		}
+		router = ipv4[@"Router"];
+		if (![router isKindOfClass:NSString.class] || !is_private_ipv4(router)) {
+			continue;
+		}
+		setup_dns = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)setup_dns_key));
+		if ([setup_dns isKindOfClass:NSDictionary.class] && [setup_dns[@"ServerAddresses"] isKindOfClass:NSArray.class] &&
+		    [(NSArray *)setup_dns[@"ServerAddresses"] count] > 0) {
+			continue;
+		}
+		dns = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)dns_key));
+		if (![dns isKindOfClass:NSDictionary.class] || ![dns[@"ServerAddresses"] isKindOfClass:NSArray.class]) {
+			continue;
+		}
+		servers = dns[@"ServerAddresses"];
+		if (servers.count == 0 || [servers containsObject:@"223.5.5.5"]) {
+			continue;
+		}
+		for (id s in servers) {
+			if (!is_private_ipv4(s)) {
+				all_private = false;
+				break;
+			}
+			if ([s isEqual:router]) {
+				has_router = true;
+			}
+		}
+		if (!all_private || !has_router) {
+			continue;
+		}
+		NSMutableArray *updated = [servers mutableCopy];
+		NSMutableDictionary *next = [dns mutableCopy];
+
+		[updated addObject:@"223.5.5.5"];
+		if (![updated containsObject:@"114.114.114.114"]) {
+			[updated addObject:@"114.114.114.114"];
+		}
+		next[@"ServerAddresses"] = updated;
+		SCDynamicStoreSetValue(session, (__bridge CFStringRef)dns_key, (__bridge CFDictionaryRef)next);
+	}
+}
+
+static void
+wifi_dns_changed(SCDynamicStoreRef session, CFArrayRef keys, void *info)
+{
+	(void)keys;
+	(void)info;
+	@autoreleasepool {
+		wifi_dns_ensure(session);
+	}
+}
+
+static void
+wifi_dns_watch(void)
+{
+	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("hakios-wifi-dns"), (void *)wifi_dns_changed, NULL);
+	NSArray *patterns = @[ @"State:/Network/Service/[^/]+/DNS", @"State:/Network/Service/[^/]+/IPv4" ];
+	CFRunLoopSourceRef source;
+
+	if (session == NULL || !SCDynamicStoreSetNotificationKeys(session, NULL, (__bridge CFArrayRef)patterns) ||
+	    (source = SCDynamicStoreCreateRunLoopSource(NULL, session, 0)) == NULL) {
+		if (session != NULL) {
+			CFRelease(session);
+		}
+		return;
+	}
+	@autoreleasepool {
+		wifi_dns_ensure(session);
+	}
+	CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+	CFRunLoopRun();
+	CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+	CFRelease(source);
+	CFRelease(session);
+}
+
 static void
 wifi(void)
 {
@@ -411,6 +527,7 @@ wifi(void)
 		}
 		if (configd_has_it) {
 			printf("net_test: wifi: configd has a network service for en0 after %.1f s: it configures it itself\n", seconds() - start);
+			wifi_dns_watch();
 			return;
 		}
 		if (seconds() - start > 30) {
@@ -420,6 +537,7 @@ wifi(void)
 	}
 	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
 	dhcp("en0");
+	wifi_dns_watch();
 }
 
 /* ---- watch ------------------------------------------------------------------------------------------ */
