@@ -1311,8 +1311,9 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
 
 				/* diag_start_xudaz */
-				if (ssp_st.mag_samples < 3) {
-					printf("[gl1498-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
+				if (ssp_st.mag_samples < 3 ||
+				    (ssp_st.mag_samples <= 200 && (ssp_st.mag_samples % 40) == 0)) {
+					hakios_say("[gl1499-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
 					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy);
 				}
 				/* diag_end_xudaz */
@@ -1383,7 +1384,7 @@ bad:
 			tl_hex(fhex, sizeof(fhex), p + rec_at, (uint16_t)((len - rec_at) < 36 ? (len - rec_at) : 36));
 			say("gps: SSP: frame (%zu bytes) stopped at %zu (rec 0x%02x):%s\n", len, rec_at, rec, fhex);
 			/* diag_start_xudaz */
-			printf("[gl1498-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
+			hakios_say("[gl1499-diag] gps: SSP: bad frame (%zu bytes) at %zu rec=0x%02x:%s\n", len, rec_at, rec, fhex);
 			/* diag_end_xudaz */
 		}
 		return;
@@ -1429,6 +1430,9 @@ ssp_rx_rpc(const uint8_t *d, uint16_t len)
 	shub_ssp_rx_add(&ssprx, d + 2, take);
 	ssp_drain_rx();
 }
+
+static void ssp_apply_rates(void);
+static bool ssp_applying_rates;
 
 /* Read SSI stream frames for `ms`, both read commands, and hand every byte to the TL receiver. */
 static int
@@ -1493,6 +1497,9 @@ ssi_tl_read_ex(const char *what, int ms, bool quiet)
 		} else {
 			empty++;
 			delay(10000);
+		}
+		if (ssp_st.als_enabled && !ssp_applying_rates && (i % 5) == 4 && s10_rate_pending != 0) {
+			ssp_apply_rates();
 		}
 		if (!quiet && (i % 1000) == 999) {
 			say("gps: ROM: %s: %d s: %d packets, %u reads, %u empty, last status %02x len %u, "
@@ -1935,6 +1942,10 @@ ssp_apply_rates(void)
 	uint64_t pending;
 	uint32_t want[SSP_SENSORS];
 
+	if (ssp_applying_rates) {
+		return;
+	}
+	ssp_applying_rates = true;
 	lck_mtx_lock(&s10_sens_lock);
 	pending = s10_rate_pending;
 	s10_rate_pending = 0;
@@ -1979,11 +1990,12 @@ ssp_apply_rates(void)
 		    on_ok ? "on" : "NOT taken");
 		/* diag_start_xudaz */
 		if (id == SSP_MAG) {
-			printf("[gl1498-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
+			hakios_say("[gl1499-diag] gps: SSP: MAG on(%u ms) -> %s (found=%u)\n",
 			    ms, on_ok ? "ok" : "FAILED", (unsigned)((ssp_st.found >> SSP_MAG) & 1ULL));
 		}
 		/* diag_end_xudaz */
 	}
+	ssp_applying_rates = false;
 }
 
 static void
@@ -2061,7 +2073,7 @@ ssp_als_init(void)
 		memcpy(mat, s10_mag_matrix, sizeof(mat));
 		mat_ok = ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
 		/* diag_start_xudaz */
-		printf("[gl1498-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
+		hakios_say("[gl1499-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
 		/* diag_end_xudaz */
 	}
 
