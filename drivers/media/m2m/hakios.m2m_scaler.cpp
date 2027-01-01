@@ -425,7 +425,14 @@ HakiosM2MScalerUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 #endif
 #include "hakios.m2m_core.h"
 
-extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern "C" {
+vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+int hakios_scanout_carve(uint64_t bytes, uint64_t *phys);
+void hakios_scanout_uncarve(uint64_t phys);
+int hakios_mfc_carve(uint64_t bytes, uint64_t *phys);
+void hakios_mfc_uncarve(uint64_t phys);
+void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+}
 
 #define M2M_LOG "hakios: m2m: "
 #define M2M_FMT_BGRA M2M_FOURCC('B', 'G', 'R', 'A')
@@ -560,7 +567,7 @@ m2m_clamp8(int v)
 #define MSCL_WH(w, h)               ((((uint32_t)(w) & 0x3FFFu) << 16) | ((uint32_t)(h) & 0x3FFFu))
 #define MSCL_COEF(lo, hi)           (((((uint32_t)(hi)) & 0x7FFu) << 16) | (((uint32_t)(lo)) & 0x7FFu))
 
-#define MSCL_DST_BUF_BYTES          (4u * 1024u * 1024u)
+#define MSCL_DST_BUF_BYTES          (3u * 1024u * 1024u)
 
 static const uint32_t mscl_ratio_thresh[6] = {
 	1048576u, 1198372u, 1398101u, 1677721u, 2097152u, 2796202u
@@ -727,7 +734,8 @@ static volatile uint8_t *mscl_regs;
 static uint32_t mscl_ver;
 static bool mscl_need_clk_req;
 static bool mscl_need_bus_idle;
-static IOBufferMemoryDescriptor *mscl_dst_desc;
+static IOMemoryDescriptor *mscl_dst_desc;
+static IOMemoryMap *mscl_dst_map;
 static uint8_t *mscl_dst_kva;
 static uint32_t mscl_dst_phys;
 
@@ -865,32 +873,65 @@ mscl_hw_init_locked(void)
 	mscl_need_clk_req = (mscl_ver == 0x04000001u || mscl_ver == 0x04000000u || mscl_ver == 0x02000100u);
 	mscl_need_bus_idle = (mscl_ver == 0x02000100u);
 
-	mscl_dst_desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIOMemoryPhysicallyContiguous | kIODirectionInOut, MSCL_DST_BUF_BYTES, 0xFFFFF000ULL);
-	if (mscl_dst_desc == NULL || mscl_dst_desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed\n");
-		/* diag_end_xudaz */
-		OSSafeReleaseNULL(mscl_dst_desc);
-		mscl_state = -1;
-		return false;
+	uint64_t carve_phys = 0;
+	const char *pool_name = "scanout";
+
+	if (hakios_scanout_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
+		pool_name = "mfc";
+		if (hakios_mfc_carve(MSCL_DST_BUF_BYTES, &carve_phys) != 0) {
+			carve_phys = 0;
+		}
 	}
-	phys = mscl_dst_desc->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
-	mscl_dst_kva = (uint8_t *)mscl_dst_desc->getBytesNoCopy();
-	if (phys == 0 || (phys + MSCL_DST_BUF_BYTES) > 0x100000000ULL || seg_len < MSCL_DST_BUF_BYTES || mscl_dst_kva == NULL) {
-		/* diag_start_xudaz */
-		m2m_log(M2M_LOG "mscl: bad dst DMA phys=%#llx len=%llu\n", (uint64_t)phys, (uint64_t)seg_len);
-		/* diag_end_xudaz */
-		mscl_dst_desc->complete(kIODirectionInOut);
-		OSSafeReleaseNULL(mscl_dst_desc);
-		mscl_state = -1;
-		return false;
+	if (carve_phys != 0 && (carve_phys + MSCL_DST_BUF_BYTES) <= 0x100000000ULL) {
+		mscl_dst_desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)carve_phys,
+		    MSCL_DST_BUF_BYTES, kIODirectionInOut);
+		mscl_dst_map = mscl_dst_desc != NULL ? mscl_dst_desc->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapCopybackCache) : NULL;
+		if (mscl_dst_map == NULL) {
+			OSSafeReleaseNULL(mscl_dst_desc);
+			if (pool_name[0] == 's') {
+				hakios_scanout_uncarve(carve_phys);
+			} else {
+				hakios_mfc_uncarve(carve_phys);
+			}
+			/* diag_start_xudaz */
+			m2m_log(M2M_LOG "mscl: map carved %s phys=%#llx failed\n", pool_name, carve_phys);
+			/* diag_end_xudaz */
+			mscl_state = -1;
+			return false;
+		}
+		mscl_dst_kva = (uint8_t *)mscl_dst_map->getVirtualAddress();
+		mscl_dst_phys = (uint32_t)carve_phys;
+	} else {
+		pool_name = "iobuf";
+		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIOMemoryPhysicallyContiguous | kIODirectionInOut, MSCL_DST_BUF_BYTES, 0xFFFFF000ULL);
+		if (bmd == NULL || bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+			/* diag_start_xudaz */
+			m2m_log(M2M_LOG "mscl: contiguous 32-bit dst DMA alloc failed (scanout/mfc/iobuf)\n");
+			/* diag_end_xudaz */
+			OSSafeReleaseNULL(bmd);
+			mscl_state = -1;
+			return false;
+		}
+		phys = bmd->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
+		mscl_dst_kva = (uint8_t *)bmd->getBytesNoCopy();
+		if (phys == 0 || (phys + MSCL_DST_BUF_BYTES) > 0x100000000ULL || seg_len < MSCL_DST_BUF_BYTES || mscl_dst_kva == NULL) {
+			/* diag_start_xudaz */
+			m2m_log(M2M_LOG "mscl: bad dst DMA phys=%#llx len=%llu\n", (uint64_t)phys, (uint64_t)seg_len);
+			/* diag_end_xudaz */
+			bmd->complete(kIODirectionInOut);
+			OSSafeReleaseNULL(bmd);
+			mscl_state = -1;
+			return false;
+		}
+		mscl_dst_desc = bmd;
+		mscl_dst_phys = (uint32_t)phys;
 	}
-	mscl_dst_phys = (uint32_t)phys;
 	mscl_state = 1;
 	/* diag_start_xudaz */
-	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
-	    mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
+	m2m_log(M2M_LOG "mscl: HW ready ver=%#x dst_phys=%#x (%s) mmu_ctrl=%#x\n", mscl_ver, mscl_dst_phys,
+	    pool_name, mmu != NULL ? mscl_rd(mmu, 0x0000u) : 0xDEADu);
 	/* diag_end_xudaz */
 	return true;
 }
@@ -1036,7 +1077,7 @@ m2m_mscl_bgra_to_420f(uint64_t src_phys, uint32_t sw, uint32_t sh, uint32_t sbpr
 	}
 
 	if (status == MSCL_INT_STATUS_FRAME_END) {
-		(void)mscl_dst_desc->performOperation(kIOMemoryIncoherentIOFlush, 0, total_bytes);
+		FlushPoC_DcacheRegion((vm_offset_t)mscl_dst_kva, total_bytes);
 		const uint8_t *sy = mscl_dst_kva;
 		const uint8_t *suv = mscl_dst_kva + y_bytes;
 		if (dybpr == y_stride) {
