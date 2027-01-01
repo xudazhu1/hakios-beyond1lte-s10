@@ -298,7 +298,9 @@
 #define EXYNOS_CMU_CPUCL0_PA                  0x1D020000UL   /* LIT (A55) */
 #define EXYNOS_CMU_CPUCL1_PA                  0x1D030000UL   /* MID (A75) */
 #define EXYNOS_CMU_CPUCL2_PA                  0x1D120000UL   /* BIG (M4) */
+#define EXYNOS_APLL_CPUCL0_OFF                0x100u         /* PLL_CON0_APLL_CPUCL0 */
 #define EXYNOS_PLL_CPUCL0_OFF                 0x160u         /* PLL_CON0_PLL_CPUCL0 */
+#define EXYNOS_MUX_PLL_CPUCL0_OFF             0x1008u        /* CLK_CON_MUX_MUX_PLL_CPUCL0 (bit 0: 0=PLL, 1=APLL) */
 #define EXYNOS_PLL_CPUCL1_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL1 */
 #define EXYNOS_PLL_CPUCL2_OFF                 0x120u         /* PLL_CON0_PLL_CPUCL2 */
 

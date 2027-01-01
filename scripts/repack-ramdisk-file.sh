@@ -134,7 +134,7 @@ for dst, mode, uid, gid in reversed(dirs_meta):
     os.chown(dst, uid, gid)
 c.close()
 
-replaced, added = {}, {}
+replaced, added, added_dirs = {}, {}, set()
 for rel_path, new_file in pairs:
     target_dst = os.path.join(out_dir, rel_path)
     new_h = hashlib.sha256(open(new_file, 'rb').read()).hexdigest()
@@ -147,9 +147,18 @@ for rel_path, new_file in pairs:
         os.chown(target_dst, st.st_uid, st.st_gid)
         replaced[rel_path] = new_h
     else:
-        parent = os.path.dirname(target_dst)
-        if not os.path.isdir(parent):
-            sys.exit(f'新增 /{rel_path} 的父目录不存在：{parent}')
+        parts = rel_path.split('/')[:-1]
+        cur = out_dir
+        cur_rel = ''
+        for part in parts:
+            cur = os.path.join(cur, part)
+            cur_rel = f'{cur_rel}/{part}' if cur_rel else part
+            if not os.path.lexists(cur):
+                os.mkdir(cur, 0o755)
+                os.chown(cur, 0, 0)
+                added_dirs.add(cur_rel)
+            elif not os.path.isdir(cur):
+                sys.exit(f'新增 /{rel_path} 的父路径不是目录：{cur}')
         shutil.copyfile(new_file, target_dst)
         os.chmod(target_dst, 0o755)
         os.chown(target_dst, 0, 0)
@@ -185,10 +194,14 @@ else:
 a = snap(orig_rd)
 b = snap(new_rd)
 removed = set(a) - set(b)
-unexpected_new = set(b) - set(a) - {'/' + r for r in added}
+unexpected_new = set(b) - set(a) - {'/' + r for r in added} - {'/' + d for d in added_dirs}
 unexpected_removed = removed - {'/' + r for r in deleted}
 if unexpected_new or unexpected_removed:
     sys.exit(f'条目集合不一致：多出于新镜像 {sorted(unexpected_new)}，意外丢失 {sorted(unexpected_removed)}')
+for d in added_dirs:
+    k = '/' + d
+    if k in a or b.get(k) != ('D', 0o755):
+        sys.exit(f'新增目录校验失败：{k}')
 diffs = [k for k in a if b.get(k) != a[k]]
 allowed_diffs = {'/' + r for r in replaced} | {'/' + r for r in deleted}
 if set(diffs) - allowed_diffs:

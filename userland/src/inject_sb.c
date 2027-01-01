@@ -1624,9 +1624,6 @@ ui_lite(void)
  * the overlay and erases the three digits the moment it is 0.
  */
 static void (*original_backlight_set)(id, SEL, long, long, BOOL, id);
-static int osd_user_enabled = 1;
-static id cc_osd_button;
-static id cc_osd_target;
 
 static void
 fps_overlay_visible(int on)
@@ -1639,266 +1636,159 @@ static void
 osd_prefs_load_and_apply(void)
 {
 	static bool loaded;
+	int visible = 1;
+
 	if (loaded) {
 		return;
 	}
 	loaded = true;
-	CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("HakiosFPSOSDEnabled"), CFSTR("com.apple.springboard"));
+	CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("visible"), CFSTR("com.hakios.osd"));
 	if (v != NULL) {
 		if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
-			osd_user_enabled = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+			visible = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
 		}
 		CFRelease(v);
 	}
-	fps_overlay_visible(osd_user_enabled);
+	fps_overlay_visible(visible);
 }
 
-static inline id
-osd_msg0(id obj, const char *sel)
-{
-	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
-}
+/*
+ * Native iOS 16 Control Center module discovery for /redwood/ControlCenter/Bundles (HakiosOSDModule.bundle):
+ * - +[CCSModuleRepository _defaultModuleDirectories]: append /redwood/ControlCenter/Bundles
+ * - -[CCSModuleRepository _queue_updateAllModuleMetadata]: set _ignoreAllowedList = YES
+ * - +[CCSModuleSettingsProvider _defaultUserEnabledModuleIdentifiers]: include com.hakios.cc.osd by default
+ * - One-time seed into existing user's orderedUserEnabledModuleIdentifiers so upgrading devices get the tile
+ *   enabled by default while still letting the user remove it in Settings -> Control Center without re-adding.
+ */
+static IMP orig_ccs_default_dirs;
+static IMP orig_ccs_update_meta;
+static IMP orig_ccs_default_enabled;
 
-static inline void
-osd_msg1(id obj, const char *sel, id arg)
+static id
+ccs_default_module_dirs_hook(id self, SEL _cmd)
 {
-	((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName(sel), arg);
+	id dirs = ((id (*)(id, SEL))orig_ccs_default_dirs)(self, _cmd);
+	if (dirs == NULL) {
+		return dirs;
+	}
+	Class nsurl = objc_getClass("NSURL");
+	if (nsurl == Nil) {
+		return dirs;
+	}
+	id extra = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(nsurl,
+	    sel_registerName("fileURLWithPath:isDirectory:"),
+	    (id)CFSTR("/redwood/ControlCenter/Bundles"), YES);
+	if (extra == NULL) {
+		return dirs;
+	}
+	BOOL has = ((BOOL (*)(id, SEL, id))objc_msgSend)(dirs, sel_registerName("containsObject:"), extra);
+	if (has) {
+		return dirs;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)(dirs, sel_registerName("arrayByAddingObject:"), extra);
 }
 
 static void
-cc_osd_update_button_style(id btn)
+ccs_queue_update_meta_hook(id self, SEL _cmd)
 {
-	if (btn == NULL) {
-		return;
+	Ivar ivar = class_getInstanceVariable(object_getClass(self), "_ignoreAllowedList");
+	if (ivar != NULL) {
+		*(BOOL *)((char *)self + ivar_getOffset(ivar)) = YES;
 	}
-	Class uicolor = objc_getClass("UIColor");
-	if (uicolor == Nil) {
-		return;
+	((void (*)(id, SEL))orig_ccs_update_meta)(self, _cmd);
+}
+
+static id
+ccs_default_enabled_ids_hook(id self, SEL _cmd)
+{
+	id arr = ((id (*)(id, SEL))orig_ccs_default_enabled)(self, _cmd);
+	if (arr == NULL) {
+		return arr;
 	}
-	CFStringRef title = osd_user_enabled ? CFSTR("OSD 开") : CFSTR("OSD 关");
-	((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, sel_registerName("setTitle:forState:"), (id)title, 0);
-	id bg = osd_user_enabled
-	    ? ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(uicolor,
-		sel_registerName("colorWithRed:green:blue:alpha:"), 0.0, 0.48, 1.0, 0.85)
-	    : ((id (*)(Class, SEL, double, double, double, double))objc_msgSend)(uicolor,
-		sel_registerName("colorWithRed:green:blue:alpha:"), 0.20, 0.20, 0.22, 0.72);
-	osd_msg1(btn, "setBackgroundColor:", bg);
+	id modId = (id)CFSTR("com.hakios.cc.osd");
+	BOOL has = ((BOOL (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("containsObject:"), modId);
+	if (has) {
+		return arr;
+	}
+	id mut = ((id (*)(id, SEL))objc_msgSend)(arr, sel_registerName("mutableCopy"));
+	if (mut != NULL) {
+		((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("addObject:"), modId);
+		return mut;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("arrayByAddingObject:"), modId);
 }
 
 static void
-cc_osd_toggle_imp(id self __unused, SEL _cmd __unused, id sender)
+ccs_seed_osd_module_once(void)
 {
-	osd_user_enabled = osd_user_enabled ? 0 : 1;
-	CFPreferencesSetAppValue(CFSTR("HakiosFPSOSDEnabled"), osd_user_enabled ? kCFBooleanTrue : kCFBooleanFalse,
-	    CFSTR("com.apple.springboard"));
-	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
-	fps_overlay_visible(osd_user_enabled);
-	cc_osd_update_button_style(sender != NULL ? sender : cc_osd_button);
-}
-
-typedef struct { double x, y, w, h; } cc_osd_rect;
-
-static void
-cc_osd_apply_frame(id btn)
-{
-	if (btn == NULL) {
-		return;
-	}
-	cc_osd_rect frame = { 18.0, 48.0, 84.0, 30.0 };
-	((void (*)(id, SEL, BOOL))objc_msgSend)(btn,
-	    sel_registerName("setTranslatesAutoresizingMaskIntoConstraints:"), YES);
-	((void (*)(id, SEL, unsigned long))objc_msgSend)(btn, sel_registerName("setAutoresizingMask:"), 0);
-	((void (*)(id, SEL, cc_osd_rect))objc_msgSend)(btn, sel_registerName("setFrame:"), frame);
-}
-
-static void
-cc_osd_ensure_button_in_host(id host)
-{
-	osd_prefs_load_and_apply();
-	if (host == NULL) {
-		return;
-	}
-	if (cc_osd_button == NULL) {
-		Class uibtn = objc_getClass("UIButton");
-		Class uifont = objc_getClass("UIFont");
-		Class uicolor = objc_getClass("UIColor");
-		if (uibtn == Nil || uifont == Nil || uicolor == Nil) {
+	CFPropertyListRef seeded = CFPreferencesCopyAppValue(CFSTR("cc_seeded"), CFSTR("com.hakios.osd"));
+	if (seeded != NULL) {
+		bool done = CFGetTypeID(seeded) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)seeded);
+		CFRelease(seeded);
+		if (done) {
 			return;
 		}
-		Class tcls = objc_getClass("HakiosCCOSDTarget");
-		if (tcls == Nil) {
-			tcls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosCCOSDTarget", 0);
-			if (tcls != Nil) {
-				class_addMethod(tcls, sel_registerName("toggleOSD:"), (IMP)cc_osd_toggle_imp, "v@:@");
-				objc_registerClassPair(tcls);
-			}
-		}
-		if (tcls != Nil && cc_osd_target == NULL) {
-			cc_osd_target = osd_msg0(osd_msg0((id)tcls, "alloc"), "init");
-		}
-		id btn = ((id (*)(Class, SEL, long))objc_msgSend)(uibtn, sel_registerName("buttonWithType:"), 0);
-		if (btn == NULL) {
-			return;
-		}
-		cc_osd_apply_frame(btn);
-		id layer = osd_msg0(btn, "layer");
-		if (layer != NULL) {
-			((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setCornerRadius:"), 15.0);
-			((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setMasksToBounds:"), YES);
-		}
-		id titleLbl = osd_msg0(btn, "titleLabel");
-		if (titleLbl != NULL) {
-			id font = ((id (*)(Class, SEL, double))objc_msgSend)(uifont,
-			    sel_registerName("boldSystemFontOfSize:"), 13.0);
-			osd_msg1(titleLbl, "setFont:", font);
-		}
-		id white = osd_msg0((id)uicolor, "whiteColor");
-		((void (*)(id, SEL, id, unsigned long))objc_msgSend)(btn, sel_registerName("setTitleColor:forState:"),
-		    white, 0);
-		if (cc_osd_target != NULL) {
-			((void (*)(id, SEL, id, SEL, unsigned long))objc_msgSend)(btn,
-			    sel_registerName("addTarget:action:forControlEvents:"), cc_osd_target,
-			    sel_registerName("toggleOSD:"), 1UL << 6 /* UIControlEventTouchUpInside */);
-		}
-		cc_osd_button = btn;
-		cc_osd_update_button_style(cc_osd_button);
 	}
-	if (osd_msg0(cc_osd_button, "superview") != host) {
-		osd_msg1(host, "addSubview:", cc_osd_button);
-	}
-	((void (*)(id, SEL, BOOL))objc_msgSend)(cc_osd_button, sel_registerName("setHidden:"), NO);
-	cc_osd_apply_frame(cc_osd_button);
-	osd_msg1(host, "bringSubviewToFront:", cc_osd_button);
-	cc_osd_update_button_style(cc_osd_button);
-}
-
-static void
-cc_osd_ensure_button(id vc)
-{
-	if (vc == NULL) {
+	Class providerCls = objc_getClass("CCSModuleSettingsProvider");
+	if (providerCls == Nil) {
 		return;
 	}
-	id view = osd_msg0(vc, "view");
-	if (view == NULL) {
+	id provider = ((id (*)(Class, SEL))objc_msgSend)(providerCls, sel_registerName("sharedProvider"));
+	if (provider == NULL) {
 		return;
 	}
-	/* Attach directly to SBControlCenterWindow so Control Center's overlay view layout cannot stretch it full-screen. */
-	id win = osd_msg0(view, "window");
-	if (win != NULL) {
-		cc_osd_ensure_button_in_host(win);
+	id enabled = ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("orderedUserEnabledModuleIdentifiers"));
+	if (enabled == NULL) {
+		return;
 	}
-}
-
-static void (*orig_cc_overlay_will_appear)(id, SEL, BOOL);
-static void (*orig_cc_overlay_did_disappear)(id, SEL, BOOL);
-static void (*orig_cc_overlay_layout)(id, SEL);
-static void (*orig_cc_disp_will_appear_osd)(id, SEL, BOOL);
-
-static void
-cc_osd_overlay_will_appear(id self, SEL _cmd, BOOL animated)
-{
-	if (orig_cc_overlay_will_appear != NULL) {
-		orig_cc_overlay_will_appear(self, _cmd, animated);
-	}
-	cc_osd_ensure_button(self);
-	dispatch_async(dispatch_get_main_queue(), ^{
-		cc_osd_ensure_button(self);
-	});
-}
-
-static void
-cc_osd_overlay_did_disappear(id self, SEL _cmd, BOOL animated)
-{
-	if (orig_cc_overlay_did_disappear != NULL) {
-		orig_cc_overlay_did_disappear(self, _cmd, animated);
-	}
-	if (cc_osd_button != NULL) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(cc_osd_button, sel_registerName("setHidden:"), YES);
-	}
-}
-
-static void
-cc_osd_overlay_layout(id self, SEL _cmd)
-{
-	if (orig_cc_overlay_layout != NULL) {
-		orig_cc_overlay_layout(self, _cmd);
-	}
-	if (cc_osd_button != NULL && !((BOOL (*)(id, SEL))objc_msgSend)(cc_osd_button, sel_registerName("isHidden"))) {
-		cc_osd_apply_frame(cc_osd_button);
-	}
-}
-
-static void
-cc_osd_disp_will_appear(id self, SEL _cmd, BOOL animated)
-{
-	if (orig_cc_disp_will_appear_osd != NULL) {
-		orig_cc_disp_will_appear_osd(self, _cmd, animated);
-	}
-	cc_osd_ensure_button(self);
-	dispatch_async(dispatch_get_main_queue(), ^{
-		cc_osd_ensure_button(self);
-	});
-}
-
-static IMP
-cc_osd_swizzle(Class cls, const char *selname, IMP newImp)
-{
-	SEL sel = sel_registerName(selname);
-	Method m = class_getInstanceMethod(cls, sel);
-	if (m == NULL) {
-		return NULL;
-	}
-	IMP orig = method_getImplementation(m);
-	if (orig == newImp) {
-		return NULL;
-	}
-	if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m))) {
-		orig = method_setImplementation(m, newImp);
-	}
-	return orig;
-}
-
-static void
-cc_osd_try_hook_classes(void)
-{
-	static bool hooked_overlay;
-	static bool hooked_disp;
-
-	if (!hooked_overlay) {
-		Class cls = objc_getClass("CCUIModularControlCenterOverlayViewController");
-		if (cls != Nil) {
-			IMP o1 = cc_osd_swizzle(cls, "viewWillAppear:", (IMP)cc_osd_overlay_will_appear);
-			if (o1 != NULL) {
-				orig_cc_overlay_will_appear = (void (*)(id, SEL, BOOL))o1;
+	id modId = (id)CFSTR("com.hakios.cc.osd");
+	BOOL has = ((BOOL (*)(id, SEL, id))objc_msgSend)(enabled, sel_registerName("containsObject:"), modId);
+	if (!has) {
+		id mut = ((id (*)(id, SEL))objc_msgSend)(enabled, sel_registerName("mutableCopy"));
+		if (mut != NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("addObject:"), modId);
+			SEL setSel = sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:");
+			if (class_getInstanceMethod(object_getClass(provider), setSel) != NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(provider, setSel, mut);
 			}
-			IMP o2 = cc_osd_swizzle(cls, "viewDidLayoutSubviews", (IMP)cc_osd_overlay_layout);
-			if (o2 != NULL) {
-				orig_cc_overlay_layout = (void (*)(id, SEL))o2;
-			}
-			IMP o3 = cc_osd_swizzle(cls, "viewDidDisappear:", (IMP)cc_osd_overlay_did_disappear);
-			if (o3 != NULL) {
-				orig_cc_overlay_did_disappear = (void (*)(id, SEL, BOOL))o3;
-			}
-			hooked_overlay = true;
 		}
 	}
-	if (!hooked_disp) {
-		Class cls = objc_getClass("CCUIDisplayModuleViewController");
-		if (cls != Nil) {
-			IMP o = cc_osd_swizzle(cls, "viewWillAppear:", (IMP)cc_osd_disp_will_appear);
-			if (o != NULL) {
-				orig_cc_disp_will_appear_osd = (void (*)(id, SEL, BOOL))o;
-			}
-			hooked_disp = true;
-		}
-	}
+	CFPreferencesSetAppValue(CFSTR("cc_seeded"), kCFBooleanTrue, CFSTR("com.hakios.osd"));
+	CFPreferencesAppSynchronize(CFSTR("com.hakios.osd"));
 }
 
 static void
-cc_osd_image_added(const struct mach_header *mh __unused, intptr_t slide __unused)
+cc_osd_register_native_module(void)
 {
-	dispatch_async(dispatch_get_main_queue(), ^{
-		cc_osd_try_hook_classes();
+	static bool installed;
+	if (installed) {
+		return;
+	}
+	installed = true;
+	(void)dlopen("/System/Library/PrivateFrameworks/ControlCenterServices.framework/ControlCenterServices", RTLD_NOW);
+	Class repo = objc_getClass("CCSModuleRepository");
+	if (repo != Nil) {
+		Method m1 = class_getClassMethod(repo, sel_registerName("_defaultModuleDirectories"));
+		if (m1 != NULL) {
+			orig_ccs_default_dirs = method_setImplementation(m1, (IMP)ccs_default_module_dirs_hook);
+		}
+		Method m2 = class_getInstanceMethod(repo, sel_registerName("_queue_updateAllModuleMetadata"));
+		if (m2 != NULL) {
+			orig_ccs_update_meta = method_setImplementation(m2, (IMP)ccs_queue_update_meta_hook);
+		}
+	}
+	Class prov = objc_getClass("CCSModuleSettingsProvider");
+	if (prov != Nil) {
+		Method m3 = class_getClassMethod(prov, sel_registerName("_defaultUserEnabledModuleIdentifiers"));
+		if (m3 != NULL) {
+			orig_ccs_default_enabled = method_setImplementation(m3, (IMP)ccs_default_enabled_ids_hook);
+		}
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		ccs_seed_osd_module_once();
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		ccs_seed_osd_module_once();
 	});
 }
 
@@ -1912,14 +1802,8 @@ backlight_state_followed(id self, SEL selector, long state, long source, BOOL an
 static void
 fps_overlay_follow_once(void)
 {
-	static bool cc_registered;
-
 	osd_prefs_load_and_apply();
-	if (!cc_registered) {
-		cc_registered = true;
-		cc_osd_try_hook_classes();
-		_dyld_register_func_for_add_image(cc_osd_image_added);
-	}
+	cc_osd_register_native_module();
 	Class cls = objc_getClass("SBBacklightController");
 	Method method = cls != NULL ?
 	    class_getInstanceMethod(cls, sel_registerName("setBacklightState:source:animated:completion:")) : NULL;
@@ -4032,10 +3916,6 @@ cc_will_appear(id self, SEL selector, BOOL animated)
 	original_cc_will_appear(self, selector, animated);
 	BRIGHTNESS_FIRST(said, "hakios: brightness: Control Center's display module appears (first time)\n");
 	brightness_unlock(self, "viewWillAppear:");
-	cc_osd_ensure_button(self);
-	dispatch_async(dispatch_get_main_queue(), ^{
-		cc_osd_ensure_button(self);
-	});
 }
 
 /* the module's slider actions: 14's _sliderValueDidChange:, 16+'s _sliderPresentationValueDidChange:, editing */

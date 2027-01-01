@@ -331,6 +331,88 @@ location_services_row(void)
 	refresh_location_original = method_setImplementation(method, (IMP)refresh_location);
 }
 
+static IMP orig_ccs_default_dirs;
+static IMP orig_ccs_update_meta;
+static IMP orig_ccs_default_enabled;
+
+static id
+ccs_default_module_dirs_hook(id self, SEL _cmd)
+{
+	id dirs = ((id (*)(id, SEL))orig_ccs_default_dirs)(self, _cmd);
+	if (dirs == NULL) {
+		return dirs;
+	}
+	Class nsurl = objc_getClass("NSURL");
+	if (nsurl == Nil) {
+		return dirs;
+	}
+	id extra = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(nsurl,
+	    sel_registerName("fileURLWithPath:isDirectory:"),
+	    (id)CFSTR("/redwood/ControlCenter/Bundles"), YES);
+	if (extra == NULL) {
+		return dirs;
+	}
+	BOOL has = ((BOOL (*)(id, SEL, id))objc_msgSend)(dirs, sel_registerName("containsObject:"), extra);
+	if (has) {
+		return dirs;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)(dirs, sel_registerName("arrayByAddingObject:"), extra);
+}
+
+static void
+ccs_queue_update_meta_hook(id self, SEL _cmd)
+{
+	Ivar ivar = class_getInstanceVariable(object_getClass(self), "_ignoreAllowedList");
+	if (ivar != NULL) {
+		*(BOOL *)((char *)self + ivar_getOffset(ivar)) = YES;
+	}
+	((void (*)(id, SEL))orig_ccs_update_meta)(self, _cmd);
+}
+
+static id
+ccs_default_enabled_ids_hook(id self, SEL _cmd)
+{
+	id arr = ((id (*)(id, SEL))orig_ccs_default_enabled)(self, _cmd);
+	if (arr == NULL) {
+		return arr;
+	}
+	id modId = (id)CFSTR("com.hakios.cc.osd");
+	BOOL has = ((BOOL (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("containsObject:"), modId);
+	if (has) {
+		return arr;
+	}
+	id mut = ((id (*)(id, SEL))objc_msgSend)(arr, sel_registerName("mutableCopy"));
+	if (mut != NULL) {
+		((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("addObject:"), modId);
+		return mut;
+	}
+	return ((id (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("arrayByAddingObject:"), modId);
+}
+
+static void
+control_center_custom_modules(void)
+{
+	(void)dlopen("/System/Library/PrivateFrameworks/ControlCenterServices.framework/ControlCenterServices", RTLD_NOW);
+	Class repo = objc_getClass("CCSModuleRepository");
+	if (repo != Nil) {
+		Method m1 = class_getClassMethod(repo, sel_registerName("_defaultModuleDirectories"));
+		if (m1 != NULL) {
+			orig_ccs_default_dirs = method_setImplementation(m1, (IMP)ccs_default_module_dirs_hook);
+		}
+		Method m2 = class_getInstanceMethod(repo, sel_registerName("_queue_updateAllModuleMetadata"));
+		if (m2 != NULL) {
+			orig_ccs_update_meta = method_setImplementation(m2, (IMP)ccs_queue_update_meta_hook);
+		}
+	}
+	Class prov = objc_getClass("CCSModuleSettingsProvider");
+	if (prov != Nil) {
+		Method m3 = class_getClassMethod(prov, sel_registerName("_defaultUserEnabledModuleIdentifiers"));
+		if (m3 != NULL) {
+			orig_ccs_default_enabled = method_setImplementation(m3, (IMP)ccs_default_enabled_ids_hook);
+		}
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
@@ -343,6 +425,7 @@ hakios_tweaks_init(void)
 	done = true;
 	if (executable_name() != NULL && strcmp(executable_name(), "Preferences") == 0) {
 		location_services_row();
+		control_center_custom_modules();
 	}
 	load_the_tweaks();
 }
