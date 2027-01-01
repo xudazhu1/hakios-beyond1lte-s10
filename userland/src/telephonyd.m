@@ -137,7 +137,10 @@ sysctl_int(const char *name, bool *found)
 }
 
 static int kernel_int(const char *name, int otherwise);
-static bool cellular_data_enabled = true;
+static bool cellular_data_enabled = false;
+static const char *const cellular_data_pref_dir = "/private/var/mobile/Library/Preferences";
+static const char *const cellular_data_pref_path = "/private/var/mobile/Library/Preferences/com.hakios.cellular_data";
+static const char *const cellular_data_pref_tmp = "/private/var/mobile/Library/Preferences/com.hakios.cellular_data.tmp";
 
 static void
 modem_read(struct modem *m)
@@ -252,6 +255,46 @@ telephony_state_diag(const char *format, ...)
 }
 
 static void
+save_cellular_data_enabled(bool on)
+{
+	int fd;
+	const char buf[2] = { on ? '1' : '0', '\n' };
+
+	[[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:cellular_data_pref_dir]
+	    withIntermediateDirectories:YES attributes:nil error:nil];
+	fd = open(cellular_data_pref_tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	if (write(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf)) {
+		(void)fsync(fd);
+		close(fd);
+		(void)rename(cellular_data_pref_tmp, cellular_data_pref_path);
+	} else {
+		close(fd);
+		(void)unlink(cellular_data_pref_tmp);
+	}
+}
+
+static void
+load_cellular_data_enabled(void)
+{
+	char buf[8] = { 0 };
+	int fd = open(cellular_data_pref_path, O_RDONLY);
+	bool on = false;
+
+	if (fd >= 0) {
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0 && buf[0] == '1') {
+			on = true;
+		}
+	}
+	cellular_data_enabled = on;
+	(void)kernel_set_int("kern.hakios.cp.data_enable", on ? 1 : 0);
+}
+
+static void
 apply_cellular_data_enabled(bool on)
 {
 	int error;
@@ -260,6 +303,7 @@ apply_cellular_data_enabled(bool on)
 		return;
 	}
 	cellular_data_enabled = on;
+	save_cellular_data_enabled(on);
 	error = kernel_set_int("kern.hakios.cp.data_enable", on ? 1 : 0);
 	telephony_state_diag("cellular data %d -> kernel %s (errno %d)\n", on ? 1 : 0, error == 0 ? "ok" : "failed", error);
 }
@@ -1663,6 +1707,7 @@ main(void)
 			}
 		}
 
+		load_cellular_data_enabled();
 		service = [TelephonyService new];
 		listen_ctserver(dispatch_queue_create("com.hakios.telephonyd.ctserver", DISPATCH_QUEUE_SERIAL));
 		listen_coretelephony(service);

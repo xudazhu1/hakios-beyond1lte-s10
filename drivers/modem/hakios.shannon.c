@@ -2849,8 +2849,10 @@ pdp_over_budget(uint32_t n)
 	return cp.if_kb != 0 && pdp.in_bytes + pdp.out_bytes + n > (uint64_t)cp.if_kb * 1024;
 }
 
-/* gl964: the two system switches for the data path (written by telephonyd and SpringBoard). */
-static int cp_data_enable = 1;          /* kern.hakios.cp.data_enable: cellular data switch */
+/* gl964: the two system switches for the data path (written by telephonyd and SpringBoard).
+ * Default data_enable to 0 at boot so no internet traffic leaks through pdp_ip0 before telephonyd
+ * restores the user's persisted Cellular Data preference; IMS (pdp_ip1) is unaffected. */
+static int cp_data_enable = 0;          /* kern.hakios.cp.data_enable: cellular data switch */
 static int cp_airplane = 0;             /* kern.hakios.cp.airplane: airplane mode */
 
 /* The internet bearer (pdp_ip0) is blocked by either switch; the IMS bearer (pdp_ip1) only by airplane mode. */
