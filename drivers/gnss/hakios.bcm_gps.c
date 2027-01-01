@@ -773,7 +773,9 @@ s10_sensors_close(__unused dev_t dev, __unused int flags, __unused int devtype, 
 		s10_rate_ms[SSP_ACCEL] = HAKIOS_SENSOR_RATE_OFF;
 		s10_rate_ms[SSP_GYRO] = HAKIOS_SENSOR_RATE_OFF;
 		s10_rate_ms[SSP_MAG] = HAKIOS_SENSOR_RATE_OFF;
-		s10_rate_pending |= (1ull << SSP_ACCEL) | (1ull << SSP_GYRO) | (1ull << SSP_MAG);
+		s10_rate_ms[SSP_PROXIMITY] = HAKIOS_SENSOR_RATE_OFF;
+		s10_rate_pending |= (1ull << SSP_ACCEL) | (1ull << SSP_GYRO) |
+		    (1ull << SSP_MAG) | (1ull << SSP_PROXIMITY);
 	}
 	lck_mtx_unlock(&s10_sens_lock);
 	return 0;
@@ -1301,6 +1303,12 @@ ssp_parse_s10_frame(const uint8_t *p, size_t len)
 				uint8_t accuracy = d[6];
 				uint64_t hub_ns = (uint64_t)shub_le32(d + sz) | ((uint64_t)shub_le32(d + sz + 4) << 32);
 
+				/* diag_start_xudaz */
+				if (ssp_st.mag_samples < 3) {
+					kprintf("[gl1495-diag] gps: MAG raw[%u] x=%d y=%d z=%d acc=%u\n",
+					    ssp_st.mag_samples, (int)x, (int)y, (int)z, (unsigned)accuracy);
+				}
+				/* diag_end_xudaz */
 				ssp_st.mag_samples++;
 				s10_sensors_post_mag(x, y, z, accuracy, hub_ns);
 			} else if (sensor == SSP_PROXIMITY) {
@@ -1923,8 +1931,7 @@ ssp_apply_rates(void)
 		if (!(ssp_st.found & (1ull << id))) {
 			continue;
 		}
-		ms = want[id] == HAKIOS_SENSOR_RATE_BOOT ?
-		    (id == SSP_ACCEL ? 40u : (id == SSP_PROXIMITY ? 200u : 0u)) : want[id];
+		ms = want[id] == HAKIOS_SENSOR_RATE_BOOT ? (id == SSP_ACCEL ? 40u : 0u) : want[id];
 		memset(b, 0, sizeof(b));
 		b[0] = id;
 		if (ms == 0) {
@@ -2013,6 +2020,23 @@ ssp_als_init(void)
 	    (unsigned)((ssp_st.found >> SSP_GYRO) & 1ULL),
 	    (unsigned)((ssp_st.found >> SSP_LIGHT) & 1ULL), ssp_st.accel_range);
 
+	/* beyond1lte ssp-mag-array (27-byte AKM PDC static matrix, from overlay-0..5.dts). */
+	if (ssp_st.found & (1ull << SSP_MAG)) {
+		static const uint8_t s10_mag_matrix[27] = {
+			0x69, 0x53, 0xba, 0x25, 0x91, 0x0a, 0x00, 0xdb, 0xd3,
+			0x37, 0x5f, 0xee, 0xe1, 0x19, 0x00, 0xa8, 0xff, 0x6c,
+			0x86, 0x07, 0xbf, 0xfd, 0x5c, 0x63, 0x0a, 0x99, 0x1c,
+		};
+		uint8_t mat[27];
+		bool mat_ok;
+
+		memcpy(mat, s10_mag_matrix, sizeof(mat));
+		mat_ok = ssp_cmd(SSP_SET_MAG_MATRIX, SSP_AP2HUB_WRITE, 0, mat, sizeof(mat));
+		/* diag_start_xudaz */
+		kprintf("[gl1495-diag] gps: SSP: MAG static matrix (0xFD): %s\n", mat_ok ? "ok" : "failed");
+		/* diag_end_xudaz */
+	}
+
 	ssp_send_panel_info(true);
 
 	/* MSG2SSP_INST_BYPASS_SENSOR_ADD (0xA1): [sensor=9][delay_ms=200][batch_ms=0][flags=0] */
@@ -2028,13 +2052,9 @@ ssp_als_init(void)
 			say("gps: SSP: accelerometer enabled at boot (40 ms)\n");
 		}
 	}
-	/* Start proximity sensor (200 ms) so calls turn the screen off at the ear and pocket tap-to-wake works. */
+	/* Proximity stays off at boot so the under-display LED does not blink on the home screen;
+	 * backboardd enables it at 20 ms on demand during calls (active detection mode). */
 	ssp_st.prox_last = -1;
-	if ((ssp_st.found & (1ull << SSP_PROXIMITY)) && !(ssp_st.enabled & (1ull << SSP_PROXIMITY))) {
-		if (ssp_sensor_on(SSP_PROXIMITY, 200u)) {
-			say("gps: SSP: proximity sensor enabled at boot (200 ms)\n");
-		}
-	}
 	ssp_apply_rates();
 }
 

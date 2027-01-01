@@ -2101,6 +2101,7 @@ struct service {
 };
 
 static void sensor_rates_changed(void);
+static void proximity_mode_property(void *refcon, CFStringRef key, CFTypeRef value);
 
 /* touch_fault=1: the touch screen first made answers no "PrimaryUsagePage" (tests the remake) */
 static bool touch_fault;
@@ -2181,6 +2182,7 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 		}
 		touch_mode = mode;
 	}
+	proximity_mode_property(refcon, key, value);
 	if (told == NULL) {
 		told = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
 	}
@@ -2492,7 +2494,7 @@ static IOHIDEventSystemClientRef hid_client;    /* input_thread()'s, once the to
 
 static struct {
 	IOHIDServiceClientRef accel, light, proximity, gyro, compass;
-	struct service *light_made, *accel_made, *gyro_made, *compass_made;
+	struct service *light_made, *accel_made, *proximity_made, *gyro_made, *compass_made;
 } sensor;
 
 /* the orientation, worked out here and handed to backboardd through CMDeviceOrientationManager */
@@ -2779,6 +2781,43 @@ sensor_rates_changed(void)
 	pthread_mutex_unlock(&rates_lock);
 }
 
+static void
+proximity_mode_property(void *refcon, CFStringRef key, CFTypeRef value)
+{
+	static int last_active = -1;
+	char kbuf[96];
+	int mode = 0;
+	int active;
+	struct hakios_sensor_rate r;
+
+	if (refcon == NULL || refcon != sensor.proximity_made || key == NULL || value == NULL ||
+	    CFGetTypeID(value) != CFNumberGetTypeID()) {
+		return;
+	}
+	if (!CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8) ||
+	    strstr(kbuf, "DetectionMode") == NULL) {
+		return;
+	}
+	CFNumberGetValue(value, kCFNumberIntType, &mode);
+	/* diag_start_xudaz */
+	say("[gl1495-diag] proximity property %s=%d\n", kbuf, mode);
+	/* diag_end_xudaz */
+	active = (mode == 2) ? 1 : 0;
+	pthread_mutex_lock(&rates_lock);
+	if (active != last_active) {
+		last_active = active;
+		r.type = HAKIOS_SENSOR_PROXIMITY;
+		r.period_ms = active ? 20u : HAKIOS_SENSOR_RATE_OFF;
+		if (sensors_device >= 0) {
+			(void)write(sensors_device, &r, sizeof(r));
+		}
+		if (!active) {
+			proximity_near = 0;
+		}
+	}
+	pthread_mutex_unlock(&rates_lock);
+}
+
 /* whether a sensor's sample is to become an event: its service wants one, and the last went out its interval ago */
 static bool
 sensor_due(struct service *made, uint64_t now_us)
@@ -2841,7 +2880,7 @@ make_sensor_services(void)
 	sensor.accel = make_service_with(hid_client, "HakiOS accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER,
 	    false, NULL, &sensor.accel_made);
 	sensor.proximity = make_service_with(hid_client, "HakiOS proximity sensor", HID_PAGE_APPLE_VENDOR,
-	    HID_USAGE_PROXIMITY, false, proximity, NULL);
+	    HID_USAGE_PROXIMITY, false, proximity, &sensor.proximity_made);
 	sensor.gyro = make_service_with(hid_client, "HakiOS gyroscope", HID_PAGE_APPLE_VENDOR, HID_USAGE_GYRO, false, NULL,
 	    &sensor.gyro_made);
 	sensor.compass = make_service_with(hid_client, "HakiOS magnetometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_COMPASS, false,
