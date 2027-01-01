@@ -17,7 +17,6 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -63,37 +62,6 @@ struct mfc_encoder {
 	uint8_t *nv12_tmp;              /* fallback BGRA->NV12 buffer if needed */
 	size_t nv12_tmp_room;
 };
-
-/* diag_start_xudaz */
-static void
-elog(const char *fmt, ...)
-{
-	static int cfd = -2;
-	char buf[256];
-	va_list ap;
-	int n, m;
-
-	if (cfd == -2) {
-		int opened = open("/dev/console", O_WRONLY | O_NOCTTY);
-		cfd = opened >= 0 ? opened : -1;
-	}
-	if (cfd < 0) {
-		return;
-	}
-	n = snprintf(buf, sizeof(buf), "hakios-mfc-enc: ");
-	va_start(ap, fmt);
-	m = vsnprintf(buf + n, sizeof(buf) - (size_t)n - 1, fmt, ap);
-	va_end(ap);
-	if (m > 0) {
-		n += m;
-	}
-	if (n > (int)sizeof(buf) - 2) {
-		n = (int)sizeof(buf) - 2;
-	}
-	buf[n++] = '\n';
-	(void)write(cfd, buf, (size_t)n);
-}
-/* diag_end_xudaz */
 
 static struct mfc_encoder *
 enc_storage(void *encoder)
@@ -152,21 +120,11 @@ make_format_desc_from_annexb(struct mfc_encoder *e, const uint8_t *hdr, size_t l
 		sc_len = next_sc_len;
 	}
 	if (sps == NULL || pps == NULL) {
-		/* diag_start_xudaz */
-		elog("missing SPS/PPS in header (%zu bytes)", len);
-		/* diag_end_xudaz */
 		return ERR_FAILED;
 	}
 	const uint8_t *sets[2] = { sps, pps };
 	const size_t sizes[2] = { sps_len, pps_len };
-	OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, sets, sizes, 4, &e->fmt);
-	/* diag_start_xudaz */
-	if (st != noErr) {
-		elog("CMVideoFormatDescriptionCreateFromH264ParameterSets -> %d (sps=%zu pps=%zu)",
-		    (int)st, sps_len, pps_len);
-	}
-	/* diag_end_xudaz */
-	return st;
+	return CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, sets, sizes, 4, &e->fmt);
 }
 
 static OSStatus
@@ -191,9 +149,6 @@ ensure_mfc_open(struct mfc_encoder *e)
 	o.header_room = sizeof(hdr);
 
 	if (ioctl(e->fd, HAKIOS_MFC_ENC_OPEN, &o) != 0) {
-		/* diag_start_xudaz */
-		elog("HAKIOS_MFC_ENC_OPEN failed errno=%d (%ux%u fps=%u br=%u)", errno, o.width, o.height, o.fps, o.bitrate);
-		/* diag_end_xudaz */
 		return ERR_FAILED;
 	}
 	OSStatus st = make_format_desc_from_annexb(e, hdr, o.header_bytes);
@@ -201,9 +156,6 @@ ensure_mfc_open(struct mfc_encoder *e)
 		return st;
 	}
 	e->opened = true;
-	/* diag_start_xudaz */
-	elog("opened MFC H264 enc %ux%u fps=%u br=%u gop=%u hdr=%u", o.width, o.height, o.fps, o.bitrate, o.gop, o.header_bytes);
-	/* diag_end_xudaz */
 	return noErr;
 }
 
@@ -284,8 +236,8 @@ begin_session(void *encoder, void *session, CMVideoDimensions dims, CFDictionary
 	e->width = (uint32_t)dims.width;
 	e->height = (uint32_t)dims.height;
 
-	/* Request NV12 8-bit video range pixel buffers so VideoToolbox converts BGRA if needed */
-	int32_t fmt = (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+	/* Request NV12 full range (420f) to match m2m scaler output directly without software color conversion */
+	int32_t fmt = (int32_t)kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
 	int32_t w = dims.width, h = dims.height;
 	CFNumberRef n_fmt = CFNumberCreate(NULL, kCFNumberSInt32Type, &fmt);
 	CFNumberRef n_w = CFNumberCreate(NULL, kCFNumberSInt32Type, &w);
@@ -302,9 +254,6 @@ begin_session(void *encoder, void *session, CMVideoDimensions dims, CFDictionary
 	if (n_fmt != NULL) CFRelease(n_fmt);
 	if (n_w != NULL) CFRelease(n_w);
 	if (n_h != NULL) CFRelease(n_h);
-	/* diag_start_xudaz */
-	elog("begin_session %dx%d", dims.width, dims.height);
-	/* diag_end_xudaz */
 	return noErr;
 }
 
@@ -374,9 +323,6 @@ encode_frame(void *encoder, void *frameRefCon, CVPixelBufferRef imageBuffer, CMT
 
 	if (y_ptr == NULL || uv_ptr == NULL) {
 		CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
-		/* diag_start_xudaz */
-		elog("unsupported pixel format 0x%08x", (unsigned)pfmt);
-		/* diag_end_xudaz */
 		VTEncoderSessionEmitEncodedFrame_(e->session, frameRefCon, ERR_FAILED, 0, NULL);
 		return ERR_FAILED;
 	}
@@ -403,9 +349,6 @@ encode_frame(void *encoder, void *frameRefCon, CVPixelBufferRef imageBuffer, CMT
 	CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 
 	if (rc != 0) {
-		/* diag_start_xudaz */
-		elog("HAKIOS_MFC_ENC_ENCODE failed errno=%d frame=%u", errno, e->frame_num);
-		/* diag_end_xudaz */
 		VTEncoderSessionEmitEncodedFrame_(e->session, frameRefCon, ERR_FAILED, 0, NULL);
 		return ERR_FAILED;
 	}
@@ -452,12 +395,6 @@ encode_frame(void *encoder, void *frameRefCon, CVPixelBufferRef imageBuffer, CMT
 		    is_idr ? kCFBooleanFalse : kCFBooleanTrue);
 	}
 
-	/* diag_start_xudaz */
-	if (e->frame_num == 0) {
-		elog("first frame encoded OK: pfmt=0x%08x bytes=%zu slice=%u idr=%d",
-		    (unsigned)pfmt, avcc_len, f.slice_type, (int)is_idr);
-	}
-	/* diag_end_xudaz */
 	e->frame_num++;
 
 	st = VTEncoderSessionEmitEncodedFrame_(e->session, frameRefCon, noErr, 0, sbuf);
@@ -479,12 +416,6 @@ copy_supported(void *encoder, CFDictionaryRef *out)
 	if (out == NULL) {
 		return noErr;
 	}
-	/* diag_start_xudaz */
-	static int cs_cnt;
-	if (__atomic_add_fetch(&cs_cnt, 1, __ATOMIC_RELAXED) <= 4) {
-		elog("copy_supported called #%d", cs_cnt);
-	}
-	/* diag_end_xudaz */
 
 	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -588,12 +519,6 @@ set_property(void *object, CFStringRef key, CFTypeRef value)
 	if (key == NULL || value == NULL || !CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) {
 		return noErr;
 	}
-	/* diag_start_xudaz */
-	static int sp_cnt;
-	if (__atomic_add_fetch(&sp_cnt, 1, __ATOMIC_RELAXED) <= 16) {
-		elog("set_property #%d key=%s", sp_cnt, kbuf);
-	}
-	/* diag_end_xudaz */
 	if (strcmp(kbuf, "AverageBitRate") == 0 && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		int64_t v = 0;
 		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &v) && v > 0) {
@@ -717,24 +642,15 @@ create_instance(uint32_t codec, CFAllocatorRef allocator, void **out)
 	void *object = NULL;
 	OSStatus st;
 
-	/* diag_start_xudaz */
-	elog("create_instance codec=0x%08x", (unsigned)codec);
-	/* diag_end_xudaz */
 	if (codec != 'avc1') {
 		return ERR_COULD_NOT_FIND;
 	}
 	fd = open("/dev/hakios-mfc", O_RDWR);
 	if (fd < 0) {
-		/* diag_start_xudaz */
-		elog("open /dev/hakios-mfc failed errno=%d", errno);
-		/* diag_end_xudaz */
 		return ERR_COULD_NOT_FIND;
 	}
 	st = CMDerivedObjectCreate_(allocator, &vtable, VTVideoEncoderGetClassID_(), &object);
 	if (st != noErr) {
-		/* diag_start_xudaz */
-		elog("CMDerivedObjectCreate failed st=%d", (int)st);
-		/* diag_end_xudaz */
 		close(fd);
 		return st;
 	}
@@ -763,9 +679,6 @@ hakios_mfc_encoder_register(void)
 	    !LOOK(cm, CMBaseObjectGetDerivedStorage) || !LOOK(vt, kVTVideoEncoder_EncoderNameKey) ||
 	    !LOOK(vt, kVTVideoEncoder_CodecNameKey) || !LOOK(vt, kVTVideoEncoder_IsHardwareAccelerated) ||
 	    !LOOK(vt, kVTVideoEncoder_Rating)) {
-		/* diag_start_xudaz */
-		elog("missing VT symbols");
-		/* diag_end_xudaz */
 		return;
 	}
 #undef LOOK
@@ -793,9 +706,6 @@ hakios_mfc_encoder_register(void)
 	if (info == NULL) {
 		return;
 	}
-	OSStatus st = VTRegisterVideoEncoderWithInfo_('avc1', info, create_instance);
+	(void)VTRegisterVideoEncoderWithInfo_('avc1', info, create_instance);
 	CFRelease(info);
-	/* diag_start_xudaz */
-	elog("VTRegisterVideoEncoderWithInfo avc1 (Exynos MFC) -> %d", (int)st);
-	/* diag_end_xudaz */
 }

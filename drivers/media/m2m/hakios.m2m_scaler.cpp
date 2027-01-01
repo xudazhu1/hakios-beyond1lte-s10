@@ -759,6 +759,7 @@ HakiosM2MScalerUserClient::transform(IOExternalMethodArguments * args)
 		uint32_t mine = ++fTransfers;
 		uint64_t t0, t1, ns = 0;
 
+		(void) MiniIOSurfaceDrawn(src, 30);
 		MiniIOSurfaceSyncRead(src);
 		spix = src->readPixels() + (src->info.planeCount > 0 ? src->planes[0].offset : 0);
 		sbpr = src->info.planeCount > 0 ? src->planes[0].bytesPerRow : src->info.bytesPerRow;

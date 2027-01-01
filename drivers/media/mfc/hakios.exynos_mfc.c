@@ -1260,13 +1260,6 @@ enc_open(struct hakios_mfc_enc_open *o)
 
 	W(INSTANCE_ID, I.inst);
 	if ((error = expect(H2R_SEQ_HEADER, R2H_SEQ_DONE, "ENC_SEQ_HEADER")) != 0) {
-		/* diag_start_xudaz */
-		extern void loader_log_line(const char *line);
-		char msg[128];
-		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: SEQ_HEADER fail err=%d last_err=%#x %ux%u",
-		    error, last_error, w, h);
-		loader_log_line(msg);
-		/* diag_end_xudaz */
 		inst_close();
 		return error;
 	}
@@ -1275,13 +1268,6 @@ enc_open(struct hakios_mfc_enc_open *o)
 	dpb_cnt = R(E_NUM_DPB);
 	scratch_sz = ROUND_UP(R(E_MIN_SCRATCH), 256);
 	if (hdr_bytes == 0 || hdr_bytes > CPB_SIZE || dpb_cnt == 0 || dpb_cnt > 16 || scratch_sz > (32u << 20)) {
-		/* diag_start_xudaz */
-		extern void loader_log_line(const char *line);
-		char msg[128];
-		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: bad SEQ_DONE hdr=%u dpb=%u scratch=%u",
-		    hdr_bytes, dpb_cnt, scratch_sz);
-		loader_log_line(msg);
-		/* diag_end_xudaz */
 		inst_close();
 		return EIO;
 	}
@@ -1332,27 +1318,11 @@ enc_open(struct hakios_mfc_enc_open *o)
 
 	W(INSTANCE_ID, I.inst);
 	if ((error = expect(H2R_INIT_BUFFERS, R2H_INIT_BUFFERS, "ENC_INIT_BUFFERS")) != 0) {
-		/* diag_start_xudaz */
-		extern void loader_log_line(const char *line);
-		char msg[128];
-		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open: INIT_BUFFERS fail err=%d last_err=%#x",
-		    error, last_error);
-		loader_log_line(msg);
-		/* diag_end_xudaz */
 		inst_close();
 		return error;
 	}
 
 	I.buffers = true;
-	/* diag_start_xudaz */
-	{
-		extern void loader_log_line(const char *line);
-		char msg[128];
-		snprintf(msg, sizeof(msg), "gl1461 mfc_enc_open OK: %ux%u fps=%u br=%u gop=%u hdr=%u dpb=%u",
-		    w, h, fps, bitrate, gop, hdr_bytes, dpb_cnt);
-		loader_log_line(msg);
-	}
-	/* diag_end_xudaz */
 	return 0;
 }
 
@@ -1423,16 +1393,6 @@ enc_frame(struct hakios_mfc_enc_frame *f)
 		return EIO;
 	}
 	if (answer != R2H_FRAME_DONE) {
-		/* diag_start_xudaz */
-		static int enc_err_cnt;
-		if (++enc_err_cnt <= 8) {
-			extern void loader_log_line(const char *line);
-			char msg[128];
-			snprintf(msg, sizeof(msg), "gl1461 mfc_enc_frame: answer=%u err=%#x tag=%u",
-			    answer, last_error, f->tag);
-			loader_log_line(msg);
-		}
-		/* diag_end_xudaz */
 		return (answer == R2H_ERR) ? EBADMSG : EIO;
 	}
 
